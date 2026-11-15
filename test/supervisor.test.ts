@@ -457,7 +457,7 @@ describe("Supervisor", () => {
     now += 7 * 60_000;
     await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["how are we doing?"]);
     expect(t3.sent).toEqual([]);
-    expect(slack.last()).toBe("Still on it, 7 min in 🍪\nLatest from the agent: _Running the browser tests now._");
+    expect(slack.last()).toBe("Still on it, 7 min in. Running the browser tests now.");
     expect(store.get(row.id)!.pendingTurns).toBe(1);
   });
 
@@ -536,11 +536,11 @@ describe("Supervisor", () => {
     now += 4 * 60_000;
     await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["How much time?"]);
     expect(t3.sent).toEqual([]);
-    expect(slack.last()).toBe("Still on it, 4 min in 🍪\nLatest from the agent: _Updating the PR screenshots while the tests run._");
+    expect(slack.last()).toBe("Still on it, 4 min in. Updating the PR screenshots while the tests run.");
 
     await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make the button blue"]);
     expect(t3.sent).toHaveLength(1);
-    expect(slack.last()).toContain("Latest from the agent: _Updating the PR screenshots");
+    expect(slack.last()).toContain("4 min in. Updating the PR screenshots");
     expect(slack.last()).toContain("Noted, I'll fold that in after the current step.");
   });
 
