@@ -183,6 +183,17 @@ export class Store {
     return rows.reverse();
   }
 
+  /** When Cookie last finished answering this person in this channel, if ever. */
+  lastAnsweredAt(requesterId: string, channel: string): number | undefined {
+    const r = this.#db
+      .prepare(
+        `SELECT MAX(updatedAt) AS t FROM requests
+         WHERE requesterId = ? AND channel = ? AND turns > 0 AND status IN ('done', 'needs_input')`,
+      )
+      .get(requesterId, channel) as { t: number | null };
+    return r.t ?? undefined;
+  }
+
   countRunning(): number {
     const r = this.#db.prepare(`SELECT COUNT(*) AS n FROM requests WHERE status = 'running'`).get() as { n: number };
     return r.n;

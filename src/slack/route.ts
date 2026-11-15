@@ -29,6 +29,9 @@ export interface RouteContext {
   hasOpenBurst: (key: string) => boolean;
   /** True when this text needs no run (e.g. "thanks!"). */
   isNoRun: (text: string) => boolean;
+  /** True when this person is mid-conversation with Cookie in this channel (Cookie answered them
+   * moments ago and nobody else has spoken since), so they needn't tag it again. */
+  inConversation?: (channel: string, user: string) => boolean;
 }
 
 const IGNORED_SUBTYPES = new Set([
@@ -102,7 +105,8 @@ export function route(msg: IncomingMessage, ctx: RouteContext): Route {
   // Top-level message. Continuation of an open burst needs no mention.
   const topKey = burstKey(msg.channel, "top", msg.user);
   const continuing = ctx.hasOpenBurst(topKey);
-  if (!isDm && !mentioned && !continuing) return { kind: "ignore" };
+  const conversing = !mentioned && !continuing && !!ctx.inConversation?.(msg.channel, msg.user);
+  if (!isDm && !mentioned && !continuing && !conversing) return { kind: "ignore" };
   if (!ctx.isAllowed(msg.user)) return { kind: "not_allowed", replyTs: msg.ts };
   if (!text) return { kind: "ignore" };
   if (!continuing && ctx.isNoRun(text)) return { kind: "react_only", reaction: SIGNATURE_REACTION };

@@ -76,11 +76,22 @@ async function flush(items: Collected[]): Promise<void> {
     opening: pickOpening(texts.join("\n")).reply ?? "Preheating the oven 🍪",
     tier,
     topLevel: !msg.threadTs || msg.threadTs === msg.ts,
+    // What was said just before, so "the last message was for you" makes sense to the agent.
+    recentChat: await slack.recentMessages(msg.channel, first.msg.ts, config.displayName),
   });
 }
 
 let botUserId = "";
 const notAllowedNotified = new Set<string>();
+
+// Who spoke last at the top level of each channel. If Cookie answered someone moments ago and
+// nobody else has spoken since, their next message is for Cookie even without a tag.
+const lastTopLevelSpeaker = new Map<string, string>();
+function inConversation(channel: string, user: string): boolean {
+  if (lastTopLevelSpeaker.get(channel) !== user) return false;
+  const last = store.lastAnsweredAt(user, channel);
+  return last !== undefined && Date.now() - last < config.conversationWindowMs;
+}
 
 app.event("message", async ({ event }) => {
   const e = event as unknown as Record<string, string | undefined>;
@@ -101,7 +112,10 @@ app.event("message", async ({ event }) => {
     findThread: (c, ts) => store.findByThread(c, ts),
     hasOpenBurst: (k) => bursts.has(k),
     isNoRun: (t) => !pickOpening(t).run,
+    inConversation,
   });
+  const isHumanTopLevel = msg.user && !msg.botId && msg.user !== botUserId && (!msg.threadTs || msg.threadTs === msg.ts);
+  if (isHumanTopLevel && !msg.subtype) lastTopLevelSpeaker.set(msg.channel, msg.user!);
 
   switch (r.kind) {
     case "ignore":

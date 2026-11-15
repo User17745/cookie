@@ -58,6 +58,23 @@ describe("prompts", () => {
     expect(p).toContain("```json cookie-result");
   });
 
+  it("includes the channel's recent messages for context", () => {
+    const p = buildInitialPrompt(
+      {
+        ...ctx,
+        messages: ["the last message was for you"],
+        recentChat: [
+          { who: "Abhishek", text: "Hey cookie… sup?" },
+          { who: "Cookie", text: "Hey! What's up?" },
+          { who: "Abhishek", text: "what apps do we have in RTR and how are they related?" },
+        ],
+      },
+      "m",
+    );
+    expect(p).toContain("## Recent messages in this conversation");
+    expect(p).toContain("- Abhishek: what apps do we have in RTR and how are they related?");
+  });
+
   it("marks the owner as requester when they are", () => {
     expect(buildInitialPrompt({ ...ctx, requesterId: "UADMIN" }, "m")).toContain("is the requester");
   });

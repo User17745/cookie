@@ -133,6 +133,29 @@ export class SlackAdapter implements SlackPort {
     }
   }
 
+  /** The channel's messages just before `beforeTs` (top level), oldest first, for context. */
+  async recentMessages(
+    channel: string,
+    beforeTs: string,
+    botName: string,
+    limit = 8,
+  ): Promise<Array<{ who: string; text: string }>> {
+    try {
+      const res = await this.#client.conversations.history({ channel, latest: beforeTs, inclusive: false, limit });
+      const out: Array<{ who: string; text: string }> = [];
+      for (const m of [...(res.messages ?? [])].reverse()) {
+        if (m.subtype && m.subtype !== "bot_message" && m.subtype !== "thread_broadcast") continue;
+        const text = (m.text ?? "").trim();
+        if (!text) continue;
+        const who = m.bot_id ? botName : m.user ? await this.userName(m.user) : "someone";
+        out.push({ who, text });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
   async permalink(channel: string, ts: string): Promise<string | undefined> {
     try {
       const res = await this.#client.chat.getPermalink({ channel, message_ts: ts });

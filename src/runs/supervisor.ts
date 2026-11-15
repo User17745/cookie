@@ -44,6 +44,8 @@ export interface NewRequestInput {
   tier: Tier;
   /** True when the request came as top-level messages rather than in a thread. */
   topLevel?: boolean;
+  /** The channel's latest messages before the request, oldest first (for context). */
+  recentChat?: Array<{ who: string; text: string }>;
 }
 
 /** Short answers to top-level messages in DMs go inline instead of into a thread. */
@@ -162,7 +164,7 @@ export class Supervisor {
     });
     mkdirSync(this.outputsDir(id), { recursive: true });
     const prompt = buildInitialPrompt(
-      { ...this.#ctx(row, input.requester, input.messages), history: this.#history(row) },
+      { ...this.#ctx(row, input.requester, input.messages), history: this.#history(row), recentChat: input.recentChat },
       this.#d.cookieMode,
     );
     const statusText = input.messages.length > 1 ? `${input.opening}\n${lines.batch(input.messages.length)}` : input.opening;

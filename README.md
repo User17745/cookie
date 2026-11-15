@@ -35,7 +35,11 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   grey footer: model (tier) · requester outside DMs · T3 thread. A finished PR is also posted
   to the channel.
 - **Memory:** each request includes the last few exchanges with the same person in the same
-  chat, so Cookie doesn't repeat itself. History never crosses chats.
+  chat, so Cookie doesn't repeat itself, plus the chat's last few messages, so "the last
+  message was for you" makes sense. History never crosses chats.
+- **Conversations in channels:** after Cookie answers someone, their next top-level message
+  within 5 minutes (`CONVERSATION_WINDOW_MS`) is for Cookie without a tag, as long as nobody
+  else has spoken in the channel in between.
 - **Failures are never silent.** Usage limits, login problems, network errors, timeouts,
   restarts and agent failures each get a cookie-themed message, and the admin gets a DM with
   the details (except about their own requests). Reply `retry` in the thread to try again.

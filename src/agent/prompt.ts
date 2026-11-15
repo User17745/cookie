@@ -19,6 +19,18 @@ export interface PromptContext {
   history?: Array<{ when: string; asked: string; answer?: string }>;
   /** What already happened in this Slack thread, when the work moved here from a smaller tier. */
   handoff?: string;
+  /** The channel's latest messages before this request, oldest first. */
+  recentChat?: Array<{ who: string; text: string }>;
+}
+
+function recentChatSection(ctx: PromptContext): string[] {
+  if (!ctx.recentChat?.length) return [];
+  return [
+    "",
+    "## Recent messages in this conversation, before the request (oldest first)",
+    ...ctx.recentChat.map((m) => `- ${m.who}: ${clip(m.text.replace(/\s+/g, " "), 300)}`),
+    "Use these for context, e.g. when the request refers to \"the last message\" or \"that\".",
+  ];
 }
 
 function clip(s: string, n: number): string {
@@ -96,6 +108,7 @@ export function buildInitialPrompt(ctx: PromptContext, cookieMode: string): stri
     `- Bot owner (Slack ID ${ctx.adminSlackId}) is ${ctx.requesterId === ctx.adminSlackId ? "the requester" : "NOT the requester"}.`,
     `- Outputs folder for screenshots, videos and other files: ${ctx.outputsDir}`,
     ...historySection(ctx),
+    ...recentChatSection(ctx),
     ...handoffSection(ctx),
     "",
     "Message(s):",

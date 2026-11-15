@@ -107,6 +107,13 @@ describe("route", () => {
     });
   });
 
+  it("treats an untagged message as for Cookie while that person is mid-conversation with it", () => {
+    const text = "what apps do we have in RTR and how are they related?";
+    expect(route(msg({ text }), ctx()).kind).toBe("ignore");
+    expect(route(msg({ text }), ctx({ inConversation: (c, u) => c === "C1" && u === "U1" })).kind).toBe("collect");
+    expect(route(msg({ text, user: "U2" }), ctx({ inConversation: (_c, u) => u === "U1" })).kind).toBe("ignore");
+  });
+
   it("turns away users who aren't allowed", () => {
     expect(route(msg({ text: `<@${BOT}> hi` }), ctx({ isAllowed: () => false }))).toEqual({
       kind: "not_allowed",
