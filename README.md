@@ -55,6 +55,11 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   in the thread when theirs is merged or closed.
 - **Per-person working folders:** code work happens in git worktrees under
   `<workspace>/users/<SlackID>-<firstname>/`.
+- **Draft first, PR when asked:** code changes default to quick drafts (change, fast sanity check,
+  before/after screenshots, reply in minutes, committed locally). The full test suite, PR, CI and
+  walkthrough video only happen when the person wants to finalize. The model judges that from the
+  conversation, not keywords, and asks if it's unclear. A draft left unfinalized gets one
+  follow-up after 4 hours (`DRAFT_FOLLOWUP_MS`).
 - **Status updates only when needed:** quick answers arrive on their own; until then a reaction
   on the message is the acknowledgement. If a run takes more than 20 s, a live status line shows
   the agent's own latest progress note (e.g. "⏳ (6 min) _running the full test suite again_"),
@@ -98,7 +103,7 @@ Each request runs on the smallest model that can handle it:
 | `code` | code changes that end in a tested pull request | Claude Opus 5.5 |
 
 - A keyword classifier (`src/agent/tiers.ts`) picks the starting tier instantly, with no model call.
-- The PR-writing guide in [`skills/cookie-pr/SKILL.md`](skills/cookie-pr/SKILL.md) is added to
+- The PR-writing guide in [`skills/cookie-pr/SKILL.md`](skills/cookie-pr/SKILL.md) (used when finalizing) is added to
   code-tier prompts: problem-first titles and descriptions, before/after evidence, a risk line, and
   watching CI until it's green before reporting done.
 - If the agent finds the request needs more, it replies with `status: "escalate"` and Cookie
