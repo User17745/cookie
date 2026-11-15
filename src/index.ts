@@ -1,0 +1,140 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import bolt from "@slack/bolt";
+import { loadConfig } from "./config.ts";
+import { T3Cli } from "./agent/t3.ts";
+import { Store } from "./store/db.ts";
+import { Supervisor } from "./runs/supervisor.ts";
+import { SlackAdapter } from "./slack/adapter.ts";
+import { BurstCollector, quietWindowFor } from "./slack/burst.ts";
+import { channelKindOf, route, type IncomingMessage } from "./slack/route.ts";
+import { lines, pickOpening } from "./copy/lines.ts";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
+
+const config = loadConfig();
+const cookieMode = readFileSync(path.join(root, "prompts", "cookie-mode.md"), "utf8");
+const store = new Store(config.dbPath);
+const t3 = new T3Cli(config.t3Bin);
+
+const app = new bolt.App({
+  token: config.slackBotToken,
+  appToken: config.slackAppToken,
+  socketMode: true,
+  logLevel: bolt.LogLevel.INFO,
+});
+const slack = new SlackAdapter(app.client);
+const supervisor = new Supervisor({ config, store, t3, slack, cookieMode });
+
+interface Collected {
+  msg: IncomingMessage;
+  text: string;
+  anchorTs: string;
+  rowId?: string;
+}
+
+const bursts = new BurstCollector<Collected>(
+  (item) => quietWindowFor(item.text, config.burstQuietMs),
+  (_key, items) => void flush(items).catch((err) => console.error("[cookie] flush failed", err)),
+);
+
+async function flush(items: Collected[]): Promise<void> {
+  const first = items[0]!;
+  const { msg } = first;
+  const requester = { id: msg.user!, name: await slack.userName(msg.user!) };
+  const texts = items.map((i) => i.text);
+  const existing = first.rowId ? store.get(first.rowId) : store.findByThread(msg.channel, first.anchorTs);
+
+  if (existing) {
+    await supervisor.submitFollowUp(existing, requester, texts);
+    return;
+  }
+  const kind = channelKindOf(msg.channelType);
+  await supervisor.submitNew({
+    channel: msg.channel,
+    threadTs: first.anchorTs,
+    requester,
+    channelKind: kind,
+    channelName: kind === "channel" || kind === "private_channel" ? await slack.channelName(msg.channel) : undefined,
+    permalink: await slack.permalink(msg.channel, first.anchorTs),
+    messages: texts,
+    opening: pickOpening(texts.join("\n")).reply ?? "Preheating the oven 🍪",
+  });
+}
+
+let botUserId = "";
+const notAllowedNotified = new Set<string>();
+
+app.event("message", async ({ event }) => {
+  const e = event as unknown as Record<string, string | undefined>;
+  const msg: IncomingMessage = {
+    channel: e.channel!,
+    channelType: e.channel_type,
+    user: e.user,
+    botId: e.bot_id,
+    subtype: e.subtype,
+    text: e.text ?? "",
+    ts: e.ts!,
+    threadTs: e.thread_ts,
+  };
+
+  const r = route(msg, {
+    botUserId,
+    isAllowed: (u) => config.allowedUserIds.has(u),
+    findThread: (c, ts) => store.findByThread(c, ts),
+    hasOpenBurst: (k) => bursts.has(k),
+    isNoRun: (t) => !pickOpening(t).run,
+  });
+
+  switch (r.kind) {
+    case "ignore":
+      return;
+    case "react_only":
+      await slack.react(msg.channel, msg.ts, r.reaction);
+      return;
+    case "not_allowed":
+      if (!notAllowedNotified.has(msg.user!)) {
+        notAllowedNotified.add(msg.user!);
+        await slack.post(msg.channel, r.replyTs, lines.notAllowed);
+      }
+      return;
+    case "retry":
+      await slack.react(msg.channel, msg.ts, "repeat");
+      await supervisor.retry(r.row);
+      return;
+    case "collect": {
+      const count = bursts.add(r.key, { msg, text: r.text, anchorTs: r.anchorTs, rowId: r.row?.id });
+      await slack.react(msg.channel, msg.ts, count === 1 ? pickOpening(r.text).reaction : "eyes");
+      return;
+    }
+  }
+});
+
+async function main(): Promise<void> {
+  const auth = await app.client.auth.test();
+  botUserId = auth.user_id ?? "";
+  await app.start();
+  await supervisor.recover();
+  setInterval(() => void supervisor.tick(), config.pollIntervalMs);
+  console.log(
+    `[cookie] ${config.botName} is up as <@${botUserId}> · workspace ${config.workspace} · max ${config.maxConcurrentRuns} runs`,
+  );
+}
+
+async function shutdown(signal: string): Promise<void> {
+  console.log(`[cookie] ${signal}: flushing pending messages and stopping`);
+  bursts.flushAll();
+  await new Promise((r) => setTimeout(r, 1500));
+  await app.stop();
+  store.close();
+  process.exit(0);
+}
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+main().catch((err) => {
+  console.error("[cookie] failed to start", err);
+  process.exit(1);
+});

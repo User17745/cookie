@@ -1,0 +1,431 @@
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+import type { Config } from "../config.ts";
+import { buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
+import { parseAgentReply, type CookieResult } from "../agent/result.ts";
+import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
+import { lines, type Rand } from "../copy/lines.ts";
+import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
+import type { RequestRow, Store } from "../store/db.ts";
+
+export interface SlackPort {
+  /** Posts in a thread and returns the new message's ts. */
+  post(channel: string, threadTs: string, text: string, opts?: { broadcast?: boolean }): Promise<string | undefined>;
+  update(channel: string, ts: string, text: string): Promise<void>;
+  upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void>;
+  dm(userId: string, text: string): Promise<void>;
+}
+
+export interface Requester {
+  id: string;
+  name: string;
+}
+
+export interface NewRequestInput {
+  channel: string;
+  threadTs: string;
+  requester: Requester;
+  channelKind: ChannelKind;
+  channelName?: string;
+  permalink?: string;
+  messages: string[];
+  /** First line of the status message (from the reactions table). */
+  opening: string;
+}
+
+export interface SupervisorDeps {
+  config: Pick<
+    Config,
+    | "botName"
+    | "adminSlackId"
+    | "workspace"
+    | "provider"
+    | "model"
+    | "maxConcurrentRuns"
+    | "heartbeatMs"
+    | "runTimeoutMs"
+  >;
+  store: Store;
+  t3: T3Port;
+  slack: SlackPort;
+  cookieMode: string;
+  now?: () => number;
+  rand?: Rand;
+  log?: (msg: string, extra?: unknown) => void;
+}
+
+const MAX_POLL_FAILURES = 5;
+const MAX_MEDIA = 10;
+
+export class Supervisor {
+  readonly #d: Required<Omit<SupervisorDeps, "config">> & { config: SupervisorDeps["config"] };
+  #ticking = false;
+
+  constructor(deps: SupervisorDeps) {
+    this.#d = {
+      now: Date.now,
+      rand: Math.random,
+      log: (msg, extra) => console.log(`[cookie] ${msg}`, extra ?? ""),
+      ...deps,
+    };
+  }
+
+  get #admin(): string {
+    return `<@${this.#d.config.adminSlackId}>`;
+  }
+
+  outputsDir(requestId: string): string {
+    return path.join(this.#d.config.workspace, "runs", requestId);
+  }
+
+  #ctx(row: RequestRow, requester: Requester, messages: string[]): PromptContext {
+    return {
+      botName: this.#d.config.botName,
+      requestId: row.id,
+      requesterId: requester.id,
+      requesterName: requester.name,
+      adminSlackId: this.#d.config.adminSlackId,
+      channelKind: row.channelKind,
+      channelName: row.channelName ?? undefined,
+      permalink: row.permalink ?? undefined,
+      outputsDir: this.outputsDir(row.id),
+      messages,
+    };
+  }
+
+  /** A new conversation: creates the request, posts the status message and queues the run. */
+  async submitNew(input: NewRequestInput): Promise<RequestRow> {
+    const { store, slack } = this.#d;
+    const id = `${this.#d.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+    let row = store.create({
+      id,
+      channel: input.channel,
+      threadTs: input.threadTs,
+      requesterId: input.requester.id,
+      requesterName: input.requester.name,
+      channelKind: input.channelKind,
+      channelName: input.channelName ?? null,
+      permalink: input.permalink ?? null,
+    });
+    mkdirSync(this.outputsDir(id), { recursive: true });
+    const prompt = buildInitialPrompt(this.#ctx(row, input.requester, input.messages), this.#d.cookieMode);
+    const statusText = input.messages.length > 1 ? `${input.opening}\n${lines.batch(input.messages.length)}` : input.opening;
+    const statusMsgTs = await slack.post(input.channel, input.threadTs, statusText);
+    row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, statusMsgTs: statusMsgTs ?? null });
+    await this.#queueNotice(row);
+    await this.pump();
+    return store.get(id)!;
+  }
+
+  /** More messages in an existing Cookie thread. */
+  async submitFollowUp(row: RequestRow, requester: Requester, messages: string[]): Promise<void> {
+    const { store, slack, t3 } = this.#d;
+    const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages));
+
+    if (row.status === "running" && row.t3ThreadId) {
+      // T3 queues a message sent to a busy thread as its next turn.
+      try {
+        await t3.send(row.t3ThreadId, prompt);
+        store.update(row.id, { pendingTurns: row.pendingTurns + 1, lastPrompt: prompt });
+        await slack.post(row.channel, row.threadTs, lines.addedToBatch);
+      } catch (err) {
+        await this.#fail(store.get(row.id)!, err);
+      }
+      return;
+    }
+
+    if (row.status === "queued") {
+      // Not started yet: fold the follow-up into the waiting prompt.
+      const merged = `${row.pendingPrompt ?? ""}\n\n${prompt}`;
+      store.update(row.id, { pendingPrompt: merged, lastPrompt: merged });
+      await slack.post(row.channel, row.threadTs, lines.addedToBatch);
+      return;
+    }
+
+    const statusMsgTs = await slack.post(row.channel, row.threadTs, lines.followUp);
+    const updated = store.update(row.id, {
+      status: "queued",
+      pendingPrompt: prompt,
+      lastPrompt: prompt,
+      statusMsgTs: statusMsgTs ?? null,
+      error: null,
+    });
+    await this.#queueNotice(updated);
+    await this.pump();
+  }
+
+  /** `retry` in a failed thread. */
+  async retry(row: RequestRow): Promise<void> {
+    const { store, slack } = this.#d;
+    if (row.status !== "failed") {
+      await slack.post(row.channel, row.threadTs, lines.nothingToRetry);
+      return;
+    }
+    const prompt = row.t3ThreadId
+      ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.`
+      : row.lastPrompt;
+    const statusMsgTs = await slack.post(row.channel, row.threadTs, lines.retrying);
+    const updated = store.update(row.id, {
+      status: "queued",
+      pendingPrompt: prompt,
+      statusMsgTs: statusMsgTs ?? null,
+      error: null,
+    });
+    await this.#queueNotice(updated);
+    await this.pump();
+  }
+
+  async #queueNotice(row: RequestRow): Promise<void> {
+    const running = this.#d.store.countRunning();
+    if (running < this.#d.config.maxConcurrentRuns) return;
+    const queued = this.#d.store.listByStatus("queued");
+    const position = queued.findIndex((r) => r.id === row.id) + 1;
+    await this.#setStatus(row, lines.queued(position));
+  }
+
+  /** Starts queued requests while there are free slots. */
+  async pump(): Promise<void> {
+    const { store, config } = this.#d;
+    while (store.countRunning() < config.maxConcurrentRuns) {
+      const next = store.listByStatus("queued")[0];
+      if (!next) return;
+      await this.#startTurn(next);
+    }
+  }
+
+  async #startTurn(row: RequestRow): Promise<void> {
+    const { store, t3, config } = this.#d;
+    const now = this.#d.now();
+    const waitedInQueue = now - row.updatedAt > 5_000;
+    row = store.update(row.id, {
+      status: "running",
+      turnStartedAt: now,
+      lastHeartbeatAt: now,
+      pollFailures: 0,
+      waitingNotified: 0,
+      pendingTurns: 1,
+    });
+    const prompt = row.pendingPrompt ?? row.lastPrompt ?? "";
+    try {
+      if (row.t3ThreadId) {
+        const before = await t3.show(row.t3ThreadId, 1);
+        store.update(row.id, { baselineRunId: before.latestRunId });
+        await t3.send(row.t3ThreadId, prompt);
+      } else {
+        await t3.ensureProject(config.workspace);
+        const firstLine = prompt.split("\n").find((l) => l.startsWith("> "))?.slice(2) ?? "Slack request";
+        const { threadId } = await t3.start(config.workspace, prompt, {
+          title: `🍪 ${row.requesterName}: ${firstLine}`.slice(0, 80),
+          provider: config.provider,
+          model: config.model,
+        });
+        store.update(row.id, { t3ThreadId: threadId, baselineRunId: null });
+      }
+      row = store.update(row.id, { pendingPrompt: null });
+      if (waitedInQueue) await this.#setStatus(row, lines.dequeued);
+      this.#d.log(`started turn for ${row.id}`, { thread: row.t3ThreadId });
+    } catch (err) {
+      await this.#fail(store.get(row.id)!, err);
+    }
+  }
+
+  /** Polls every running request once. Safe to call on an interval. */
+  async tick(): Promise<void> {
+    if (this.#ticking) return;
+    this.#ticking = true;
+    try {
+      for (const row of this.#d.store.listByStatus("running")) {
+        try {
+          await this.#check(row);
+        } catch (err) {
+          this.#d.log(`check failed for ${row.id}`, err);
+        }
+      }
+      await this.pump();
+    } finally {
+      this.#ticking = false;
+    }
+  }
+
+  async #check(row: RequestRow): Promise<void> {
+    const { store, t3, config } = this.#d;
+    const now = this.#d.now();
+    if (!row.t3ThreadId) {
+      await this.#fail(row, "restart", "Run had no T3 thread (bot restarted while starting it).");
+      return;
+    }
+
+    let view: ThreadView;
+    try {
+      view = await t3.show(row.t3ThreadId, 30);
+      if (row.pollFailures) row = store.update(row.id, { pollFailures: 0 });
+    } catch (err) {
+      const failures = row.pollFailures + 1;
+      row = store.update(row.id, { pollFailures: failures });
+      if (failures >= MAX_POLL_FAILURES) await this.#fail(row, err);
+      return;
+    }
+
+    const isNewRun = !!view.latestRunId && view.latestRunId !== row.baselineRunId;
+    if (isNewRun && (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status))) {
+      await this.#finishTurn(row, view);
+      return;
+    }
+
+    if ((view.pendingRequestCount > 0 || view.status === "waiting") && !row.waitingNotified) {
+      row = store.update(row.id, { waitingNotified: 1 });
+      await this.#setStatus(row, lines.waitingApproval);
+      await this.#d.slack.dm(
+        config.adminSlackId,
+        `🍪 Request \`${row.id}\` is waiting for approval in T3: ${view.link ?? row.t3ThreadId}`,
+      );
+    }
+
+    if (row.turnStartedAt && now - row.turnStartedAt > config.runTimeoutMs) {
+      await this.#fail(row, "timeout", `No result after ${Math.round(config.runTimeoutMs / 60_000)} min (T3 status: ${view.status}).`, view);
+      return;
+    }
+
+    if (row.lastHeartbeatAt && now - row.lastHeartbeatAt >= config.heartbeatMs && row.turnStartedAt) {
+      store.update(row.id, { lastHeartbeatAt: now });
+      await this.#setStatus(row, lines.heartbeat(Math.max(1, Math.round((now - row.turnStartedAt) / 60_000))));
+    }
+  }
+
+  async #finishTurn(row: RequestRow, view: ThreadView): Promise<void> {
+    const { store, slack } = this.#d;
+    const runTexts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
+    // The reply is the run's last assistant message; the result block is usually there too,
+    // but fall back to searching the whole run in case the agent wrote it earlier.
+    const parsed = parseAgentReply(runTexts.at(-1) ?? "");
+    if (!parsed.result && runTexts.length > 1) parsed.result = parseAgentReply(runTexts.join("\n\n")).result;
+
+    const remaining = Math.max(0, row.pendingTurns - 1);
+    const t3Failed = FAILED_STATUSES.has(view.status);
+    const result: CookieResult | null = parsed.result;
+
+    if (t3Failed && !parsed.reply) {
+      store.update(row.id, { baselineRunId: view.latestRunId });
+      await this.#fail(row, `T3 run ${view.status}`, undefined, view);
+      return;
+    }
+
+    const footer = this.#footer(row, view);
+    const reply = (parsed.reply || "_(The agent finished without a reply.)_") + `\n\n${footer}`;
+    if (row.statusMsgTs) await slack.update(row.channel, row.statusMsgTs, reply);
+    else await slack.post(row.channel, row.threadTs, reply);
+
+    await this.#uploadMedia(row, result);
+
+    if (result?.prUrl) {
+      await slack.post(row.channel, row.threadTs, lines.done(`<@${row.requesterId}>`, result.prUrl, result.summary), {
+        broadcast: row.channelKind !== "dm",
+      });
+    }
+
+    if (remaining > 0) {
+      // A follow-up was queued inside T3 while this turn ran; keep polling for it.
+      const statusMsgTs = await slack.post(row.channel, row.threadTs, lines.followUp);
+      store.update(row.id, {
+        baselineRunId: view.latestRunId,
+        pendingTurns: remaining,
+        turnStartedAt: this.#d.now(),
+        lastHeartbeatAt: this.#d.now(),
+        statusMsgTs: statusMsgTs ?? null,
+        waitingNotified: 0,
+      });
+      return;
+    }
+
+    const failed = t3Failed || result?.status === "failed";
+    store.update(row.id, {
+      status: failed ? "failed" : result?.status === "needs_input" ? "needs_input" : "done",
+      baselineRunId: view.latestRunId,
+      pendingTurns: 0,
+      error: failed ? result?.summary ?? `T3 run ${view.status}` : null,
+    });
+    if (failed) {
+      await slack.post(row.channel, row.threadTs, failureMessage("agent", this.#admin, this.#d.rand));
+      await this.#alertAdmin(row, `agent reported failure: ${result?.summary ?? view.status}`, view);
+    }
+    await this.pump();
+  }
+
+  #footer(row: RequestRow, view: ThreadView): string {
+    const model = view.model ?? "unknown model";
+    const provider = view.providerInstanceId ? ` via ${view.providerInstanceId}` : "";
+    const link = view.link ? ` · <${view.link}|T3 thread>` : "";
+    return `_${this.#d.config.botName} · ${model}${provider} · requested by <@${row.requesterId}>${link}_`;
+  }
+
+  /** Uploads agent-produced files, but only ones inside this request's outputs folder. */
+  async #uploadMedia(row: RequestRow, result: CookieResult | null): Promise<void> {
+    if (!result?.media?.length) return;
+    const root = this.outputsDir(row.id);
+    if (!existsSync(root)) return;
+    const realRoot = realpathSync(root);
+    const files: Array<{ path: string; title: string }> = [];
+    for (const m of result.media.slice(0, MAX_MEDIA)) {
+      const abs = path.resolve(root, m.path);
+      if (!existsSync(abs)) continue;
+      const real = realpathSync(abs);
+      if (!real.startsWith(realRoot + path.sep) || !statSync(real).isFile()) {
+        this.#d.log(`skipping media outside outputs folder: ${m.path}`);
+        continue;
+      }
+      files.push({ path: real, title: `${m.kind}: ${path.basename(real)}` });
+    }
+    if (!files.length) return;
+    try {
+      await this.#d.slack.upload(row.channel, row.threadTs, files);
+    } catch (err) {
+      this.#d.log(`media upload failed for ${row.id}`, err);
+    }
+  }
+
+  async #setStatus(row: RequestRow, text: string): Promise<void> {
+    const { slack } = this.#d;
+    try {
+      if (row.statusMsgTs) await slack.update(row.channel, row.statusMsgTs, text);
+      else {
+        const ts = await slack.post(row.channel, row.threadTs, text);
+        this.#d.store.update(row.id, { statusMsgTs: ts ?? null });
+      }
+    } catch (err) {
+      this.#d.log(`status update failed for ${row.id}`, err);
+    }
+  }
+
+  async #fail(row: RequestRow, errOrKind: unknown, detail?: string, view?: ThreadView): Promise<void> {
+    const isKind = typeof errOrKind === "string" && ["quota", "auth", "network", "timeout", "restart", "agent", "unknown"].includes(errOrKind);
+    const raw = isKind ? detail ?? String(errOrKind) : errOrKind instanceof Error ? errOrKind.message : String(errOrKind);
+    const kind: FailureKind = isKind ? (errOrKind as FailureKind) : classifyFailure(raw);
+    this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0 });
+    await this.#setStatus(row, failureMessage(kind, this.#admin, this.#d.rand));
+    await this.#alertAdmin(row, `${kind}: ${raw}`, view);
+    this.#d.log(`request ${row.id} failed (${kind})`, raw);
+    await this.pump();
+  }
+
+  async #alertAdmin(row: RequestRow, detail: string, view?: ThreadView): Promise<void> {
+    const link = view?.link ?? row.t3ThreadId ?? "no T3 thread";
+    const where = row.permalink ? `<${row.permalink}|Slack thread>` : `channel ${row.channel}`;
+    try {
+      await this.#d.slack.dm(
+        this.#d.config.adminSlackId,
+        `🍪💥 Request \`${row.id}\` from <@${row.requesterId}> failed.\n• ${detail.slice(0, 1500)}\n• ${where} · T3: ${link}`,
+      );
+    } catch (err) {
+      this.#d.log("admin alert failed", err);
+    }
+  }
+
+  /** After a restart: fails runs that never reached T3, keeps polling the rest, refills free slots. */
+  async recover(): Promise<void> {
+    for (const row of this.#d.store.listByStatus("running")) {
+      if (!row.t3ThreadId) await this.#fail(row, "restart", "Bot restarted before the run reached T3.");
+    }
+    await this.pump();
+  }
+}

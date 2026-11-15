@@ -1,0 +1,54 @@
+export type CookieStatus = "done" | "needs_input" | "failed" | "answered";
+
+export interface CookieResult {
+  status: CookieStatus;
+  summary?: string;
+  questions?: string[];
+  repo?: string;
+  branch?: string;
+  prUrl?: string;
+  tests?: { passed?: number; failed?: number; command?: string };
+  media?: Array<{ kind: string; path: string }>;
+}
+
+const STATUSES = new Set<CookieStatus>(["done", "needs_input", "failed", "answered"]);
+const BLOCK = /```json[ \t]+cookie-result[^\n]*\n([\s\S]*?)```/g;
+
+/**
+ * Splits the agent's final message into the Slack-ready reply and the trailing
+ * `cookie-result` JSON block. A missing or malformed block yields `result: null`,
+ * and the whole text is used as the reply.
+ */
+export function parseAgentReply(text: string): { reply: string; result: CookieResult | null } {
+  const matches = [...text.matchAll(BLOCK)];
+  const last = matches.at(-1);
+  if (!last) return { reply: text.trim(), result: null };
+
+  const reply = (text.slice(0, last.index) + text.slice(last.index + last[0].length)).trim();
+  let raw: unknown;
+  try {
+    raw = JSON.parse(last[1]!);
+  } catch {
+    return { reply, result: null };
+  }
+  if (!raw || typeof raw !== "object") return { reply, result: null };
+
+  const r = raw as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const result: CookieResult = {
+    status: STATUSES.has(r.status as CookieStatus) ? (r.status as CookieStatus) : "answered",
+    summary: str(r.summary),
+    repo: str(r.repo),
+    branch: str(r.branch),
+    prUrl: str(r.prUrl),
+  };
+  if (Array.isArray(r.questions)) result.questions = r.questions.filter((q): q is string => typeof q === "string");
+  if (r.tests && typeof r.tests === "object") result.tests = r.tests as CookieResult["tests"];
+  if (Array.isArray(r.media)) {
+    result.media = r.media.filter(
+      (m): m is { kind: string; path: string } =>
+        !!m && typeof m === "object" && typeof (m as { path?: unknown }).path === "string",
+    );
+  }
+  return { reply, result };
+}

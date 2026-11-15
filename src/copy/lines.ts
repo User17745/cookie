@@ -1,0 +1,89 @@
+// Every user-facing line Cookie says lives in src/copy/, so the personality is tuned in one place.
+
+export type Rand = () => number;
+
+export function pick<T>(items: readonly T[], rand: Rand = Math.random): T {
+  return items[Math.floor(rand() * items.length) % items.length]!;
+}
+
+export interface Opening {
+  /** Slack emoji name (no colons) added to the user's message. */
+  reaction: string;
+  /** First line of the status message, or null when no reply is needed. */
+  reply: string | null;
+  /** False for messages that need no agent run (e.g. "thanks!"). */
+  run: boolean;
+}
+
+interface Rule {
+  re: RegExp;
+  reaction: string;
+  replies: string[] | null;
+  run: boolean;
+}
+
+// Checked in order; the first match wins.
+const RULES: Rule[] = [
+  {
+    re: /^\W*(thanks?( you)?|thx|ty|cheers|great|awesome|perfect|nice)\b[\s\S]{0,24}$/i,
+    reaction: "cookie",
+    replies: null,
+    run: false,
+  },
+  {
+    re: /\b(urgent|asap|prod(uction)?|live site|on fire|right now)\b/i,
+    reaction: "rotating_light",
+    replies: ["Hot oven, top of the tray 🔥🍪", "Urgent batch, baking right away 🚨"],
+    run: true,
+  },
+  {
+    re: /\b(bug|broken|error|crash(es|ed)?|not working|doesn'?t work|fails?|failing)\b/i,
+    reaction: "beetle",
+    replies: ["Bug hunt started 🔍 (no crumbs left behind)", "Something's burnt? Checking the oven 🔍🍪"],
+    run: true,
+  },
+  {
+    re: /\b(colou?rs?|fonts?|tag ?line|copy|text|image|logo|banner|button|cta|spacing|style|design)\b/i,
+    reaction: "art",
+    replies: ["Grabbing the icing bag 🎨🍪", "Time to decorate 🎨", "Sprinkles incoming ✨🍪"],
+    run: true,
+  },
+  {
+    re: /\?\s*$/,
+    reaction: "thinking_face",
+    replies: ["Good question, digging through the cookie jar 🤔", "Let me check the recipe book 📖🍪"],
+    run: true,
+  },
+];
+
+const GENERIC: Opening[] = [
+  { reaction: "eyes", reply: "Preheating the oven 🍪", run: true },
+  { reaction: "cookie", reply: "Mixing the dough… 🥣", run: true },
+  { reaction: "saluting_face", reply: "On it, a fresh batch takes a few minutes 🍪", run: true },
+];
+
+export function pickOpening(text: string, rand: Rand = Math.random): Opening {
+  const trimmed = text.trim();
+  for (const rule of RULES) {
+    if (rule.re.test(trimmed)) {
+      return { reaction: rule.reaction, reply: rule.replies ? pick(rule.replies, rand) : null, run: rule.run };
+    }
+  }
+  return pick(GENERIC, rand);
+}
+
+export const lines = {
+  batch: (n: number) => `Got your ${n} messages, baking them as one batch. Add more in this thread.`,
+  queued: (position: number) =>
+    position <= 1 ? "You're next in the oven ⏳🍪" : `The oven's full. You're #${position} in line ⏳🍪`,
+  dequeued: "Out of the queue, into the oven 🍪",
+  heartbeat: (minutes: number) => `Still baking… (${minutes} min) 🍪`,
+  addedToBatch: "Added to the current batch 🍪 I'll pick it up right after this step.",
+  followUp: "Back in the oven with your notes 🍪",
+  retrying: "Rolling a fresh batch 🔁🍪",
+  waitingApproval: "Waiting for a human to approve a step in the kitchen ✋🍪",
+  done: (who: string, prUrl: string, summary?: string) =>
+    `🍪 Fresh out of the oven for ${who}: <${prUrl}|pull request>${summary ? ` · ${summary}` : ""}`,
+  notAllowed: "Cookie's kitchen is invite-only for now 🍪🔒 Ask Abhishek to add you.",
+  nothingToRetry: "Nothing to retry here, this batch isn't burnt 🍪",
+} as const;

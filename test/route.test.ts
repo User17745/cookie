@@ -1,0 +1,80 @@
+import { describe, expect, it } from "vitest";
+import { route, type IncomingMessage, type RouteContext } from "../src/slack/route.ts";
+import type { RequestRow } from "../src/store/db.ts";
+
+const BOT = "UBOT";
+const row = { id: "r1", status: "done" } as RequestRow;
+
+function ctx(over: Partial<RouteContext> = {}): RouteContext {
+  return {
+    botUserId: BOT,
+    isAllowed: () => true,
+    findThread: () => undefined,
+    hasOpenBurst: () => false,
+    isNoRun: (t) => /^thanks/i.test(t),
+    ...over,
+  };
+}
+
+const msg = (over: Partial<IncomingMessage>): IncomingMessage => ({
+  channel: "C1",
+  channelType: "channel",
+  user: "U1",
+  text: "",
+  ts: "100.1",
+  ...over,
+});
+
+describe("route", () => {
+  it("ignores bots, edits and unrelated channel chatter", () => {
+    expect(route(msg({ botId: "B1", text: `<@${BOT}> hi` }), ctx()).kind).toBe("ignore");
+    expect(route(msg({ subtype: "message_changed", text: `<@${BOT}> hi` }), ctx()).kind).toBe("ignore");
+    expect(route(msg({ text: "lunch?" }), ctx()).kind).toBe("ignore");
+  });
+
+  it("collects a channel mention with the mention stripped", () => {
+    expect(route(msg({ text: `<@${BOT}> make the CTA green` }), ctx())).toEqual({
+      kind: "collect",
+      key: "C1:top:U1",
+      anchorTs: "100.1",
+      text: "make the CTA green",
+    });
+  });
+
+  it("collects every DM message", () => {
+    expect(route(msg({ channelType: "im", text: "make it green" }), ctx()).kind).toBe("collect");
+  });
+
+  it("collects channel messages without a mention while a burst is open", () => {
+    const r = route(msg({ text: "and the font bigger" }), ctx({ hasOpenBurst: (k) => k === "C1:top:U1" }));
+    expect(r.kind).toBe("collect");
+  });
+
+  it("routes thread replies in a Cookie thread as follow-ups", () => {
+    const r = route(msg({ ts: "101.1", threadTs: "100.1", text: "make it bigger" }), ctx({ findThread: () => row }));
+    expect(r).toMatchObject({ kind: "collect", key: "C1:100.1:U1", anchorTs: "100.1", row });
+  });
+
+  it("ignores replies in unrelated threads unless mentioned", () => {
+    expect(route(msg({ ts: "101.1", threadTs: "100.1", text: "ok" }), ctx()).kind).toBe("ignore");
+    expect(route(msg({ ts: "101.1", threadTs: "100.1", text: `<@${BOT}> help` }), ctx()).kind).toBe("collect");
+  });
+
+  it("handles retry in a Cookie thread", () => {
+    expect(route(msg({ ts: "101.1", threadTs: "100.1", text: "retry" }), ctx({ findThread: () => row }))).toEqual({
+      kind: "retry",
+      row,
+    });
+  });
+
+  it("only reacts to thanks", () => {
+    expect(route(msg({ channelType: "im", text: "thanks!" }), ctx())).toEqual({ kind: "react_only", reaction: "cookie" });
+  });
+
+  it("turns away users who aren't allowed", () => {
+    expect(route(msg({ text: `<@${BOT}> hi` }), ctx({ isAllowed: () => false }))).toEqual({
+      kind: "not_allowed",
+      replyTs: "100.1",
+    });
+  });
+});

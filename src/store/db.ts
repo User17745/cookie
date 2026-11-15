@@ -1,0 +1,142 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { ChannelKind } from "../agent/prompt.ts";
+
+export type RequestStatus = "queued" | "running" | "done" | "needs_input" | "failed";
+
+/** One Slack thread = one request = one T3 thread, across all its follow-up turns. */
+export interface RequestRow {
+  id: string;
+  channel: string;
+  threadTs: string;
+  requesterId: string;
+  requesterName: string;
+  channelKind: ChannelKind;
+  channelName: string | null;
+  permalink: string | null;
+  status: RequestStatus;
+  t3ThreadId: string | null;
+  statusMsgTs: string | null;
+  /** Prompt waiting to be sent when the request leaves the queue. */
+  pendingPrompt: string | null;
+  /** Last prompt sent, for `retry`. */
+  lastPrompt: string | null;
+  /** T3 latestRunId before the current turn; a different id marks a new run. */
+  baselineRunId: string | null;
+  /** Turns sent to T3 that haven't produced a result yet. */
+  pendingTurns: number;
+  turnStartedAt: number | null;
+  lastHeartbeatAt: number | null;
+  pollFailures: number;
+  waitingNotified: number;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const COLUMNS: Array<[keyof RequestRow, string]> = [
+  ["id", "TEXT PRIMARY KEY"],
+  ["channel", "TEXT NOT NULL"],
+  ["threadTs", "TEXT NOT NULL"],
+  ["requesterId", "TEXT NOT NULL"],
+  ["requesterName", "TEXT NOT NULL"],
+  ["channelKind", "TEXT NOT NULL"],
+  ["channelName", "TEXT"],
+  ["permalink", "TEXT"],
+  ["status", "TEXT NOT NULL"],
+  ["t3ThreadId", "TEXT"],
+  ["statusMsgTs", "TEXT"],
+  ["pendingPrompt", "TEXT"],
+  ["lastPrompt", "TEXT"],
+  ["baselineRunId", "TEXT"],
+  ["pendingTurns", "INTEGER NOT NULL DEFAULT 0"],
+  ["turnStartedAt", "INTEGER"],
+  ["lastHeartbeatAt", "INTEGER"],
+  ["pollFailures", "INTEGER NOT NULL DEFAULT 0"],
+  ["waitingNotified", "INTEGER NOT NULL DEFAULT 0"],
+  ["error", "TEXT"],
+  ["createdAt", "INTEGER NOT NULL"],
+  ["updatedAt", "INTEGER NOT NULL"],
+];
+
+export type NewRequest = Pick<
+  RequestRow,
+  "id" | "channel" | "threadTs" | "requesterId" | "requesterName" | "channelKind" | "channelName" | "permalink"
+> &
+  Partial<RequestRow>;
+
+export class Store {
+  readonly #db: DatabaseSync;
+  readonly #now: () => number;
+
+  constructor(file: string, now: () => number = Date.now) {
+    if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
+    this.#db = new DatabaseSync(file);
+    this.#now = now;
+    this.#db.exec(`PRAGMA journal_mode = WAL;`);
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS requests (${COLUMNS.map(([c, t]) => `${c} ${t}`).join(", ")});`);
+    this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS requests_thread ON requests(channel, threadTs);`);
+  }
+
+  create(input: NewRequest): RequestRow {
+    const now = this.#now();
+    const row: RequestRow = {
+      status: "queued",
+      t3ThreadId: null,
+      statusMsgTs: null,
+      pendingPrompt: null,
+      lastPrompt: null,
+      baselineRunId: null,
+      pendingTurns: 0,
+      turnStartedAt: null,
+      lastHeartbeatAt: null,
+      pollFailures: 0,
+      waitingNotified: 0,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+      ...input,
+    };
+    const cols = COLUMNS.map(([c]) => c);
+    this.#db
+      .prepare(`INSERT INTO requests (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
+      .run(...cols.map((c) => row[c] as string | number | null));
+    return row;
+  }
+
+  get(id: string): RequestRow | undefined {
+    return this.#db.prepare(`SELECT * FROM requests WHERE id = ?`).get(id) as RequestRow | undefined;
+  }
+
+  findByThread(channel: string, threadTs: string): RequestRow | undefined {
+    return this.#db.prepare(`SELECT * FROM requests WHERE channel = ? AND threadTs = ?`).get(channel, threadTs) as
+      | RequestRow
+      | undefined;
+  }
+
+  update(id: string, patch: Partial<Omit<RequestRow, "id" | "createdAt">>): RequestRow {
+    const entries = Object.entries({ ...patch, updatedAt: this.#now() });
+    this.#db
+      .prepare(`UPDATE requests SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE id = ?`)
+      .run(...entries.map(([, v]) => (v ?? null) as string | number | null), id);
+    const row = this.get(id);
+    if (!row) throw new Error(`request ${id} not found`);
+    return row;
+  }
+
+  listByStatus(...statuses: RequestStatus[]): RequestRow[] {
+    return this.#db
+      .prepare(`SELECT * FROM requests WHERE status IN (${statuses.map(() => "?").join(", ")}) ORDER BY updatedAt ASC`)
+      .all(...statuses) as unknown as RequestRow[];
+  }
+
+  countRunning(): number {
+    const r = this.#db.prepare(`SELECT COUNT(*) AS n FROM requests WHERE status = 'running'`).get() as { n: number };
+    return r.n;
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+}
