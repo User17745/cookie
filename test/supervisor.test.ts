@@ -200,7 +200,7 @@ describe("Supervisor", () => {
     expect(slack.uploads).toHaveLength(1);
     expect(slack.uploads[0]!.map((f) => path.basename(f.path))).toEqual(["after.png"]);
     const done = slack.posts.at(-1)!;
-    expect(done.text).toContain("https://github.com/o/r/pull/7");
+    expect(done.text).toBe("🍪 <@U1>, your PR is ready for review: <https://github.com/o/r/pull/7|pull request>");
     expect(done.broadcast).toBe(true);
     expect(store.get(row.id)!.status).toBe("done");
   });
@@ -499,6 +499,17 @@ describe("Supervisor", () => {
     expect(texts.indexOf("PR is up with screenshots.")).toBeLessThan(texts.indexOf("No worries, all done."));
     expect(slack.uploads).toHaveLength(1);
     expect(store.get(row.id)).toMatchObject({ status: "done", pendingTurns: 0, prUrl: "https://github.com/o/r/pull/9" });
+  });
+
+  it("announces a PR once, not on every later turn", async () => {
+    const row = await sup.submitNew(input({ tier: "code" }));
+    t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/7" }));
+    await sup.tick();
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["a bit smaller"]);
+    t3.finish("run:2", "Made it smaller, same PR." + result({ status: "done", prUrl: "https://github.com/o/r/pull/7" }));
+    await sup.tick();
+    expect(slack.posts.filter((p) => p.text.includes("ready for review"))).toHaveLength(1);
+    expect(slack.posts.some((p) => p.text === "Made it smaller, same PR.")).toBe(true);
   });
 
   it("records a metrics row per turn with model, tier reason and tokens", async () => {

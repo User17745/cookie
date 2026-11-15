@@ -101,8 +101,8 @@ export const lines = {
   followUp: "Back in the oven with your notes 🍪",
   retrying: "Rolling a fresh batch 🔁🍪",
   waitingApproval: "Waiting for a human to approve a step in the kitchen ✋🍪",
-  done: (who: string, prUrl: string, summary?: string) =>
-    `🍪 Fresh out of the oven for ${who}: <${prUrl}|pull request>${summary ? ` · ${summary}` : ""}`,
+  /** Posted once, when a request's PR is first opened (and sent to the channel). */
+  prOpened: (who: string, prUrl: string) => `🍪 ${who}, your PR is ready for review: <${prUrl}|pull request>`,
   notAllowed: "Cookie is in a private pilot right now 🍪🔒 Ask Abhishek to pass your request along.",
   nothingToRetry: "Nothing to retry here, this batch isn't burnt 🍪",
 } as const;

@@ -496,6 +496,7 @@ export class Supervisor {
 
   async #finishTurn(row: RequestRow, view: ThreadView): Promise<void> {
     const { store, slack } = this.#d;
+    const knownPr = row.prUrl;
     const runTexts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
     // The reply is the run's last assistant message; the result block is usually there too,
     // but fall back to searching the whole run in case the agent wrote it earlier.
@@ -600,8 +601,9 @@ export class Supervisor {
 
     await this.#uploadMedia(row, result);
 
-    if (result?.prUrl) {
-      await slack.post(row.channel, row.threadTs, lines.done(`<@${row.requesterId}>`, result.prUrl, result.summary), {
+    // Announce a PR once, when it's first opened. Later turns on the same PR just reply.
+    if (result?.prUrl && result.prUrl !== knownPr) {
+      await slack.post(row.channel, row.threadTs, lines.prOpened(`<@${row.requesterId}>`, result.prUrl), {
         broadcast: row.channelKind !== "dm",
       });
     }
