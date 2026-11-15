@@ -55,14 +55,17 @@ async function flush(items: Collected[]): Promise<void> {
     await supervisor.submitFollowUp(existing, requester, texts);
     return;
   }
+  // A new request's thread hangs off the last message of the batch: it's where the person
+  // stopped typing, and it keeps the reply next to the most recent part of the request.
+  const anchorTs = items.at(-1)!.anchorTs;
   const kind = channelKindOf(msg.channelType);
   await supervisor.submitNew({
     channel: msg.channel,
-    threadTs: first.anchorTs,
+    threadTs: anchorTs,
     requester,
     channelKind: kind,
     channelName: kind === "channel" || kind === "private_channel" ? await slack.channelName(msg.channel) : undefined,
-    permalink: await slack.permalink(msg.channel, first.anchorTs),
+    permalink: await slack.permalink(msg.channel, anchorTs),
     messages: texts,
     opening: pickOpening(texts.join("\n")).reply ?? "Preheating the oven 🍪",
   });

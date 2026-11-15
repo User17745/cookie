@@ -11,6 +11,21 @@ export interface PromptContext {
   permalink?: string;
   outputsDir: string;
   messages: string[];
+  /** Earlier conversations with this person in the same channel or DM, oldest first. */
+  history?: Array<{ when: string; asked: string; answer?: string }>;
+}
+
+function historySection(ctx: PromptContext): string[] {
+  if (!ctx.history?.length) return [];
+  const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+  return [
+    "",
+    `## Earlier conversations with ${ctx.requesterName} here (oldest first)`,
+    ...ctx.history.map(
+      (h) => `- ${h.when}: asked "${clip(h.asked.replace(/\s+/g, " "), 200)}"${h.answer ? ` → ${clip(h.answer, 240)}` : ""}`,
+    ),
+    "You've talked before, so don't introduce yourself or list what you can do again unless asked.",
+  ];
 }
 
 const RESULT_FORMAT = [
@@ -47,6 +62,7 @@ export function buildInitialPrompt(ctx: PromptContext, cookieMode: string): stri
     ctx.permalink ? `- Slack thread: ${ctx.permalink}` : "",
     `- Bot owner (Slack ID ${ctx.adminSlackId}) is ${ctx.requesterId === ctx.adminSlackId ? "the requester" : "NOT the requester"}.`,
     `- Outputs folder for screenshots, videos and other files: ${ctx.outputsDir}`,
+    ...historySection(ctx),
     "",
     "Message(s):",
     quoted(ctx.messages),

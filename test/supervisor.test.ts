@@ -6,25 +6,45 @@ import { Supervisor, type NewRequestInput, type SlackPort } from "../src/runs/su
 import { Store } from "../src/store/db.ts";
 import type { T3Port, ThreadView } from "../src/agent/t3.ts";
 
+interface Post {
+  channel: string;
+  threadTs: string;
+  text: string;
+  broadcast?: boolean;
+  footer?: string;
+  ts: string;
+}
+
 class FakeSlack implements SlackPort {
-  posts: Array<{ channel: string; threadTs: string; text: string; broadcast?: boolean; ts: string }> = [];
+  posts: Post[] = [];
   updates: Array<{ ts: string; text: string }> = [];
+  removed: string[] = [];
   uploads: Array<Array<{ path: string; title: string }>> = [];
   dms: string[] = [];
+  /** Everything Cookie showed in threads, in order (posts and edits). */
+  said: string[] = [];
   #n = 0;
-  async post(channel: string, threadTs: string, text: string, opts: { broadcast?: boolean } = {}) {
+  async post(channel: string, threadTs: string, text: string, opts: { broadcast?: boolean; footer?: string } = {}) {
     const ts = `m${++this.#n}`;
-    this.posts.push({ channel, threadTs, text, broadcast: opts.broadcast, ts });
+    this.posts.push({ channel, threadTs, text, broadcast: opts.broadcast, footer: opts.footer, ts });
+    this.said.push(text);
     return ts;
   }
   async update(_c: string, ts: string, text: string) {
     this.updates.push({ ts, text });
+    this.said.push(text);
+  }
+  async remove(_c: string, ts: string) {
+    this.removed.push(ts);
   }
   async upload(_c: string, _t: string, files: Array<{ path: string; title: string }>) {
     this.uploads.push(files);
   }
   async dm(_u: string, text: string) {
     this.dms.push(text);
+  }
+  last(): string {
+    return this.said.at(-1) ?? "";
   }
 }
 
@@ -61,6 +81,7 @@ class FakeT3 implements T3Port {
 }
 
 const result = (obj: object) => `\n\n\`\`\`json cookie-result\n${JSON.stringify(obj)}\n\`\`\``;
+const STATUS_DELAY = 20_000;
 
 describe("Supervisor", () => {
   let now: number;
@@ -90,6 +111,7 @@ describe("Supervisor", () => {
         maxConcurrentRuns,
         heartbeatMs: 180_000,
         runTimeoutMs: 45 * 60_000,
+        statusDelayMs: STATUS_DELAY,
       },
       store,
       t3,
@@ -110,11 +132,31 @@ describe("Supervisor", () => {
     make();
   });
 
-  it("starts a run, posts a status message, and delivers the reply with footer, media and PR", async () => {
+  it("answers a quick request with just the reply: no status message", async () => {
+    const row = await sup.submitNew(input({ messages: ["hey cook"] }));
+    expect(slack.posts).toEqual([]);
+
+    t3.finish("run:1", "Hi Priya!" + result({ status: "answered", summary: "Said hi" }));
+    now += 5_000;
+    await sup.tick();
+
+    expect(slack.posts).toHaveLength(1);
+    expect(slack.posts[0]).toMatchObject({ text: "Hi Priya!" });
+    expect(slack.updates).toEqual([]);
+    expect(store.get(row.id)!).toMatchObject({ status: "done", replySummary: "Said hi" });
+  });
+
+  it("posts a status message for a slow run, then removes it when the answer arrives", async () => {
     const row = await sup.submitNew(input({ messages: ["change tagline", "make CTA green"] }));
     expect(row.status).toBe("running");
     expect(t3.started[0]!.prompt).toContain("> change tagline");
+
+    await sup.tick(); // still quick: nothing yet
+    expect(slack.posts).toEqual([]);
+    now += STATUS_DELAY;
+    await sup.tick();
     expect(slack.posts[0]!.text).toContain("Got your 2 messages");
+    const statusTs = slack.posts[0]!.ts;
 
     const out = sup.outputsDir(row.id);
     mkdirSync(out, { recursive: true });
@@ -134,20 +176,41 @@ describe("Supervisor", () => {
     );
     await sup.tick();
 
-    // The answer is a new message (Slack notifies on new messages, not edits)…
     const reply = slack.posts.find((p) => p.text.includes("All done, CTA is green."))!;
-    expect(reply).toBeDefined();
-    expect(reply.ts).not.toBe(row.statusMsgTs);
-    // …and the status message is edited into a short "done" line.
-    expect(slack.updates.at(-1)).toMatchObject({ ts: row.statusMsgTs, text: expect.stringContaining("Baked in") });
-    expect(reply.text).toContain("Cookie · claude-opus-5-5 via claudeAgent · requested by <@U1>");
     expect(reply.text).not.toContain("cookie-result");
+    expect(reply.footer).toBe("claude-opus-5-5 · for <@U1> · <https://app.t3.codes/t1|T3 thread>");
+    expect(slack.removed).toEqual([statusTs]);
     expect(slack.uploads).toHaveLength(1);
     expect(slack.uploads[0]!.map((f) => path.basename(f.path))).toEqual(["after.png"]);
     const done = slack.posts.at(-1)!;
     expect(done.text).toContain("https://github.com/o/r/pull/7");
     expect(done.broadcast).toBe(true);
     expect(store.get(row.id)!.status).toBe("done");
+  });
+
+  it("leaves the requester out of the footer in DMs", async () => {
+    await sup.submitNew(input({ channelKind: "dm" }));
+    t3.finish("run:1", "ok" + result({ status: "answered" }));
+    await sup.tick();
+    expect(slack.posts[0]!.footer).toBe("claude-opus-5-5 · <https://app.t3.codes/t1|T3 thread>");
+  });
+
+  it("tells the agent about earlier conversations in the same channel only", async () => {
+    const first = await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "1.1", messages: ["hey cookio"] }));
+    t3.finish("run:1", "Hi! I can answer questions…" + result({ status: "answered", summary: "Greeted and listed abilities" }));
+    await sup.tick();
+    expect(store.get(first.id)!.status).toBe("done");
+
+    // Same person, other channel: nothing from the DM leaks in.
+    await sup.submitNew(input({ channel: "C9", threadTs: "2.2", messages: ["cookie, status?"] }));
+    expect(t3.started.at(-1)!.prompt).not.toContain("Earlier conversations");
+
+    // Same person, same DM: the earlier exchange is included.
+    await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "3.3", messages: ["yo cook"] }));
+    const prompt = t3.started.at(-1)!.prompt;
+    expect(prompt).toContain("Earlier conversations with Priya here");
+    expect(prompt).toContain('asked "hey cookio" → Greeted and listed abilities');
+    expect(prompt).toContain("don't introduce yourself");
   });
 
   it("does not finish on the baseline run before T3 picks up a follow-up", async () => {
@@ -173,7 +236,7 @@ describe("Supervisor", () => {
     const b = await sup.submitNew(input({ threadTs: "2.2" }));
     expect(store.get(a.id)!.status).toBe("running");
     expect(store.get(b.id)!.status).toBe("queued");
-    expect(slack.updates.some((u) => u.text.includes("next in the oven"))).toBe(true);
+    expect(slack.said.some((t) => t.includes("next in the oven"))).toBe(true);
 
     t3.finish("run:1", "ok" + result({ status: "answered" }));
     await sup.tick();
@@ -185,8 +248,15 @@ describe("Supervisor", () => {
     t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
     const row = await sup.submitNew(input());
     expect(store.get(row.id)!.status).toBe("failed");
-    expect(slack.updates.at(-1)!.text).toContain("oven won't turn on");
+    expect(slack.last()).toContain("oven won't turn on");
     expect(slack.dms[0]).toContain("ECONNREFUSED");
+  });
+
+  it("doesn't DM the admin about their own failed requests", async () => {
+    t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    await sup.submitNew(input({ requester: { id: "UADMIN", name: "Abhishek" } }));
+    expect(slack.last()).toContain("oven won't turn on");
+    expect(slack.dms).toEqual([]);
   });
 
   it("fails after repeated poll errors", async () => {
@@ -200,12 +270,12 @@ describe("Supervisor", () => {
     const row = await sup.submitNew(input());
     now += 181_000;
     await sup.tick();
-    expect(slack.updates.at(-1)!.text).toContain("Still baking… (3 min)");
+    expect(slack.last()).toContain("Still baking… (3 min)");
 
     now += 45 * 60_000;
     await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
-    expect(slack.updates.at(-1)!.text).toMatch(/burn/);
+    expect(slack.last()).toMatch(/burn/);
   });
 
   it("retries a failed request in the same T3 thread", async () => {
@@ -258,6 +328,6 @@ describe("Supervisor", () => {
     });
     await sup.recover();
     expect(store.get("orphan")!.status).toBe("failed");
-    expect(slack.updates.at(-1)!.text).toContain("restart");
+    expect(slack.last()).toContain("restart");
   });
 });

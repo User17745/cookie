@@ -27,7 +27,13 @@ export class SlackAdapter implements SlackPort {
       persona.username || persona.iconUrl ? { username: persona.username, icon_url: persona.iconUrl } : null;
   }
 
-  async #postMessage(args: { channel: string; text: string; thread_ts?: string; reply_broadcast?: boolean }) {
+  async #postMessage(args: {
+    channel: string;
+    text: string;
+    thread_ts?: string;
+    reply_broadcast?: boolean;
+    blocks?: unknown[];
+  }) {
     // Slack's types only allow reply_broadcast together with thread_ts; callers guarantee that.
     const base = { ...args, unfurl_links: false } as PostArgs;
     if (this.#persona) {
@@ -43,14 +49,19 @@ export class SlackAdapter implements SlackPort {
     return this.#client.chat.postMessage(base);
   }
 
-  async post(channel: string, threadTs: string, text: string, opts: { broadcast?: boolean } = {}) {
+  async post(channel: string, threadTs: string, text: string, opts: { broadcast?: boolean; footer?: string } = {}) {
     const res = await this.#postMessage({
       channel,
       thread_ts: threadTs,
       text,
       reply_broadcast: opts.broadcast ?? false,
+      blocks: opts.footer ? withFooter(text, opts.footer) : undefined,
     });
     return res.ts;
+  }
+
+  async remove(channel: string, ts: string) {
+    await this.#client.chat.delete({ channel, ts });
   }
 
   async update(channel: string, ts: string, text: string) {
@@ -126,4 +137,31 @@ export class SlackAdapter implements SlackPort {
       return undefined;
     }
   }
+}
+
+const SECTION_LIMIT = 2900; // Slack allows 3000 characters per section block.
+
+/** Splits text into chunks under the section limit, preferring paragraph, then line, breaks. */
+export function chunkText(text: string, limit = SECTION_LIMIT): string[] {
+  const chunks: string[] = [];
+  let rest = text.trim();
+  while (rest.length > limit) {
+    const window = rest.slice(0, limit);
+    let cut = window.lastIndexOf("\n\n");
+    if (cut < limit / 2) cut = window.lastIndexOf("\n");
+    if (cut < limit / 2) cut = window.lastIndexOf(" ");
+    if (cut <= 0) cut = limit;
+    chunks.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+/** Message blocks: the text as section(s), then the footer as small grey context text. */
+export function withFooter(text: string, footer: string): unknown[] {
+  return [
+    ...chunkText(text).slice(0, 49).map((t) => ({ type: "section", text: { type: "mrkdwn", text: t } })),
+    { type: "context", elements: [{ type: "mrkdwn", text: footer }] },
+  ];
 }

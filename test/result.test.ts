@@ -68,3 +68,20 @@ describe("prompts", () => {
     expect(p).not.toContain("# Cookie mode");
   });
 });
+
+describe("Slack blocks", async () => {
+  const { chunkText, withFooter } = await import("../src/slack/adapter.ts");
+
+  it("keeps short text in one block and puts the footer in a context block", () => {
+    const blocks = withFooter("hello", "model · link") as Array<{ type: string }>;
+    expect(blocks.map((b) => b.type)).toEqual(["section", "context"]);
+  });
+
+  it("splits long text under the section limit at paragraph breaks", () => {
+    const para = "x".repeat(1500);
+    const chunks = chunkText([para, para, para].join("\n\n"));
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every((c) => c.length <= 2900)).toBe(true);
+    expect(chunks.join("").replace(/\s/g, "").length).toBe(4500);
+  });
+});

@@ -10,9 +10,15 @@ import { classifyFailure, failureMessage, type FailureKind } from "../copy/failu
 import type { RequestRow, Store } from "../store/db.ts";
 
 export interface SlackPort {
-  /** Posts in a thread and returns the new message's ts. */
-  post(channel: string, threadTs: string, text: string, opts?: { broadcast?: boolean }): Promise<string | undefined>;
+  /** Posts in a thread and returns the new message's ts. `footer` is shown as small grey text. */
+  post(
+    channel: string,
+    threadTs: string,
+    text: string,
+    opts?: { broadcast?: boolean; footer?: string },
+  ): Promise<string | undefined>;
   update(channel: string, ts: string, text: string): Promise<void>;
+  remove(channel: string, ts: string): Promise<void>;
   upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void>;
   dm(userId: string, text: string): Promise<void>;
 }
@@ -45,6 +51,7 @@ export interface SupervisorDeps {
     | "maxConcurrentRuns"
     | "heartbeatMs"
     | "runTimeoutMs"
+    | "statusDelayMs"
   >;
   store: Store;
   t3: T3Port;
@@ -94,9 +101,12 @@ export class Supervisor {
     };
   }
 
-  /** A new conversation: creates the request, posts the status message and queues the run. */
+  /**
+   * A new conversation: creates the request and queues the run. The status message is only
+   * posted if the run turns out to be slow (see statusDelayMs); quick answers arrive on their own.
+   */
   async submitNew(input: NewRequestInput): Promise<RequestRow> {
-    const { store, slack } = this.#d;
+    const { store } = this.#d;
     const id = `${this.#d.now().toString(36)}-${randomBytes(3).toString("hex")}`;
     let row = store.create({
       id,
@@ -109,10 +119,22 @@ export class Supervisor {
       permalink: input.permalink ?? null,
     });
     mkdirSync(this.outputsDir(id), { recursive: true });
-    const prompt = buildInitialPrompt(this.#ctx(row, input.requester, input.messages), this.#d.cookieMode);
+    const history = store.recentConversations(input.requester.id, input.channel, id).map((h) => ({
+      when: new Date(h.createdAt).toISOString().slice(0, 16).replace("T", " ") + " UTC",
+      asked: h.requestText ?? "",
+      answer: h.replySummary ?? undefined,
+    }));
+    const prompt = buildInitialPrompt(
+      { ...this.#ctx(row, input.requester, input.messages), history },
+      this.#d.cookieMode,
+    );
     const statusText = input.messages.length > 1 ? `${input.opening}\n${lines.batch(input.messages.length)}` : input.opening;
-    const statusMsgTs = await slack.post(input.channel, input.threadTs, statusText);
-    row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, statusMsgTs: statusMsgTs ?? null });
+    row = store.update(id, {
+      pendingPrompt: prompt,
+      lastPrompt: prompt,
+      pendingStatus: statusText,
+      requestText: input.messages.join("\n"),
+    });
     await this.#queueNotice(row);
     await this.pump();
     return store.get(id)!;
@@ -143,12 +165,12 @@ export class Supervisor {
       return;
     }
 
-    const statusMsgTs = await slack.post(row.channel, row.threadTs, lines.followUp);
     const updated = store.update(row.id, {
       status: "queued",
       pendingPrompt: prompt,
       lastPrompt: prompt,
-      statusMsgTs: statusMsgTs ?? null,
+      statusMsgTs: null,
+      pendingStatus: lines.followUp,
       error: null,
     });
     await this.#queueNotice(updated);
@@ -165,11 +187,11 @@ export class Supervisor {
     const prompt = row.t3ThreadId
       ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.`
       : row.lastPrompt;
-    const statusMsgTs = await slack.post(row.channel, row.threadTs, lines.retrying);
     const updated = store.update(row.id, {
       status: "queued",
       pendingPrompt: prompt,
-      statusMsgTs: statusMsgTs ?? null,
+      statusMsgTs: null,
+      pendingStatus: lines.retrying,
       error: null,
     });
     await this.#queueNotice(updated);
@@ -274,12 +296,22 @@ export class Supervisor {
     }
 
     if ((view.pendingRequestCount > 0 || view.status === "waiting") && !row.waitingNotified) {
-      row = store.update(row.id, { waitingNotified: 1 });
+      row = store.update(row.id, { waitingNotified: 1, pendingStatus: null });
       await this.#setStatus(row, lines.waitingApproval);
-      await this.#d.slack.dm(
-        config.adminSlackId,
-        `🍪 Request \`${row.id}\` is waiting for approval in T3: ${view.link ?? row.t3ThreadId}`,
-      );
+      if (row.requesterId !== config.adminSlackId) {
+        await this.#d.slack.dm(
+          config.adminSlackId,
+          `Request \`${row.id}\` from <@${row.requesterId}> is waiting for approval in T3: ${view.link ?? row.t3ThreadId}`,
+        );
+      }
+    }
+
+    // Slow run: now post the status line that quick answers skip.
+    if (!row.statusMsgTs && row.pendingStatus && row.turnStartedAt && now - row.turnStartedAt >= config.statusDelayMs) {
+      const text = row.pendingStatus;
+      row = store.update(row.id, { pendingStatus: null });
+      await this.#setStatus(row, text);
+      row = store.get(row.id)!;
     }
 
     if (row.turnStartedAt && now - row.turnStartedAt > config.runTimeoutMs) {
@@ -311,15 +343,24 @@ export class Supervisor {
       return;
     }
 
-    const footer = this.#footer(row, view);
-    const reply = (parsed.reply || "_(The agent finished without a reply.)_") + `\n\n${footer}`;
-    // Post the answer as a new message: Slack doesn't notify on edits, so an edited status
-    // message reads as silence. The status message becomes a short "done" line instead.
-    await slack.post(row.channel, row.threadTs, reply);
-    if (row.statusMsgTs && row.turnStartedAt) {
-      const minutes = Math.max(1, Math.round((this.#d.now() - row.turnStartedAt) / 60_000));
-      await this.#setStatus(row, lines.baked(minutes));
+    // Post the answer as a new message (Slack doesn't notify on edits), then remove the status
+    // message, which has done its job. If it can't be deleted, shrink it to a short "done" line.
+    await slack.post(row.channel, row.threadTs, parsed.reply || "_(The agent finished without a reply.)_", {
+      footer: this.#footer(row, view),
+    });
+    if (row.statusMsgTs) {
+      try {
+        await slack.remove(row.channel, row.statusMsgTs);
+      } catch {
+        const minutes = Math.max(1, Math.round((this.#d.now() - (row.turnStartedAt ?? this.#d.now())) / 60_000));
+        await this.#setStatus(row, lines.baked(minutes));
+      }
     }
+    row = store.update(row.id, {
+      statusMsgTs: null,
+      pendingStatus: null,
+      replySummary: (result?.summary ?? parsed.reply).replace(/\s+/g, " ").slice(0, 300) || null,
+    });
 
     await this.#uploadMedia(row, result);
 
@@ -331,13 +372,12 @@ export class Supervisor {
 
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
-      const statusMsgTs = await slack.post(row.channel, row.threadTs, lines.followUp);
       store.update(row.id, {
         baselineRunId: view.latestRunId,
         pendingTurns: remaining,
         turnStartedAt: this.#d.now(),
         lastHeartbeatAt: this.#d.now(),
-        statusMsgTs: statusMsgTs ?? null,
+        pendingStatus: lines.followUp,
         waitingNotified: 0,
       });
       return;
@@ -357,11 +397,12 @@ export class Supervisor {
     await this.pump();
   }
 
+  /** Small grey line under each answer: model, requester (outside DMs) and the T3 thread. */
   #footer(row: RequestRow, view: ThreadView): string {
-    const model = view.model ?? "unknown model";
-    const provider = view.providerInstanceId ? ` via ${view.providerInstanceId}` : "";
-    const link = view.link ? ` · <${view.link}|T3 thread>` : "";
-    return `_${this.#d.config.botName} · ${model}${provider} · requested by <@${row.requesterId}>${link}_`;
+    const parts = [view.model ?? "unknown model"];
+    if (row.channelKind !== "dm") parts.push(`for <@${row.requesterId}>`);
+    if (view.link) parts.push(`<${view.link}|T3 thread>`);
+    return parts.join(" · ");
   }
 
   /** Uploads agent-produced files, but only ones inside this request's outputs folder. */
@@ -414,6 +455,8 @@ export class Supervisor {
   }
 
   async #alertAdmin(row: RequestRow, detail: string, view?: ThreadView): Promise<void> {
+    // The admin's own requests already show the failure in their thread; no separate DM.
+    if (row.requesterId === this.#d.config.adminSlackId) return;
     const link = view?.link ?? row.t3ThreadId ?? "no T3 thread";
     const where = row.permalink ? `<${row.permalink}|Slack thread>` : `channel ${row.channel}`;
     try {

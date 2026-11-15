@@ -25,6 +25,8 @@ export interface Config {
   burstQuietMs: number;
   pollIntervalMs: number;
   heartbeatMs: number;
+  /** Only post a status message if the run is still going after this long. */
+  statusDelayMs: number;
   runTimeoutMs: number;
   dbPath: string;
 }
@@ -75,6 +77,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     burstQuietMs: intEnv(env, "BURST_QUIET_MS", 15_000),
     pollIntervalMs: intEnv(env, "POLL_INTERVAL_MS", 10_000),
     heartbeatMs: intEnv(env, "HEARTBEAT_MS", 180_000),
+    statusDelayMs: intEnv(env, "STATUS_DELAY_MS", 20_000),
     runTimeoutMs: intEnv(env, "RUN_TIMEOUT_MS", 45 * 60_000),
     dbPath: path.resolve(expandHome(env.COOKIE_DB?.trim() || path.join(workspace, "cookie.db"))),
   };

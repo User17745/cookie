@@ -30,6 +30,12 @@ export interface RequestRow {
   lastHeartbeatAt: number | null;
   pollFailures: number;
   waitingNotified: number;
+  /** Status line to post if the run turns out to be slow (quick answers skip it). */
+  pendingStatus: string | null;
+  /** What was asked (the first turn's messages), for conversation history. */
+  requestText: string | null;
+  /** Short summary of the latest answer, for conversation history. */
+  replySummary: string | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -55,6 +61,9 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["lastHeartbeatAt", "INTEGER"],
   ["pollFailures", "INTEGER NOT NULL DEFAULT 0"],
   ["waitingNotified", "INTEGER NOT NULL DEFAULT 0"],
+  ["pendingStatus", "TEXT"],
+  ["requestText", "TEXT"],
+  ["replySummary", "TEXT"],
   ["error", "TEXT"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
@@ -76,6 +85,11 @@ export class Store {
     this.#now = now;
     this.#db.exec(`PRAGMA journal_mode = WAL;`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS requests (${COLUMNS.map(([c, t]) => `${c} ${t}`).join(", ")});`);
+    // Add columns introduced after a database was created.
+    const existing = new Set(
+      (this.#db.prepare(`PRAGMA table_info(requests)`).all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    for (const [c, t] of COLUMNS) if (!existing.has(c)) this.#db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t};`);
     this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS requests_thread ON requests(channel, threadTs);`);
   }
 
@@ -93,6 +107,9 @@ export class Store {
       lastHeartbeatAt: null,
       pollFailures: 0,
       waitingNotified: 0,
+      pendingStatus: null,
+      requestText: null,
+      replySummary: null,
       error: null,
       createdAt: now,
       updatedAt: now,
@@ -129,6 +146,23 @@ export class Store {
     return this.#db
       .prepare(`SELECT * FROM requests WHERE status IN (${statuses.map(() => "?").join(", ")}) ORDER BY updatedAt ASC`)
       .all(...statuses) as unknown as RequestRow[];
+  }
+
+  /**
+   * Earlier finished conversations with this person in this same channel or DM, oldest first.
+   * Limited to one channel so nothing said in a DM leaks into a channel, or between channels.
+   */
+  recentConversations(requesterId: string, channel: string, excludeId: string, limit = 5, sinceMs = 7 * 86_400_000) {
+    const rows = this.#db
+      .prepare(
+        `SELECT id, requestText, replySummary, createdAt FROM requests
+         WHERE requesterId = ? AND channel = ? AND id != ? AND requestText IS NOT NULL AND createdAt >= ?
+         ORDER BY createdAt DESC LIMIT ?`,
+      )
+      .all(requesterId, channel, excludeId, this.#now() - sinceMs, limit) as Array<
+      Pick<RequestRow, "id" | "requestText" | "replySummary" | "createdAt">
+    >;
+    return rows.reverse();
   }
 
   countRunning(): number {
