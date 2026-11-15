@@ -279,18 +279,24 @@ export class Supervisor {
     // otherwise queue it until the job ends). A pure check-in stops there; anything else is also
     // passed to the agent as its next turn.
     if (row.status === "running" && row.t3ThreadId) {
-      const progress = await this.#progressLine(row);
-      if (isStatusQuestion(messages)) {
-        await slack.post(row.channel, row.threadTs, progress);
-        return;
+      // A fast model answers on Cookie's behalf, from the work's progress so far, and decides
+      // whether the message is new instructions to pass on. Falls back to a plain progress line.
+      const desk = await this.#frontDesk(row, requester, messages).catch((err) => {
+        this.#d.log(`front desk failed for ${row.id}`, err);
+        return null;
+      });
+      const forward = desk ? desk.forward : !isStatusQuestion(messages);
+      const reply = desk?.reply || (await this.#progressLine(row)) + (forward ? `\n${lines.addedToBatch}` : "");
+      if (forward) {
+        try {
+          await t3.send(row.t3ThreadId, prompt);
+          store.update(row.id, { pendingTurns: row.pendingTurns + 1, lastPrompt: prompt });
+        } catch (err) {
+          await this.#fail(store.get(row.id)!, err);
+          return;
+        }
       }
-      try {
-        await t3.send(row.t3ThreadId, prompt);
-        store.update(row.id, { pendingTurns: row.pendingTurns + 1, lastPrompt: prompt });
-        await slack.post(row.channel, row.threadTs, `${progress}\n${lines.addedToBatch}`);
-      } catch (err) {
-        await this.#fail(store.get(row.id)!, err);
-      }
+      await slack.post(row.channel, row.threadTs, reply);
       return;
     }
 
@@ -674,6 +680,58 @@ export class Supervisor {
         if (!p.result && texts.length > 1) p.result = parseAgentReply(texts.join("\n\n")).result;
         return p;
       });
+  }
+
+  /**
+   * Answers a message that arrives while the agent is busy, using a fast model (the chat tier)
+   * with the request, the agent's progress notes, elapsed time and past turn durations. Returns
+   * the reply and whether the message carries new instructions for the working agent.
+   */
+  async #frontDesk(row: RequestRow, requester: Requester, messages: string[]): Promise<{ reply: string; forward: boolean }> {
+    const { t3, store, config } = this.#d;
+    const view = await t3.show(row.t3ThreadId!, 40);
+    const runId = view.activeRunId ?? view.latestRunId;
+    const notes = view.messages
+      .filter((m) => m.role === "assistant" && m.runId === runId)
+      .map((m) => m.text.replace(/```json cookie-result[\s\S]*```/g, "").replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .slice(-12);
+    const minutes = Math.round((this.#d.now() - (row.turnStartedAt ?? row.createdAt)) / 60_000);
+    const fmt = (ms: number) => `${Math.round(ms / 60_000)} min`;
+    const mine = store.turnMetrics(row.id).filter((m) => m.durationMs).map((m) => `turn ${m.turn}: ${fmt(m.durationMs!)} (${m.status})`);
+    const tierRuns = store
+      .recentTurnDurations(row.tier)
+      .map((m) => fmt(m.durationMs))
+      .join(", ");
+    const prompt = [
+      `You are Cookie, ${requester.name}'s assistant in Slack, answering them while your main work on their request is still running.`,
+      "Reply in first person as Cookie (\"I'm…\", \"I've…\"), briefly and plainly, for a business reader. Don't use tools or",
+      "look at files: answer only from the information below. If they ask how long, estimate from the progress notes and past",
+      "durations and say what it depends on. If you don't know, say so honestly. Use Slack formatting (*bold*, _italic_),",
+      "never Markdown **bold** or headings; a couple of sentences at most.",
+      "",
+      "## The request",
+      (row.requestText ?? "").slice(0, 800),
+      `- Work tier: ${row.tier}; running for ${minutes} min in this turn.`,
+      mine.length ? `- Earlier turns on this request: ${mine.join("; ")}` : "",
+      tierRuns ? `- Recent ${row.tier}-tier turn durations (any request): ${tierRuns}` : "",
+      "",
+      "## What I've done so far in this turn (my own progress notes, oldest first)",
+      ...(notes.length ? notes.map((n) => `- ${n.slice(0, 300)}`) : ["- (no notes yet)"]),
+      "",
+      `## ${requester.name}'s new message`,
+      ...messages.map((m) => `> ${m}`),
+      "",
+      "Decide whether the message gives new instructions or changes for the work (pass it on) or is only a question or",
+      "comment (answer it here). End with exactly one line: FORWARD: yes  or  FORWARD: no",
+    ]
+      .filter((l) => l !== "")
+      .join("\n");
+    const { provider, model } = config.tierModels.chat;
+    const raw = await t3.ask(config.workspace, prompt, { title: `🍪 [desk] ${requester.name}: ${messages[0]?.slice(0, 40) ?? ""}`, provider, model });
+    const m = /FORWARD:\s*(yes|no)\s*$/i.exec(raw.trim());
+    const reply = raw.replace(/\n?\s*FORWARD:\s*(yes|no)\s*$/i, "").trim();
+    return { reply, forward: m ? m[1]!.toLowerCase() === "yes" : !isStatusQuestion(messages) };
   }
 
   /** A progress report for a running request, for check-ins that arrive outside its thread. */

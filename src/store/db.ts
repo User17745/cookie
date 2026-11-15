@@ -181,6 +181,15 @@ export class Store {
     return this.#db.prepare(`SELECT * FROM turn_metrics WHERE requestId = ? ORDER BY id`).all(requestId) as never;
   }
 
+  /** Durations of finished turns at a tier (most recent first), for time estimates. */
+  recentTurnDurations(tier: string, limit = 10): Array<{ requestId: string; turn: number; durationMs: number; status: string | null }> {
+    return this.#db
+      .prepare(
+        `SELECT requestId, turn, durationMs, status FROM turn_metrics WHERE tier = ? AND durationMs IS NOT NULL ORDER BY id DESC LIMIT ?`,
+      )
+      .all(tier, limit) as never;
+  }
+
   /** What Cookie remembers about a person (by Slack ID), oldest first. */
   memoriesFor(userId: string, limit = 20): Array<{ id: number; fact: string }> {
     return this.#db

@@ -69,6 +69,14 @@ class FakeT3 implements T3Port {
   async send(threadId: string, prompt: string) {
     this.sent.push({ threadId, prompt });
   }
+  /** Front-desk replies; null makes ask() fail so the fallback is used. */
+  deskReply: string | null = null;
+  asked: Array<{ prompt: string; model?: string }> = [];
+  async ask(_dir: string, prompt: string, opts: StartOptions = {}) {
+    this.asked.push({ prompt, model: opts.model });
+    if (this.deskReply === null) throw new Error("no desk");
+    return this.deskReply;
+  }
   async show() {
     if (this.showError) throw this.showError;
     return structuredClone(this.view);
@@ -574,6 +582,34 @@ describe("Supervisor", () => {
     now += 5 * 3600_000;
     await sup.tick();
     expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(false);
+  });
+
+  it("answers mid-run messages with a fast model that sees progress and past durations", async () => {
+    const row = await sup.submitNew(input({ tier: "code", messages: ["animate the CTA button"] }));
+    store.recordTurn({ requestId: "older", turn: 1, tier: "code", durationMs: 21 * 60_000, status: "done" });
+    t3.view = {
+      ...t3.view,
+      status: "running",
+      latestRunId: "run:t:ordinal:3",
+      activeRunId: "run:t:ordinal:3",
+      messages: [{ role: "assistant", runId: "run:t:ordinal:3", text: "Fix committed. Re-running the full checks." }],
+    };
+    now += 36 * 60_000;
+    t3.deskReply = "If this run passes, about 8 more minutes: the full checks took about 21 min last time.\nFORWARD: no";
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["Judging by previous runs, how much time?"]);
+
+    const asked = t3.asked.at(-1)!;
+    expect(asked.model).toBe("claude-haiku-5-5");
+    expect(asked.prompt).toContain("- Fix committed. Re-running the full checks.");
+    expect(asked.prompt).toContain("running for 36 min");
+    expect(asked.prompt).toContain("21 min");
+    expect(slack.last()).toBe("If this run passes, about 8 more minutes: the full checks took about 21 min last time.");
+    expect(t3.sent).toEqual([]); // a question, not passed on
+
+    t3.deskReply = "Got it, I'll make it a softer pulse once these checks finish.\nFORWARD: yes";
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["actually make it a softer pulse"]);
+    expect(t3.sent).toHaveLength(1);
+    expect(slack.last()).toBe("Got it, I'll make it a softer pulse once these checks finish.");
   });
 
   it("records a metrics row per turn with model, tier reason and tokens", async () => {

@@ -32,6 +32,8 @@ export interface T3Port {
   start(projectDir: string, prompt: string, opts?: StartOptions): Promise<{ threadId: string }>;
   send(threadId: string, prompt: string): Promise<void>;
   show(threadId: string, messageCount?: number): Promise<ThreadView>;
+  /** Starts a short thread, waits for it to finish and returns the reply (for quick questions). */
+  ask(projectDir: string, prompt: string, opts?: StartOptions): Promise<string>;
 }
 
 /** Thread statuses observed in T3. Anything else counts as still in progress. */
@@ -103,6 +105,18 @@ export class T3Cli implements T3Port {
     const threadId = extractThreadId(out);
     if (!threadId) throw new T3CliError(`t3 thread start returned no thread id: ${out.slice(0, 500)}`, 0, "");
     return { threadId };
+  }
+
+  async ask(projectDir: string, prompt: string, opts: StartOptions = {}): Promise<string> {
+    const args = ["thread", "start", "--json", "--wait"];
+    if (opts.title) args.push("--title", opts.title);
+    if (opts.provider) args.push("--provider", opts.provider);
+    if (opts.model) args.push("--model", opts.model);
+    args.push(projectDir, "-");
+    const out = await this.#exec(args, prompt);
+    const j = JSON.parse(out) as { reply?: string; status?: string; error?: string | null };
+    if (j.error || typeof j.reply !== "string") throw new T3CliError(`quick ask failed: ${j.error ?? j.status}`, 0, "");
+    return j.reply;
   }
 
   async send(threadId: string, prompt: string): Promise<void> {
