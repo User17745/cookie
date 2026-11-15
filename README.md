@@ -137,6 +137,29 @@ Node runs the TypeScript directly (type stripping), so there's no build step. Co
 | `src/copy/` | Everything Cookie says |
 | `src/store/db.ts` | SQLite state (`node:sqlite`) |
 
+## Known limitations
+
+- **Reasoning effort isn't applied per tier.** `t3 thread start` has no reasoning option, so each
+  model runs at its default: Haiku 5.5 medium, Sonnet 5.5 high, Opus 5.5 medium (never max). The
+  `/effort` part of `TIER_*` is validated and recorded but has no effect. The only gap from the
+  intended setup is the chat tier (wanted low, gets medium). Fix: once T3's CLI accepts a reasoning
+  option, pass `config.tierModels[tier].effort` in `src/agent/t3.ts` → `start()`. Possible
+  workaround (untested): a separate T3 provider instance launched with `--effort low`.
+- **T3's model picker can show the wrong model for Cookie's threads.** Models hidden in T3's
+  settings (e.g. Haiku 5.5, GPT-6 Luna) can't be shown in the composer, which falls back to a
+  visible model. The thread still runs on the right one (check the footer or `t3 thread show`).
+  Unhide the models you route to, and don't continue Cookie's threads from the T3 composer.
+- **A thread keeps its model for life.** Moving up a tier starts a new T3 thread, with the
+  conversation so far passed as a summary rather than the full transcript.
+- **The tier classifier is keyword-based.** Wrong guesses upward cost money; wrong guesses
+  downward cost one quick turn before the agent escalates. Tune the patterns in
+  `src/agent/tiers.ts` as real traffic shows misses.
+- **Files appear as posted by "cook"**, not "Cookie": Slack's file upload ignores the custom name.
+- **Slack doesn't tell bots when someone is typing**, so multi-message requests are collected
+  with an adaptive wait instead.
+- **Inline replies are DM-only.** Channels always get threaded replies, to keep them tidy.
+- **Billing:** during the PoC, agents run on the operator's own provider logins. See below.
+
 ## Billing note
 
 During the PoC, Cookie runs agents on the operator's own T3 provider logins. Before opening it

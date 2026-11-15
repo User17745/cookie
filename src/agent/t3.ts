@@ -89,6 +89,8 @@ export class T3Cli implements T3Port {
     }
   }
 
+  // Known limitation: `t3 thread start` has no reasoning/effort option, so threads run at the
+  // model's default effort. When T3 adds one, pass the tier's effort here (see README).
   async start(projectDir: string, prompt: string, opts: StartOptions = {}): Promise<{ threadId: string }> {
     const args = ["thread", "start", "--json"];
     if (opts.title) args.push("--title", opts.title);
