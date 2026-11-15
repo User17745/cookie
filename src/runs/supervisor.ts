@@ -8,7 +8,7 @@ import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "..
 import { lines, type Rand } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
-import { tierRank, type Tier } from "../agent/tiers.ts";
+import { classifyTierWithReason, tierRank, type Tier } from "../agent/tiers.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 
 export interface SlackPort {
@@ -841,13 +841,24 @@ function attachmentPaths(prompt: string): string[] | undefined {
   return paths.length ? paths : undefined;
 }
 
-const STATUS_Q =
-  /^\W*(?:(?:hey|so|ok|okay)[\s,]+)?(?:how(?:'s| is| are)? (?:it|we|things|this|that)(?: going| doing| coming along)?|any (?:update|progress|news)s?|status|update|progress|eta|where are we|how long(?: will it take| more)?|(?:are you |is it )?still (?:working|there|on it)|(?:is it )?done yet)(?:\s+(?:now|so far|yet|there|on (?:it|this|that)|with (?:it|this|that)|then|please|pls))*\W*$/i;
+const STATUS_WORDS =
+  /\b(?:where(?:'re| are)? (?:we|you|things|it)(?: at)?|what'?s (?:the )?(?:status|update|eta|progress)|status|update|progress|eta|how (?:long|far|much longer)|how(?:'s| is| are)? (?:it|we|things|this|that|you)(?: going| doing| looking| coming along| getting on)?|any (?:updates?|progress|news|luck)|(?:done|ready|finished) yet|still (?:working|there|on it|going|at it)|almost (?:there|done)|how'?s it going|wyd)\b/i;
 
-/** True when the follow-up only asks how the work is going. */
+/**
+ * True when a short follow-up only checks on progress ("where we at?", "any update?"), as opposed
+ * to asking for something ("update the footer", "how are signups doing this week?").
+ */
 export function isStatusQuestion(messages: string[]): boolean {
-  const text = messages.join(" ").replace(/<@[A-Z0-9]+>/g, " ").replace(/\b(cookieo|cookio|cookie|cook)\b[,:]?/gi, " ").trim();
-  return text.length > 0 && text.length <= 80 && STATUS_Q.test(text);
+  const text = messages
+    .join(" ")
+    .replace(/<@[A-Z0-9]+>/g, " ")
+    .replace(/\b(cookieo|cookio|cookie|cook)\b[,:]?/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text || text.length > 50 || text.split(" ").length > 8) return false;
+  if (!STATUS_WORDS.test(text)) return false;
+  // "update the footer text…" is a change request, not a check-in.
+  return classifyTierWithReason(text).tier !== "code";
 }
 
 /** The run number in a T3 run id ("…:ordinal:5" → 5), or NaN. */

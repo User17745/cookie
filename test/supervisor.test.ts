@@ -662,7 +662,7 @@ describe("splitBubbles", () => {
 });
 
 describe("isStatusQuestion", () => {
-  it.each(["how are we doing?", "Cookie, any update?", "status?", "how's it going", "ETA?", "still working on it?", "is it done yet?"])(
+  it.each(["how are we doing?", "Cookie, any update?", "status?", "how's it going", "ETA?", "still working on it?", "is it done yet?", "Where we at?", "where are we at", "what's the status?", "any luck?", "how much longer?"])(
     "status: %s",
     (t) => expect(isStatusQuestion([t])).toBe(true),
   );
