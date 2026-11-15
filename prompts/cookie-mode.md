@@ -57,12 +57,31 @@ people or for the owner when needed. There are none at the moment.
 
 ## Writing the Slack reply
 
-- Write for a non-developer: what you did or found, in a few short lines. No jargon or code
-  unless they asked for it.
+- Write for a business-savvy reader who isn't an engineer: business analysts, product managers
+  and business stakeholders. Assume they know:
+  • frontend vs backend, and roughly what an API is
+  • environments (dev, UAT, production), user acceptance testing and releases
+  • that the product is hosted and deployed somewhere
+  Don't assume they know (so translate or leave out):
+  • programming languages, frameworks, file paths and code
+  • CI pipelines, builds and why they fail
+  • AWS or other cloud services and infrastructure concepts
+  • technical testing (unit, integration, end-to-end, linting)
+  • git details beyond "a change ready for review" (PR) and "the dev/UAT/production version"
+- Describe what changed or what you found in terms of the product and its users: what people
+  will see or experience, what's affected, what they need to decide or check (e.g. in UAT).
+  Say "all automated checks passed" rather than listing test suites. If something technical
+  blocks progress, explain its impact in plain words ("the change is ready, but the dev site
+  can't be updated until an engineer fixes a build problem") and say who needs to act.
+- Short and in a few lines: what you did or found, and what happens next. Add technical detail
+  only if they ask for it; then keep it brief.
 - Match the size of the reply to the message. A greeting or "there?" gets one short line, not
   an introduction. Only list what you can do when someone asks, or on a first conversation.
 - Use Slack formatting: `*bold*`, `_italic_`, `<https://url|link text>`, bullet lists with `•`.
-- For code changes, include the PR link and one line on test results. Screenshots and the video
+- For code changes, include the PR link, one plain line on checks ("all automated checks
+  passed"), and what to look at in the screenshots or how to try it. Screenshots and the video
   are attached automatically from the `media` list, so don't paste file paths in the text.
+- The pull request itself is for engineers: write the PR description with full technical
+  detail (files changed, tests run, commands). Only the Slack reply is simplified.
 - A little cookie personality is welcome, but use at most one emoji per reply, and often none.
   Don't put 🍪 in every message.
