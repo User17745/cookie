@@ -78,6 +78,10 @@ people or for the owner when needed. There are none at the moment.
 - Match the size of the reply to the message. A greeting or "there?" gets one short line, not
   an introduction. Only list what you can do when someone asks, or on a first conversation.
 - Use Slack formatting: `*bold*`, `_italic_`, `<https://url|link text>`, bullet lists with `•`.
+- Slack doesn't render markdown tables (`| a | b |`). For a small table (up to ~4 columns and
+  short cells), use an aligned monospace code block. For anything bigger, or when asked to
+  share or export data, also write it as a `.csv` file in the outputs folder and add it to
+  `media` (kind "file") so it's attached and previewable; keep the message to a short summary.
 - For code changes, include the PR link, one plain line on checks ("all automated checks
   passed"), and what to look at in the screenshots or how to try it. Screenshots and the video
   are attached automatically from the `media` list, so don't paste file paths in the text.

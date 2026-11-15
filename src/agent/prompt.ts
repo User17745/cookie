@@ -77,7 +77,7 @@ const RESULT_FORMAT = [
   "```json cookie-result",
   '{ "status": "done | needs_input | failed | answered | escalate", "escalateTo": "", "summary": "", "questions": [],',
   '  "repo": "", "branch": "", "prUrl": "", "tests": { "passed": 0, "failed": 0, "command": "" },',
-  '  "media": [{ "kind": "before | after | video", "path": "<absolute path inside the outputs folder>" }] }',
+  '  "media": [{ "kind": "before | after | video | file", "path": "<absolute path inside the outputs folder>" }] }',
   "```",
 ].join("\n");
 
