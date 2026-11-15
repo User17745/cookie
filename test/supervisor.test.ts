@@ -7,7 +7,7 @@ import { Store } from "../src/store/db.ts";
 import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
 import { DEFAULT_TIER_MODELS } from "../src/agent/tiers.ts";
 import type { TurnUsage } from "../src/agent/usage.ts";
-import { splitBubbles } from "../src/runs/supervisor.ts";
+import { isStatusQuestion, splitBubbles } from "../src/runs/supervisor.ts";
 
 interface Post {
   channel: string;
@@ -448,6 +448,28 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.status).toBe("done");
   });
 
+  it("answers a status question itself while the agent works, without queueing it", async () => {
+    const row = await sup.submitNew(input({ tier: "code" }));
+    t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: "Running the browser tests now." }] };
+    now += 7 * 60_000;
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["how are we doing?"]);
+    expect(t3.sent).toEqual([]);
+    expect(slack.last()).toBe("Still on it, 7 min in 🍪\nLatest from the agent: _Running the browser tests now._");
+    expect(store.get(row.id)!.pendingTurns).toBe(1);
+  });
+
+  it("closes the request when queued follow-ups were folded into one run", async () => {
+    const row = await sup.submitNew(input({ tier: "agentic" }));
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    expect(store.get(row.id)!.pendingTurns).toBe(2);
+    t3.finish("run:1", "Checked both." + result({ status: "answered" }));
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("running"); // still expects one more run
+    now += 91_000;
+    await sup.tick();
+    expect(store.get(row.id)).toMatchObject({ status: "done", pendingTurns: 0 });
+  });
+
   it("records a metrics row per turn with model, tier reason and tokens", async () => {
     usage = { inputTokens: 120, cacheReadTokens: 5000, cacheWriteTokens: 300, outputTokens: 80, reasoningTokens: 0, source: "claude-log" };
     const row = await sup.submitNew(input({ tier: "answer", tierReason: "classifier: default question" }));
@@ -587,4 +609,15 @@ describe("splitBubbles", () => {
     expect(splitBubbles("a\n---\nb\n---\nc\n---\nd")).toEqual(["a", "b", "c\n\nd"]);
     expect(splitBubbles("just one")).toEqual(["just one"]);
   });
+});
+
+describe("isStatusQuestion", () => {
+  it.each(["how are we doing?", "Cookie, any update?", "status?", "how's it going", "ETA?", "still working on it?", "is it done yet?"])(
+    "status: %s",
+    (t) => expect(isStatusQuestion([t])).toBe(true),
+  );
+  it.each(["how are we doing on the signup numbers this week?", "make it lighter", "update the footer text to say hello"])(
+    "not status: %s",
+    (t) => expect(isStatusQuestion([t])).toBe(false),
+  );
 });

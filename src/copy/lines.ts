@@ -88,6 +88,8 @@ export const lines = {
   baked: (minutes: number) => `Baked in ${minutes} min 🍪 Answer below.`,
   escalated: "This one needs the big oven, warming it up…",
   interim: (note: string) => `Still baking… ${note}`,
+  progress: (minutes: number, latest: string) =>
+    `Still on it, ${minutes} min in 🍪${latest ? `\nLatest from the agent: _${latest}_` : ""}`,
   stalled: "I stopped before finishing this one 🫠 Reply `continue` and I'll pick it up from where I left off.",
   prMerged: (who: string, prUrl: string) =>
     `${who} your change was merged 🎉 (<${prUrl}|pull request>). It'll show up on the dev site after the next deploy.`,

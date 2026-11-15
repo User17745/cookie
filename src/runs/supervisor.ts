@@ -93,6 +93,8 @@ const MAX_BUBBLES = 3;
 /** An unfinished agentic/code turn: nudge it after this long idle, at most MAX_NUDGES times. */
 const NUDGE_AFTER_MS = 2 * 60_000;
 const MAX_NUDGES = 2;
+/** A counted follow-up turn that never started after this long idle was folded into an earlier run. */
+const ABSORBED_AFTER_MS = 90_000;
 const NUDGE_PROMPT = [
   "Your last turn ended without the cookie-result block, so the request isn't finished yet.",
   "Check on anything still running (tests, builds, CI), wait for it in the foreground, finish the task,",
@@ -272,6 +274,13 @@ export class Supervisor {
       return;
     }
 
+    if (row.status === "running" && row.t3ThreadId && isStatusQuestion(messages)) {
+      // "how's it going?" while the agent works: T3 would queue it until the job ends, so Cookie
+      // answers itself from the thread's progress instead of interrupting the agent.
+      await slack.post(row.channel, row.threadTs, await this.#progressLine(row));
+      return;
+    }
+
     if (row.status === "running" && row.t3ThreadId) {
       // T3 queues a message sent to a busy thread as its next turn.
       try {
@@ -421,6 +430,24 @@ export class Supervisor {
     const isNewRun = !!view.latestRunId && view.latestRunId !== row.baselineRunId;
     if (isNewRun && (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status))) {
       await this.#finishTurn(row, view);
+      return;
+    }
+
+    // Follow-ups sent while the agent was busy can be folded into one run by T3, so fewer runs
+    // arrive than were counted. Agent idle, nothing new for a while: nothing more is coming.
+    if (
+      !row.interimAt &&
+      !isNewRun &&
+      DONE_STATUSES.has(view.status) &&
+      row.turns > 0 &&
+      row.baselineRunId === view.latestRunId &&
+      row.turnStartedAt &&
+      now - row.turnStartedAt >= ABSORBED_AFTER_MS
+    ) {
+      store.update(row.id, { status: "done", pendingTurns: 0, pendingStatus: null, statusMsgTs: null });
+      if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
+      this.#d.log(`closed ${row.id}: queued follow-ups were answered in one run`);
+      await this.pump();
       return;
     }
 
@@ -596,6 +623,20 @@ export class Supervisor {
     await this.pump();
   }
 
+  /** A one-line progress report for a running request: elapsed time and the agent's latest note. */
+  async #progressLine(row: RequestRow): Promise<string> {
+    const minutes = Math.max(1, Math.round((this.#d.now() - (row.turnStartedAt ?? row.createdAt)) / 60_000));
+    let latest = "";
+    try {
+      const view = await this.#d.t3.show(row.t3ThreadId!, 6);
+      const last = view.messages.filter((m) => m.role === "assistant").at(-1)?.text ?? "";
+      latest = parseAgentReply(last).reply.replace(/\s+/g, " ").slice(0, 280);
+    } catch {
+      // progress is best-effort
+    }
+    return lines.progress(minutes, latest);
+  }
+
   /** One metrics row per finished turn: model, tier and why, tokens, duration, PR. */
   #recordMetrics(row: RequestRow, view: ThreadView, result: CookieResult | null): void {
     try {
@@ -759,4 +800,13 @@ function attachmentPaths(prompt: string): string[] | undefined {
     .filter((l) => l.startsWith("- /"))
     .map((l) => l.slice(2).trim());
   return paths.length ? paths : undefined;
+}
+
+const STATUS_Q =
+  /^\W*(?:(?:hey|so|ok|okay)[\s,]+)?(?:how(?:'s| is| are)? (?:it|we|things|this|that)(?: going| doing| coming along)?|any (?:update|progress|news)s?|status|update|progress|eta|where are we|how long(?: will it take| more)?|(?:are you |is it )?still (?:working|there|on it)|(?:is it )?done yet)(?:\s+(?:now|so far|yet|there|on (?:it|this|that)|with (?:it|this|that)|then|please|pls))*\W*$/i;
+
+/** True when the follow-up only asks how the work is going. */
+export function isStatusQuestion(messages: string[]): boolean {
+  const text = messages.join(" ").replace(/<@[A-Z0-9]+>/g, " ").replace(/\b(cookieo|cookio|cookie|cook)\b[,:]?/gi, " ").trim();
+  return text.length > 0 && text.length <= 80 && STATUS_Q.test(text);
 }
