@@ -26,8 +26,11 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   channel without a tag (good for test channels or an #ask-cookie channel).
   `@cook stop listening` turns it off. Channels where the only human member is the operator are in listen mode
   automatically (membership is re-checked every 10 minutes).
-- **Screenshots from just before:** a request that refers back ("animate this button") also gets
-  the files the same person posted at the top level in the previous 10 minutes.
+- **The conversation as context:** whenever Cookie is called, the agent gets the conversation it
+  was called into: the whole thread when called in one, otherwise the channel's last 50 messages
+  from the past 24 hours, each with time, author (name and Slack ID) and file names. Files from
+  those messages are downloaded too (newest first, up to 10, skipping anything over 20 MB). The
+  model works out what the request refers to.
 - **Check-ins outside the thread:** "are you on it?" posted at the top level while that person's
   work is running gets a progress reply instead of starting a new request.
 - **Several messages count as one request.** Cookie waits until the sender pauses. The wait
@@ -42,8 +45,6 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   conversation.
 - **Forwarded messages:** forward a teammate's message to Cookie (or paste its link), with or
   without a note, and Cookie treats it as the request, credited to its author, files included.
-  Tagging Cookie under someone's message works the same way: the thread and its files become the
-  context.
 - **Attachments:** screenshots, documents and recordings attached to a message are downloaded
   (needs the `files:read` scope) into `<workspace>/inbox/…` and handed to the agent. A message
   with attachments starts on the agentic tier.
@@ -62,8 +63,7 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   footer: model (tier) · requester outside DMs · T3 thread. A new PR is announced once, and sent
   to the channel.
 - **Memory:** each request includes the last few exchanges with the same person in the same
-  chat, so Cookie doesn't repeat itself, plus the chat's last few messages, so "the last
-  message was for you" makes sense. History never crosses chats.
+  chat, so Cookie doesn't repeat itself. History never crosses chats.
 - **Conversations in channels:** after Cookie answers someone, their next top-level message
   within 5 minutes (`CONVERSATION_WINDOW_MS`) is for Cookie without a tag, as long as nobody
   else has spoken in the channel in between.

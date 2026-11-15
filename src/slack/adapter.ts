@@ -5,6 +5,7 @@ import type { SlackPort } from "../runs/supervisor.ts";
 import { SIGNATURE_REACTION } from "../copy/lines.ts";
 
 type WebClient = App["client"];
+type SlackFile = { id: string; name?: string; url_private_download?: string; url_private?: string; size?: number };
 type PostArgs = Parameters<WebClient["chat"]["postMessage"]>[0];
 
 /** Slack Web API calls Cookie makes, behind the small SlackPort interface the supervisor uses. */
@@ -168,57 +169,6 @@ export class SlackAdapter implements SlackPort {
     }
   }
 
-  /** The channel's messages just before `beforeTs` (top level), oldest first, for context. */
-  async recentMessages(
-    channel: string,
-    beforeTs: string,
-    botName: string,
-    limit = 8,
-  ): Promise<Array<{ who: string; text: string }>> {
-    try {
-      const res = await this.#client.conversations.history({ channel, latest: beforeTs, inclusive: false, limit });
-      const out: Array<{ who: string; text: string }> = [];
-      for (const m of [...(res.messages ?? [])].reverse()) {
-        if (m.subtype && m.subtype !== "bot_message" && m.subtype !== "thread_broadcast") continue;
-        const text = (m.text ?? "").trim();
-        if (!text) continue;
-        // Include the Slack ID so two people with the same name stay distinct.
-        const who = m.bot_id ? botName : m.user ? `${await this.userName(m.user)} (${m.user})` : "someone";
-        out.push({ who, text });
-      }
-      return out;
-    } catch {
-      return [];
-    }
-  }
-
-  /**
-   * A thread's messages before `beforeTs` (parent first) and the files on them: the context when
-   * Cookie is tagged under someone's message.
-   */
-  async threadContext(
-    channel: string,
-    threadTs: string,
-    beforeTs: string,
-    botName: string,
-  ): Promise<{ chat: Array<{ who: string; text: string }>; files: Array<{ id: string; name?: string; url_private_download?: string; url_private?: string; size?: number }> }> {
-    try {
-      const res = await this.#client.conversations.replies({ channel, ts: threadTs, limit: 30 });
-      const chat: Array<{ who: string; text: string }> = [];
-      const files: Array<{ id: string; name?: string; url_private_download?: string; url_private?: string; size?: number }> = [];
-      for (const m of res.messages ?? []) {
-        if (!m.ts || Number(m.ts) >= Number(beforeTs)) continue;
-        const who = m.bot_id ? botName : m.user ? `${await this.userName(m.user)} (${m.user})` : "someone";
-        const text = (m.text ?? "").trim();
-        if (text || m.files?.length) chat.push({ who, text: text || `[${m.files?.length ?? 0} file(s)]` });
-        if (!m.bot_id && Array.isArray(m.files)) files.push(...(m.files as never[]));
-      }
-      return { chat: chat.slice(-15), files: files.slice(-10) };
-    } catch {
-      return { chat: [], files: [] };
-    }
-  }
-
   readonly #isBot = new Map<string, boolean>();
 
   /** How many humans (not bots) are in a channel. Null when it can't be read. */
@@ -247,24 +197,48 @@ export class SlackAdapter implements SlackPort {
     }
   }
 
-  /** Files a person posted at the top level in the last `windowSec` before `beforeTs`. */
-  async recentFilesBy(
+  /**
+   * The conversation Cookie was called into, for the agent to read: the whole thread when called
+   * in a thread, otherwise the channel's recent history (last 50 messages within 24 hours). Each
+   * message carries its time, author (name and Slack ID) and file names; files are returned too.
+   */
+  async conversation(
     channel: string,
-    userId: string,
     beforeTs: string,
-    windowSec = 600,
-  ): Promise<Array<{ id: string; name?: string; url_private_download?: string; url_private?: string; size?: number }>> {
+    threadTs: string | null,
+    botName: string,
+  ): Promise<{ chat: Array<{ who: string; text: string }>; files: Array<SlackFile & { from: string }> }> {
     try {
-      const res = await this.#client.conversations.history({
-        channel,
-        latest: beforeTs,
-        oldest: String(Number(beforeTs) - windowSec),
-        inclusive: false,
-        limit: 10,
-      });
-      return (res.messages ?? []).filter((m) => m.user === userId && Array.isArray(m.files)).flatMap((m) => m.files as never[]);
+      const res = threadTs
+        ? await this.#client.conversations.replies({ channel, ts: threadTs, limit: 100 })
+        : await this.#client.conversations.history({
+            channel,
+            latest: beforeTs,
+            oldest: String(Number(beforeTs) - 24 * 3600),
+            inclusive: false,
+            limit: 50,
+          });
+      const messages = (res.messages ?? [])
+        .filter((m) => m.ts && Number(m.ts) < Number(beforeTs))
+        .sort((x, y) => Number(x.ts) - Number(y.ts));
+      const chat: Array<{ who: string; text: string }> = [];
+      const files: Array<SlackFile & { from: string }> = [];
+      for (const m of messages) {
+        const subtype = (m as { subtype?: string }).subtype;
+        if (subtype && !["bot_message", "thread_broadcast", "file_share", "me_message"].includes(subtype)) continue;
+        // The Slack ID keeps two people with the same name apart.
+        const who = m.bot_id ? botName : m.user ? `${await this.userName(m.user)} (${m.user})` : "someone";
+        const time = new Date(Number(m.ts) * 1000).toTimeString().slice(0, 5);
+        const mfiles = (m.files ?? []) as SlackFile[];
+        const names = mfiles.map((f) => f.name ?? f.id);
+        const text = (m.text ?? "").trim();
+        if (!text && !names.length) continue;
+        chat.push({ who, text: `[${time}] ${text}${names.length ? ` [files: ${names.join(", ")}]` : ""}` });
+        for (const f of mfiles) files.push({ ...f, from: `${who} at ${time}` });
+      }
+      return { chat, files };
     } catch {
-      return [];
+      return { chat: [], files: [] };
     }
   }
 

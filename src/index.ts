@@ -107,23 +107,16 @@ async function flush(items: Collected[]): Promise<void> {
     }
   }
 
-  // Screenshots from the person's own messages just before this one ("animate this button")
-  // come along, so a request that refers back to them isn't missing its picture.
-  if (!attachments.length && !(msg.threadTs && msg.threadTs !== msg.ts)) {
-    const earlier = await slack.recentFilesBy(msg.channel, requester.id, first.msg.ts);
-    if (earlier.length) {
-      attachments.push(
-        ...(await slack.downloadFiles(earlier, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-earlier`))),
-      );
-    }
-  }
+  // The agent reads the conversation it was called into and decides what's relevant: the whole
+  // thread when called in one, otherwise the channel's recent history, with files downloaded
+  // (newest first, up to 10, skipping anything over 20 MB).
   const kind = channelKindOf(msg.channelType);
-  // Tagged under someone's message: that thread (and its files) is the context.
   const inThread = !!msg.threadTs && msg.threadTs !== msg.ts;
-  const thread = inThread ? await slack.threadContext(msg.channel, msg.threadTs!, msg.ts, config.displayName) : null;
-  if (thread?.files.length) {
+  const convo = await slack.conversation(msg.channel, first.msg.ts, inThread ? msg.threadTs! : null, config.displayName);
+  const recentFiles = convo.files.filter((f) => (f.size ?? 0) <= 20 * 1024 * 1024).slice(-10);
+  if (recentFiles.length) {
     attachments.push(
-      ...(await slack.downloadFiles(thread.files, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-thread`))),
+      ...(await slack.downloadFiles(recentFiles, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-chat`))),
     );
   }
   await supervisor.submitNew({
@@ -139,8 +132,7 @@ async function flush(items: Collected[]): Promise<void> {
     tierReason,
     attachments,
     topLevel: !msg.threadTs || msg.threadTs === msg.ts,
-    // What was said just before, so "the last message was for you" makes sense to the agent.
-    recentChat: thread ? thread.chat : await slack.recentMessages(msg.channel, first.msg.ts, config.displayName),
+    recentChat: convo.chat,
   });
 }
 

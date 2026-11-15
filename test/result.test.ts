@@ -71,7 +71,7 @@ describe("prompts", () => {
       },
       "m",
     );
-    expect(p).toContain("## Recent messages in this conversation");
+    expect(p).toContain("## The conversation so far");
     expect(p).toContain("- Abhishek: what apps do we have in RTR and how are they related?");
   });
 
