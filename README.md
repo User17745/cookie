@@ -68,7 +68,9 @@ Reply in the Slack thread: summary, PR link, screenshots, video
 - **Restarts:** state is kept in SQLite. On startup Cookie picks up runs still in progress and
   apologises for any that were lost.
 - **Access:** open to everyone in the workspace by default. Set `ALLOWED_SLACK_USER_IDS` to
-  restrict it. Each request tells the agent who is asking and whether they are the owner, so
+  restrict it. When it lists only the admin, the agent's instructions describe Cookie as the
+  admin's personal assistant (teammates' feedback arrives forwarded by them); otherwise as a
+  team bot. The wording follows the setting, so it always matches how Cookie is used. Each request tells the agent who is asking and whether they are the owner, so
   per-user rules can be added under "Per-user rules" in `prompts/cookie-mode.md`.
 - **Name:** messages show *Cookie* (`BOT_DISPLAY_NAME`, which needs the `chat:write.customize`
   scope), while the tag stays `@cook`. The app icon is `assets/cookie-avatar.png`.

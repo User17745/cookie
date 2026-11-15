@@ -29,6 +29,33 @@ export interface PromptContext {
   workDir?: string;
   /** The PR-writing skill, included for the code tier. */
   prSkill?: string;
+  /** True when only the bot owner can use Cookie (it's their personal assistant). */
+  personal?: boolean;
+}
+
+/**
+ * Who the agent works for. Follows the actual access setting, so the instructions always match
+ * how Cookie is used: the owner's personal assistant, or a bot shared by a team.
+ */
+function audienceSection(ctx: PromptContext): string[] {
+  if (ctx.personal) {
+    return [
+      "",
+      "## Who you're working for",
+      `You are ${ctx.requesterName}'s personal assistant, used through their own Slack. Every request`,
+      `comes from ${ctx.requesterName}. They often pass on feedback or questions from teammates, by`,
+      "forwarding a message or tagging you under it; treat that as their request, and remember that",
+      "they may share your reply with those teammates, who are mostly non-technical (product",
+      "managers, business analysts, business stakeholders).",
+    ];
+  }
+  return [
+    "",
+    "## Who you're working for",
+    "You work for the team through Slack. Requests come from different teammates, named below with",
+    "their Slack ID. Many are not developers: product managers, business analysts, marketers. Your",
+    "reply goes straight back to them in Slack.",
+  ];
 }
 
 function clip(s: string, n: number): string {
@@ -160,6 +187,7 @@ function quoted(messages: string[]): string {
 export function buildInitialPrompt(ctx: PromptContext, cookieMode: string): string {
   return [
     cookieMode.trim(),
+    ...audienceSection(ctx),
     ...tierSection(ctx.tier),
     ...codeSection(ctx),
     ...deliverySection(ctx),

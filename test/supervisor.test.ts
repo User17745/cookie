@@ -111,10 +111,11 @@ describe("Supervisor", () => {
     ...over,
   });
 
-  function make(maxConcurrentRuns = 5) {
+  function make(maxConcurrentRuns = 5, allowedUserIds: Set<string> | null = null) {
     sup = new Supervisor({
       config: {
         botName: "Cookie",
+        allowedUserIds,
         adminSlackId: "UADMIN",
         workspace,
         maxConcurrentRuns,
@@ -390,6 +391,20 @@ describe("Supervisor", () => {
     expect(prompt).toContain("Your earlier answer, in short: Hero and form");
     expect(prompt).toContain("> change the form title to X");
     expect(store.get(row.id)!.tier).toBe("code");
+  });
+
+  it("describes Cookie as the owner's personal assistant only when access is limited to the owner", async () => {
+    make(5, new Set(["UADMIN"]));
+    await sup.submitNew(input({ requester: { id: "UADMIN", name: "Abhishek" } }));
+    const personal = t3.started.at(-1)!.prompt;
+    expect(personal).toContain("You are Abhishek's personal assistant");
+    expect(personal).not.toContain("You work for the team");
+
+    make(5, null);
+    await sup.submitNew(input({ threadTs: "5.5" }));
+    const team = t3.started.at(-1)!.prompt;
+    expect(team).toContain("You work for the team through Slack");
+    expect(team).not.toContain("personal assistant");
   });
 
   it("records a metrics row per turn with model, tier reason and tokens", async () => {

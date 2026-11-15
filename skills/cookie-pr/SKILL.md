@@ -6,8 +6,8 @@ description: Use when opening, updating or finishing a pull request for a change
 # Cookie PR
 
 A Cookie PR is read by two audiences: the engineer who reviews and merges it, and the
-non-technical teammate who asked for it in Slack. The PR is for the engineer. The Slack reply
-is for the teammate. Write each for its reader.
+business-side readers of the Slack reply (the requester, and teammates they share it with). The
+PR is for the engineer. The Slack reply is for the business reader. Write each for its reader.
 
 ## Before opening
 

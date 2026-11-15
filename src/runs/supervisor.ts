@@ -60,6 +60,7 @@ export interface SupervisorDeps {
   config: Pick<
     Config,
     | "botName"
+    | "allowedUserIds"
     | "adminSlackId"
     | "workspace"
     | "tierModels"
@@ -108,6 +109,12 @@ export class Supervisor {
     };
   }
 
+  /** Only the owner can use Cookie: it's their personal assistant. */
+  get #personal(): boolean {
+    const allowed = this.#d.config.allowedUserIds;
+    return !!allowed && allowed.size === 1 && allowed.has(this.#d.config.adminSlackId);
+  }
+
   /** The admin mention for failure messages, or null when the admin isn't alerted (their own request). */
   #adminFor(row: RequestRow): string | null {
     return row.requesterId === this.#d.config.adminSlackId ? null : `<@${this.#d.config.adminSlackId}>`;
@@ -139,6 +146,7 @@ export class Supervisor {
       memories: this.#d.store.memoriesFor(row.requesterId).map((m) => m.fact),
       workDir: row.tier === "code" ? this.#ensureDir(this.userDir(row.requesterId, row.requesterName)) : undefined,
       prSkill: row.tier === "code" ? this.#d.prSkill || undefined : undefined,
+      personal: this.#personal,
     };
   }
 
