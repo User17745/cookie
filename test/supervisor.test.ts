@@ -470,6 +470,37 @@ describe("Supervisor", () => {
     expect(store.get(row.id)).toMatchObject({ status: "done", pendingTurns: 0 });
   });
 
+  it("delivers every run that finished between checks, keeping the PR link and media", async () => {
+    const row = await sup.submitNew(input({ tier: "code" }));
+    const r = (n: number) => `run:thread:t1:ordinal:${n}`;
+    t3.finish(r(1), "first" + result({ status: "answered" }));
+    await sup.tick();
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["ship it"]);
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also, sorry for the wait?"]);
+    expect(store.get(row.id)!.baselineRunId).toBe(r(1));
+
+    const out = sup.outputsDir(row.id);
+    mkdirSync(out, { recursive: true });
+    writeFileSync(path.join(out, "after.png"), "png");
+    t3.view = {
+      ...t3.view,
+      status: "completed",
+      latestRunId: r(3),
+      model: "claude-opus-5-5",
+      messages: [
+        { role: "assistant", runId: r(1), text: "first" },
+        { role: "assistant", runId: r(2), text: "PR is up with screenshots." + result({ status: "done", prUrl: "https://github.com/o/r/pull/9", media: [{ kind: "after", path: path.join(out, "after.png") }] }) },
+        { role: "assistant", runId: r(3), text: "No worries, all done." + result({ status: "answered" }) },
+      ],
+    };
+    await sup.tick();
+    const texts = slack.posts.map((p) => p.text);
+    expect(texts.indexOf("PR is up with screenshots.")).toBeGreaterThan(-1);
+    expect(texts.indexOf("PR is up with screenshots.")).toBeLessThan(texts.indexOf("No worries, all done."));
+    expect(slack.uploads).toHaveLength(1);
+    expect(store.get(row.id)).toMatchObject({ status: "done", pendingTurns: 0, prUrl: "https://github.com/o/r/pull/9" });
+  });
+
   it("records a metrics row per turn with model, tier reason and tokens", async () => {
     usage = { inputTokens: 120, cacheReadTokens: 5000, cacheWriteTokens: 300, outputTokens: 80, reasoningTokens: 0, source: "claude-log" };
     const row = await sup.submitNew(input({ tier: "answer", tierReason: "classifier: default question" }));

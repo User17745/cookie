@@ -502,9 +502,12 @@ export class Supervisor {
     const parsed = parseAgentReply(runTexts.at(-1) ?? "");
     if (!parsed.result && runTexts.length > 1) parsed.result = parseAgentReply(runTexts.join("\n\n")).result;
 
-    const remaining = Math.max(0, row.pendingTurns - 1);
+    // Runs that finished between two checks (e.g. queued follow-ups): their replies are delivered
+    // too, in order, and their PR link and media carry over to this result.
+    const earlier = this.#earlierRuns(row, view);
+    const remaining = Math.max(0, row.pendingTurns - 1 - earlier.length);
     const t3Failed = FAILED_STATUSES.has(view.status);
-    const result: CookieResult | null = parsed.result;
+    const result: CookieResult | null = parsed.result ? mergeEarlier(parsed.result, earlier) : null;
     this.#recordMetrics(row, view, result);
     this.#updateMemory(row, result);
 
@@ -554,8 +557,15 @@ export class Supervisor {
     // Anything with a PR or files always goes in the thread, as do channels.
     const replyText = parsed.reply || "_(The agent finished without a reply.)_";
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm";
+    for (const e of earlier) if (e.reply) await slack.post(row.channel, row.threadTs, e.reply);
     const canInline =
-      inDm && !!row.topLevel && row.turns === 0 && remaining === 0 && !result?.prUrl && !result?.media?.length;
+      inDm &&
+      !!row.topLevel &&
+      row.turns === 0 &&
+      remaining === 0 &&
+      !earlier.length &&
+      !result?.prUrl &&
+      !result?.media?.length;
     const inline =
       canInline &&
       (result?.delivery === "inline" ||
@@ -621,6 +631,25 @@ export class Supervisor {
       await this.#alertAdmin(row, `agent reported failure: ${result?.summary ?? view.status}`, view);
     }
     await this.pump();
+  }
+
+  /** Assistant replies of runs after the baseline other than the latest, oldest first. */
+  #earlierRuns(row: RequestRow, view: ThreadView): Array<{ reply: string; result: CookieResult | null }> {
+    const base = runOrdinal(row.baselineRunId);
+    const ids: string[] = [];
+    for (const m of view.messages) {
+      if (m.role !== "assistant" || !m.runId || m.runId === view.latestRunId) continue;
+      if (!Number.isNaN(base) && !(runOrdinal(m.runId) > base)) continue;
+      if (!ids.includes(m.runId)) ids.push(m.runId);
+    }
+    return ids
+      .sort((a, b) => runOrdinal(a) - runOrdinal(b))
+      .map((id) => {
+        const texts = view.messages.filter((m) => m.role === "assistant" && m.runId === id).map((m) => m.text);
+        const p = parseAgentReply(texts.at(-1) ?? "");
+        if (!p.result && texts.length > 1) p.result = parseAgentReply(texts.join("\n\n")).result;
+        return p;
+      });
   }
 
   /** A one-line progress report for a running request: elapsed time and the agent's latest note. */
@@ -809,4 +838,19 @@ const STATUS_Q =
 export function isStatusQuestion(messages: string[]): boolean {
   const text = messages.join(" ").replace(/<@[A-Z0-9]+>/g, " ").replace(/\b(cookieo|cookio|cookie|cook)\b[,:]?/gi, " ").trim();
   return text.length > 0 && text.length <= 80 && STATUS_Q.test(text);
+}
+
+/** The run number in a T3 run id ("…:ordinal:5" → 5), or NaN. */
+function runOrdinal(runId: string | null | undefined): number {
+  const m = /ordinal:(\d+)/.exec(runId ?? "");
+  return m ? Number(m[1]) : Number.NaN;
+}
+
+/** Carries a PR link and media from earlier undelivered runs onto the latest result. */
+function mergeEarlier(result: CookieResult, earlier: Array<{ result: CookieResult | null }>): CookieResult {
+  const prUrl = result.prUrl ?? [...earlier].reverse().find((e) => e.result?.prUrl)?.result?.prUrl;
+  const media = [...earlier.flatMap((e) => e.result?.media ?? []), ...(result.media ?? [])].filter(
+    (m, i, all) => all.findIndex((x) => x.path === m.path) === i,
+  );
+  return { ...result, ...(prUrl ? { prUrl } : {}), ...(media.length ? { media } : {}) };
 }
