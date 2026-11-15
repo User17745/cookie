@@ -84,6 +84,9 @@ export const lines = {
   queued: (position: number) =>
     position <= 1 ? "You're next in the oven ⏳🍪" : `The oven's full. You're #${position} in line ⏳🍪`,
   dequeued: "Out of the queue, into the oven 🍪",
+  /** Live status line: the agent's own latest note. */
+  progressNote: (note: string, minutes?: number) => `⏳ ${minutes ? `(${minutes} min) ` : ""}_${note}_`,
+  stillWorking: (minutes: number) => `⏳ Still working (${minutes} min)`,
   heartbeat: (minutes: number, note?: string) =>
     note ? `Still baking (${minutes} min): _${note}_` : `Still baking… (${minutes} min) 🍪`,
   baked: (minutes: number) => `Baked in ${minutes} min 🍪 Answer below.`,
@@ -98,7 +101,7 @@ export const lines = {
     `${who} heads-up: the <${prUrl}|pull request> was closed without merging. Reply here if you'd like me to pick it up again.`,
   listenOn: "Listening here now: I'll pick up every message in this channel, no tag needed. Say `@cook stop listening` to switch back.",
   listenOff: "Okay, I'll only answer here when someone tags me or calls me by name.",
-  addedToBatch: "Added to the current batch 🍪 I'll pick it up right after this step.",
+  addedToBatch: "Noted, I'll fold that in after the current step.",
   followUp: "Back in the oven with your notes 🍪",
   retrying: "Rolling a fresh batch 🔁🍪",
   waitingApproval: "Waiting for a human to approve a step in the kitchen ✋🍪",

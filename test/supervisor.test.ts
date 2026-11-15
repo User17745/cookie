@@ -171,8 +171,11 @@ describe("Supervisor", () => {
     await sup.tick(); // still quick: nothing yet
     expect(slack.posts).toEqual([]);
     now += STATUS_DELAY;
+    await sup.tick(); // slow, but the agent hasn't said anything yet: the reaction is enough
+    expect(slack.posts).toEqual([]);
+    t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:x", text: "Changing the tagline and running the tests." }], latestRunId: "run:x" };
     await sup.tick();
-    expect(slack.posts[0]!.text).toContain("Got your 2 messages");
+    expect(slack.posts[0]!.text).toBe("⏳ _Changing the tagline and running the tests._");
     const statusTs = slack.posts[0]!.ts;
 
     const out = sup.outputsDir(row.id);
@@ -287,7 +290,7 @@ describe("Supervisor", () => {
     const row = await sup.submitNew(input());
     now += 181_000;
     await sup.tick();
-    expect(slack.last()).toContain("Still baking… (3 min)");
+    expect(slack.last()).toBe("⏳ Still working (3 min)");
 
     now += 45 * 60_000;
     await sup.tick();
@@ -517,7 +520,7 @@ describe("Supervisor", () => {
     t3.view = { ...t3.view, status: "running", latestRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: "All checks green, running the code review." }] };
     now += 181_000;
     await sup.tick();
-    expect(slack.last()).toBe("Still baking (3 min): _All checks green, running the code review._");
+    expect(slack.last()).toBe("⏳ (3 min) _All checks green, running the code review._");
   });
 
   it("records a metrics row per turn with model, tier reason and tokens", async () => {

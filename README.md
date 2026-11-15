@@ -49,10 +49,12 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   in the thread when theirs is merged or closed.
 - **Per-person working folders:** code work happens in git worktrees under
   `<workspace>/users/<SlackID>-<firstname>/`.
-- **Status updates only when needed:** quick answers arrive on their own. If a run takes more
-  than 20 s, a status line appears and is updated ("Still baking…") every 3 minutes; it's
-  deleted when the answer arrives. The answer is a new message (so Slack notifies) with a small
-  grey footer: model (tier) · requester outside DMs · T3 thread. A finished PR is also posted
+- **Status updates only when needed:** quick answers arrive on their own; until then a reaction
+  on the message is the acknowledgement. If a run takes more than 20 s, a live status line shows
+  the agent's own latest progress note (e.g. "⏳ (6 min) _running the full test suite again_"),
+  updated as it changes, or "⏳ Still working (3 min)" if it hasn't written one. It's deleted
+  when the answer arrives. The answer is a new message (so Slack notifies) with a small grey
+  footer: model (tier) · requester outside DMs · T3 thread. A new PR is announced once, and sent
   to the channel.
 - **Memory:** each request includes the last few exchanges with the same person in the same
   chat, so Cookie doesn't repeat itself, plus the chat's last few messages, so "the last

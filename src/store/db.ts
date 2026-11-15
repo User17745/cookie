@@ -57,6 +57,8 @@ export interface RequestRow {
   interimAt: number | null;
   /** Nudges sent to an unfinished turn. */
   nudges: number;
+  /** Text of the live status line, to avoid re-posting the same thing. */
+  lastStatusText: string | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -96,6 +98,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["prCheckedAt", "INTEGER"],
   ["interimAt", "INTEGER"],
   ["nudges", "INTEGER NOT NULL DEFAULT 0"],
+  ["lastStatusText", "TEXT"],
   ["error", "TEXT"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
@@ -244,6 +247,7 @@ export class Store {
       prCheckedAt: null,
       interimAt: null,
       nudges: 0,
+      lastStatusText: null,
       error: null,
       createdAt: now,
       updatedAt: now,

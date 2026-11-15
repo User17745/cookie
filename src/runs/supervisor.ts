@@ -475,31 +475,42 @@ export class Supervisor {
       }
     }
 
-    // Slow run: now post the status line that quick answers skip.
-    if (!row.statusMsgTs && row.pendingStatus && row.turnStartedAt && now - row.turnStartedAt >= config.statusDelayMs) {
-      const text = row.pendingStatus;
-      row = store.update(row.id, { pendingStatus: null });
-      await this.#setStatus(row, text);
-      row = store.get(row.id)!;
-    }
-
     if (row.turnStartedAt && now - row.turnStartedAt > config.runTimeoutMs) {
       await this.#fail(row, "timeout", `No result after ${Math.round(config.runTimeoutMs / 60_000)} min (T3 status: ${view.status}).`, view);
       return;
     }
 
-    if (row.lastHeartbeatAt && now - row.lastHeartbeatAt >= config.heartbeatMs && row.turnStartedAt) {
-      store.update(row.id, { lastHeartbeatAt: now });
-      // Show the agent's latest progress note from the current run, if it has written one.
-      const note = view.messages
-        .filter((m) => m.role === "assistant" && m.runId === view.latestRunId && m.runId !== row.baselineRunId)
-        .at(-1)
-        ?.text.replace(/```json cookie-result[\s\S]*```/g, "")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 200);
-      await this.#setStatus(row, lines.heartbeat(Math.max(1, Math.round((now - row.turnStartedAt) / 60_000)), note));
-    }
+    await this.#progressStatus(row, view, now);
+  }
+
+  /**
+   * The live status line. Nothing until the run has been going for statusDelayMs (the reaction is
+   * the acknowledgement); then the agent's latest progress note, updated as it changes (at most
+   * every 30 s), or a plain "still working" line at the heartbeat if the agent hasn't written one.
+   */
+  async #progressStatus(row: RequestRow, view: ThreadView, now: number): Promise<void> {
+    const { config, store } = this.#d;
+    if (!row.turnStartedAt) return;
+    const elapsed = now - row.turnStartedAt;
+    if (elapsed < config.statusDelayMs) return;
+    const minutes = Math.max(1, Math.round(elapsed / 60_000));
+    const note = view.messages
+      .filter((m) => m.role === "assistant" && m.runId === view.latestRunId && m.runId !== row.baselineRunId)
+      .at(-1)
+      ?.text.replace(/```json cookie-result[\s\S]*```/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 200);
+    const text = note
+      ? lines.progressNote(note, elapsed >= 2 * 60_000 ? minutes : undefined)
+      : elapsed >= config.heartbeatMs
+        ? lines.stillWorking(minutes)
+        : null;
+    if (!text || text === row.lastStatusText) return;
+    // Throttle edits; always allow the first one.
+    if (row.statusMsgTs && row.lastHeartbeatAt && now - row.lastHeartbeatAt < 30_000) return;
+    store.update(row.id, { lastStatusText: text, lastHeartbeatAt: now });
+    await this.#setStatus(row, text);
   }
 
   async #finishTurn(row: RequestRow, view: ThreadView): Promise<void> {
@@ -602,6 +613,7 @@ export class Supervisor {
     row = store.update(row.id, {
       statusMsgTs: null,
       pendingStatus: null,
+      lastStatusText: null,
       turns: row.turns + 1,
       replySummary: (result?.summary ?? parsed.reply).replace(/\s+/g, " ").slice(0, 300) || null,
       ...(result?.prUrl && result.prUrl !== row.prUrl ? { prUrl: result.prUrl, prState: "OPEN", prCheckedAt: this.#d.now() } : {}),
