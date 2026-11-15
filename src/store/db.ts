@@ -315,6 +315,13 @@ export class Store {
     return r.t ?? undefined;
   }
 
+  /** This person's request currently being worked on in this channel, if any. */
+  runningFor(requesterId: string, channel: string): RequestRow | undefined {
+    return this.#db
+      .prepare(`SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND status IN ('running','queued') ORDER BY updatedAt DESC LIMIT 1`)
+      .get(requesterId, channel) as RequestRow | undefined;
+  }
+
   countRunning(): number {
     const r = this.#db.prepare(`SELECT COUNT(*) AS n FROM requests WHERE status = 'running'`).get() as { n: number };
     return r.n;

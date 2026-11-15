@@ -668,6 +668,11 @@ export class Supervisor {
       });
   }
 
+  /** A progress report for a running request, for check-ins that arrive outside its thread. */
+  progressFor(row: RequestRow): Promise<string> {
+    return this.#progressLine(row);
+  }
+
   /** A one-line progress report for a running request: elapsed time and the agent's latest note. */
   async #progressLine(row: RequestRow): Promise<string> {
     const minutes = Math.max(1, Math.round((this.#d.now() - (row.turnStartedAt ?? row.createdAt)) / 60_000));

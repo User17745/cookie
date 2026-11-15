@@ -8,7 +8,7 @@ import bolt from "@slack/bolt";
 import { loadConfig } from "./config.ts";
 import { T3Cli } from "./agent/t3.ts";
 import { Store } from "./store/db.ts";
-import { Supervisor } from "./runs/supervisor.ts";
+import { Supervisor, isStatusQuestion } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
 import { BurstCollector, quietWindowFor } from "./slack/burst.ts";
 import { channelKindOf, route, stripMention, type IncomingMessage } from "./slack/route.ts";
@@ -96,6 +96,27 @@ async function flush(items: Collected[]): Promise<void> {
   // A new request's thread hangs off the last message of the batch: it's where the person
   // stopped typing, and it keeps the reply next to the most recent part of the request.
   const anchorTs = items.at(-1)!.anchorTs;
+
+  // "Are you on it?" posted at the top level while their work is running: answer with progress
+  // instead of starting a new request.
+  if (!attachments.length && isStatusQuestion(texts)) {
+    const running = store.runningFor(requester.id, msg.channel);
+    if (running) {
+      await slack.post(msg.channel, anchorTs, await supervisor.progressFor(running));
+      return;
+    }
+  }
+
+  // Screenshots from the person's own messages just before this one ("animate this button")
+  // come along, so a request that refers back to them isn't missing its picture.
+  if (!attachments.length && !(msg.threadTs && msg.threadTs !== msg.ts)) {
+    const earlier = await slack.recentFilesBy(msg.channel, requester.id, first.msg.ts);
+    if (earlier.length) {
+      attachments.push(
+        ...(await slack.downloadFiles(earlier, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-earlier`))),
+      );
+    }
+  }
   const kind = channelKindOf(msg.channelType);
   // Tagged under someone's message: that thread (and its files) is the context.
   const inThread = !!msg.threadTs && msg.threadTs !== msg.ts;
@@ -135,6 +156,16 @@ function inConversation(channel: string, user: string): boolean {
   return last !== undefined && Date.now() - last < config.conversationWindowMs;
 }
 
+// Channels where the operator is the only human: every message there is for Cookie.
+const singleHuman = new Map<string, { value: boolean; at: number }>();
+async function refreshSingleHuman(channel: string, channelType?: string): Promise<void> {
+  if (channelType === "im") return;
+  const cached = singleHuman.get(channel);
+  if (cached && Date.now() - cached.at < 10 * 60_000) return;
+  const humans = await slack.humanMemberCount(channel);
+  singleHuman.set(channel, { value: humans === 1, at: Date.now() });
+}
+
 app.event("message", async ({ event }) => {
   const e = event as unknown as Record<string, any>;
   // Forwarded messages (and pasted message links) come as attachments: fold their text and
@@ -154,6 +185,7 @@ app.event("message", async ({ event }) => {
     hasFiles: files.length > 0,
   };
 
+  await refreshSingleHuman(msg.channel, msg.channelType);
   const r = route(msg, {
     botUserId,
     isAllowed: (u) => !config.allowedUserIds || config.allowedUserIds.has(u),
@@ -161,7 +193,7 @@ app.event("message", async ({ event }) => {
     hasOpenBurst: (k) => bursts.has(k),
     isNoRun: (t) => !pickOpening(t).run,
     inConversation,
-    isListening: (c) => store.isListening(c),
+    isListening: (c) => store.isListening(c) || singleHuman.get(c)?.value === true,
   });
   const isHumanTopLevel = msg.user && !msg.botId && msg.user !== botUserId && (!msg.threadTs || msg.threadTs === msg.ts);
   if (isHumanTopLevel && !msg.subtype) lastTopLevelSpeaker.set(msg.channel, msg.user!);

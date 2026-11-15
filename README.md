@@ -24,7 +24,12 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   working in; and, for 5 minutes after it answers someone, that person's next message.
 - **Listen mode:** `@cook listen here` makes Cookie answer every top-level message in that
   channel without a tag (good for test channels or an #ask-cookie channel).
-  `@cook stop listening` turns it off.
+  `@cook stop listening` turns it off. Channels where the only human member is the operator are in listen mode
+  automatically (membership is re-checked every 10 minutes).
+- **Screenshots from just before:** a request that refers back ("animate this button") also gets
+  the files the same person posted at the top level in the previous 10 minutes.
+- **Check-ins outside the thread:** "are you on it?" posted at the top level while that person's
+  work is running gets a progress reply instead of starting a new request.
 - **Several messages count as one request.** Cookie waits until the sender pauses. The wait
   adapts: about 30s after messages that look unfinished (`…`, `:`, "and"), about 8s after
   finished ones (`.`, `?`), 15s otherwise. "go" starts right away. Slack doesn't tell bots

@@ -219,6 +219,55 @@ export class SlackAdapter implements SlackPort {
     }
   }
 
+  readonly #isBot = new Map<string, boolean>();
+
+  /** How many humans (not bots) are in a channel. Null when it can't be read. */
+  async humanMemberCount(channel: string): Promise<number | null> {
+    try {
+      const members: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const res = await this.#client.conversations.members({ channel, limit: 200, cursor });
+        members.push(...(res.members ?? []));
+        cursor = res.response_metadata?.next_cursor || undefined;
+      } while (cursor && members.length < 400);
+      let humans = 0;
+      for (const id of members) {
+        let bot = this.#isBot.get(id);
+        if (bot === undefined) {
+          const u = await this.#client.users.info({ user: id });
+          bot = !!(u.user?.is_bot || u.user?.id === "USLACKBOT");
+          this.#isBot.set(id, bot);
+        }
+        if (!bot) humans++;
+      }
+      return humans;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Files a person posted at the top level in the last `windowSec` before `beforeTs`. */
+  async recentFilesBy(
+    channel: string,
+    userId: string,
+    beforeTs: string,
+    windowSec = 600,
+  ): Promise<Array<{ id: string; name?: string; url_private_download?: string; url_private?: string; size?: number }>> {
+    try {
+      const res = await this.#client.conversations.history({
+        channel,
+        latest: beforeTs,
+        oldest: String(Number(beforeTs) - windowSec),
+        inclusive: false,
+        limit: 10,
+      });
+      return (res.messages ?? []).filter((m) => m.user === userId && Array.isArray(m.files)).flatMap((m) => m.files as never[]);
+    } catch {
+      return [];
+    }
+  }
+
   async permalink(channel: string, ts: string): Promise<string | undefined> {
     try {
       const res = await this.#client.chat.getPermalink({ channel, message_ts: ts });
