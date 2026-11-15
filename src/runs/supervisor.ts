@@ -274,19 +274,19 @@ export class Supervisor {
       return;
     }
 
-    if (row.status === "running" && row.t3ThreadId && isStatusQuestion(messages)) {
-      // "how's it going?" while the agent works: T3 would queue it until the job ends, so Cookie
-      // answers itself from the thread's progress instead of interrupting the agent.
-      await slack.post(row.channel, row.threadTs, await this.#progressLine(row));
-      return;
-    }
-
+    // Anything sent while the agent works gets an immediate reply with real progress (T3 would
+    // otherwise queue it until the job ends). A pure check-in stops there; anything else is also
+    // passed to the agent as its next turn.
     if (row.status === "running" && row.t3ThreadId) {
-      // T3 queues a message sent to a busy thread as its next turn.
+      const progress = await this.#progressLine(row);
+      if (isStatusQuestion(messages)) {
+        await slack.post(row.channel, row.threadTs, progress);
+        return;
+      }
       try {
         await t3.send(row.t3ThreadId, prompt);
         store.update(row.id, { pendingTurns: row.pendingTurns + 1, lastPrompt: prompt });
-        await slack.post(row.channel, row.threadTs, lines.addedToBatch);
+        await slack.post(row.channel, row.threadTs, `${progress}\n${lines.addedToBatch}`);
       } catch (err) {
         await this.#fail(store.get(row.id)!, err);
       }
@@ -494,13 +494,7 @@ export class Supervisor {
     const elapsed = now - row.turnStartedAt;
     if (elapsed < config.statusDelayMs) return;
     const minutes = Math.max(1, Math.round(elapsed / 60_000));
-    const note = view.messages
-      .filter((m) => m.role === "assistant" && m.runId === view.latestRunId && m.runId !== row.baselineRunId)
-      .at(-1)
-      ?.text.replace(/```json cookie-result[\s\S]*```/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 200);
+    const note = latestNote(view, row.baselineRunId);
     const text = note
       ? lines.progressNote(note, elapsed >= 2 * 60_000 ? minutes : undefined)
       : elapsed >= config.heartbeatMs
@@ -679,9 +673,7 @@ export class Supervisor {
     const minutes = Math.max(1, Math.round((this.#d.now() - (row.turnStartedAt ?? row.createdAt)) / 60_000));
     let latest = "";
     try {
-      const view = await this.#d.t3.show(row.t3ThreadId!, 6);
-      const last = view.messages.filter((m) => m.role === "assistant").at(-1)?.text ?? "";
-      latest = parseAgentReply(last).reply.replace(/\s+/g, " ").slice(0, 280);
+      latest = latestNote(await this.#d.t3.show(row.t3ThreadId!, 20), row.baselineRunId) ?? "";
     } catch {
       // progress is best-effort
     }
@@ -854,7 +846,7 @@ function attachmentPaths(prompt: string): string[] | undefined {
 }
 
 const STATUS_WORDS =
-  /\b(?:where(?:'re| are)? (?:we|you|things|it)(?: at)?|what'?s (?:the )?(?:status|update|eta|progress)|status|update|progress|eta|how (?:long|far|much longer)|how(?:'s| is| are)? (?:it|we|things|this|that|you)(?: going| doing| looking| coming along| getting on)?|any (?:updates?|progress|news|luck)|(?:done|ready|finished) yet|still (?:working|there|on it|going|at it)|almost (?:there|done)|how'?s it going|wyd)\b/i;
+  /\b(?:where(?:'re| are)? (?:we|you|things|it)(?: at)?|what'?s (?:the )?(?:status|update|eta|progress)|status|update|progress|eta|how (?:long|far|much longer|much time|much more|soon)|how(?:'s| is| are)? (?:it|we|things|this|that|you)(?: going| doing| looking| coming along| getting on)?|any (?:updates?|progress|news|luck)|(?:done|ready|finished) yet|still (?:working|there|on it|going|at it)|almost (?:there|done)|how'?s it going|wyd)\b/i;
 
 /**
  * True when a short follow-up only checks on progress ("where we at?", "any update?"), as opposed
@@ -868,7 +860,8 @@ export function isStatusQuestion(messages: string[]): boolean {
     .replace(/\s+/g, " ")
     .trim();
   if (!text || text.length > 50 || text.split(" ").length > 8) return false;
-  if (!STATUS_WORDS.test(text)) return false;
+  const shortQuestion = text.split(" ").length <= 5 && /\?\s*$/.test(text);
+  if (!STATUS_WORDS.test(text) && !shortQuestion) return false;
   // "update the footer text…" is a change request, not a check-in.
   return classifyTierWithReason(text).tier !== "code";
 }
@@ -886,4 +879,17 @@ function mergeEarlier(result: CookieResult, earlier: Array<{ result: CookieResul
     (m, i, all) => all.findIndex((x) => x.path === m.path) === i,
   );
   return { ...result, ...(prUrl ? { prUrl } : {}), ...(media.length ? { media } : {}) };
+}
+
+/** The agent's latest note in the run in progress (or the latest run), without the result block. */
+function latestNote(view: ThreadView, baselineRunId: string | null): string | undefined {
+  const runId = view.activeRunId ?? view.latestRunId;
+  if (!runId || runId === baselineRunId) return undefined;
+  const text = view.messages.filter((m) => m.role === "assistant" && m.runId === runId).at(-1)?.text;
+  const note = text
+    ?.replace(/```json cookie-result[\s\S]*```/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+  return note || undefined;
 }

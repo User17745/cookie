@@ -12,6 +12,8 @@ export interface ThreadView {
   threadId: string;
   status: string;
   latestRunId: string | null;
+  /** The run in progress, which can differ from latestRunId when a message is queued behind it. */
+  activeRunId?: string | null;
   providerInstanceId?: string;
   model?: string;
   link?: string;
@@ -133,6 +135,7 @@ export function parseThreadView(j: unknown): ThreadView {
     threadId: String(t.threadId ?? ""),
     status: String(t.status ?? "unknown"),
     latestRunId: typeof t.latestRunId === "string" ? t.latestRunId : null,
+    activeRunId: typeof t.activeRunId === "string" ? t.activeRunId : null,
     providerInstanceId: typeof t.providerInstanceId === "string" ? t.providerInstanceId : undefined,
     model: typeof t.model === "string" ? t.model : undefined,
     link: typeof t.link === "string" ? t.link : undefined,

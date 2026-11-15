@@ -453,7 +453,7 @@ describe("Supervisor", () => {
 
   it("answers a status question itself while the agent works, without queueing it", async () => {
     const row = await sup.submitNew(input({ tier: "code" }));
-    t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: "Running the browser tests now." }] };
+    t3.view = { ...t3.view, latestRunId: "run:1", activeRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: "Running the browser tests now." }] };
     now += 7 * 60_000;
     await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["how are we doing?"]);
     expect(t3.sent).toEqual([]);
@@ -521,6 +521,27 @@ describe("Supervisor", () => {
     now += 181_000;
     await sup.tick();
     expect(slack.last()).toBe("⏳ (3 min) _All checks green, running the code review._");
+  });
+
+  it("replies to every mid-run message with progress from the run in progress", async () => {
+    const row = await sup.submitNew(input({ tier: "code" }));
+    // Run 11 is working; the person's earlier message is queued behind it as run 12.
+    t3.view = {
+      ...t3.view,
+      status: "running",
+      latestRunId: "run:t:ordinal:12",
+      activeRunId: "run:t:ordinal:11",
+      messages: [{ role: "assistant", runId: "run:t:ordinal:11", text: "Updating the PR screenshots while the tests run." }],
+    };
+    now += 4 * 60_000;
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["How much time?"]);
+    expect(t3.sent).toEqual([]);
+    expect(slack.last()).toBe("Still on it, 4 min in 🍪\nLatest from the agent: _Updating the PR screenshots while the tests run._");
+
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make the button blue"]);
+    expect(t3.sent).toHaveLength(1);
+    expect(slack.last()).toContain("Latest from the agent: _Updating the PR screenshots");
+    expect(slack.last()).toContain("Noted, I'll fold that in after the current step.");
   });
 
   it("records a metrics row per turn with model, tier reason and tokens", async () => {
@@ -665,7 +686,7 @@ describe("splitBubbles", () => {
 });
 
 describe("isStatusQuestion", () => {
-  it.each(["how are we doing?", "Cookie, any update?", "status?", "how's it going", "ETA?", "still working on it?", "is it done yet?", "Where we at?", "where are we at", "what's the status?", "any luck?", "how much longer?"])(
+  it.each(["how are we doing?", "Cookie, any update?", "status?", "how's it going", "ETA?", "still working on it?", "is it done yet?", "Where we at?", "where are we at", "what's the status?", "any luck?", "how much longer?", "How much time?", "nearly there?"])(
     "status: %s",
     (t) => expect(isStatusQuestion([t])).toBe(true),
   );
