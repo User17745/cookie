@@ -123,6 +123,7 @@ describe("Supervisor", () => {
         runTimeoutMs: 45 * 60_000,
         statusDelayMs: STATUS_DELAY,
         tierModels: DEFAULT_TIER_MODELS,
+        draftFollowUpMs: 4 * 3600_000,
       },
       store,
       t3,
@@ -542,6 +543,37 @@ describe("Supervisor", () => {
     expect(t3.sent).toHaveLength(1);
     expect(slack.last()).toContain("4 min in. Updating the PR screenshots");
     expect(slack.last()).toContain("Noted, I'll fold that in after the current step.");
+  });
+
+  it("follows up once on a draft that wasn't finalized", async () => {
+    const row = await sup.submitNew(input({ tier: "code" }));
+    t3.finish("run:1", "Made the button pulse gently, screenshots attached." + result({ status: "done", draft: true, repo: "retirement tool", branch: "cookie/cta-pulse" }));
+    await sup.tick();
+    expect(store.get(row.id)!.draftAt).toBe(now);
+    expect(slack.posts.some((p) => p.text.includes("ready for review"))).toBe(false);
+
+    now += 3 * 3600_000;
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(false);
+    now += 3600_000;
+    await sup.tick();
+    expect(slack.last()).toBe("<@U1> the draft change (retirement tool · cookie/cta-pulse) is still waiting here. Want me to finalize it (full checks, then a PR), or keep iterating?");
+    now += 5 * 3600_000;
+    await sup.tick();
+    expect(slack.posts.filter((p) => p.text.includes("still waiting"))).toHaveLength(1);
+  });
+
+  it("doesn't follow up on a draft once it became a PR", async () => {
+    const row = await sup.submitNew(input({ tier: "code" }));
+    t3.finish("run:1", "Draft ready." + result({ status: "done", draft: true }));
+    await sup.tick();
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["ship it"]);
+    t3.finish("run:2", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/12" }));
+    await sup.tick();
+    expect(store.get(row.id)!.draftAt).toBeNull();
+    now += 5 * 3600_000;
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(false);
   });
 
   it("records a metrics row per turn with model, tier reason and tokens", async () => {

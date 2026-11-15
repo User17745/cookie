@@ -59,6 +59,10 @@ export interface RequestRow {
   nudges: number;
   /** Text of the live status line, to avoid re-posting the same thing. */
   lastStatusText: string | null;
+  /** When the latest draft change was shared (no PR yet), what it is, and whether Cookie followed up. */
+  draftAt: number | null;
+  draftLabel: string | null;
+  draftNudged: number;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -99,6 +103,9 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["interimAt", "INTEGER"],
   ["nudges", "INTEGER NOT NULL DEFAULT 0"],
   ["lastStatusText", "TEXT"],
+  ["draftAt", "INTEGER"],
+  ["draftLabel", "TEXT"],
+  ["draftNudged", "INTEGER NOT NULL DEFAULT 0"],
   ["error", "TEXT"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
@@ -200,6 +207,16 @@ export class Store {
     return Number(r.changes);
   }
 
+  /** Draft changes shared before `beforeMs` with no PR and no follow-up yet. */
+  draftsDue(beforeMs: number): RequestRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM requests WHERE draftAt IS NOT NULL AND draftAt <= ? AND draftNudged = 0 AND prUrl IS NULL
+         AND status IN ('done', 'needs_input')`,
+      )
+      .all(beforeMs) as unknown as RequestRow[];
+  }
+
   /** Requests with an open PR that Cookie should keep an eye on. */
   openPrRequests(): RequestRow[] {
     return this.#db
@@ -248,6 +265,9 @@ export class Store {
       interimAt: null,
       nudges: 0,
       lastStatusText: null,
+      draftAt: null,
+      draftLabel: null,
+      draftNudged: 0,
       error: null,
       createdAt: now,
       updatedAt: now,

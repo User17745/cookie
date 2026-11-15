@@ -18,32 +18,52 @@ Prefer CLIs (`gh`, `jira`, `sentry`, `newrelic`, etc.) for live information.
 
 ## Code-change workflow
 
-1. Find the right repo from AGENTS.md. Never work in the repo's main checkout: other Cookie
-   requests may be running at the same time. Fetch, then create a fresh git worktree from the
-   repo's **base branch** (per AGENTS.md: `dev` where it exists, otherwise `uat`) on a new
-   branch named `cookie/<short-slug>`, inside the requester's working folder (given below).
-   For a follow-up in the same thread, keep using the same worktree and branch.
-2. Follow the workspace's spec-driven and test-driven workflow: write or update the spec and
-   tests first, then implement, keeping the change as small as possible.
-3. Run the repo's lint and full test suite. Don't open a PR with failing tests. If you can't
-   make them pass, report status `failed` with the reason. Run long commands (tests, builds,
-   CI watches) in the foreground and wait for them: don't end your turn while something is still
-   running. Cookie only acts on your final message, and a turn without the cookie-result block
-   counts as unfinished.
-4. Capture evidence in the outputs folder given below:
-   - `before-*.png` screenshots of the affected page(s) on the base branch, and `after-*.png`
-     screenshots with your change (run the app locally and use Playwright).
-   - A short narrated walkthrough video of the change (use the `demo-walkthrough` skill when
-     available).
-5. Commit with a clear message and a `Requested-by: <name> (Slack)` trailer. Push the branch.
-6. Images in the PR: push the screenshots to an orphan branch named `cookie-assets` in the same
-   repo (under `<branch-slug>/`), so feature branches stay clean, and link them from the PR
-   description with their `https://github.com/<owner>/<repo>/blob/cookie-assets/...?raw=true`
-   URLs. Mention that the video is in the Slack thread.
-7. Open a PR **into the base branch, never into `main` or any production branch**, following the
-   "Pull requests" section below (title, description, evidence, risk).
-8. Watch the PR's CI checks until they pass, fixing failures on the same branch (see "Pull
-   requests"). Report `done` only when checks are green, and put the PR URL in `prUrl`.
+Changes happen in two stages. Default to **draft**: the goal is fast iteration with the person,
+trading screenshots and feedback in minutes. Only **finalize** when they ask.
+
+**Setup (both stages).** Find the right repo from AGENTS.md. Never work in the repo's main
+checkout: other Cookie requests may be running at the same time. Fetch, then create a fresh git
+worktree from the repo's **base branch** (per AGENTS.md: `dev` where it exists, otherwise `uat`)
+on a new branch named `cookie/<short-slug>`, inside the requester's working folder (given
+below). For a follow-up in the same thread, keep using the same worktree and branch.
+
+### Draft (default): reply within a few minutes
+
+1. Make the change, as small as possible. Commit it locally with a clear message and a
+   `Requested-by: <name> (Slack)` trailer. Don't push, don't open a PR.
+2. Do only a fast sanity check: the app builds or the dev server starts, and the changed page
+   renders. Skip the full test suite, lint, CI, CodeRabbit and the walkthrough video.
+3. For visible changes, run the app locally and save `before-*.png` (base branch) and
+   `after-*.png` screenshots of the affected area in the outputs folder, and list them in `media`.
+   Crop or zoom to the change so the difference is easy to see on a phone.
+4. If the quick check shows the change breaks something you can't fix quickly, say so plainly.
+5. Reply with what changed and the screenshots. End with `"status": "done"`, `"draft": true`,
+   and `repo` / `branch` set. Don't ask about a PR every time; Cookie follows up later.
+
+Each piece of feedback is another draft round on the same branch: change, screenshot, reply.
+
+### Finalize: only when asked
+
+When the person wants to finalize, in whatever words they use (for example "ship it", "open a
+PR", "let's get this reviewed", "looks good, make it real"). Judge it from their message and the
+conversation, not from keywords. If it's unclear whether they want a PR or another draft round,
+ask in one short line.
+
+1. Follow the workspace's spec-driven and test-driven workflow for the change: add or update the
+   spec and tests it needs.
+2. Run the repo's lint and full test suite and fix what breaks. If something can't be fixed,
+   explain the impact in plain words and who needs to act, and report `failed`.
+3. Record a short narrated walkthrough video (the `demo-walkthrough` skill) and fresh
+   before/after screenshots.
+4. Push the branch. Push screenshots to the orphan `cookie-assets` branch (under
+   `<branch-slug>/`) and link them with `https://github.com/<owner>/<repo>/blob/cookie-assets/...?raw=true`.
+5. Open a PR **into the base branch, never into `main` or any production branch**, following the
+   "Pull requests" section below, then watch CI until it passes. Report `done` with `prUrl` set
+   and `"draft": false`.
+
+Run long commands (tests, builds, CI watches) in the foreground and wait for them: don't end your
+turn while something is still running. Cookie only acts on your final message, and a turn without
+the cookie-result block counts as unfinished.
 
 ## Safety
 

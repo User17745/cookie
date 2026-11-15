@@ -1,6 +1,6 @@
 ---
 name: cookie-pr
-description: Use when opening, updating or finishing a pull request for a change requested in Slack, from writing the title and description through to green CI.
+description: Use when the person asks to finalize a Cookie change ("ship it", "open a PR"): opening or updating its pull request, from title and description through to green CI. Not for draft rounds.
 ---
 
 # Cookie PR

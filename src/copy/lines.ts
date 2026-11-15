@@ -96,6 +96,8 @@ export const lines = {
   progress: (minutes: number, latest: string) =>
     latest ? `Still on it, ${minutes} min in. ${latest}` : `Still on it, ${minutes} min in. Nothing to show yet, I'll post as soon as there is.`,
   stalled: "I stopped before finishing this one 🫠 Reply `continue` and I'll pick it up from where I left off.",
+  draftFollowUp: (who: string, label: string | null) =>
+    `${who} the draft change${label ? ` (${label})` : ""} is still waiting here. Want me to finalize it (full checks, then a PR), or keep iterating?`,
   prMerged: (who: string, prUrl: string) =>
     `${who} your change was merged 🎉 (<${prUrl}|pull request>). It'll show up on the dev site after the next deploy.`,
   prClosed: (who: string, prUrl: string) =>

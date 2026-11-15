@@ -165,7 +165,7 @@ const RESULT_FORMAT = [
   "End your final message with this block (no text after it):",
   "```json cookie-result",
   '{ "status": "done | needs_input | failed | answered | escalate", "escalateTo": "", "summary": "",',
-  '  "questions": [], "delivery": "inline | thread", "remember": [], "forget": [],',
+  '  "questions": [], "delivery": "inline | thread", "draft": false, "remember": [], "forget": [],',
   '  "repo": "", "branch": "", "prUrl": "", "tests": { "passed": 0, "failed": 0, "command": "" },',
   '  "media": [{ "kind": "before | after | video | file", "path": "<absolute path inside the outputs folder>" }] }',
   "```",

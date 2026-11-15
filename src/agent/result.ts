@@ -13,6 +13,8 @@ export interface CookieResult {
   prUrl?: string;
   tests?: { passed?: number; failed?: number; command?: string };
   media?: Array<{ kind: string; path: string }>;
+  /** A draft change (committed locally, no PR yet). */
+  draft?: boolean;
   /** DMs only: reply inline (chat-like) or in a thread (longer, detailed answers). */
   delivery?: "inline" | "thread";
   /** Lasting facts to remember about the requester / to drop. */
@@ -53,6 +55,7 @@ export function parseAgentReply(text: string): { reply: string; result: CookieRe
   };
   if (isTier(r.escalateTo)) result.escalateTo = r.escalateTo;
   if (r.delivery === "inline" || r.delivery === "thread") result.delivery = r.delivery;
+  if (r.draft === true) result.draft = true;
   const strings = (v: unknown) =>
     Array.isArray(v) ? v.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()).slice(0, 10) : undefined;
   result.remember = strings(r.remember);

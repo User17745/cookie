@@ -30,6 +30,8 @@ export interface Config {
   /** After Cookie answers someone in a channel, their next message within this window (if nobody
    * else spoke in between) is treated as addressed to Cookie. */
   conversationWindowMs: number;
+  /** Follow up once on a draft change that hasn't been finalized after this long. */
+  draftFollowUpMs: number;
   runTimeoutMs: number;
   dbPath: string;
 }
@@ -86,6 +88,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     heartbeatMs: intEnv(env, "HEARTBEAT_MS", 180_000),
     statusDelayMs: intEnv(env, "STATUS_DELAY_MS", 20_000),
     conversationWindowMs: intEnv(env, "CONVERSATION_WINDOW_MS", 5 * 60_000),
+    draftFollowUpMs: intEnv(env, "DRAFT_FOLLOWUP_MS", 4 * 3600_000),
     runTimeoutMs: intEnv(env, "RUN_TIMEOUT_MS", 45 * 60_000),
     dbPath: path.resolve(expandHome(env.COOKIE_DB?.trim() || path.join(workspace, "cookie.db"))),
   };

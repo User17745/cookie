@@ -68,6 +68,7 @@ export interface SupervisorDeps {
     | "heartbeatMs"
     | "runTimeoutMs"
     | "statusDelayMs"
+    | "draftFollowUpMs"
   >;
   store: Store;
   t3: T3Port;
@@ -402,6 +403,7 @@ export class Supervisor {
         }
       }
       await this.#checkPrs();
+      await this.#checkDrafts();
       await this.pump();
     } finally {
       this.#ticking = false;
@@ -611,6 +613,12 @@ export class Supervisor {
       turns: row.turns + 1,
       replySummary: (result?.summary ?? parsed.reply).replace(/\s+/g, " ").slice(0, 300) || null,
       ...(result?.prUrl && result.prUrl !== row.prUrl ? { prUrl: result.prUrl, prState: "OPEN", prCheckedAt: this.#d.now() } : {}),
+      // A shared draft (no PR yet) gets one follow-up later if nobody finalizes it.
+      ...(result?.draft && !result.prUrl
+        ? { draftAt: this.#d.now(), draftNudged: 0, draftLabel: [result.repo, result.branch].filter(Boolean).join(" · ") || null }
+        : result?.prUrl
+          ? { draftAt: null }
+          : {}),
     });
 
     await this.#uploadMedia(row, result);
@@ -717,6 +725,14 @@ export class Supervisor {
   #updateMemory(row: RequestRow, result: CookieResult | null): void {
     for (const f of result?.forget ?? []) this.#d.store.forget(row.requesterId, f);
     for (const f of result?.remember ?? []) this.#d.store.remember(row.requesterId, row.requesterName, f.slice(0, 300));
+  }
+
+  /** One follow-up on a draft that's been sitting unfinalized, then Cookie leaves it be. */
+  async #checkDrafts(): Promise<void> {
+    for (const row of this.#d.store.draftsDue(this.#d.now() - this.#d.config.draftFollowUpMs)) {
+      this.#d.store.update(row.id, { draftNudged: 1 });
+      await this.#d.slack.post(row.channel, row.threadTs, lines.draftFollowUp(`<@${row.requesterId}>`, row.draftLabel));
+    }
   }
 
   /** Checks open PRs now and then, and tells the requester when theirs is merged or closed. */

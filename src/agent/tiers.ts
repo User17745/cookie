@@ -31,7 +31,7 @@ export const TIER_DESCRIPTIONS: Record<Tier, string> = {
   chat: "small talk and quick acknowledgements",
   answer: "questions you can answer from the conversation, the workspace docs and your knowledge, with at most a quick file lookup",
   agentic: "investigations and tool work (reading code, running CLIs, data queries, Jira/Notion/GitHub lookups), but no code changes",
-  code: "code changes that end in a tested pull request",
+  code: "code changes: quick drafts with screenshots, then a tested pull request when asked",
 };
 
 export function tierRank(t: Tier): number {
