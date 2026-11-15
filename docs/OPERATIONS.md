@@ -77,7 +77,8 @@ All settings are in `.env` (see `.env.example`). After changing it, run `scripts
 | `HEARTBEAT_MS` | 180000 | "Still baking…" update interval. |
 | `RUN_TIMEOUT_MS` | 2700000 (45 min) | After this, the request is reported as timed out. The T3 thread is left alone. |
 | `BURST_QUIET_MS` | 15000 | Base wait for more messages; adapts to how the last message ends. |
-| `T3_PROVIDER`, `T3_MODEL` | T3 project defaults | Which agent and model to use. |
+| `TIER_CHAT`, `TIER_ANSWER`, `TIER_AGENTIC`, `TIER_CODE` | Haiku 5.5, Haiku 5.5, Sonnet 5.5, Opus 5.5 | Provider/model per tier, e.g. `codex/gpt-6-luna/low`. See "Model tiers" in the README. |
+| `STATUS_DELAY_MS` | 20000 | A status line is only posted if a run is still going after this long. |
 | `COOKIE_EMOJI` | none | Custom emoji used for Cookie's signature reaction. |
 
 ## Troubleshooting

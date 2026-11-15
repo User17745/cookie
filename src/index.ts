@@ -10,6 +10,7 @@ import { SlackAdapter } from "./slack/adapter.ts";
 import { BurstCollector, quietWindowFor } from "./slack/burst.ts";
 import { channelKindOf, route, type IncomingMessage } from "./slack/route.ts";
 import { lines, pickOpening } from "./copy/lines.ts";
+import { classifyTier } from "./agent/tiers.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
@@ -49,10 +50,15 @@ async function flush(items: Collected[]): Promise<void> {
   const { msg } = first;
   const requester = { id: msg.user!, name: await slack.userName(msg.user!) };
   const texts = items.map((i) => i.text);
-  const existing = first.rowId ? store.get(first.rowId) : store.findByThread(msg.channel, first.anchorTs);
+  const tier = classifyTier(texts.join("\n"));
+  let existing = first.rowId ? store.get(first.rowId) : store.findByThread(msg.channel, first.anchorTs);
 
   if (existing) {
-    await supervisor.submitFollowUp(existing, requester, texts);
+    // Replying under an inline answer: carry on in that thread from now on.
+    if (existing.threadTs !== first.anchorTs) {
+      existing = store.update(existing.id, { threadTs: first.anchorTs, aliasTs: null, topLevel: 0 });
+    }
+    await supervisor.submitFollowUp(existing, requester, texts, tier);
     return;
   }
   // A new request's thread hangs off the last message of the batch: it's where the person
@@ -68,6 +74,8 @@ async function flush(items: Collected[]): Promise<void> {
     permalink: await slack.permalink(msg.channel, anchorTs),
     messages: texts,
     opening: pickOpening(texts.join("\n")).reply ?? "Preheating the oven 🍪",
+    tier,
+    topLevel: !msg.threadTs || msg.threadTs === msg.ts,
   });
 }
 

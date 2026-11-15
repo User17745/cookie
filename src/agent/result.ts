@@ -1,7 +1,11 @@
-export type CookieStatus = "done" | "needs_input" | "failed" | "answered";
+import { isTier, type Tier } from "./tiers.ts";
+
+export type CookieStatus = "done" | "needs_input" | "failed" | "answered" | "escalate";
 
 export interface CookieResult {
   status: CookieStatus;
+  /** With status "escalate": the tier the work needs. */
+  escalateTo?: Tier;
   summary?: string;
   questions?: string[];
   repo?: string;
@@ -11,7 +15,7 @@ export interface CookieResult {
   media?: Array<{ kind: string; path: string }>;
 }
 
-const STATUSES = new Set<CookieStatus>(["done", "needs_input", "failed", "answered"]);
+const STATUSES = new Set<CookieStatus>(["done", "needs_input", "failed", "answered", "escalate"]);
 const BLOCK = /```json[ \t]+cookie-result[^\n]*\n([\s\S]*?)```/g;
 
 /**
@@ -42,6 +46,8 @@ export function parseAgentReply(text: string): { reply: string; result: CookieRe
     branch: str(r.branch),
     prUrl: str(r.prUrl),
   };
+  if (isTier(r.escalateTo)) result.escalateTo = r.escalateTo;
+  if (result.status === "escalate" && !result.escalateTo) result.status = "answered";
   if (Array.isArray(r.questions)) result.questions = r.questions.filter((q): q is string => typeof q === "string");
   if (r.tests && typeof r.tests === "object") result.tests = r.tests as CookieResult["tests"];
   if (Array.isArray(r.media)) {

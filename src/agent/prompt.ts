@@ -1,3 +1,5 @@
+import { TIERS, TIER_DESCRIPTIONS, tierRank, type Tier } from "./tiers.ts";
+
 export type ChannelKind = "dm" | "group_dm" | "channel" | "private_channel";
 
 export interface PromptContext {
@@ -11,13 +13,20 @@ export interface PromptContext {
   permalink?: string;
   outputsDir: string;
   messages: string[];
+  /** The tier (and so the model size) this thread runs at. */
+  tier: Tier;
   /** Earlier conversations with this person in the same channel or DM, oldest first. */
   history?: Array<{ when: string; asked: string; answer?: string }>;
+  /** What already happened in this Slack thread, when the work moved here from a smaller tier. */
+  handoff?: string;
+}
+
+function clip(s: string, n: number): string {
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
 function historySection(ctx: PromptContext): string[] {
   if (!ctx.history?.length) return [];
-  const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
   return [
     "",
     `## Earlier conversations with ${ctx.requesterName} here (oldest first)`,
@@ -28,10 +37,33 @@ function historySection(ctx: PromptContext): string[] {
   ];
 }
 
+function tierSection(tier: Tier): string[] {
+  const higher = TIERS.filter((t) => tierRank(t) > tierRank(tier));
+  return [
+    "",
+    "## Your tier",
+    `You are running as the *${tier}* tier: ${TIER_DESCRIPTIONS[tier]}.`,
+    ...(higher.length
+      ? [
+          "If the request needs more than that, don't attempt it. Reply with one short line saying you're on it",
+          `and set "status": "escalate" with "escalateTo" set to the tier it needs: ${higher
+            .map((t) => `"${t}" (${TIER_DESCRIPTIONS[t]})`)
+            .join("; ")}.`,
+          "The work then continues on a bigger model with this conversation as context.",
+        ]
+      : []),
+  ];
+}
+
+function handoffSection(ctx: PromptContext): string[] {
+  if (!ctx.handoff) return [];
+  return ["", "## Earlier in this Slack thread", ctx.handoff, "Continue from here; don't repeat what was already said."];
+}
+
 const RESULT_FORMAT = [
   "End your final message with this block (no text after it):",
   "```json cookie-result",
-  '{ "status": "done | needs_input | failed | answered", "summary": "", "questions": [],',
+  '{ "status": "done | needs_input | failed | answered | escalate", "escalateTo": "", "summary": "", "questions": [],',
   '  "repo": "", "branch": "", "prUrl": "", "tests": { "passed": 0, "failed": 0, "command": "" },',
   '  "media": [{ "kind": "before | after | video", "path": "<absolute path inside the outputs folder>" }] }',
   "```",
@@ -55,6 +87,7 @@ function quoted(messages: string[]): string {
 export function buildInitialPrompt(ctx: PromptContext, cookieMode: string): string {
   return [
     cookieMode.trim(),
+    ...tierSection(ctx.tier),
     "",
     "## This request",
     `- Request ID: ${ctx.requestId}`,
@@ -63,6 +96,7 @@ export function buildInitialPrompt(ctx: PromptContext, cookieMode: string): stri
     `- Bot owner (Slack ID ${ctx.adminSlackId}) is ${ctx.requesterId === ctx.adminSlackId ? "the requester" : "NOT the requester"}.`,
     `- Outputs folder for screenshots, videos and other files: ${ctx.outputsDir}`,
     ...historySection(ctx),
+    ...handoffSection(ctx),
     "",
     "Message(s):",
     quoted(ctx.messages),
@@ -76,7 +110,7 @@ export function buildInitialPrompt(ctx: PromptContext, cookieMode: string): stri
 export function buildFollowUpPrompt(ctx: PromptContext): string {
   return [
     `Follow-up from ${ctx.requesterName} (Slack ID ${ctx.requesterId}) in the same Slack thread.`,
-    `Keep following the ${ctx.botName} mode instructions from the first message. Outputs folder: ${ctx.outputsDir}`,
+    `Keep following the ${ctx.botName} mode and tier instructions from the first message. Outputs folder: ${ctx.outputsDir}`,
     "",
     quoted(ctx.messages),
     "",

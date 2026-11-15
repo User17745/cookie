@@ -49,12 +49,16 @@ export class SlackAdapter implements SlackPort {
     return this.#client.chat.postMessage(base);
   }
 
-  async post(channel: string, threadTs: string, text: string, opts: { broadcast?: boolean; footer?: string } = {}) {
+  async post(
+    channel: string,
+    threadTs: string | null,
+    text: string,
+    opts: { broadcast?: boolean; footer?: string } = {},
+  ) {
     const res = await this.#postMessage({
       channel,
-      thread_ts: threadTs,
       text,
-      reply_broadcast: opts.broadcast ?? false,
+      ...(threadTs ? { thread_ts: threadTs, reply_broadcast: opts.broadcast ?? false } : {}),
       blocks: opts.footer ? withFooter(text, opts.footer) : undefined,
     });
     return res.ts;

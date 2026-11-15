@@ -86,6 +86,7 @@ export const lines = {
   dequeued: "Out of the queue, into the oven 🍪",
   heartbeat: (minutes: number) => `Still baking… (${minutes} min) 🍪`,
   baked: (minutes: number) => `Baked in ${minutes} min 🍪 Answer below.`,
+  escalated: "This one needs the big oven, warming it up…",
   addedToBatch: "Added to the current batch 🍪 I'll pick it up right after this step.",
   followUp: "Back in the oven with your notes 🍪",
   retrying: "Rolling a fresh batch 🔁🍪",

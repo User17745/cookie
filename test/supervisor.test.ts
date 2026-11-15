@@ -4,11 +4,12 @@ import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { Supervisor, type NewRequestInput, type SlackPort } from "../src/runs/supervisor.ts";
 import { Store } from "../src/store/db.ts";
-import type { T3Port, ThreadView } from "../src/agent/t3.ts";
+import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
+import { DEFAULT_TIER_MODELS } from "../src/agent/tiers.ts";
 
 interface Post {
   channel: string;
-  threadTs: string;
+  threadTs: string | null;
   text: string;
   broadcast?: boolean;
   footer?: string;
@@ -24,7 +25,7 @@ class FakeSlack implements SlackPort {
   /** Everything Cookie showed in threads, in order (posts and edits). */
   said: string[] = [];
   #n = 0;
-  async post(channel: string, threadTs: string, text: string, opts: { broadcast?: boolean; footer?: string } = {}) {
+  async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string } = {}) {
     const ts = `m${++this.#n}`;
     this.posts.push({ channel, threadTs, text, broadcast: opts.broadcast, footer: opts.footer, ts });
     this.said.push(text);
@@ -49,16 +50,19 @@ class FakeSlack implements SlackPort {
 }
 
 class FakeT3 implements T3Port {
-  started: Array<{ prompt: string }> = [];
+  started: Array<{ prompt: string; provider?: string; model?: string; threadId: string }> = [];
   sent: Array<{ threadId: string; prompt: string }> = [];
   view: ThreadView = { threadId: "t1", status: "running", latestRunId: "run:1", pendingRequestCount: 0, messages: [] };
   startError: Error | null = null;
   showError: Error | null = null;
   async ensureProject() {}
-  async start(_dir: string, prompt: string) {
+  async start(_dir: string, prompt: string, opts: StartOptions = {}) {
     if (this.startError) throw this.startError;
-    this.started.push({ prompt });
-    return { threadId: "t1" };
+    const threadId = `t${this.started.length + 1}`;
+    this.started.push({ prompt, provider: opts.provider, model: opts.model, threadId });
+    // A fresh thread: running, no finished run yet.
+    this.view = { threadId, status: "running", latestRunId: null, pendingRequestCount: 0, messages: [] };
+    return { threadId };
   }
   async send(threadId: string, prompt: string) {
     this.sent.push({ threadId, prompt });
@@ -99,6 +103,7 @@ describe("Supervisor", () => {
     channelName: "marketing",
     messages: ["make the CTA green"],
     opening: "Preheating the oven 🍪",
+    tier: "code",
     ...over,
   });
 
@@ -112,6 +117,7 @@ describe("Supervisor", () => {
         heartbeatMs: 180_000,
         runTimeoutMs: 45 * 60_000,
         statusDelayMs: STATUS_DELAY,
+        tierModels: DEFAULT_TIER_MODELS,
       },
       store,
       t3,
@@ -178,7 +184,7 @@ describe("Supervisor", () => {
 
     const reply = slack.posts.find((p) => p.text.includes("All done, CTA is green."))!;
     expect(reply.text).not.toContain("cookie-result");
-    expect(reply.footer).toBe("claude-opus-5-5 · for <@U1> · <https://app.t3.codes/t1|T3 thread>");
+    expect(reply.footer).toBe("claude-opus-5-5 (code) · for <@U1> · <https://app.t3.codes/t1|T3 thread>");
     expect(slack.removed).toEqual([statusTs]);
     expect(slack.uploads).toHaveLength(1);
     expect(slack.uploads[0]!.map((f) => path.basename(f.path))).toEqual(["after.png"]);
@@ -192,7 +198,7 @@ describe("Supervisor", () => {
     await sup.submitNew(input({ channelKind: "dm" }));
     t3.finish("run:1", "ok" + result({ status: "answered" }));
     await sup.tick();
-    expect(slack.posts[0]!.footer).toBe("claude-opus-5-5 · <https://app.t3.codes/t1|T3 thread>");
+    expect(slack.posts[0]!.footer).toBe("claude-opus-5-5 (code) · <https://app.t3.codes/t1|T3 thread>");
   });
 
   it("tells the agent about earlier conversations in the same channel only", async () => {
@@ -288,6 +294,77 @@ describe("Supervisor", () => {
     await sup.retry(store.get(row.id)!);
     expect(store.get(row.id)!.status).toBe("running");
     expect(t3.sent.at(-1)!.prompt).toContain("Please retry");
+  });
+
+  it("starts each tier on its own model", async () => {
+    await sup.submitNew(input({ threadTs: "1.1", tier: "chat" }));
+    await sup.submitNew(input({ threadTs: "2.2", tier: "agentic" }));
+    await sup.submitNew(input({ threadTs: "3.3", tier: "code" }));
+    expect(t3.started.map((s) => s.model)).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]);
+    expect(t3.started[0]!.prompt).toContain("You are running as the *chat* tier");
+    expect(t3.started[2]!.prompt).not.toContain('"escalate" with "escalateTo"');
+  });
+
+  it("answers a short top-level DM inline, and replies under that answer continue the conversation", async () => {
+    const row = await sup.submitNew(
+      input({ channel: "D1", channelKind: "dm", threadTs: "5.5", tier: "chat", topLevel: true, messages: ["yo cook"] }),
+    );
+    t3.finish("run:1", "Hey Priya! What's up?" + result({ status: "answered" }));
+    await sup.tick();
+
+    expect(slack.posts[0]).toMatchObject({ threadTs: null, text: "Hey Priya! What's up?" });
+    const answerTs = slack.posts[0]!.ts;
+    expect(store.findByThread("D1", answerTs)?.id).toBe(row.id);
+  });
+
+  it("keeps long answers, channel answers and follow-ups in the thread", async () => {
+    await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "6.6", tier: "answer", topLevel: true }));
+    t3.finish("run:1", "x".repeat(800) + result({ status: "answered" }));
+    await sup.tick();
+    expect(slack.posts.at(-1)!.threadTs).toBe("6.6");
+
+    await sup.submitNew(input({ channel: "C1", threadTs: "7.7", tier: "chat", topLevel: true }));
+    t3.finish("run:1", "hi" + result({ status: "answered" }));
+    await sup.tick();
+    expect(slack.posts.at(-1)!.threadTs).toBe("7.7");
+  });
+
+  it("restarts on a bigger model when the agent escalates", async () => {
+    const row = await sup.submitNew(input({ tier: "answer", messages: ["make the hero pop"] }));
+    expect(t3.started[0]!.model).toBe("claude-haiku-5-5");
+
+    t3.finish(
+      "run:1",
+      "On it, this needs a code change." + result({ status: "escalate", escalateTo: "code" }),
+    );
+    await sup.tick();
+
+    expect(slack.posts).toEqual([]); // the hand-off is quiet
+    expect(t3.started).toHaveLength(2);
+    expect(t3.started[1]).toMatchObject({ model: "claude-opus-5-5", threadId: "t2" });
+    expect(t3.started[1]!.prompt).toContain("A smaller model (answer tier) looked first");
+    expect(t3.started[1]!.prompt).toContain("> make the hero pop");
+    expect(store.get(row.id)!).toMatchObject({ tier: "code", t3ThreadId: "t2", status: "running" });
+
+    t3.finish("run:1", "Done, PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/9" }));
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text === "Done, PR is up.")).toBe(true);
+    expect(store.get(row.id)!.status).toBe("done");
+  });
+
+  it("moves a finished conversation to a bigger model when a follow-up needs it", async () => {
+    const row = await sup.submitNew(input({ tier: "answer", messages: ["what's on the pricing page?"] }));
+    t3.finish("run:1", "A hero and a form." + result({ status: "answered", summary: "Hero and form" }));
+    await sup.tick();
+
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["change the form title to X"], "code");
+    expect(t3.sent).toEqual([]); // not sent to the small model's thread
+    expect(t3.started.at(-1)).toMatchObject({ model: "claude-opus-5-5" });
+    const prompt = t3.started.at(-1)!.prompt;
+    expect(prompt).toContain(`They first asked: "what's on the pricing page?"`);
+    expect(prompt).toContain("Your earlier answer, in short: Hero and form");
+    expect(prompt).toContain("> change the form title to X");
+    expect(store.get(row.id)!.tier).toBe("code");
   });
 
   it("doesn't fail a run while T3 is still creating its thread", async () => {

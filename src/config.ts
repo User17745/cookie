@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_TIER_MODELS, TIERS, parseTierModel, type Tier, type TierModel } from "./agent/tiers.ts";
 
 export interface Config {
   botName: string;
@@ -18,9 +19,8 @@ export interface Config {
   /** Folder the agents work from. Must be inside a T3 project (Cookie adds it as one if not). */
   workspace: string;
   t3Bin: string;
-  /** Optional T3 provider instance id and model; when unset, T3's project defaults apply. */
-  provider?: string;
-  model?: string;
+  /** T3 provider and model for each tier (see src/agent/tiers.ts). */
+  tierModels: Record<Tier, TierModel>;
   maxConcurrentRuns: number;
   burstQuietMs: number;
   pollIntervalMs: number;
@@ -71,8 +71,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     signatureEmoji: env.COOKIE_EMOJI?.trim().replace(/^:|:$/g, "") || undefined,
     workspace,
     t3Bin: expandHome(env.T3_BIN?.trim() || "~/.t3/bin/t3"),
-    provider: env.T3_PROVIDER?.trim() || undefined,
-    model: env.T3_MODEL?.trim() || undefined,
+    tierModels: Object.fromEntries(
+      TIERS.map((t) => {
+        const raw = env[`TIER_${t.toUpperCase()}`]?.trim();
+        return [t, raw ? parseTierModel(raw) : DEFAULT_TIER_MODELS[t]];
+      }),
+    ) as Record<Tier, TierModel>,
     maxConcurrentRuns: intEnv(env, "MAX_CONCURRENT_RUNS", 5),
     burstQuietMs: intEnv(env, "BURST_QUIET_MS", 15_000),
     pollIntervalMs: intEnv(env, "POLL_INTERVAL_MS", 10_000),

@@ -45,6 +45,7 @@ describe("prompts", () => {
     permalink: "https://slack/p1",
     outputsDir: "/w/runs/r1",
     messages: ["change the tagline", "and make it green"],
+    tier: "code",
   };
 
   it("includes the mode, requester, outputs folder, messages and result format", () => {

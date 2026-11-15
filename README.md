@@ -27,12 +27,18 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   when someone is typing, so the wait is based on how the message ends.
 - **Each Slack thread is one conversation with one agent thread.** Replies in the thread are
   follow-ups. If the agent is busy, they become its next turn.
-- **Status updates:** one status message that's edited in place, with a "Still baking…"
-  update every 3 minutes. The final reply replaces it and carries a footer: bot · model ·
-  provider · requester · T3 thread link. A finished PR is also posted to the channel.
+- **Short answers to top-level DM messages are posted inline**, like a person would reply;
+  everything else goes in a thread. Replying under an inline answer continues that conversation.
+- **Status updates only when needed:** quick answers arrive on their own. If a run takes more
+  than 20 s, a status line appears and is updated ("Still baking…") every 3 minutes; it's
+  deleted when the answer arrives. The answer is a new message (so Slack notifies) with a small
+  grey footer: model (tier) · requester outside DMs · T3 thread. A finished PR is also posted
+  to the channel.
+- **Memory:** each request includes the last few exchanges with the same person in the same
+  chat, so Cookie doesn't repeat itself. History never crosses chats.
 - **Failures are never silent.** Usage limits, login problems, network errors, timeouts,
   restarts and agent failures each get a cookie-themed message, and the admin gets a DM with
-  the details. Reply `retry` in the thread to try again.
+  the details (except about their own requests). Reply `retry` in the thread to try again.
 - **Concurrency:** 5 agent runs at once by default (`MAX_CONCURRENT_RUNS`). Extra requests
   wait in a queue and are told their place in line.
 - **Restarts:** state is kept in SQLite. On startup Cookie picks up runs still in progress and
@@ -46,6 +52,27 @@ Reply in the Slack thread: summary, PR link, screenshots, video
 
 All user-facing lines live in [`src/copy/`](src/copy). The agent's instructions are in
 [`prompts/cookie-mode.md`](prompts/cookie-mode.md).
+
+## Model tiers
+
+Each request runs on the smallest model that can handle it:
+
+| Tier | For | Default model |
+| --- | --- | --- |
+| `chat` | small talk, greetings, acknowledgements | Claude Haiku 5.5 |
+| `answer` | questions answered from the conversation, history and workspace docs | Claude Haiku 5.5 |
+| `agentic` | tools and investigation (code reading, CLIs, data, Jira/Notion/GitHub), no code changes | Claude Sonnet 5.5 |
+| `code` | code changes that end in a tested pull request | Claude Opus 5.5 |
+
+- A keyword classifier (`src/agent/tiers.ts`) picks the starting tier instantly, with no model call.
+- If the agent finds the request needs more, it replies with `status: "escalate"` and Cookie
+  quietly restarts the work one tier up, passing along what happened so far. A follow-up that
+  needs a bigger tier (e.g. "now change it") moves the conversation the same way.
+- The footer shows which model and tier answered, e.g. `claude-haiku-5-5 (chat)`.
+- Models are set per tier with `TIER_CHAT` / `TIER_ANSWER` / `TIER_AGENTIC` / `TIER_CODE`
+  (`provider/model[/effort]`), so any T3 provider works, e.g. `codex/gpt-6-luna/low`.
+- Reasoning effort is recorded but not applied yet: T3's CLI has no flag for it, so each model's
+  default is used (Haiku 5.5 medium, Sonnet 5.5 high, Opus 5.5 medium). Never max.
 
 ## Setup
 
@@ -113,5 +140,5 @@ Node runs the TypeScript directly (type stripping), so there's no build step. Co
 ## Billing note
 
 During the PoC, Cookie runs agents on the operator's own T3 provider logins. Before opening it
-to other teammates, switch the T3 provider instances to API-key billing (set `T3_PROVIDER` to
-an API-key-backed instance) and check each AI lab's terms.
+to other teammates, point the `TIER_*` settings at API-key-backed T3 provider instances and check
+each AI lab's terms.

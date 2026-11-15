@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ChannelKind } from "../agent/prompt.ts";
+import type { Tier } from "../agent/tiers.ts";
 
 export type RequestStatus = "queued" | "running" | "done" | "needs_input" | "failed";
 
@@ -36,6 +37,14 @@ export interface RequestRow {
   requestText: string | null;
   /** Short summary of the latest answer, for conversation history. */
   replySummary: string | null;
+  /** Model tier the current T3 thread runs at (chat | answer | agentic | code). */
+  tier: Tier;
+  /** 1 when the request was a top-level message (so a short answer may be posted inline). */
+  topLevel: number;
+  /** Finished turns so far. */
+  turns: number;
+  /** ts of an inline answer; thread replies under it belong to this request too. */
+  aliasTs: string | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -64,6 +73,10 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["pendingStatus", "TEXT"],
   ["requestText", "TEXT"],
   ["replySummary", "TEXT"],
+  ["tier", "TEXT NOT NULL DEFAULT 'code'"],
+  ["topLevel", "INTEGER NOT NULL DEFAULT 0"],
+  ["turns", "INTEGER NOT NULL DEFAULT 0"],
+  ["aliasTs", "TEXT"],
   ["error", "TEXT"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
@@ -110,6 +123,10 @@ export class Store {
       pendingStatus: null,
       requestText: null,
       replySummary: null,
+      tier: "code",
+      topLevel: 0,
+      turns: 0,
+      aliasTs: null,
       error: null,
       createdAt: now,
       updatedAt: now,
@@ -126,10 +143,11 @@ export class Store {
     return this.#db.prepare(`SELECT * FROM requests WHERE id = ?`).get(id) as RequestRow | undefined;
   }
 
+  /** The request a Slack thread belongs to: started there, or answered inline with that message. */
   findByThread(channel: string, threadTs: string): RequestRow | undefined {
-    return this.#db.prepare(`SELECT * FROM requests WHERE channel = ? AND threadTs = ?`).get(channel, threadTs) as
-      | RequestRow
-      | undefined;
+    return this.#db
+      .prepare(`SELECT * FROM requests WHERE channel = ? AND (threadTs = ? OR aliasTs = ?) ORDER BY threadTs = ? DESC LIMIT 1`)
+      .get(channel, threadTs, threadTs, threadTs) as RequestRow | undefined;
   }
 
   update(id: string, patch: Partial<Omit<RequestRow, "id" | "createdAt">>): RequestRow {

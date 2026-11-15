@@ -8,12 +8,14 @@ import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "..
 import { lines, type Rand } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
+import { tierRank, type Tier } from "../agent/tiers.ts";
 
 export interface SlackPort {
-  /** Posts in a thread and returns the new message's ts. `footer` is shown as small grey text. */
+  /** Posts in a thread (or top-level when threadTs is null) and returns the new message's ts.
+   * `footer` is shown as small grey text. */
   post(
     channel: string,
-    threadTs: string,
+    threadTs: string | null,
     text: string,
     opts?: { broadcast?: boolean; footer?: string },
   ): Promise<string | undefined>;
@@ -38,7 +40,14 @@ export interface NewRequestInput {
   messages: string[];
   /** First line of the status message (from the reactions table). */
   opening: string;
+  /** Starting model tier (from the classifier). */
+  tier: Tier;
+  /** True when the request came as top-level messages rather than in a thread. */
+  topLevel?: boolean;
 }
+
+/** Short answers to top-level messages in DMs go inline instead of into a thread. */
+const INLINE_MAX_CHARS = 700;
 
 export interface SupervisorDeps {
   config: Pick<
@@ -46,8 +55,7 @@ export interface SupervisorDeps {
     | "botName"
     | "adminSlackId"
     | "workspace"
-    | "provider"
-    | "model"
+    | "tierModels"
     | "maxConcurrentRuns"
     | "heartbeatMs"
     | "runTimeoutMs"
@@ -98,7 +106,39 @@ export class Supervisor {
       permalink: row.permalink ?? undefined,
       outputsDir: this.outputsDir(row.id),
       messages,
+      tier: row.tier,
     };
+  }
+
+  #history(row: RequestRow) {
+    return this.#d.store.recentConversations(row.requesterId, row.channel, row.id).map((h) => ({
+      when: new Date(h.createdAt).toISOString().slice(0, 16).replace("T", " ") + " UTC",
+      asked: h.requestText ?? "",
+      answer: h.replySummary ?? undefined,
+    }));
+  }
+
+  /**
+   * Moves a conversation to a fresh T3 thread on a bigger tier. T3 threads keep their model for
+   * life, so stepping up means starting over, with what happened so far passed in as context.
+   */
+  #handOff(row: RequestRow, tier: Tier, messages: string[], handoff: string): RequestRow {
+    const requester = { id: row.requesterId, name: row.requesterName };
+    const moved = { ...row, tier };
+    const prompt = buildInitialPrompt(
+      { ...this.#ctx(moved, requester, messages), history: this.#history(row), handoff },
+      this.#d.cookieMode,
+    );
+    this.#d.log(`handing ${row.id} from ${row.tier} to ${tier}`);
+    return this.#d.store.update(row.id, {
+      tier,
+      t3ThreadId: null,
+      baselineRunId: null,
+      status: "queued",
+      pendingPrompt: prompt,
+      lastPrompt: prompt,
+      error: null,
+    });
   }
 
   /**
@@ -117,15 +157,12 @@ export class Supervisor {
       channelKind: input.channelKind,
       channelName: input.channelName ?? null,
       permalink: input.permalink ?? null,
+      tier: input.tier,
+      topLevel: input.topLevel ? 1 : 0,
     });
     mkdirSync(this.outputsDir(id), { recursive: true });
-    const history = store.recentConversations(input.requester.id, input.channel, id).map((h) => ({
-      when: new Date(h.createdAt).toISOString().slice(0, 16).replace("T", " ") + " UTC",
-      asked: h.requestText ?? "",
-      answer: h.replySummary ?? undefined,
-    }));
     const prompt = buildInitialPrompt(
-      { ...this.#ctx(row, input.requester, input.messages), history },
+      { ...this.#ctx(row, input.requester, input.messages), history: this.#history(row) },
       this.#d.cookieMode,
     );
     const statusText = input.messages.length > 1 ? `${input.opening}\n${lines.batch(input.messages.length)}` : input.opening;
@@ -140,10 +177,27 @@ export class Supervisor {
     return store.get(id)!;
   }
 
-  /** More messages in an existing Cookie thread. */
-  async submitFollowUp(row: RequestRow, requester: Requester, messages: string[]): Promise<void> {
+  /**
+   * More messages in an existing Cookie thread. `tier` is what the classifier thinks they need;
+   * if that's above the thread's current tier (and nothing is running), the conversation moves
+   * to a bigger model.
+   */
+  async submitFollowUp(row: RequestRow, requester: Requester, messages: string[], tier: Tier = row.tier): Promise<void> {
     const { store, slack, t3 } = this.#d;
     const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages));
+
+    if (row.status !== "running" && row.status !== "queued" && tierRank(tier) > tierRank(row.tier)) {
+      const handoff = [
+        `- They first asked: "${(row.requestText ?? "").replace(/\s+/g, " ").slice(0, 400)}"`,
+        row.replySummary ? `- Your earlier answer, in short: ${row.replySummary}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      this.#handOff(row, tier, messages, handoff);
+      store.update(row.id, { pendingStatus: lines.followUp, statusMsgTs: null });
+      await this.pump();
+      return;
+    }
 
     if (row.status === "running" && row.t3ThreadId) {
       // T3 queues a message sent to a busy thread as its next turn.
@@ -237,10 +291,11 @@ export class Supervisor {
       } else {
         await t3.ensureProject(config.workspace);
         const firstLine = prompt.split("\n").find((l) => l.startsWith("> "))?.slice(2) ?? "Slack request";
+        const { provider, model } = config.tierModels[row.tier];
         const { threadId } = await t3.start(config.workspace, prompt, {
-          title: `🍪 ${row.requesterName}: ${firstLine}`.slice(0, 80),
-          provider: config.provider,
-          model: config.model,
+          title: `🍪 [${row.tier}] ${row.requesterName}: ${firstLine}`.slice(0, 80),
+          provider,
+          model,
         });
         store.update(row.id, { t3ThreadId: threadId, baselineRunId: null });
       }
@@ -343,11 +398,42 @@ export class Supervisor {
       return;
     }
 
+    // The agent says this needs a bigger model: move the conversation up a tier and start over
+    // there, quietly (the status line appears if the bigger model takes a while).
+    if (result?.status === "escalate" && result.escalateTo && tierRank(result.escalateTo) > tierRank(row.tier)) {
+      const asked = quotedLines(row.lastPrompt ?? "");
+      const handoff = [
+        `- A smaller model (${row.tier} tier) looked first and handed this to you.`,
+        parsed.reply ? `- It said: ${parsed.reply.replace(/\s+/g, " ").slice(0, 400)}` : "",
+        row.replySummary ? `- Earlier answer in this thread, in short: ${row.replySummary}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const moved = this.#handOff(row, result.escalateTo, asked.length ? asked : [row.requestText ?? ""], handoff);
+      store.update(moved.id, { pendingStatus: moved.statusMsgTs ? null : lines.escalated, pendingTurns: 0 });
+      await this.pump();
+      return;
+    }
+
+    // Short answers to top-level DM messages go inline, like a person would reply; everything
+    // else goes in the thread. Replies under an inline answer still reach this conversation.
+    const replyText = parsed.reply || "_(The agent finished without a reply.)_";
+    const inline =
+      !!row.topLevel &&
+      row.turns === 0 &&
+      remaining === 0 &&
+      (row.channelKind === "dm" || row.channelKind === "group_dm") &&
+      (row.tier === "chat" || row.tier === "answer") &&
+      !result?.prUrl &&
+      !result?.media?.length &&
+      replyText.length <= INLINE_MAX_CHARS;
+
     // Post the answer as a new message (Slack doesn't notify on edits), then remove the status
     // message, which has done its job. If it can't be deleted, shrink it to a short "done" line.
-    await slack.post(row.channel, row.threadTs, parsed.reply || "_(The agent finished without a reply.)_", {
+    const replyTs = await slack.post(row.channel, inline ? null : row.threadTs, replyText, {
       footer: this.#footer(row, view),
     });
+    if (inline && replyTs) store.update(row.id, { aliasTs: replyTs });
     if (row.statusMsgTs) {
       try {
         await slack.remove(row.channel, row.statusMsgTs);
@@ -359,6 +445,7 @@ export class Supervisor {
     row = store.update(row.id, {
       statusMsgTs: null,
       pendingStatus: null,
+      turns: row.turns + 1,
       replySummary: (result?.summary ?? parsed.reply).replace(/\s+/g, " ").slice(0, 300) || null,
     });
 
@@ -399,7 +486,7 @@ export class Supervisor {
 
   /** Small grey line under each answer: model, requester (outside DMs) and the T3 thread. */
   #footer(row: RequestRow, view: ThreadView): string {
-    const parts = [view.model ?? "unknown model"];
+    const parts = [`${view.model ?? "unknown model"} (${row.tier})`];
     if (row.channelKind !== "dm") parts.push(`for <@${row.requesterId}>`);
     if (view.link) parts.push(`<${view.link}|T3 thread>`);
     return parts.join(" · ");
@@ -476,4 +563,13 @@ export class Supervisor {
     }
     await this.pump();
   }
+}
+
+/** The quoted request lines ("> …") of a prompt, i.e. what the person actually wrote. */
+function quotedLines(prompt: string): string[] {
+  const lines = prompt
+    .split("\n")
+    .filter((l) => l.startsWith(">"))
+    .map((l) => l.replace(/^>\s?/, ""));
+  return lines.join("\n").split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
 }
