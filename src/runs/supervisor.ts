@@ -251,10 +251,10 @@ export class Supervisor {
   async #check(row: RequestRow): Promise<void> {
     const { store, t3, config } = this.#d;
     const now = this.#d.now();
-    if (!row.t3ThreadId) {
-      await this.#fail(row, "restart", "Run had no T3 thread (bot restarted while starting it).");
-      return;
-    }
+    // No thread yet means #startTurn is still waiting on `t3 thread start` (it takes a few
+    // seconds). Leave it alone: #startTurn reports its own errors, and runs orphaned by a
+    // restart are handled once, at startup, by recover().
+    if (!row.t3ThreadId) return;
 
     let view: ThreadView;
     try {
@@ -313,8 +313,13 @@ export class Supervisor {
 
     const footer = this.#footer(row, view);
     const reply = (parsed.reply || "_(The agent finished without a reply.)_") + `\n\n${footer}`;
-    if (row.statusMsgTs) await slack.update(row.channel, row.statusMsgTs, reply);
-    else await slack.post(row.channel, row.threadTs, reply);
+    // Post the answer as a new message: Slack doesn't notify on edits, so an edited status
+    // message reads as silence. The status message becomes a short "done" line instead.
+    await slack.post(row.channel, row.threadTs, reply);
+    if (row.statusMsgTs && row.turnStartedAt) {
+      const minutes = Math.max(1, Math.round((this.#d.now() - row.turnStartedAt) / 60_000));
+      await this.#setStatus(row, lines.baked(minutes));
+    }
 
     await this.#uploadMedia(row, result);
 

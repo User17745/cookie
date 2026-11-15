@@ -1,5 +1,7 @@
 # Paste into https://api.slack.com/apps → Create New App → From a manifest.
-# The bot user's display name is "cook", so teammates tag it as @cook.
+# The bot user's display name is "cook", so teammates tag it as @cook. Messages show "Cookie"
+# (BOT_DISPLAY_NAME, via chat:write.customize). Upload assets/cookie-avatar.png as the app icon
+# under Basic Information → Display Information.
 display_information:
   name: Cookie
   description: Hands your requests to coding agents and comes back with PRs, screenshots and walkthroughs.
@@ -16,6 +18,7 @@ oauth_config:
   scopes:
     bot:
       - chat:write
+      - chat:write.customize
       - reactions:write
       - files:write
       - users:read

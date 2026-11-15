@@ -37,8 +37,11 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   wait in a queue and are told their place in line.
 - **Restarts:** state is kept in SQLite. On startup Cookie picks up runs still in progress and
   apologises for any that were lost.
-- **Access:** only `ADMIN_SLACK_ID` and `ALLOWED_SLACK_USER_IDS` can use it. Production-data
-  tools are limited to the admin (see `prompts/cookie-mode.md`).
+- **Access:** open to everyone in the workspace by default. Set `ALLOWED_SLACK_USER_IDS` to
+  restrict it. Each request tells the agent who is asking and whether they are the owner, so
+  per-user rules can be added under "Per-user rules" in `prompts/cookie-mode.md`.
+- **Name:** messages show *Cookie* (`BOT_DISPLAY_NAME`, which needs the `chat:write.customize`
+  scope), while the tag stays `@cook`. The app icon is `assets/cookie-avatar.png`.
 - **Media safety:** only files inside the request's outputs folder are uploaded to Slack.
 
 All user-facing lines live in [`src/copy/`](src/copy). The agent's instructions are in
@@ -65,6 +68,26 @@ server (the desktop app or `t3 serve`).
    pnpm start        # or: pnpm dev (restarts on file changes)
    ```
 5. **Try it:** DM Cookie, or invite it to a channel (`/invite @cook`) and tag it.
+
+## Running as a background service (macOS)
+
+Full details, including what happens on restarts and troubleshooting: [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+```bash
+scripts/cookie.sh install          # start now, at every login, and again after a crash
+scripts/cookie.sh install --awake  # same, and keep the Mac from idle-sleeping while it runs
+scripts/cookie.sh status           # running? memory, CPU, uptime
+scripts/cookie.sh restart          # after pulling changes or editing .env
+scripts/cookie.sh stop | start
+scripts/cookie.sh logs             # follow ~/Library/Logs/cookie.log
+scripts/cookie.sh uninstall
+```
+
+Resource use: the Cookie process itself takes about 70 MB of RAM and near-zero CPU when idle.
+While agent runs are in progress, it checks each one every 10 seconds with a short `t3` CLI call
+(about 0.3 s and 170 MB peak, then it exits). With 5 runs going, that averages about 15% of one
+CPU core. Raise `POLL_INTERVAL_MS` to lower it. The coding agents themselves run inside T3 Code
+and use far more than Cookie.
 
 ## Development
 

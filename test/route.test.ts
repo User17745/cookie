@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { route, type IncomingMessage, type RouteContext } from "../src/slack/route.ts";
+import { addressesBotByName, route, type IncomingMessage, type RouteContext } from "../src/slack/route.ts";
 import type { RequestRow } from "../src/store/db.ts";
+import { SIGNATURE_REACTION } from "../src/copy/lines.ts";
 
 const BOT = "UBOT";
 const row = { id: "r1", status: "done" } as RequestRow;
@@ -23,6 +24,31 @@ const msg = (over: Partial<IncomingMessage>): IncomingMessage => ({
   text: "",
   ts: "100.1",
   ...over,
+});
+
+describe("addressesBotByName", () => {
+  it.each([
+    "Cookie, can you change the tagline?",
+    "cookie can you check the banner",
+    "hey cook make it green",
+    "Hi Cookieo!",
+    "Cookio: what's the base branch for bcl-campaign?",
+    "cook, help",
+    "can you take a look, cookie?",
+    "thanks, Cookio",
+  ])("addresses Cookie: %s", (text) => {
+    expect(addressesBotByName(text)).toBe(true);
+  });
+
+  it.each([
+    "Cookie banner is broken on mobile",
+    "cookie consent popup overlaps the CTA",
+    "we should cook up a plan",
+    "who ate my cookie",
+    "cookies are cleared on logout",
+  ])("does not address Cookie: %s", (text) => {
+    expect(addressesBotByName(text)).toBe(false);
+  });
 });
 
 describe("route", () => {
@@ -68,7 +94,17 @@ describe("route", () => {
   });
 
   it("only reacts to thanks", () => {
-    expect(route(msg({ channelType: "im", text: "thanks!" }), ctx())).toEqual({ kind: "react_only", reaction: "cookie" });
+    expect(route(msg({ channelType: "im", text: "thanks!" }), ctx())).toEqual({
+      kind: "react_only",
+      reaction: SIGNATURE_REACTION,
+    });
+  });
+
+  it("treats addressing Cookie by nickname like a mention", () => {
+    expect(route(msg({ text: "Cookio, make the CTA green" }), ctx())).toMatchObject({
+      kind: "collect",
+      text: "Cookio, make the CTA green",
+    });
   });
 
   it("turns away users who aren't allowed", () => {

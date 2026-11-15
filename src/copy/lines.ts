@@ -2,6 +2,13 @@
 
 export type Rand = () => number;
 
+/**
+ * Placeholder reaction for Cookie's custom emoji (the winking cookie). The Slack adapter swaps it
+ * for the configured COOKIE_EMOJI, or :cookie: when there isn't one. A plain "cookie" reaction is
+ * randomly shown as either the custom emoji or :cookie:.
+ */
+export const SIGNATURE_REACTION = "cookie-signature";
+
 export function pick<T>(items: readonly T[], rand: Rand = Math.random): T {
   return items[Math.floor(rand() * items.length) % items.length]!;
 }
@@ -26,7 +33,7 @@ interface Rule {
 const RULES: Rule[] = [
   {
     re: /^\W*(thanks?( you)?|thx|ty|cheers|great|awesome|perfect|nice)\b[\s\S]{0,24}$/i,
-    reaction: "cookie",
+    reaction: SIGNATURE_REACTION,
     replies: null,
     run: false,
   },
@@ -78,6 +85,7 @@ export const lines = {
     position <= 1 ? "You're next in the oven ⏳🍪" : `The oven's full. You're #${position} in line ⏳🍪`,
   dequeued: "Out of the queue, into the oven 🍪",
   heartbeat: (minutes: number) => `Still baking… (${minutes} min) 🍪`,
+  baked: (minutes: number) => `Baked in ${minutes} min 🍪 Answer below.`,
   addedToBatch: "Added to the current batch 🍪 I'll pick it up right after this step.",
   followUp: "Back in the oven with your notes 🍪",
   retrying: "Rolling a fresh batch 🔁🍪",

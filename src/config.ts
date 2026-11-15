@@ -7,8 +7,14 @@ export interface Config {
   slackAppToken: string;
   /** Slack user ID of the bot owner: gets failure DMs and is the only user allowed production-data tools. */
   adminSlackId: string;
-  /** Slack user IDs allowed to use Cookie. Always includes the admin. */
-  allowedUserIds: Set<string>;
+  /** Slack user IDs allowed to use Cookie (always includes the admin), or null when open to everyone. */
+  allowedUserIds: Set<string> | null;
+  /** Name shown on Cookie's messages (the @-mention handle stays the bot user's name, e.g. @cook). */
+  displayName: string;
+  /** Optional image URL for Cookie's messages; the app icon is used when unset. */
+  iconUrl?: string;
+  /** Custom emoji (e.g. an animated cookie) used in place of the standard :cookie: reaction. */
+  signatureEmoji?: string;
   /** Folder the agents work from. Must be inside a T3 project (Cookie adds it as one if not). */
   workspace: string;
   t3Bin: string;
@@ -43,13 +49,12 @@ function required(env: NodeJS.ProcessEnv, key: string): string {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const adminSlackId = required(env, "ADMIN_SLACK_ID");
-  const allowed = new Set(
-    (env.ALLOWED_SLACK_USER_IDS ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
-  allowed.add(adminSlackId);
+  // Empty means open to everyone in the workspace; a list restricts Cookie to those users plus the admin.
+  const listed = (env.ALLOWED_SLACK_USER_IDS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowed = listed.length ? new Set([...listed, adminSlackId]) : null;
 
   const workspace = path.resolve(expandHome(env.COOKIE_WORKSPACE?.trim() || "~/.cookie"));
 
@@ -59,6 +64,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     slackAppToken: required(env, "SLACK_APP_TOKEN"),
     adminSlackId,
     allowedUserIds: allowed,
+    displayName: env.BOT_DISPLAY_NAME?.trim() || env.BOT_NAME?.trim() || "Cookie",
+    iconUrl: env.BOT_ICON_URL?.trim() || undefined,
+    signatureEmoji: env.COOKIE_EMOJI?.trim().replace(/^:|:$/g, "") || undefined,
     workspace,
     t3Bin: expandHome(env.T3_BIN?.trim() || "~/.t3/bin/t3"),
     provider: env.T3_PROVIDER?.trim() || undefined,

@@ -2,25 +2,53 @@ import { createReadStream } from "node:fs";
 import path from "node:path";
 import type { App } from "@slack/bolt";
 import type { SlackPort } from "../runs/supervisor.ts";
+import { SIGNATURE_REACTION } from "../copy/lines.ts";
 
 type WebClient = App["client"];
+type PostArgs = Parameters<WebClient["chat"]["postMessage"]>[0];
 
 /** Slack Web API calls Cookie makes, behind the small SlackPort interface the supervisor uses. */
 export class SlackAdapter implements SlackPort {
   readonly #client: WebClient;
   readonly #names = new Map<string, string>();
+  /** Name/icon shown on messages. Needs the chat:write.customize scope; dropped if Slack refuses it. */
+  #persona: { username?: string; icon_url?: string } | null;
 
-  constructor(client: WebClient) {
+  /** Custom emoji used instead of :cookie: in reactions; dropped if the workspace doesn't have it. */
+  #signatureEmoji: string | undefined;
+
+  constructor(
+    client: WebClient,
+    persona: { username?: string; iconUrl?: string; signatureEmoji?: string } = {},
+  ) {
     this.#client = client;
+    this.#signatureEmoji = persona.signatureEmoji;
+    this.#persona =
+      persona.username || persona.iconUrl ? { username: persona.username, icon_url: persona.iconUrl } : null;
+  }
+
+  async #postMessage(args: { channel: string; text: string; thread_ts?: string; reply_broadcast?: boolean }) {
+    // Slack's types only allow reply_broadcast together with thread_ts; callers guarantee that.
+    const base = { ...args, unfurl_links: false } as PostArgs;
+    if (this.#persona) {
+      try {
+        return await this.#client.chat.postMessage({ ...base, ...this.#persona } as PostArgs);
+      } catch (err) {
+        const code = (err as { data?: { error?: string } }).data?.error;
+        if (code !== "missing_scope" && code !== "not_allowed_token_type") throw err;
+        console.warn("[cookie] custom name/icon needs the chat:write.customize scope; posting as the bot user");
+        this.#persona = null;
+      }
+    }
+    return this.#client.chat.postMessage(base);
   }
 
   async post(channel: string, threadTs: string, text: string, opts: { broadcast?: boolean } = {}) {
-    const res = await this.#client.chat.postMessage({
+    const res = await this.#postMessage({
       channel,
       thread_ts: threadTs,
       text,
       reply_broadcast: opts.broadcast ?? false,
-      unfurl_links: false,
     });
     return res.ts;
   }
@@ -40,14 +68,30 @@ export class SlackAdapter implements SlackPort {
   async dm(userId: string, text: string) {
     const open = await this.#client.conversations.open({ users: userId });
     const channel = open.channel?.id;
-    if (channel) await this.#client.chat.postMessage({ channel, text, unfurl_links: false });
+    if (channel) await this.#postMessage({ channel, text });
+  }
+
+  /** The emoji actually used for a reaction name: SIGNATURE_REACTION always gets the custom
+   * emoji, "cookie" gets it half the time, and everything else is used as is. */
+  #resolveEmoji(name: string, rand: () => number = Math.random): string {
+    const custom = this.#signatureEmoji;
+    if (name === SIGNATURE_REACTION) return custom ?? "cookie";
+    if (name === "cookie" && custom && rand() < 0.5) return custom;
+    return name;
   }
 
   async react(channel: string, ts: string, name: string) {
+    const emoji = this.#resolveEmoji(name);
     try {
-      await this.#client.reactions.add({ channel, timestamp: ts, name });
-    } catch {
-      // Already reacted or emoji missing: not worth failing a request over.
+      await this.#client.reactions.add({ channel, timestamp: ts, name: emoji });
+    } catch (err) {
+      const code = (err as { data?: { error?: string } }).data?.error;
+      if (code === "invalid_name" && emoji === this.#signatureEmoji) {
+        console.warn(`[cookie] custom emoji :${emoji}: not found in this workspace; using :cookie:`);
+        this.#signatureEmoji = undefined;
+        await this.react(channel, ts, "cookie");
+      }
+      // Otherwise (already reacted, etc.): not worth failing a request over.
     }
   }
 

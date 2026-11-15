@@ -134,9 +134,12 @@ describe("Supervisor", () => {
     );
     await sup.tick();
 
-    const reply = slack.updates.at(-1)!;
-    expect(reply.ts).toBe(row.statusMsgTs);
-    expect(reply.text).toContain("All done, CTA is green.");
+    // The answer is a new message (Slack notifies on new messages, not edits)…
+    const reply = slack.posts.find((p) => p.text.includes("All done, CTA is green."))!;
+    expect(reply).toBeDefined();
+    expect(reply.ts).not.toBe(row.statusMsgTs);
+    // …and the status message is edited into a short "done" line.
+    expect(slack.updates.at(-1)).toMatchObject({ ts: row.statusMsgTs, text: expect.stringContaining("Baked in") });
     expect(reply.text).toContain("Cookie · claude-opus-5-5 via claudeAgent · requested by <@U1>");
     expect(reply.text).not.toContain("cookie-result");
     expect(slack.uploads).toHaveLength(1);
@@ -161,7 +164,7 @@ describe("Supervisor", () => {
     t3.finish("run:2", "bigger now" + result({ status: "done" }));
     await sup.tick();
     expect(store.get(row.id)!.status).toBe("done");
-    expect(slack.updates.at(-1)!.text).toContain("bigger now");
+    expect(slack.posts.some((p) => p.text.includes("bigger now"))).toBe(true);
   });
 
   it("queues beyond the concurrency limit and starts the next when a slot frees", async () => {
@@ -215,6 +218,29 @@ describe("Supervisor", () => {
     await sup.retry(store.get(row.id)!);
     expect(store.get(row.id)!.status).toBe("running");
     expect(t3.sent.at(-1)!.prompt).toContain("Please retry");
+  });
+
+  it("doesn't fail a run while T3 is still creating its thread", async () => {
+    let releaseStart!: () => void;
+    const gate = new Promise<void>((r) => (releaseStart = r));
+    const realStart = t3.start.bind(t3);
+    t3.start = async (dir, prompt) => {
+      await gate;
+      return realStart(dir, prompt);
+    };
+
+    const pending = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r)); // submitNew is now waiting on `t3 thread start`
+    const row = store.listByStatus("running")[0]!;
+    expect(row.t3ThreadId).toBeNull();
+
+    await sup.tick(); // the poll lands in the gap
+    expect(store.get(row.id)!.status).toBe("running");
+    expect(slack.dms).toEqual([]);
+
+    releaseStart();
+    await pending;
+    expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1" });
   });
 
   it("recovers after a restart: fails runs that never reached T3", async () => {

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { pickOpening } from "../src/copy/lines.ts";
+import { SIGNATURE_REACTION, pickOpening } from "../src/copy/lines.ts";
 import { classifyFailure, failureMessage } from "../src/copy/failures.ts";
 
 const first = () => 0;
 
 describe("pickOpening", () => {
   it("treats a short thanks as no-run with a cookie reaction", () => {
-    expect(pickOpening("thanks!")).toEqual({ reaction: "cookie", reply: null, run: false });
+    expect(pickOpening("thanks!")).toEqual({ reaction: SIGNATURE_REACTION, reply: null, run: false });
     expect(pickOpening("Thank you so much")).toMatchObject({ run: false });
   });
 

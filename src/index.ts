@@ -25,7 +25,11 @@ const app = new bolt.App({
   socketMode: true,
   logLevel: bolt.LogLevel.INFO,
 });
-const slack = new SlackAdapter(app.client);
+const slack = new SlackAdapter(app.client, {
+  username: config.displayName,
+  iconUrl: config.iconUrl,
+  signatureEmoji: config.signatureEmoji,
+});
 const supervisor = new Supervisor({ config, store, t3, slack, cookieMode });
 
 interface Collected {
@@ -82,7 +86,7 @@ app.event("message", async ({ event }) => {
 
   const r = route(msg, {
     botUserId,
-    isAllowed: (u) => config.allowedUserIds.has(u),
+    isAllowed: (u) => !config.allowedUserIds || config.allowedUserIds.has(u),
     findThread: (c, ts) => store.findByThread(c, ts),
     hasOpenBurst: (k) => bursts.has(k),
     isNoRun: (t) => !pickOpening(t).run,
@@ -119,7 +123,7 @@ async function main(): Promise<void> {
   await supervisor.recover();
   setInterval(() => void supervisor.tick(), config.pollIntervalMs);
   console.log(
-    `[cookie] ${config.botName} is up as <@${botUserId}> · workspace ${config.workspace} · max ${config.maxConcurrentRuns} runs`,
+    `[cookie] ${config.botName} is up as <@${botUserId}> · workspace ${config.workspace} · max ${config.maxConcurrentRuns} runs · access: ${config.allowedUserIds ? `${config.allowedUserIds.size} users` : "everyone"}`,
   );
 }
 
