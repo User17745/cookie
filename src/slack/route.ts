@@ -20,7 +20,23 @@ export type Route =
   | { kind: "react_only"; reaction: string }
   /** Collect into a burst. `row` is set for a follow-up in an existing Cookie thread. */
   | { kind: "collect"; key: string; anchorTs: string; text: string; row?: RequestRow }
-  | { kind: "retry"; row: RequestRow };
+  | { kind: "retry"; row: RequestRow }
+  /** "@cook listen here" / "@cook stop listening" in a channel. */
+  | { kind: "listen"; on: boolean };
+
+const NICK_PREFIX = /^\W*(?:(?:hey|hi|ok|okay)\s+)?(?:cookieo|cookio|cookie|cook)\b[\s,:!-]*/i;
+const LISTEN_ON =
+  /^(?:please\s+)?(?:listen|listen (?:here|in here|in|to (?:this|everything|this channel)|to everything here)|answer everything(?: here)?|always (?:listen|answer)(?: here)?)\W*$/i;
+const LISTEN_OFF =
+  /^(?:please\s+)?(?:stop listening|unlisten|mute|go quiet|be quiet|only (?:when|if) (?:tagged|mentioned|called)|stop answering everything)(?: here| in here)?\W*$/i;
+
+/** "listen here" → true, "stop listening" → false, anything else → null. */
+export function listenCommand(text: string): boolean | null {
+  const t = text.replace(NICK_PREFIX, "").trim();
+  if (LISTEN_ON.test(t)) return true;
+  if (LISTEN_OFF.test(t)) return false;
+  return null;
+}
 
 export interface RouteContext {
   botUserId: string;
@@ -32,6 +48,8 @@ export interface RouteContext {
   /** True when this person is mid-conversation with Cookie in this channel (Cookie answered them
    * moments ago and nobody else has spoken since), so they needn't tag it again. */
   inConversation?: (channel: string, user: string) => boolean;
+  /** True for channels in listen mode: every top-level message is for Cookie. */
+  isListening?: (channel: string) => boolean;
 }
 
 const IGNORED_SUBTYPES = new Set([
@@ -105,10 +123,15 @@ export function route(msg: IncomingMessage, ctx: RouteContext): Route {
   // Top-level message. Continuation of an open burst needs no mention.
   const topKey = burstKey(msg.channel, "top", msg.user);
   const continuing = ctx.hasOpenBurst(topKey);
-  const conversing = !mentioned && !continuing && !!ctx.inConversation?.(msg.channel, msg.user);
-  if (!isDm && !mentioned && !continuing && !conversing) return { kind: "ignore" };
+  const listening = !isDm && !!ctx.isListening?.(msg.channel);
+  const conversing = !mentioned && !continuing && !listening && !!ctx.inConversation?.(msg.channel, msg.user);
+  if (!isDm && !mentioned && !continuing && !conversing && !listening) return { kind: "ignore" };
   if (!ctx.isAllowed(msg.user)) return { kind: "not_allowed", replyTs: msg.ts };
   if (!text) return { kind: "ignore" };
+  if (!isDm && (mentioned || listening)) {
+    const on = listenCommand(text);
+    if (on !== null) return { kind: "listen", on };
+  }
   if (!continuing && ctx.isNoRun(text)) return { kind: "react_only", reaction: SIGNATURE_REACTION };
   return { kind: "collect", key: topKey, anchorTs: msg.ts, text };
 }

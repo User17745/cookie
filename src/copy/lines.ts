@@ -87,6 +87,8 @@ export const lines = {
   heartbeat: (minutes: number) => `Still baking… (${minutes} min) 🍪`,
   baked: (minutes: number) => `Baked in ${minutes} min 🍪 Answer below.`,
   escalated: "This one needs the big oven, warming it up…",
+  listenOn: "Listening here now: I'll pick up every message in this channel, no tag needed. Say `@cook stop listening` to switch back.",
+  listenOff: "Okay, I'll only answer here when someone tags me or calls me by name.",
   addedToBatch: "Added to the current batch 🍪 I'll pick it up right after this step.",
   followUp: "Back in the oven with your notes 🍪",
   retrying: "Rolling a fresh batch 🔁🍪",

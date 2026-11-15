@@ -19,8 +19,12 @@ Reply in the Slack thread: summary, PR link, screenshots, video
 
 ## How it behaves
 
-- **Where it listens:** every DM to Cookie; `@cook` mentions in channels and group DMs it's
-  been added to; and replies in threads it's working in.
+- **Where it listens:** every DM to Cookie; `@cook` mentions or its nicknames (Cook, Cookie,
+  Cookieo, Cookio) in channels and group DMs it's been added to; replies in threads it's
+  working in; and, for 5 minutes after it answers someone, that person's next message.
+- **Listen mode:** `@cook listen here` makes Cookie answer every top-level message in that
+  channel without a tag (good for test channels or an #ask-cookie channel).
+  `@cook stop listening` turns it off.
 - **Several messages count as one request.** Cookie waits until the sender pauses. The wait
   adapts: about 30s after messages that look unfinished (`…`, `:`, "and"), about 8s after
   finished ones (`.`, `?`), 15s otherwise. "go" starts right away. Slack doesn't tell bots

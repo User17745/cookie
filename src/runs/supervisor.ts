@@ -128,7 +128,7 @@ export class Supervisor {
     const requester = { id: row.requesterId, name: row.requesterName };
     const moved = { ...row, tier };
     const prompt = buildInitialPrompt(
-      { ...this.#ctx(moved, requester, messages), history: this.#history(row), handoff },
+      { ...this.#ctx(moved, requester, messages), history: this.#history(row), recentChat: parseChat(row.recentChat), handoff },
       this.#d.cookieMode,
     );
     this.#d.log(`handing ${row.id} from ${row.tier} to ${tier}`);
@@ -173,6 +173,7 @@ export class Supervisor {
       lastPrompt: prompt,
       pendingStatus: statusText,
       requestText: input.messages.join("\n"),
+      recentChat: input.recentChat?.length ? JSON.stringify(input.recentChat) : null,
     });
     await this.#queueNotice(row);
     await this.pump();
@@ -574,4 +575,14 @@ function quotedLines(prompt: string): string[] {
     .filter((l) => l.startsWith(">"))
     .map((l) => l.replace(/^>\s?/, ""));
   return lines.join("\n").split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+}
+
+function parseChat(json: string | null): Array<{ who: string; text: string }> | undefined {
+  if (!json) return undefined;
+  try {
+    const v = JSON.parse(json);
+    return Array.isArray(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
 }

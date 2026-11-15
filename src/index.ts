@@ -113,6 +113,7 @@ app.event("message", async ({ event }) => {
     hasOpenBurst: (k) => bursts.has(k),
     isNoRun: (t) => !pickOpening(t).run,
     inConversation,
+    isListening: (c) => store.isListening(c),
   });
   const isHumanTopLevel = msg.user && !msg.botId && msg.user !== botUserId && (!msg.threadTs || msg.threadTs === msg.ts);
   if (isHumanTopLevel && !msg.subtype) lastTopLevelSpeaker.set(msg.channel, msg.user!);
@@ -132,6 +133,11 @@ app.event("message", async ({ event }) => {
     case "retry":
       await slack.react(msg.channel, msg.ts, "repeat");
       await supervisor.retry(r.row);
+      return;
+    case "listen":
+      store.setListening(msg.channel, r.on);
+      await slack.react(msg.channel, msg.ts, r.on ? "ear" : "zipper_mouth_face");
+      await slack.post(msg.channel, msg.ts, r.on ? lines.listenOn : lines.listenOff);
       return;
     case "collect": {
       const count = bursts.add(r.key, { msg, text: r.text, anchorTs: r.anchorTs, rowId: r.row?.id });

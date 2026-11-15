@@ -352,6 +352,21 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.status).toBe("done");
   });
 
+  it("passes the recent chat on when the work moves to a bigger tier", async () => {
+    await sup.submitNew(
+      input({
+        tier: "answer",
+        messages: ["Cookie, that was for you"],
+        recentChat: [{ who: "Priya", text: "How many new users have we had on prod in the last 30 days?" }],
+      }),
+    );
+    t3.finish("run:1", "On it." + result({ status: "escalate", escalateTo: "agentic" }));
+    await sup.tick();
+    const prompt = t3.started.at(-1)!.prompt;
+    expect(t3.started.at(-1)!.model).toBe("claude-sonnet-5-5");
+    expect(prompt).toContain("- Priya: How many new users have we had on prod in the last 30 days?");
+  });
+
   it("moves a finished conversation to a bigger model when a follow-up needs it", async () => {
     const row = await sup.submitNew(input({ tier: "answer", messages: ["what's on the pricing page?"] }));
     t3.finish("run:1", "A hero and a form." + result({ status: "answered", summary: "Hero and form" }));

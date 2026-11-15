@@ -114,6 +114,21 @@ describe("route", () => {
     expect(route(msg({ text, user: "U2" }), ctx({ inConversation: (_c, u) => u === "U1" })).kind).toBe("ignore");
   });
 
+  it("answers every top-level message in a listening channel", () => {
+    const text = "How many new users have we had on prod in the last 30 days?";
+    expect(route(msg({ text }), ctx()).kind).toBe("ignore");
+    expect(route(msg({ text, user: "U2" }), ctx({ isListening: (c) => c === "C1" })).kind).toBe("collect");
+    // Unrelated threads stay ignored even when listening.
+    expect(route(msg({ text, ts: "101.1", threadTs: "100.1" }), ctx({ isListening: () => true })).kind).toBe("ignore");
+  });
+
+  it("turns listen mode on and off with a command", () => {
+    expect(route(msg({ text: `<@${BOT}> listen here` }), ctx())).toEqual({ kind: "listen", on: true });
+    expect(route(msg({ text: "Cookie, listen to everything here" }), ctx())).toEqual({ kind: "listen", on: true });
+    expect(route(msg({ text: "stop listening" }), ctx({ isListening: () => true }))).toEqual({ kind: "listen", on: false });
+    expect(route(msg({ text: `<@${BOT}> listen here`, channelType: "im" }), ctx()).kind).toBe("collect");
+  });
+
   it("turns away users who aren't allowed", () => {
     expect(route(msg({ text: `<@${BOT}> hi` }), ctx({ isAllowed: () => false }))).toEqual({
       kind: "not_allowed",

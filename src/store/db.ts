@@ -45,6 +45,8 @@ export interface RequestRow {
   turns: number;
   /** ts of an inline answer; thread replies under it belong to this request too. */
   aliasTs: string | null;
+  /** JSON: the chat's last messages before the request (kept so a tier hand-off can pass them on). */
+  recentChat: string | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -77,6 +79,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["topLevel", "INTEGER NOT NULL DEFAULT 0"],
   ["turns", "INTEGER NOT NULL DEFAULT 0"],
   ["aliasTs", "TEXT"],
+  ["recentChat", "TEXT"],
   ["error", "TEXT"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
@@ -104,6 +107,19 @@ export class Store {
     );
     for (const [c, t] of COLUMNS) if (!existing.has(c)) this.#db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t};`);
     this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS requests_thread ON requests(channel, threadTs);`);
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS channels (channel TEXT PRIMARY KEY, listen INTEGER NOT NULL DEFAULT 0);`);
+  }
+
+  /** Channels in "listen" mode: Cookie answers every top-level message there, no tag needed. */
+  isListening(channel: string): boolean {
+    const r = this.#db.prepare(`SELECT listen FROM channels WHERE channel = ?`).get(channel) as { listen: number } | undefined;
+    return r?.listen === 1;
+  }
+
+  setListening(channel: string, listen: boolean): void {
+    this.#db
+      .prepare(`INSERT INTO channels (channel, listen) VALUES (?, ?) ON CONFLICT(channel) DO UPDATE SET listen = excluded.listen`)
+      .run(channel, listen ? 1 : 0);
   }
 
   create(input: NewRequest): RequestRow {
@@ -127,6 +143,7 @@ export class Store {
       topLevel: 0,
       turns: 0,
       aliasTs: null,
+      recentChat: null,
       error: null,
       createdAt: now,
       updatedAt: now,
