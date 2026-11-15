@@ -14,6 +14,7 @@ import { BurstCollector, quietWindowFor } from "./slack/burst.ts";
 import { channelKindOf, route, stripMention, type IncomingMessage } from "./slack/route.ts";
 import { lines, pickOpening } from "./copy/lines.ts";
 import { classifyTierWithReason, higherTier } from "./agent/tiers.ts";
+import { extractForwarded } from "./slack/forwarded.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
@@ -80,7 +81,8 @@ async function flush(items: Collected[]): Promise<void> {
   const attachments = files.length
     ? await slack.downloadFiles(files, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`))
     : [];
-  const { tier, reason: tierReason } = classifyTierWithReason(texts.join("\n"), attachments.length > 0);
+  const hasThreadFiles = !!msg.threadTs && msg.threadTs !== msg.ts && !first.rowId;
+  const { tier, reason: tierReason } = classifyTierWithReason(texts.join("\n"), attachments.length > 0 || hasThreadFiles);
   let existing = first.rowId ? store.get(first.rowId) : store.findByThread(msg.channel, first.anchorTs);
 
   if (existing) {
@@ -95,6 +97,14 @@ async function flush(items: Collected[]): Promise<void> {
   // stopped typing, and it keeps the reply next to the most recent part of the request.
   const anchorTs = items.at(-1)!.anchorTs;
   const kind = channelKindOf(msg.channelType);
+  // Tagged under someone's message: that thread (and its files) is the context.
+  const inThread = !!msg.threadTs && msg.threadTs !== msg.ts;
+  const thread = inThread ? await slack.threadContext(msg.channel, msg.threadTs!, msg.ts, config.displayName) : null;
+  if (thread?.files.length) {
+    attachments.push(
+      ...(await slack.downloadFiles(thread.files, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-thread`))),
+    );
+  }
   await supervisor.submitNew({
     channel: msg.channel,
     threadTs: anchorTs,
@@ -109,7 +119,7 @@ async function flush(items: Collected[]): Promise<void> {
     attachments,
     topLevel: !msg.threadTs || msg.threadTs === msg.ts,
     // What was said just before, so "the last message was for you" makes sense to the agent.
-    recentChat: await slack.recentMessages(msg.channel, first.msg.ts, config.displayName),
+    recentChat: thread ? thread.chat : await slack.recentMessages(msg.channel, first.msg.ts, config.displayName),
   });
 }
 
@@ -127,14 +137,18 @@ function inConversation(channel: string, user: string): boolean {
 
 app.event("message", async ({ event }) => {
   const e = event as unknown as Record<string, any>;
-  const files: SlackFile[] = Array.isArray(e.files) ? e.files : [];
+  // Forwarded messages (and pasted message links) come as attachments: fold their text and
+  // files into the request, credited to their author.
+  const forwarded = extractForwarded(e.attachments);
+  const files: SlackFile[] = [...(Array.isArray(e.files) ? e.files : []), ...forwarded.files];
+  const ownText: string = e.text ?? "";
   const msg: IncomingMessage = {
     channel: e.channel!,
     channelType: e.channel_type,
     user: e.user,
     botId: e.bot_id,
     subtype: e.subtype,
-    text: e.text ?? "",
+    text: forwarded.text ? `${ownText}\n\n${forwarded.text}`.trim() : ownText,
     ts: e.ts!,
     threadTs: e.thread_ts,
     hasFiles: files.length > 0,

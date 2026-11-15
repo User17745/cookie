@@ -99,6 +99,6 @@ export const lines = {
   waitingApproval: "Waiting for a human to approve a step in the kitchen ✋🍪",
   done: (who: string, prUrl: string, summary?: string) =>
     `🍪 Fresh out of the oven for ${who}: <${prUrl}|pull request>${summary ? ` · ${summary}` : ""}`,
-  notAllowed: "Cookie's kitchen is invite-only for now 🍪🔒 Ask Abhishek to add you.",
+  notAllowed: "Cookie is in a private pilot right now 🍪🔒 Ask Abhishek to pass your request along.",
   nothingToRetry: "Nothing to retry here, this batch isn't burnt 🍪",
 } as const;

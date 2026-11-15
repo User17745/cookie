@@ -192,6 +192,33 @@ export class SlackAdapter implements SlackPort {
     }
   }
 
+  /**
+   * A thread's messages before `beforeTs` (parent first) and the files on them: the context when
+   * Cookie is tagged under someone's message.
+   */
+  async threadContext(
+    channel: string,
+    threadTs: string,
+    beforeTs: string,
+    botName: string,
+  ): Promise<{ chat: Array<{ who: string; text: string }>; files: Array<{ id: string; name?: string; url_private_download?: string; url_private?: string; size?: number }> }> {
+    try {
+      const res = await this.#client.conversations.replies({ channel, ts: threadTs, limit: 30 });
+      const chat: Array<{ who: string; text: string }> = [];
+      const files: Array<{ id: string; name?: string; url_private_download?: string; url_private?: string; size?: number }> = [];
+      for (const m of res.messages ?? []) {
+        if (!m.ts || Number(m.ts) >= Number(beforeTs)) continue;
+        const who = m.bot_id ? botName : m.user ? `${await this.userName(m.user)} (${m.user})` : "someone";
+        const text = (m.text ?? "").trim();
+        if (text || m.files?.length) chat.push({ who, text: text || `[${m.files?.length ?? 0} file(s)]` });
+        if (!m.bot_id && Array.isArray(m.files)) files.push(...(m.files as never[]));
+      }
+      return { chat: chat.slice(-15), files: files.slice(-10) };
+    } catch {
+      return { chat: [], files: [] };
+    }
+  }
+
   async permalink(channel: string, ts: string): Promise<string | undefined> {
     try {
       const res = await this.#client.chat.getPermalink({ channel, message_ts: ts });

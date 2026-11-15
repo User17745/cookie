@@ -35,6 +35,10 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   as two or three short messages sent like texting; detailed answers, anything with a PR or files,
   and all channel replies go in a thread. Replying under an inline answer continues that
   conversation.
+- **Forwarded messages:** forward a teammate's message to Cookie (or paste its link), with or
+  without a note, and Cookie treats it as the request, credited to its author, files included.
+  Tagging Cookie under someone's message works the same way: the thread and its files become the
+  context.
 - **Attachments:** screenshots, documents and recordings attached to a message are downloaded
   (needs the `files:read` scope) into `<workspace>/inbox/…` and handed to the agent. A message
   with attachments starts on the agentic tier.
