@@ -45,6 +45,15 @@ const MESSAGES: Record<FailureKind, string[]> = {
   ],
 };
 
-export function failureMessage(kind: FailureKind, adminMention: string, rand: Rand = Math.random): string {
-  return pick(MESSAGES[kind], rand).replaceAll("{admin}", adminMention);
+/**
+ * A cookie-themed failure line. Pass `adminMention: null` when the admin isn't being alerted
+ * (e.g. it's their own request): sentences claiming they were pinged are then left out.
+ */
+export function failureMessage(kind: FailureKind, adminMention: string | null, rand: Rand = Math.random): string {
+  const text = pick(MESSAGES[kind], rand);
+  if (adminMention) return text.replaceAll("{admin}", adminMention);
+  return text
+    .replace(/(?:^|\s)[^.!?]*\{admin\}[^.!?]*[.!?]/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }

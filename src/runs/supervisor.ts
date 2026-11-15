@@ -88,8 +88,9 @@ export class Supervisor {
     };
   }
 
-  get #admin(): string {
-    return `<@${this.#d.config.adminSlackId}>`;
+  /** The admin mention for failure messages, or null when the admin isn't alerted (their own request). */
+  #adminFor(row: RequestRow): string | null {
+    return row.requesterId === this.#d.config.adminSlackId ? null : `<@${this.#d.config.adminSlackId}>`;
   }
 
   outputsDir(requestId: string): string {
@@ -481,7 +482,7 @@ export class Supervisor {
       error: failed ? result?.summary ?? `T3 run ${view.status}` : null,
     });
     if (failed) {
-      await slack.post(row.channel, row.threadTs, failureMessage("agent", this.#admin, this.#d.rand));
+      await slack.post(row.channel, row.threadTs, failureMessage("agent", this.#adminFor(row), this.#d.rand));
       await this.#alertAdmin(row, `agent reported failure: ${result?.summary ?? view.status}`, view);
     }
     await this.pump();
@@ -538,7 +539,7 @@ export class Supervisor {
     const raw = isKind ? detail ?? String(errOrKind) : errOrKind instanceof Error ? errOrKind.message : String(errOrKind);
     const kind: FailureKind = isKind ? (errOrKind as FailureKind) : classifyFailure(raw);
     this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0 });
-    await this.#setStatus(row, failureMessage(kind, this.#admin, this.#d.rand));
+    await this.#setStatus(row, failureMessage(kind, this.#adminFor(row), this.#d.rand));
     await this.#alertAdmin(row, `${kind}: ${raw}`, view);
     this.#d.log(`request ${row.id} failed (${kind})`, raw);
     await this.pump();

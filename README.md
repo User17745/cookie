@@ -145,6 +145,74 @@ Node runs the TypeScript directly (type stripping), so there's no build step. Co
 | `src/copy/` | Everything Cookie says |
 | `src/store/db.ts` | SQLite state (`node:sqlite`) |
 
+## Monitoring
+
+How to see what Cookie is doing, for people and for agents working on this repo. More on running
+and troubleshooting the service: [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+### In Slack
+- Every answer has a small grey footer: `model (tier) · for @person · T3 thread`. The T3 link
+  opens the agent's full session.
+- Failures post a cookie-themed message in the thread. The admin (`ADMIN_SLACK_ID`) gets a DM
+  with details and links for other people's failures and for runs waiting on an approval in T3.
+- Reactions show pickup: 👀 or a topic emoji when a message is collected, 🍪 for no-run messages,
+  👂 when a channel is switched to listen mode.
+
+### The service
+```bash
+scripts/cookie.sh status   # running? memory, CPU, uptime, last startup line
+scripts/cookie.sh logs     # follow ~/Library/Logs/cookie.log
+```
+Log lines worth knowing:
+
+| Line | Meaning |
+| --- | --- |
+| `Cookie is up as <@U…> · workspace … · max N runs · access: …` | started or restarted |
+| `started turn for <request-id> { thread: '<t3-thread-id>' }` | an agent turn began |
+| `handing <request-id> from answer to agentic` | moved to a bigger tier |
+| `request <request-id> failed (<kind>) …` | a failure was reported to Slack |
+| `custom name/icon needs the chat:write.customize scope …` | Slack app is missing a scope |
+
+### In T3 Code
+Cookie's threads live in the T3 project that contains `COOKIE_WORKSPACE`, titled
+`🍪 [tier] Person: first line`. The model picker in T3's composer can show the wrong model for
+these threads (see Known limitations); the thread's real model is in `t3 thread show`.
+```bash
+t3 thread list --project "$COOKIE_WORKSPACE" --json          # newest first, with status and model
+t3 thread show <t3-thread-id> --json --messages 20          # state and latest messages
+```
+To confirm which model actually answered, check the agent's own session log:
+`~/.claude/projects/<project>/<session>.jsonl` (Claude Code) or `~/.codex/sessions/…` (Codex).
+
+### The SQLite database
+State is in `<COOKIE_WORKSPACE>/cookie.db` (here: `RTR/.cookie/cookie.db`). Open it read-only;
+stop the service (`scripts/cookie.sh stop`) before any manual edit.
+
+- `requests`: one row per Slack conversation: `id`, `channel`, `channelName`, `threadTs`,
+  `requesterName`, `status` (queued, running, done, needs_input, failed), `tier`, `t3ThreadId`,
+  `turns`, `requestText`, `replySummary`, `error`, `createdAt`/`updatedAt` (ms since epoch).
+- `channels`: `channel`, `listen` (1 = listen mode on).
+
+```bash
+DB="$COOKIE_WORKSPACE/cookie.db"
+# Latest requests
+sqlite3 -readonly -header -column "$DB" "SELECT id, channelName, requesterName, tier, status, turns,
+  substr(requestText,1,50) AS asked, datetime(createdAt/1000,'unixepoch','localtime') AS at
+  FROM requests ORDER BY createdAt DESC LIMIT 20;"
+# What's running or queued right now
+sqlite3 -readonly -header -column "$DB" "SELECT id, tier, status, t3ThreadId FROM requests
+  WHERE status IN ('running','queued');"
+# Failures with reasons
+sqlite3 -readonly -header -column "$DB" "SELECT id, requesterName, tier, substr(error,1,80) AS error
+  FROM requests WHERE status = 'failed' ORDER BY updatedAt DESC LIMIT 20;"
+# Tier mix and follow-up rounds, last 7 days
+sqlite3 -readonly -header -column "$DB" "SELECT tier, COUNT(*) AS requests, ROUND(AVG(turns),1) AS avg_turns
+  FROM requests WHERE createdAt > (strftime('%s','now') - 7*86400) * 1000 GROUP BY tier;"
+# Channels in listen mode
+sqlite3 -readonly "$DB" "SELECT channel FROM channels WHERE listen = 1;"
+```
+Run outputs (screenshots, videos, CSVs) are in `<COOKIE_WORKSPACE>/runs/<request-id>/`.
+
 ## Known limitations
 
 - **Reasoning effort isn't applied per tier.** `t3 thread start` has no reasoning option, so each

@@ -46,3 +46,16 @@ describe("classifyFailure", () => {
     expect(failureMessage("quota", "<@UADMIN>", first)).not.toContain("{admin}");
   });
 });
+
+describe("failureMessage without an admin ping", () => {
+  it.each(["quota", "auth", "network", "timeout", "restart", "agent", "unknown"] as const)(
+    "%s doesn't claim anyone was pinged",
+    (kind) => {
+      for (const r of [0, 0.99]) {
+        const m = failureMessage(kind, null, () => r);
+        expect(m).not.toMatch(/pinged|\{admin\}|knows|is on it/);
+        expect(m.length).toBeGreaterThan(10);
+      }
+    },
+  );
+});
