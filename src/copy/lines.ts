@@ -84,7 +84,8 @@ export const lines = {
   queued: (position: number) =>
     position <= 1 ? "You're next in the oven ⏳🍪" : `The oven's full. You're #${position} in line ⏳🍪`,
   dequeued: "Out of the queue, into the oven 🍪",
-  heartbeat: (minutes: number) => `Still baking… (${minutes} min) 🍪`,
+  heartbeat: (minutes: number, note?: string) =>
+    note ? `Still baking (${minutes} min): _${note}_` : `Still baking… (${minutes} min) 🍪`,
   baked: (minutes: number) => `Baked in ${minutes} min 🍪 Answer below.`,
   escalated: "This one needs the big oven, warming it up…",
   interim: (note: string) => `Still baking… ${note}`,

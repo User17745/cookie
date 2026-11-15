@@ -512,6 +512,14 @@ describe("Supervisor", () => {
     expect(slack.posts.some((p) => p.text === "Made it smaller, same PR.")).toBe(true);
   });
 
+  it("shows the agent's latest progress note in the heartbeat", async () => {
+    await sup.submitNew(input({ tier: "code" }));
+    t3.view = { ...t3.view, status: "running", latestRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: "All checks green, running the code review." }] };
+    now += 181_000;
+    await sup.tick();
+    expect(slack.last()).toBe("Still baking (3 min): _All checks green, running the code review._");
+  });
+
   it("records a metrics row per turn with model, tier reason and tokens", async () => {
     usage = { inputTokens: 120, cacheReadTokens: 5000, cacheWriteTokens: 300, outputTokens: 80, reasoningTokens: 0, source: "claude-log" };
     const row = await sup.submitNew(input({ tier: "answer", tierReason: "classifier: default question" }));

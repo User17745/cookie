@@ -490,7 +490,15 @@ export class Supervisor {
 
     if (row.lastHeartbeatAt && now - row.lastHeartbeatAt >= config.heartbeatMs && row.turnStartedAt) {
       store.update(row.id, { lastHeartbeatAt: now });
-      await this.#setStatus(row, lines.heartbeat(Math.max(1, Math.round((now - row.turnStartedAt) / 60_000))));
+      // Show the agent's latest progress note from the current run, if it has written one.
+      const note = view.messages
+        .filter((m) => m.role === "assistant" && m.runId === view.latestRunId && m.runId !== row.baselineRunId)
+        .at(-1)
+        ?.text.replace(/```json cookie-result[\s\S]*```/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 200);
+      await this.#setStatus(row, lines.heartbeat(Math.max(1, Math.round((now - row.turnStartedAt) / 60_000)), note));
     }
   }
 
