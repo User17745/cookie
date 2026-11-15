@@ -1,4 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
@@ -8,9 +11,9 @@ import { Store } from "./store/db.ts";
 import { Supervisor } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
 import { BurstCollector, quietWindowFor } from "./slack/burst.ts";
-import { channelKindOf, route, type IncomingMessage } from "./slack/route.ts";
+import { channelKindOf, route, stripMention, type IncomingMessage } from "./slack/route.ts";
 import { lines, pickOpening } from "./copy/lines.ts";
-import { classifyTier } from "./agent/tiers.ts";
+import { classifyTierWithReason, higherTier } from "./agent/tiers.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
@@ -31,13 +34,34 @@ const slack = new SlackAdapter(app.client, {
   iconUrl: config.iconUrl,
   signatureEmoji: config.signatureEmoji,
 });
-const supervisor = new Supervisor({ config, store, t3, slack, cookieMode });
+const prSkillPath = path.join(root, "skills", "cookie-pr", "SKILL.md");
+const prSkill = existsSync(prSkillPath) ? readFileSync(prSkillPath, "utf8") : "";
+
+// gh lives in ~/.local/bin on this machine, which isn't on the service's PATH.
+const ghBin = process.env.GH_BIN || [path.join(os.homedir(), ".local/bin/gh"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh"].find((p) => existsSync(p)) || "gh";
+const prState = (prUrl: string) =>
+  new Promise<string | null>((resolve) =>
+    execFile(ghBin, ["pr", "view", prUrl, "--json", "state", "-q", ".state"], { timeout: 30_000 }, (err, out) =>
+      resolve(err ? null : out.trim() || null),
+    ),
+  );
+
+const supervisor = new Supervisor({ config, store, t3, slack, cookieMode, prSkill, prState });
+
+interface SlackFile {
+  id: string;
+  name?: string;
+  url_private_download?: string;
+  url_private?: string;
+  size?: number;
+}
 
 interface Collected {
   msg: IncomingMessage;
   text: string;
   anchorTs: string;
   rowId?: string;
+  files: SlackFile[];
 }
 
 const bursts = new BurstCollector<Collected>(
@@ -49,8 +73,14 @@ async function flush(items: Collected[]): Promise<void> {
   const first = items[0]!;
   const { msg } = first;
   const requester = { id: msg.user!, name: await slack.userName(msg.user!) };
-  const texts = items.map((i) => i.text);
-  const tier = classifyTier(texts.join("\n"));
+  const texts = items.map((i) => i.text).filter(Boolean);
+  if (!texts.length) texts.push("(see the attached files)");
+  // Attachments are downloaded into an inbox folder the agent can read.
+  const files = items.flatMap((i) => i.files);
+  const attachments = files.length
+    ? await slack.downloadFiles(files, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`))
+    : [];
+  const { tier, reason: tierReason } = classifyTierWithReason(texts.join("\n"), attachments.length > 0);
   let existing = first.rowId ? store.get(first.rowId) : store.findByThread(msg.channel, first.anchorTs);
 
   if (existing) {
@@ -58,7 +88,7 @@ async function flush(items: Collected[]): Promise<void> {
     if (existing.threadTs !== first.anchorTs) {
       existing = store.update(existing.id, { threadTs: first.anchorTs, aliasTs: null, topLevel: 0 });
     }
-    await supervisor.submitFollowUp(existing, requester, texts, tier);
+    await supervisor.submitFollowUp(existing, requester, texts, higherTier(tier, existing.tier), attachments);
     return;
   }
   // A new request's thread hangs off the last message of the batch: it's where the person
@@ -75,6 +105,8 @@ async function flush(items: Collected[]): Promise<void> {
     messages: texts,
     opening: pickOpening(texts.join("\n")).reply ?? "Preheating the oven 🍪",
     tier,
+    tierReason,
+    attachments,
     topLevel: !msg.threadTs || msg.threadTs === msg.ts,
     // What was said just before, so "the last message was for you" makes sense to the agent.
     recentChat: await slack.recentMessages(msg.channel, first.msg.ts, config.displayName),
@@ -94,7 +126,8 @@ function inConversation(channel: string, user: string): boolean {
 }
 
 app.event("message", async ({ event }) => {
-  const e = event as unknown as Record<string, string | undefined>;
+  const e = event as unknown as Record<string, any>;
+  const files: SlackFile[] = Array.isArray(e.files) ? e.files : [];
   const msg: IncomingMessage = {
     channel: e.channel!,
     channelType: e.channel_type,
@@ -104,6 +137,7 @@ app.event("message", async ({ event }) => {
     text: e.text ?? "",
     ts: e.ts!,
     threadTs: e.thread_ts,
+    hasFiles: files.length > 0,
   };
 
   const r = route(msg, {
@@ -131,8 +165,20 @@ app.event("message", async ({ event }) => {
       }
       return;
     case "retry":
-      await slack.react(msg.channel, msg.ts, "repeat");
-      await supervisor.retry(r.row);
+      if (r.row.status === "failed") {
+        await slack.react(msg.channel, msg.ts, "repeat");
+        await supervisor.retry(r.row);
+        return;
+      }
+      // "try again" on something that didn't fail: treat it as a follow-up.
+      bursts.add(`${msg.channel}:${r.row.threadTs}:${msg.user}`, {
+        msg,
+        text: stripMention(msg.text, botUserId),
+        anchorTs: r.row.threadTs,
+        rowId: r.row.id,
+        files,
+      });
+      await slack.react(msg.channel, msg.ts, "eyes");
       return;
     case "listen":
       store.setListening(msg.channel, r.on);
@@ -140,7 +186,7 @@ app.event("message", async ({ event }) => {
       await slack.post(msg.channel, msg.ts, r.on ? lines.listenOn : lines.listenOff);
       return;
     case "collect": {
-      const count = bursts.add(r.key, { msg, text: r.text, anchorTs: r.anchorTs, rowId: r.row?.id });
+      const count = bursts.add(r.key, { msg, text: r.text, anchorTs: r.anchorTs, rowId: r.row?.id, files });
       await slack.react(msg.channel, msg.ts, count === 1 ? pickOpening(r.text).reaction : "eyes");
       return;
     }

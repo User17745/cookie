@@ -23,8 +23,8 @@ Prefer CLIs (`gh`, `jira`, `sentry`, `newrelic`, etc.) for live information.
 1. Find the right repo from AGENTS.md. Never work in the repo's main checkout: other Cookie
    requests may be running at the same time. Fetch, then create a fresh git worktree from the
    repo's **base branch** (per AGENTS.md: `dev` where it exists, otherwise `uat`) on a new
-   branch named `cookie/<short-slug>`. For a follow-up in the same thread, keep using the
-   same worktree and branch.
+   branch named `cookie/<short-slug>`, inside the requester's working folder (given below).
+   For a follow-up in the same thread, keep using the same worktree and branch.
 2. Follow the workspace's spec-driven and test-driven workflow: write or update the spec and
    tests first, then implement, keeping the change as small as possible.
 3. Run the repo's lint and full test suite. Don't open a PR with failing tests. If you can't
@@ -39,9 +39,10 @@ Prefer CLIs (`gh`, `jira`, `sentry`, `newrelic`, etc.) for live information.
    repo (under `<branch-slug>/`), so feature branches stay clean, and link them from the PR
    description with their `https://github.com/<owner>/<repo>/blob/cookie-assets/...?raw=true`
    URLs. Mention that the video is in the Slack thread.
-7. Open a PR **into the base branch, never into `main` or any production branch**, with: what
-   was asked (quote the Slack request), what changed, test results, before/after images, and a
-   link to the Slack thread.
+7. Open a PR **into the base branch, never into `main` or any production branch**, following the
+   "Pull requests" section below (title, description, evidence, risk).
+8. Watch the PR's CI checks until they pass, fixing failures on the same branch (see "Pull
+   requests"). Report `done` only when checks are green, and put the PR URL in `prUrl`.
 
 ## Safety
 

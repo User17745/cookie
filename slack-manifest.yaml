@@ -21,6 +21,7 @@ oauth_config:
       - chat:write.customize
       - reactions:write
       - files:write
+      - files:read
       - users:read
       - channels:read
       - groups:read

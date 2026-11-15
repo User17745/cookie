@@ -1,4 +1,4 @@
-import { createReadStream } from "node:fs";
+import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { App } from "@slack/bolt";
 import type { SlackPort } from "../runs/supervisor.ts";
@@ -66,6 +66,41 @@ export class SlackAdapter implements SlackPort {
 
   async remove(channel: string, ts: string) {
     await this.#client.chat.delete({ channel, ts });
+  }
+
+  /**
+   * Downloads files attached to a Slack message into `destDir` and returns their local paths.
+   * Needs the files:read scope. Skips anything over `maxBytes`.
+   */
+  async downloadFiles(
+    files: Array<{ id: string; name?: string; url_private_download?: string; url_private?: string; size?: number }>,
+    destDir: string,
+    maxBytes = 50 * 1024 * 1024,
+  ): Promise<string[]> {
+    const token = this.#client.token;
+    if (!token || !files.length) return [];
+    mkdirSync(destDir, { recursive: true });
+    const saved: string[] = [];
+    for (const f of files.slice(0, 10)) {
+      const url = f.url_private_download ?? f.url_private;
+      if (!url || (f.size ?? 0) > maxBytes) continue;
+      try {
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        const type = res.headers.get("content-type") ?? "";
+        // Without files:read, Slack answers with its HTML login page instead of the file.
+        if (!res.ok || type.startsWith("text/html")) {
+          console.warn(`[cookie] couldn't download ${f.name ?? f.id} (needs the files:read scope?)`);
+          continue;
+        }
+        const safe = (f.name ?? f.id).replace(/[^\w.\- ]+/g, "_").slice(0, 120);
+        const file = path.join(destDir, `${f.id}-${safe}`);
+        writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+        saved.push(file);
+      } catch (err) {
+        console.warn(`[cookie] download failed for ${f.name ?? f.id}`, err);
+      }
+    }
+    return saved;
   }
 
   async update(channel: string, ts: string, text: string) {
@@ -147,7 +182,8 @@ export class SlackAdapter implements SlackPort {
         if (m.subtype && m.subtype !== "bot_message" && m.subtype !== "thread_broadcast") continue;
         const text = (m.text ?? "").trim();
         if (!text) continue;
-        const who = m.bot_id ? botName : m.user ? await this.userName(m.user) : "someone";
+        // Include the Slack ID so two people with the same name stay distinct.
+        const who = m.bot_id ? botName : m.user ? `${await this.userName(m.user)} (${m.user})` : "someone";
         out.push({ who, text });
       }
       return out;

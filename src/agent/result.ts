@@ -13,6 +13,11 @@ export interface CookieResult {
   prUrl?: string;
   tests?: { passed?: number; failed?: number; command?: string };
   media?: Array<{ kind: string; path: string }>;
+  /** DMs only: reply inline (chat-like) or in a thread (longer, detailed answers). */
+  delivery?: "inline" | "thread";
+  /** Lasting facts to remember about the requester / to drop. */
+  remember?: string[];
+  forget?: string[];
 }
 
 const STATUSES = new Set<CookieStatus>(["done", "needs_input", "failed", "answered", "escalate"]);
@@ -47,6 +52,11 @@ export function parseAgentReply(text: string): { reply: string; result: CookieRe
     prUrl: str(r.prUrl),
   };
   if (isTier(r.escalateTo)) result.escalateTo = r.escalateTo;
+  if (r.delivery === "inline" || r.delivery === "thread") result.delivery = r.delivery;
+  const strings = (v: unknown) =>
+    Array.isArray(v) ? v.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()).slice(0, 10) : undefined;
+  result.remember = strings(r.remember);
+  result.forget = strings(r.forget);
   if (result.status === "escalate" && !result.escalateTo) result.status = "answered";
   if (Array.isArray(r.questions)) result.questions = r.questions.filter((q): q is string => typeof q === "string");
   if (r.tests && typeof r.tests === "object") result.tests = r.tests as CookieResult["tests"];

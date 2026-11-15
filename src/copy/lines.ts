@@ -87,6 +87,10 @@ export const lines = {
   heartbeat: (minutes: number) => `Still baking… (${minutes} min) 🍪`,
   baked: (minutes: number) => `Baked in ${minutes} min 🍪 Answer below.`,
   escalated: "This one needs the big oven, warming it up…",
+  prMerged: (who: string, prUrl: string) =>
+    `${who} your change was merged 🎉 (<${prUrl}|pull request>). It'll show up on the dev site after the next deploy.`,
+  prClosed: (who: string, prUrl: string) =>
+    `${who} heads-up: the <${prUrl}|pull request> was closed without merging. Reply here if you'd like me to pick it up again.`,
   listenOn: "Listening here now: I'll pick up every message in this channel, no tag needed. Say `@cook stop listening` to switch back.",
   listenOff: "Okay, I'll only answer here when someone tags me or calls me by name.",
   addedToBatch: "Added to the current batch 🍪 I'll pick it up right after this step.",

@@ -47,6 +47,12 @@ export interface RequestRow {
   aliasTs: string | null;
   /** JSON: the chat's last messages before the request (kept so a tier hand-off can pass them on). */
   recentChat: string | null;
+  /** Why the current tier was chosen (classifier match, escalation, follow-up). */
+  tierReason: string | null;
+  /** Pull request opened for this conversation, and its last known state (OPEN, MERGED, CLOSED). */
+  prUrl: string | null;
+  prState: string | null;
+  prCheckedAt: number | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -80,10 +86,34 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["turns", "INTEGER NOT NULL DEFAULT 0"],
   ["aliasTs", "TEXT"],
   ["recentChat", "TEXT"],
+  ["tierReason", "TEXT"],
+  ["prUrl", "TEXT"],
+  ["prState", "TEXT"],
+  ["prCheckedAt", "INTEGER"],
   ["error", "TEXT"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
 ];
+
+export interface TurnMetrics {
+  requestId: string;
+  turn: number;
+  tier: string;
+  tierReason?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  t3ThreadId?: string | null;
+  t3RunId?: string | null;
+  status?: string | null;
+  inputTokens?: number | null;
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  outputTokens?: number | null;
+  reasoningTokens?: number | null;
+  usageSource?: string | null;
+  durationMs?: number | null;
+  prUrl?: string | null;
+}
 
 export type NewRequest = Pick<
   RequestRow,
@@ -108,6 +138,64 @@ export class Store {
     for (const [c, t] of COLUMNS) if (!existing.has(c)) this.#db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t};`);
     this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS requests_thread ON requests(channel, threadTs);`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS channels (channel TEXT PRIMARY KEY, listen INTEGER NOT NULL DEFAULT 0);`);
+    // One row per agent turn: what ran, why, and what it cost. Everything else is derived later.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS turn_metrics (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      requestId TEXT NOT NULL, turn INTEGER NOT NULL, tier TEXT NOT NULL, tierReason TEXT,
+      provider TEXT, model TEXT, t3ThreadId TEXT, t3RunId TEXT,
+      status TEXT, inputTokens INTEGER, cacheReadTokens INTEGER, cacheWriteTokens INTEGER,
+      outputTokens INTEGER, reasoningTokens INTEGER, usageSource TEXT,
+      durationMs INTEGER, prUrl TEXT, createdAt INTEGER NOT NULL);`);
+    // Long-lived facts about people, keyed by Slack user ID (names aren't unique).
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS memories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      userId TEXT NOT NULL, userName TEXT NOT NULL, fact TEXT NOT NULL,
+      createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
+      UNIQUE(userId, fact));`);
+  }
+
+  recordTurn(m: TurnMetrics): void {
+    const cols = Object.keys(m) as Array<keyof TurnMetrics>;
+    this.#db
+      .prepare(`INSERT INTO turn_metrics (${cols.join(", ")}, createdAt) VALUES (${cols.map(() => "?").join(", ")}, ?)`)
+      .run(...cols.map((c) => (m[c] ?? null) as string | number | null), this.#now());
+  }
+
+  turnMetrics(requestId: string): Array<TurnMetrics & { createdAt: number }> {
+    return this.#db.prepare(`SELECT * FROM turn_metrics WHERE requestId = ? ORDER BY id`).all(requestId) as never;
+  }
+
+  /** What Cookie remembers about a person (by Slack ID), oldest first. */
+  memoriesFor(userId: string, limit = 20): Array<{ id: number; fact: string }> {
+    return this.#db
+      .prepare(`SELECT id, fact FROM memories WHERE userId = ? ORDER BY updatedAt DESC, id DESC LIMIT ?`)
+      .all(userId, limit)
+      .reverse() as never;
+  }
+
+  remember(userId: string, userName: string, fact: string): void {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `INSERT INTO memories (userId, userName, fact, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(userId, fact) DO UPDATE SET updatedAt = excluded.updatedAt, userName = excluded.userName`,
+      )
+      .run(userId, userName, fact.trim(), now, now);
+  }
+
+  /** Removes facts about a person that contain the given text (case-insensitive). */
+  forget(userId: string, text: string): number {
+    const r = this.#db
+      .prepare(`DELETE FROM memories WHERE userId = ? AND lower(fact) LIKE ?`)
+      .run(userId, `%${text.trim().toLowerCase()}%`);
+    return Number(r.changes);
+  }
+
+  /** Requests with an open PR that Cookie should keep an eye on. */
+  openPrRequests(): RequestRow[] {
+    return this.#db
+      .prepare(`SELECT * FROM requests WHERE prUrl IS NOT NULL AND (prState IS NULL OR prState = 'OPEN')`)
+      .all() as unknown as RequestRow[];
   }
 
   /** Channels in "listen" mode: Cookie answers every top-level message there, no tag needed. */
@@ -144,6 +232,10 @@ export class Store {
       turns: 0,
       aliasTs: null,
       recentChat: null,
+      tierReason: null,
+      prUrl: null,
+      prState: null,
+      prCheckedAt: null,
       error: null,
       createdAt: now,
       updatedAt: now,

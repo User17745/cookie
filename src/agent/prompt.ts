@@ -21,6 +21,18 @@ export interface PromptContext {
   handoff?: string;
   /** The channel's latest messages before this request, oldest first. */
   recentChat?: Array<{ who: string; text: string }>;
+  /** Files attached to the message(s), downloaded locally (absolute paths). */
+  attachments?: string[];
+  /** Lasting facts Cookie remembers about the requester. */
+  memories?: string[];
+  /** The requester's own working folder for code changes (worktrees go here). */
+  workDir?: string;
+  /** The PR-writing skill, included for the code tier. */
+  prSkill?: string;
+}
+
+function clip(s: string, n: number): string {
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
 function recentChatSection(ctx: PromptContext): string[] {
@@ -33,10 +45,6 @@ function recentChatSection(ctx: PromptContext): string[] {
   ];
 }
 
-function clip(s: string, n: number): string {
-  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
-}
-
 function historySection(ctx: PromptContext): string[] {
   if (!ctx.history?.length) return [];
   return [
@@ -46,6 +54,29 @@ function historySection(ctx: PromptContext): string[] {
       (h) => `- ${h.when}: asked "${clip(h.asked.replace(/\s+/g, " "), 200)}"${h.answer ? ` → ${clip(h.answer, 240)}` : ""}`,
     ),
     "You've talked before, so don't introduce yourself or list what you can do again unless asked.",
+  ];
+}
+
+function memorySection(ctx: PromptContext): string[] {
+  return [
+    "",
+    `## What you remember about ${ctx.requesterName} (Slack ID ${ctx.requesterId})`,
+    ...(ctx.memories?.length ? ctx.memories.map((m) => `- ${m}`) : ["- Nothing yet."]),
+    "People are identified by Slack ID, not name: two teammates can share a name, so never apply",
+    "what you know about one person to another. Add lasting, useful facts about the requester",
+    '(role, team, what they own, how they like answers) to "remember"; put outdated ones in "forget".',
+    "Don't store secrets or personal data.",
+  ];
+}
+
+function attachmentSection(ctx: PromptContext): string[] {
+  if (!ctx.attachments?.length) return [];
+  return [
+    "",
+    "## Attached files",
+    "The requester attached these (screenshots, documents, recordings). Open and look at them; they",
+    "are usually the most important part of the request:",
+    ...ctx.attachments.map((p) => `- ${p}`),
   ];
 }
 
@@ -67,6 +98,35 @@ function tierSection(tier: Tier): string[] {
   ];
 }
 
+function codeSection(ctx: PromptContext): string[] {
+  if (ctx.tier !== "code") return [];
+  return [
+    ...(ctx.workDir
+      ? [
+          "",
+          "## Your working folder",
+          `Create git worktrees for this person's changes under ${ctx.workDir}`,
+          "(one subfolder per repo and branch), never inside the main checkouts of the repos.",
+        ]
+      : []),
+    ...(ctx.prSkill ? ["", "## Pull requests", ctx.prSkill.replace(/^---[\s\S]*?---\s*/, "").trim()] : []),
+  ];
+}
+
+function deliverySection(ctx: PromptContext): string[] {
+  if (ctx.channelKind !== "dm" && ctx.channelKind !== "group_dm") return [];
+  return [
+    "",
+    "## Replying in a DM",
+    'Choose how to reply with "delivery":',
+    '- "inline": a chat-style reply in the conversation, like texting. Best for short answers and',
+    "  small talk. You may split it into a few short messages, like a person texting, by putting a line",
+    "  with only `---` between them (at most 3, each a sentence or two).",
+    '- "thread": one fuller reply in a thread under their message. Best for detailed answers,',
+    "  investigations, lists, tables and anything with a PR or files.",
+  ];
+}
+
 function handoffSection(ctx: PromptContext): string[] {
   if (!ctx.handoff) return [];
   return ["", "## Earlier in this Slack thread", ctx.handoff, "Continue from here; don't repeat what was already said."];
@@ -75,7 +135,8 @@ function handoffSection(ctx: PromptContext): string[] {
 const RESULT_FORMAT = [
   "End your final message with this block (no text after it):",
   "```json cookie-result",
-  '{ "status": "done | needs_input | failed | answered | escalate", "escalateTo": "", "summary": "", "questions": [],',
+  '{ "status": "done | needs_input | failed | answered | escalate", "escalateTo": "", "summary": "",',
+  '  "questions": [], "delivery": "inline | thread", "remember": [], "forget": [],',
   '  "repo": "", "branch": "", "prUrl": "", "tests": { "passed": 0, "failed": 0, "command": "" },',
   '  "media": [{ "kind": "before | after | video | file", "path": "<absolute path inside the outputs folder>" }] }',
   "```",
@@ -100,6 +161,8 @@ export function buildInitialPrompt(ctx: PromptContext, cookieMode: string): stri
   return [
     cookieMode.trim(),
     ...tierSection(ctx.tier),
+    ...codeSection(ctx),
+    ...deliverySection(ctx),
     "",
     "## This request",
     `- Request ID: ${ctx.requestId}`,
@@ -107,9 +170,11 @@ export function buildInitialPrompt(ctx: PromptContext, cookieMode: string): stri
     ctx.permalink ? `- Slack thread: ${ctx.permalink}` : "",
     `- Bot owner (Slack ID ${ctx.adminSlackId}) is ${ctx.requesterId === ctx.adminSlackId ? "the requester" : "NOT the requester"}.`,
     `- Outputs folder for screenshots, videos and other files: ${ctx.outputsDir}`,
+    ...memorySection(ctx),
     ...historySection(ctx),
     ...recentChatSection(ctx),
     ...handoffSection(ctx),
+    ...attachmentSection(ctx),
     "",
     "Message(s):",
     quoted(ctx.messages),
@@ -124,6 +189,7 @@ export function buildFollowUpPrompt(ctx: PromptContext): string {
   return [
     `Follow-up from ${ctx.requesterName} (Slack ID ${ctx.requesterId}) in the same Slack thread.`,
     `Keep following the ${ctx.botName} mode and tier instructions from the first message. Outputs folder: ${ctx.outputsDir}`,
+    ...attachmentSection(ctx),
     "",
     quoted(ctx.messages),
     "",

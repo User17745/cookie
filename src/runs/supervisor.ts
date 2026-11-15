@@ -9,6 +9,7 @@ import { lines, type Rand } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { tierRank, type Tier } from "../agent/tiers.ts";
+import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 
 export interface SlackPort {
   /** Posts in a thread (or top-level when threadTs is null) and returns the new message's ts.
@@ -46,6 +47,10 @@ export interface NewRequestInput {
   topLevel?: boolean;
   /** The channel's latest messages before the request, oldest first (for context). */
   recentChat?: Array<{ who: string; text: string }>;
+  /** Why the classifier picked this tier (recorded with metrics). */
+  tierReason?: string;
+  /** Local paths of files attached to the message(s). */
+  attachments?: string[];
 }
 
 /** Short answers to top-level messages in DMs go inline instead of into a thread. */
@@ -67,12 +72,23 @@ export interface SupervisorDeps {
   t3: T3Port;
   slack: SlackPort;
   cookieMode: string;
+  /** The PR-writing skill, added to code-tier prompts. */
+  prSkill?: string;
+  /** Token usage for the latest turn (defaults to reading the agents' session logs). */
+  usage?: (provider: string | undefined, requestId: string, sinceMs: number) => TurnUsage | null;
+  /** A PR's state (OPEN, MERGED, CLOSED), for follow-ups. Null when unknown. */
+  prState?: (prUrl: string) => Promise<string | null>;
+  /** Pause between paced reply bubbles. */
+  sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   rand?: Rand;
   log?: (msg: string, extra?: unknown) => void;
 }
 
 const MAX_POLL_FAILURES = 5;
+/** How often to check open PRs for merges. */
+const PR_CHECK_MS = 5 * 60_000;
+const MAX_BUBBLES = 3;
 const MAX_MEDIA = 10;
 
 export class Supervisor {
@@ -83,6 +99,10 @@ export class Supervisor {
     this.#d = {
       now: Date.now,
       rand: Math.random,
+      prSkill: "",
+      usage: latestTurnUsage,
+      prState: async () => null,
+      sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)),
       log: (msg, extra) => console.log(`[cookie] ${msg}`, extra ?? ""),
       ...deps,
     };
@@ -95,6 +115,12 @@ export class Supervisor {
 
   outputsDir(requestId: string): string {
     return path.join(this.#d.config.workspace, "runs", requestId);
+  }
+
+  /** Each person's own folder for code work: <workspace>/users/<SlackID>-<firstname>. */
+  userDir(userId: string, name: string): string {
+    const first = (name.trim().split(/\s+/)[0] ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+    return path.join(this.#d.config.workspace, "users", first ? `${userId}-${first}` : userId);
   }
 
   #ctx(row: RequestRow, requester: Requester, messages: string[]): PromptContext {
@@ -110,7 +136,15 @@ export class Supervisor {
       outputsDir: this.outputsDir(row.id),
       messages,
       tier: row.tier,
+      memories: this.#d.store.memoriesFor(row.requesterId).map((m) => m.fact),
+      workDir: row.tier === "code" ? this.#ensureDir(this.userDir(row.requesterId, row.requesterName)) : undefined,
+      prSkill: row.tier === "code" ? this.#d.prSkill || undefined : undefined,
     };
+  }
+
+  #ensureDir(dir: string): string {
+    mkdirSync(dir, { recursive: true });
+    return dir;
   }
 
   #history(row: RequestRow) {
@@ -125,16 +159,23 @@ export class Supervisor {
    * Moves a conversation to a fresh T3 thread on a bigger tier. T3 threads keep their model for
    * life, so stepping up means starting over, with what happened so far passed in as context.
    */
-  #handOff(row: RequestRow, tier: Tier, messages: string[], handoff: string): RequestRow {
+  #handOff(row: RequestRow, tier: Tier, messages: string[], handoff: string, reason: string, attachments?: string[]): RequestRow {
     const requester = { id: row.requesterId, name: row.requesterName };
     const moved = { ...row, tier };
     const prompt = buildInitialPrompt(
-      { ...this.#ctx(moved, requester, messages), history: this.#history(row), recentChat: parseChat(row.recentChat), handoff },
+      {
+        ...this.#ctx(moved, requester, messages),
+        history: this.#history(row),
+        recentChat: parseChat(row.recentChat),
+        handoff,
+        attachments,
+      },
       this.#d.cookieMode,
     );
     this.#d.log(`handing ${row.id} from ${row.tier} to ${tier}`);
     return this.#d.store.update(row.id, {
       tier,
+      tierReason: reason,
       t3ThreadId: null,
       baselineRunId: null,
       status: "queued",
@@ -161,11 +202,17 @@ export class Supervisor {
       channelName: input.channelName ?? null,
       permalink: input.permalink ?? null,
       tier: input.tier,
+      tierReason: input.tierReason ?? null,
       topLevel: input.topLevel ? 1 : 0,
     });
     mkdirSync(this.outputsDir(id), { recursive: true });
     const prompt = buildInitialPrompt(
-      { ...this.#ctx(row, input.requester, input.messages), history: this.#history(row), recentChat: input.recentChat },
+      {
+        ...this.#ctx(row, input.requester, input.messages),
+        history: this.#history(row),
+        recentChat: input.recentChat,
+        attachments: input.attachments,
+      },
       this.#d.cookieMode,
     );
     const statusText = input.messages.length > 1 ? `${input.opening}\n${lines.batch(input.messages.length)}` : input.opening;
@@ -186,9 +233,15 @@ export class Supervisor {
    * if that's above the thread's current tier (and nothing is running), the conversation moves
    * to a bigger model.
    */
-  async submitFollowUp(row: RequestRow, requester: Requester, messages: string[], tier: Tier = row.tier): Promise<void> {
+  async submitFollowUp(
+    row: RequestRow,
+    requester: Requester,
+    messages: string[],
+    tier: Tier = row.tier,
+    attachments?: string[],
+  ): Promise<void> {
     const { store, slack, t3 } = this.#d;
-    const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages));
+    const prompt = buildFollowUpPrompt({ ...this.#ctx(row, requester, messages), attachments });
 
     if (row.status !== "running" && row.status !== "queued" && tierRank(tier) > tierRank(row.tier)) {
       const handoff = [
@@ -197,7 +250,7 @@ export class Supervisor {
       ]
         .filter(Boolean)
         .join("\n");
-      this.#handOff(row, tier, messages, handoff);
+      this.#handOff(row, tier, messages, handoff, `follow-up needs ${tier} (was ${row.tier})`, attachments);
       store.update(row.id, { pendingStatus: lines.followUp, statusMsgTs: null });
       await this.pump();
       return;
@@ -323,6 +376,7 @@ export class Supervisor {
           this.#d.log(`check failed for ${row.id}`, err);
         }
       }
+      await this.#checkPrs();
       await this.pump();
     } finally {
       this.#ticking = false;
@@ -395,6 +449,8 @@ export class Supervisor {
     const remaining = Math.max(0, row.pendingTurns - 1);
     const t3Failed = FAILED_STATUSES.has(view.status);
     const result: CookieResult | null = parsed.result;
+    this.#recordMetrics(row, view, result);
+    this.#updateMemory(row, result);
 
     if (t3Failed && !parsed.reply) {
       store.update(row.id, { baselineRunId: view.latestRunId });
@@ -413,30 +469,41 @@ export class Supervisor {
       ]
         .filter(Boolean)
         .join("\n");
-      const moved = this.#handOff(row, result.escalateTo, asked.length ? asked : [row.requestText ?? ""], handoff);
+      const moved = this.#handOff(
+        row,
+        result.escalateTo,
+        asked.length ? asked : [row.requestText ?? ""],
+        handoff,
+        `escalated by ${row.tier} agent`,
+        attachmentPaths(row.lastPrompt ?? ""),
+      );
       store.update(moved.id, { pendingStatus: moved.statusMsgTs ? null : lines.escalated, pendingTurns: 0 });
       await this.pump();
       return;
     }
 
-    // Short answers to top-level DM messages go inline, like a person would reply; everything
-    // else goes in the thread. Replies under an inline answer still reach this conversation.
+    // In DMs, the model picks: "inline" (chat-like, maybe a few short bubbles) or "thread"
+    // (one fuller reply). Without a choice, short answers to top-level messages go inline.
+    // Anything with a PR or files always goes in the thread, as do channels.
     const replyText = parsed.reply || "_(The agent finished without a reply.)_";
+    const inDm = row.channelKind === "dm" || row.channelKind === "group_dm";
+    const canInline =
+      inDm && !!row.topLevel && row.turns === 0 && remaining === 0 && !result?.prUrl && !result?.media?.length;
     const inline =
-      !!row.topLevel &&
-      row.turns === 0 &&
-      remaining === 0 &&
-      (row.channelKind === "dm" || row.channelKind === "group_dm") &&
-      (row.tier === "chat" || row.tier === "answer") &&
-      !result?.prUrl &&
-      !result?.media?.length &&
-      replyText.length <= INLINE_MAX_CHARS;
+      canInline &&
+      (result?.delivery === "inline" ||
+        (!result?.delivery && (row.tier === "chat" || row.tier === "answer") && replyText.length <= INLINE_MAX_CHARS));
 
-    // Post the answer as a new message (Slack doesn't notify on edits), then remove the status
+    // Post the answer as new message(s) (Slack doesn't notify on edits), then remove the status
     // message, which has done its job. If it can't be deleted, shrink it to a short "done" line.
-    const replyTs = await slack.post(row.channel, inline ? null : row.threadTs, replyText, {
-      footer: this.#footer(row, view),
-    });
+    const bubbles = inline ? splitBubbles(replyText) : [replyText];
+    let replyTs: string | undefined;
+    for (const [i, text] of bubbles.entries()) {
+      if (i > 0) await this.#d.sleep(Math.min(2500, 600 + text.length * 15));
+      const last = i === bubbles.length - 1;
+      const ts = await slack.post(row.channel, inline ? null : row.threadTs, text, last ? { footer: this.#footer(row, view) } : {});
+      replyTs ??= ts;
+    }
     if (inline && replyTs) store.update(row.id, { aliasTs: replyTs });
     if (row.statusMsgTs) {
       try {
@@ -451,6 +518,7 @@ export class Supervisor {
       pendingStatus: null,
       turns: row.turns + 1,
       replySummary: (result?.summary ?? parsed.reply).replace(/\s+/g, " ").slice(0, 300) || null,
+      ...(result?.prUrl && result.prUrl !== row.prUrl ? { prUrl: result.prUrl, prState: "OPEN", prCheckedAt: this.#d.now() } : {}),
     });
 
     await this.#uploadMedia(row, result);
@@ -486,6 +554,52 @@ export class Supervisor {
       await this.#alertAdmin(row, `agent reported failure: ${result?.summary ?? view.status}`, view);
     }
     await this.pump();
+  }
+
+  /** One metrics row per finished turn: model, tier and why, tokens, duration, PR. */
+  #recordMetrics(row: RequestRow, view: ThreadView, result: CookieResult | null): void {
+    try {
+      const usage = this.#d.usage(view.providerInstanceId, row.id, (row.turnStartedAt ?? row.createdAt) - 60_000);
+      this.#d.store.recordTurn({
+        requestId: row.id,
+        turn: row.turns + 1,
+        tier: row.tier,
+        tierReason: row.tierReason,
+        provider: view.providerInstanceId ?? null,
+        model: view.model ?? null,
+        t3ThreadId: row.t3ThreadId,
+        t3RunId: view.latestRunId,
+        status: result?.status ?? view.status,
+        inputTokens: usage?.inputTokens ?? null,
+        cacheReadTokens: usage?.cacheReadTokens ?? null,
+        cacheWriteTokens: usage?.cacheWriteTokens ?? null,
+        outputTokens: usage?.outputTokens ?? null,
+        reasoningTokens: usage?.reasoningTokens ?? null,
+        usageSource: usage?.source ?? null,
+        durationMs: row.turnStartedAt ? this.#d.now() - row.turnStartedAt : null,
+        prUrl: result?.prUrl ?? null,
+      });
+    } catch (err) {
+      this.#d.log(`metrics failed for ${row.id}`, err);
+    }
+  }
+
+  /** Applies the agent's remember/forget notes about the requester (by Slack ID). */
+  #updateMemory(row: RequestRow, result: CookieResult | null): void {
+    for (const f of result?.forget ?? []) this.#d.store.forget(row.requesterId, f);
+    for (const f of result?.remember ?? []) this.#d.store.remember(row.requesterId, row.requesterName, f.slice(0, 300));
+  }
+
+  /** Checks open PRs now and then, and tells the requester when theirs is merged or closed. */
+  async #checkPrs(): Promise<void> {
+    const now = this.#d.now();
+    for (const row of this.#d.store.openPrRequests()) {
+      if (row.prCheckedAt && now - row.prCheckedAt < PR_CHECK_MS) continue;
+      const state = await this.#d.prState(row.prUrl!).catch(() => null);
+      this.#d.store.update(row.id, { prCheckedAt: now, ...(state ? { prState: state } : {}) });
+      if (state === "MERGED") await this.#d.slack.post(row.channel, row.threadTs, lines.prMerged(`<@${row.requesterId}>`, row.prUrl!));
+      if (state === "CLOSED") await this.#d.slack.post(row.channel, row.threadTs, lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
+    }
   }
 
   /** Small grey line under each answer: model, requester (outside DMs) and the T3 thread. */
@@ -586,4 +700,23 @@ function parseChat(json: string | null): Array<{ who: string; text: string }> | 
   } catch {
     return undefined;
   }
+}
+
+/** Splits an inline reply into at most MAX_BUBBLES chat-style messages at "---" lines. */
+export function splitBubbles(text: string): string[] {
+  const parts = text.split(/\n\s*-{3,}\s*\n/).map((t) => t.trim()).filter(Boolean);
+  if (parts.length <= MAX_BUBBLES) return parts.length ? parts : [text];
+  return [...parts.slice(0, MAX_BUBBLES - 1), parts.slice(MAX_BUBBLES - 1).join("\n\n")];
+}
+
+/** Attachment paths listed in a prompt's "Attached files" section. */
+function attachmentPaths(prompt: string): string[] | undefined {
+  const i = prompt.indexOf("## Attached files");
+  if (i < 0) return undefined;
+  const paths = prompt
+    .slice(i)
+    .split("\n")
+    .filter((l) => l.startsWith("- /"))
+    .map((l) => l.slice(2).trim());
+  return paths.length ? paths : undefined;
 }

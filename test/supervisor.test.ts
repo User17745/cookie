@@ -6,6 +6,8 @@ import { Supervisor, type NewRequestInput, type SlackPort } from "../src/runs/su
 import { Store } from "../src/store/db.ts";
 import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
 import { DEFAULT_TIER_MODELS } from "../src/agent/tiers.ts";
+import type { TurnUsage } from "../src/agent/usage.ts";
+import { splitBubbles } from "../src/runs/supervisor.ts";
 
 interface Post {
   channel: string;
@@ -94,6 +96,8 @@ describe("Supervisor", () => {
   let store: Store;
   let workspace: string;
   let sup: Supervisor;
+  let usage: TurnUsage | null;
+  let prState: string | null;
 
   const input = (over: Partial<NewRequestInput> = {}): NewRequestInput => ({
     channel: "C1",
@@ -123,6 +127,10 @@ describe("Supervisor", () => {
       t3,
       slack,
       cookieMode: "# Cookie mode",
+      prSkill: "---\nname: cookie-pr\n---\n# Cookie PR\nWatch CI with gh pr checks.",
+      usage: () => usage,
+      prState: async () => prState,
+      sleep: async () => {},
       now: () => now,
       rand: () => 0,
       log: () => {},
@@ -131,6 +139,8 @@ describe("Supervisor", () => {
 
   beforeEach(() => {
     now = 1_000_000;
+    usage = null;
+    prState = null;
     slack = new FakeSlack();
     t3 = new FakeT3();
     store = new Store(":memory:", () => now);
@@ -382,6 +392,97 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.tier).toBe("code");
   });
 
+  it("records a metrics row per turn with model, tier reason and tokens", async () => {
+    usage = { inputTokens: 120, cacheReadTokens: 5000, cacheWriteTokens: 300, outputTokens: 80, reasoningTokens: 0, source: "claude-log" };
+    const row = await sup.submitNew(input({ tier: "answer", tierReason: "classifier: default question" }));
+    now += 4_000;
+    t3.finish("run:1", "ok" + result({ status: "answered" }));
+    await sup.tick();
+    expect(store.turnMetrics(row.id)).toMatchObject([
+      {
+        turn: 1,
+        tier: "answer",
+        tierReason: "classifier: default question",
+        model: "claude-opus-5-5",
+        provider: "claudeAgent",
+        inputTokens: 120,
+        cacheReadTokens: 5000,
+        cacheWriteTokens: 300,
+        outputTokens: 80,
+        usageSource: "claude-log",
+        durationMs: 4000,
+      },
+    ]);
+  });
+
+  it("remembers and forgets facts by Slack ID, and shows them only to that person", async () => {
+    await sup.submitNew(input({ requester: { id: "U1", name: "Priya" } }));
+    t3.finish("run:1", "ok" + result({ status: "answered", remember: ["Owns the campaign site", "Prefers tables"] }));
+    await sup.tick();
+    expect(store.memoriesFor("U1").map((m) => m.fact)).toEqual(["Owns the campaign site", "Prefers tables"]);
+
+    // Another Priya (different Slack ID) gets none of it.
+    await sup.submitNew(input({ threadTs: "8.8", requester: { id: "U9", name: "Priya" } }));
+    expect(t3.started.at(-1)!.prompt).not.toContain("Prefers tables");
+
+    await sup.submitNew(input({ threadTs: "9.9", requester: { id: "U1", name: "Priya" } }));
+    const prompt = t3.started.at(-1)!.prompt;
+    expect(prompt).toContain("- Prefers tables");
+    expect(prompt).toContain("(Slack ID U1)");
+    t3.finish("run:1", "ok" + result({ status: "answered", forget: ["tables"] }));
+    await sup.tick();
+    expect(store.memoriesFor("U1").map((m) => m.fact)).toEqual(["Owns the campaign site"]);
+  });
+
+  it("passes attachments to the agent", async () => {
+    await sup.submitNew(input({ tier: "agentic", attachments: ["/w/inbox/x/F1-screenshot.png"] }));
+    const prompt = t3.started.at(-1)!.prompt;
+    expect(prompt).toContain("## Attached files");
+    expect(prompt).toContain("- /w/inbox/x/F1-screenshot.png");
+  });
+
+  it("gives code work a per-person folder and the PR skill", async () => {
+    await sup.submitNew(input({ tier: "code", requester: { id: "U1", name: "Priya Sharma" } }));
+    const prompt = t3.started.at(-1)!.prompt;
+    expect(prompt).toContain(path.join(workspace, "users", "U1-priya"));
+    expect(prompt).toContain("Watch CI with gh pr checks.");
+    expect(prompt).not.toContain("name: cookie-pr"); // frontmatter stripped
+    await sup.submitNew(input({ threadTs: "2.2", tier: "chat" }));
+    expect(t3.started.at(-1)!.prompt).not.toContain("## Pull requests");
+  });
+
+  it("lets the model choose inline bubbles or a thread in DMs", async () => {
+    await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "1.1", tier: "answer", topLevel: true }));
+    t3.finish("run:1", "Sure!\n---\nThe hero is the Tax Relax banner." + result({ status: "answered", delivery: "inline" }));
+    await sup.tick();
+    expect(slack.posts.map((p) => [p.threadTs, p.text, !!p.footer])).toEqual([
+      [null, "Sure!", false],
+      [null, "The hero is the Tax Relax banner.", true],
+    ]);
+
+    await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "2.2", tier: "chat", topLevel: true }));
+    t3.finish("run:1", "A detailed answer." + result({ status: "answered", delivery: "thread" }));
+    await sup.tick();
+    expect(slack.posts.at(-1)).toMatchObject({ threadTs: "2.2", text: "A detailed answer." });
+  });
+
+  it("follows up in the thread when the PR is merged", async () => {
+    const row = await sup.submitNew(input({ tier: "code" }));
+    t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/3" }));
+    await sup.tick();
+    expect(store.get(row.id)).toMatchObject({ prUrl: "https://github.com/o/r/pull/3", prState: "OPEN" });
+
+    prState = "MERGED";
+    await sup.tick(); // too soon: not checked yet
+    expect(slack.posts.some((p) => p.text.includes("was merged"))).toBe(false);
+    now += 5 * 60_000;
+    await sup.tick();
+    expect(slack.posts.at(-1)!.text).toContain("<@U1> your change was merged");
+    now += 5 * 60_000;
+    await sup.tick(); // only once
+    expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);
+  });
+
   it("doesn't fail a run while T3 is still creating its thread", async () => {
     let releaseStart!: () => void;
     const gate = new Promise<void>((r) => (releaseStart = r));
@@ -421,5 +522,13 @@ describe("Supervisor", () => {
     await sup.recover();
     expect(store.get("orphan")!.status).toBe("failed");
     expect(slack.last()).toContain("restart");
+  });
+});
+
+describe("splitBubbles", () => {
+  it("splits on --- lines into at most three messages", () => {
+    expect(splitBubbles("a\n---\nb")).toEqual(["a", "b"]);
+    expect(splitBubbles("a\n---\nb\n---\nc\n---\nd")).toEqual(["a", "b", "c\n\nd"]);
+    expect(splitBubbles("just one")).toEqual(["just one"]);
   });
 });

@@ -68,11 +68,24 @@ const CHAT =
 const NICKNAME = /\b(cookieo|cookio|cookie|cook)\b/gi;
 
 /** Picks the starting tier for a request from its text. */
-export function classifyTier(text: string): Tier {
+export function classifyTier(text: string, hasAttachments = false): Tier {
+  return classifyTierWithReason(text, hasAttachments).tier;
+}
+
+/** The starting tier plus a short reason, recorded with each turn's metrics. */
+export function classifyTierWithReason(text: string, hasAttachments = false): { tier: Tier; reason: string } {
   const t = text.replace(/<@[A-Z0-9]+>/g, " ").replace(NICKNAME, " ").replace(/\s+/g, " ").trim();
-  if (CODE_EXPLICIT.test(t) || (CHANGE_VERB.test(t) && CODE_NOUN.test(t))) return "code";
-  if (AGENTIC.test(t)) return "agentic";
+  const match = (re: RegExp) => t.match(re)?.[0]?.toLowerCase();
+  const explicit = match(CODE_EXPLICIT);
+  if (explicit) return { tier: "code", reason: `classifier: "${explicit}"` };
+  const verb = match(CHANGE_VERB);
+  const noun = match(CODE_NOUN);
+  if (verb && noun) return { tier: "code", reason: `classifier: change "${verb}" + "${noun}"` };
+  const agentic = match(AGENTIC);
+  if (agentic) return { tier: "agentic", reason: `classifier: "${agentic}"` };
+  // Screenshots and files usually come with feedback that needs looking into.
+  if (hasAttachments) return { tier: "agentic", reason: "classifier: has attachments" };
   const words = t.split(" ").filter(Boolean).length;
-  if (words === 0 || (words <= 6 && CHAT.test(t))) return "chat";
-  return "answer";
+  if (words === 0 || (words <= 6 && CHAT.test(t))) return { tier: "chat", reason: "classifier: short small talk" };
+  return { tier: "answer", reason: "classifier: default question" };
 }

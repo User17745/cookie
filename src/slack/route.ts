@@ -12,6 +12,8 @@ export interface IncomingMessage {
   text: string;
   ts: string;
   threadTs?: string;
+  /** The message has files attached (screenshots, documents…). */
+  hasFiles?: boolean;
 }
 
 export type Route =
@@ -114,9 +116,9 @@ export function route(msg: IncomingMessage, ctx: RouteContext): Route {
     const row = ctx.findThread(msg.channel, msg.threadTs!);
     if (!row && !mentioned) return { kind: "ignore" };
     if (!ctx.isAllowed(msg.user)) return { kind: "not_allowed", replyTs: msg.threadTs! };
-    if (!text) return { kind: "ignore" };
-    if (row && /^retry\W*$/i.test(text)) return { kind: "retry", row };
-    if (ctx.isNoRun(text)) return { kind: "react_only", reaction: SIGNATURE_REACTION };
+    if (!text && !msg.hasFiles) return { kind: "ignore" };
+    if (row && /^(retry|try again|again|please retry)\W*$/i.test(text)) return { kind: "retry", row };
+    if (!msg.hasFiles && ctx.isNoRun(text)) return { kind: "react_only", reaction: SIGNATURE_REACTION };
     return { kind: "collect", key: burstKey(msg.channel, msg.threadTs!, msg.user), anchorTs: msg.threadTs!, text, row };
   }
 
@@ -127,11 +129,11 @@ export function route(msg: IncomingMessage, ctx: RouteContext): Route {
   const conversing = !mentioned && !continuing && !listening && !!ctx.inConversation?.(msg.channel, msg.user);
   if (!isDm && !mentioned && !continuing && !conversing && !listening) return { kind: "ignore" };
   if (!ctx.isAllowed(msg.user)) return { kind: "not_allowed", replyTs: msg.ts };
-  if (!text) return { kind: "ignore" };
+  if (!text && !msg.hasFiles) return { kind: "ignore" };
   if (!isDm && (mentioned || listening)) {
     const on = listenCommand(text);
     if (on !== null) return { kind: "listen", on };
   }
-  if (!continuing && ctx.isNoRun(text)) return { kind: "react_only", reaction: SIGNATURE_REACTION };
+  if (!continuing && !msg.hasFiles && ctx.isNoRun(text)) return { kind: "react_only", reaction: SIGNATURE_REACTION };
   return { kind: "collect", key: topKey, anchorTs: msg.ts, text };
 }

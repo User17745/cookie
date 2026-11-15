@@ -31,8 +31,20 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   when someone is typing, so the wait is based on how the message ends.
 - **Each Slack thread is one conversation with one agent thread.** Replies in the thread are
   follow-ups. If the agent is busy, they become its next turn.
-- **Short answers to top-level DM messages are posted inline**, like a person would reply;
-  everything else goes in a thread. Replying under an inline answer continues that conversation.
+- **Inline or thread, the model decides (DMs):** short, chat-like answers go inline, sometimes
+  as two or three short messages sent like texting; detailed answers, anything with a PR or files,
+  and all channel replies go in a thread. Replying under an inline answer continues that
+  conversation.
+- **Attachments:** screenshots, documents and recordings attached to a message are downloaded
+  (needs the `files:read` scope) into `<workspace>/inbox/…` and handed to the agent. A message
+  with attachments starts on the agentic tier.
+- **Memory per person:** the agent can `remember` / `forget` lasting facts about the requester
+  (role, what they own, how they like answers). Stored by Slack ID, so two people with the same
+  name never share memories.
+- **PR follow-ups:** Cookie checks open PRs every 5 minutes (`gh pr view`) and tells the requester
+  in the thread when theirs is merged or closed.
+- **Per-person working folders:** code work happens in git worktrees under
+  `<workspace>/users/<SlackID>-<firstname>/`.
 - **Status updates only when needed:** quick answers arrive on their own. If a run takes more
   than 20 s, a status line appears and is updated ("Still baking…") every 3 minutes; it's
   deleted when the answer arrives. The answer is a new message (so Slack notifies) with a small
@@ -73,6 +85,9 @@ Each request runs on the smallest model that can handle it:
 | `code` | code changes that end in a tested pull request | Claude Opus 5.5 |
 
 - A keyword classifier (`src/agent/tiers.ts`) picks the starting tier instantly, with no model call.
+- The PR-writing guide in [`skills/cookie-pr/SKILL.md`](skills/cookie-pr/SKILL.md) is added to
+  code-tier prompts: problem-first titles and descriptions, before/after evidence, a risk line, and
+  watching CI until it's green before reporting done.
 - If the agent finds the request needs more, it replies with `status: "escalate"` and Cookie
   quietly restarts the work one tier up, passing along what happened so far. A follow-up that
   needs a bigger tier (e.g. "now change it") moves the conversation the same way.
@@ -192,6 +207,11 @@ stop the service (`scripts/cookie.sh stop`) before any manual edit.
   `requesterName`, `status` (queued, running, done, needs_input, failed), `tier`, `t3ThreadId`,
   `turns`, `requestText`, `replySummary`, `error`, `createdAt`/`updatedAt` (ms since epoch).
 - `channels`: `channel`, `listen` (1 = listen mode on).
+- `turn_metrics`: one row per agent turn: `requestId`, `turn`, `tier`, `tierReason` (why that
+  tier: classifier match, escalation, follow-up), `provider`, `model`, `status`, `inputTokens`,
+  `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `reasoningTokens`, `usageSource`
+  (`claude-log` / `codex-log`, read from the agent's own session log), `durationMs`, `prUrl`.
+- `memories`: `userId`, `userName`, `fact`: what Cookie remembers about each person.
 
 ```bash
 DB="$COOKIE_WORKSPACE/cookie.db"
@@ -208,6 +228,17 @@ sqlite3 -readonly -header -column "$DB" "SELECT id, requesterName, tier, substr(
 # Tier mix and follow-up rounds, last 7 days
 sqlite3 -readonly -header -column "$DB" "SELECT tier, COUNT(*) AS requests, ROUND(AVG(turns),1) AS avg_turns
   FROM requests WHERE createdAt > (strftime('%s','now') - 7*86400) * 1000 GROUP BY tier;"
+# Tokens and time per tier, last 7 days
+sqlite3 -readonly -header -column "$DB" "SELECT tier, model, COUNT(*) AS turns,
+  SUM(inputTokens) AS input, SUM(cacheReadTokens) AS cache_read, SUM(cacheWriteTokens) AS cache_write,
+  SUM(outputTokens) AS output, ROUND(AVG(durationMs)/1000.0,1) AS avg_s
+  FROM turn_metrics WHERE createdAt > (strftime('%s','now') - 7*86400) * 1000 GROUP BY tier, model;"
+# Why requests landed on each tier
+sqlite3 -readonly -header -column "$DB" "SELECT tierReason, COUNT(*) AS n FROM turn_metrics GROUP BY 1 ORDER BY 2 DESC;"
+# PRs opened and their state
+sqlite3 -readonly -header -column "$DB" "SELECT requesterName, prUrl, prState FROM requests WHERE prUrl IS NOT NULL;"
+# What Cookie remembers about people
+sqlite3 -readonly -header -column "$DB" "SELECT userName, userId, fact FROM memories ORDER BY userName;"
 # Channels in listen mode
 sqlite3 -readonly "$DB" "SELECT channel FROM channels WHERE listen = 1;"
 ```
@@ -234,6 +265,11 @@ Run outputs (screenshots, videos, CSVs) are in `<COOKIE_WORKSPACE>/runs/<request
 - **Slack doesn't tell bots when someone is typing**, so multi-message requests are collected
   with an adaptive wait instead.
 - **Inline replies are DM-only.** Channels always get threaded replies, to keep them tidy.
+- **Isolation is folders only.** Code work happens in per-person worktree folders, but every agent
+  still runs as the operator, on the operator's machine, with the same tools and data access.
+  Containers or VMs per task are future work.
+- **Token usage is read from local session logs** (Claude Code and Codex). Other providers record
+  no usage until a reader is added in `src/agent/usage.ts`.
 - **Billing:** during the PoC, agents run on the operator's own provider logins. See below.
 
 ## Billing note
