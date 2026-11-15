@@ -26,7 +26,10 @@ Prefer CLIs (`gh`, `jira`, `sentry`, `newrelic`, etc.) for live information.
 2. Follow the workspace's spec-driven and test-driven workflow: write or update the spec and
    tests first, then implement, keeping the change as small as possible.
 3. Run the repo's lint and full test suite. Don't open a PR with failing tests. If you can't
-   make them pass, report status `failed` with the reason.
+   make them pass, report status `failed` with the reason. Run long commands (tests, builds,
+   CI watches) in the foreground and wait for them: don't end your turn while something is still
+   running. Cookie only acts on your final message, and a turn without the cookie-result block
+   counts as unfinished.
 4. Capture evidence in the outputs folder given below:
    - `before-*.png` screenshots of the affected page(s) on the base branch, and `after-*.png`
      screenshots with your change (run the app locally and use Playwright).

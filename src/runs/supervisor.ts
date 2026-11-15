@@ -90,6 +90,14 @@ const MAX_POLL_FAILURES = 5;
 /** How often to check open PRs for merges. */
 const PR_CHECK_MS = 5 * 60_000;
 const MAX_BUBBLES = 3;
+/** An unfinished agentic/code turn: nudge it after this long idle, at most MAX_NUDGES times. */
+const NUDGE_AFTER_MS = 2 * 60_000;
+const MAX_NUDGES = 2;
+const NUDGE_PROMPT = [
+  "Your last turn ended without the cookie-result block, so the request isn't finished yet.",
+  "Check on anything still running (tests, builds, CI), wait for it in the foreground, finish the task,",
+  "and end your final message with the cookie-result block.",
+].join(" ");
 const MAX_MEDIA = 10;
 
 export class Supervisor {
@@ -416,6 +424,19 @@ export class Supervisor {
       return;
     }
 
+    // An unfinished turn sits idle: nudge it to finish, then hand back to the person.
+    if (row.interimAt && !isNewRun && DONE_STATUSES.has(view.status) && now - row.interimAt >= NUDGE_AFTER_MS) {
+      if (row.nudges < MAX_NUDGES) {
+        store.update(row.id, { baselineRunId: view.latestRunId, interimAt: now, nudges: row.nudges + 1 });
+        await this.#d.t3.send(row.t3ThreadId!, NUDGE_PROMPT).catch((err) => this.#d.log(`nudge failed for ${row.id}`, err));
+        this.#d.log(`nudged ${row.id} (${row.nudges + 1}/${MAX_NUDGES})`);
+      } else {
+        store.update(row.id, { status: "needs_input", interimAt: null, nudges: 0, pendingTurns: 0, pendingStatus: null });
+        await this.#setStatus(row, lines.stalled);
+      }
+      return;
+    }
+
     if ((view.pendingRequestCount > 0 || view.status === "waiting") && !row.waitingNotified) {
       row = store.update(row.id, { waitingNotified: 1, pendingStatus: null });
       await this.#setStatus(row, lines.waitingApproval);
@@ -465,6 +486,17 @@ export class Supervisor {
       await this.#fail(row, `T3 run ${view.status}`, undefined, view);
       return;
     }
+
+    // An agentic/code turn that ends without a result block isn't finished (e.g. the agent stopped
+    // to wait for background tests). Show its note as progress and keep watching; #check nudges it.
+    if (!result && !t3Failed && (row.tier === "agentic" || row.tier === "code")) {
+      const note = parsed.reply.replace(/\s+/g, " ").slice(0, 300);
+      store.update(row.id, { baselineRunId: view.latestRunId, interimAt: this.#d.now() });
+      if (note) await this.#setStatus(store.get(row.id)!, lines.interim(note));
+      this.#d.log(`turn for ${row.id} ended unfinished; watching`);
+      return;
+    }
+    if (row.interimAt) store.update(row.id, { interimAt: null, nudges: 0 });
 
     // The agent says this needs a bigger model: move the conversation up a tier and start over
     // there, quietly (the status line appears if the bigger model takes a while).

@@ -407,6 +407,47 @@ describe("Supervisor", () => {
     expect(team).not.toContain("personal assistant");
   });
 
+  it("keeps watching a code turn that ends without a result, nudges it, then delivers", async () => {
+    const row = await sup.submitNew(input({ tier: "code" }));
+    t3.finish("run:1", "Waiting on the full test run before opening the PR.");
+    await sup.tick();
+    expect(store.get(row.id)).toMatchObject({ status: "running", interimAt: now });
+    expect(slack.last()).toContain("Still baking… Waiting on the full test run");
+    expect(slack.posts.some((p) => p.footer)).toBe(false); // no final answer posted
+
+    now += 2 * 60_000;
+    await sup.tick();
+    expect(t3.sent.at(-1)!.prompt).toContain("ended without the cookie-result block");
+    expect(store.get(row.id)!.nudges).toBe(1);
+
+    t3.finish("run:2", "PR is up, all checks passed." + result({ status: "done", prUrl: "https://github.com/o/r/pull/5" }));
+    await sup.tick();
+    expect(store.get(row.id)).toMatchObject({ status: "done", interimAt: null, prUrl: "https://github.com/o/r/pull/5" });
+    expect(slack.posts.some((p) => p.text === "PR is up, all checks passed.")).toBe(true);
+  });
+
+  it("hands back to the person after two nudges with no result", async () => {
+    const row = await sup.submitNew(input({ tier: "agentic" }));
+    t3.finish("run:1", "Looking into it…");
+    await sup.tick();
+    for (let i = 0; i < 2; i++) {
+      now += 2 * 60_000;
+      await sup.tick();
+    }
+    expect(t3.sent).toHaveLength(2);
+    now += 2 * 60_000;
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("needs_input");
+    expect(slack.last()).toContain("Reply `continue`");
+  });
+
+  it("still treats a chat answer without a result block as final", async () => {
+    const row = await sup.submitNew(input({ tier: "chat" }));
+    t3.finish("run:1", "hey!");
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("done");
+  });
+
   it("records a metrics row per turn with model, tier reason and tokens", async () => {
     usage = { inputTokens: 120, cacheReadTokens: 5000, cacheWriteTokens: 300, outputTokens: 80, reasoningTokens: 0, source: "claude-log" };
     const row = await sup.submitNew(input({ tier: "answer", tierReason: "classifier: default question" }));

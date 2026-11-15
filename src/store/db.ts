@@ -53,6 +53,10 @@ export interface RequestRow {
   prUrl: string | null;
   prState: string | null;
   prCheckedAt: number | null;
+  /** Set when an agentic/code turn ended without a result (unfinished); Cookie keeps watching. */
+  interimAt: number | null;
+  /** Nudges sent to an unfinished turn. */
+  nudges: number;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -90,6 +94,8 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["prUrl", "TEXT"],
   ["prState", "TEXT"],
   ["prCheckedAt", "INTEGER"],
+  ["interimAt", "INTEGER"],
+  ["nudges", "INTEGER NOT NULL DEFAULT 0"],
   ["error", "TEXT"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
@@ -236,6 +242,8 @@ export class Store {
       prUrl: null,
       prState: null,
       prCheckedAt: null,
+      interimAt: null,
+      nudges: 0,
       error: null,
       createdAt: now,
       updatedAt: now,
