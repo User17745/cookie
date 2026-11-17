@@ -584,6 +584,19 @@ describe("Supervisor", () => {
     expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(false);
   });
 
+  it("asks a fast model whether a message that tags someone else is for Cookie", async () => {
+    const row = await sup.submitNew(input({ tier: "code", messages: ["review/discuss/plan on one line"] }));
+    t3.deskReply = "FOR_COOKIE: no";
+    expect(await sup.isForMe(store.get(row.id)!, { id: "U1", name: "Priya" }, ["<@U9> is this good?"], { U9: "Bhanu" })).toBe(false);
+    const asked = t3.asked.at(-1)!;
+    expect(asked.model).toBe("claude-haiku-5-5");
+    expect(asked.prompt).toContain("> @Bhanu is this good?");
+    t3.deskReply = "FOR_COOKIE: yes";
+    expect(await sup.isForMe(store.get(row.id)!, { id: "U1", name: "Priya" }, ["<@U9> have a look; push it when tests pass"], {})).toBe(true);
+    t3.deskReply = null; // the check failing keeps today's behaviour: act on it
+    expect(await sup.isForMe(store.get(row.id)!, { id: "U1", name: "Priya" }, ["<@U9> ok?"], {})).toBe(true);
+  });
+
   it("answers mid-run messages with a fast model that sees progress and past durations", async () => {
     const row = await sup.submitNew(input({ tier: "code", messages: ["animate the CTA button"] }));
     store.recordTurn({ requestId: "older", turn: 1, tier: "code", durationMs: 21 * 60_000, status: "done" });

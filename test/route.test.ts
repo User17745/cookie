@@ -81,6 +81,15 @@ describe("route", () => {
     expect(r).toMatchObject({ kind: "collect", key: "C1:100.1:U1", anchorTs: "100.1", row });
   });
 
+  it("flags thread follow-ups that tag someone else without naming Cookie", () => {
+    const t = (text: string) => route(msg({ ts: "101.1", threadTs: "100.1", text }), ctx({ findThread: () => row }));
+    expect(t("<@U9> is this good?")).toMatchObject({ kind: "collect", toOthers: true });
+    expect(t("<@U9|bhanu> is this good?")).toMatchObject({ toOthers: true });
+    expect(t("Cookie, push it once <@U9> approves")).not.toHaveProperty("toOthers");
+    expect(t(`<@${BOT}> <@U9> please push it`)).not.toHaveProperty("toOthers");
+    expect(t("make it bigger")).not.toHaveProperty("toOthers");
+  });
+
   it("ignores replies in unrelated threads unless mentioned", () => {
     expect(route(msg({ ts: "101.1", threadTs: "100.1", text: "ok" }), ctx()).kind).toBe("ignore");
     expect(route(msg({ ts: "101.1", threadTs: "100.1", text: `<@${BOT}> help` }), ctx()).kind).toBe("collect");

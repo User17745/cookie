@@ -9,6 +9,13 @@ type SlackFile = { id: string; name?: string; url_private_download?: string; url
 type PostArgs = Parameters<WebClient["chat"]["postMessage"]>[0];
 
 /** Slack Web API calls Cookie makes, behind the small SlackPort interface the supervisor uses. */
+export interface LinkedMessage {
+  who: string;
+  text: string;
+  files: SlackFile[];
+  replies: Array<{ who: string; text: string; files: SlackFile[] }>;
+}
+
 export class SlackAdapter implements SlackPort {
   readonly #client: WebClient;
   readonly #names = new Map<string, string>();
@@ -239,6 +246,49 @@ export class SlackAdapter implements SlackPort {
       return { chat, files };
     } catch {
       return { chat: [], files: [] };
+    }
+  }
+
+  /**
+   * A message someone linked to (a pasted Slack message link): its author, text and files, plus
+   * the replies under it when it starts a thread (up to 50). Null when Cookie can't see it
+   * (e.g. it isn't a member of that channel).
+   */
+  async linkedMessage(link: { channel: string; ts: string; threadTs?: string }): Promise<LinkedMessage | null> {
+    type Msg = { ts?: string; user?: string; bot_id?: string; text?: string; files?: unknown[]; reply_count?: number };
+    const toLinked = async (m: Msg) => ({
+      who: m.user ? `${await this.userName(m.user)} (${m.user})` : m.bot_id ? "a bot" : "someone",
+      text: m.text ?? "",
+      files: (m.files ?? []) as SlackFile[],
+    });
+    try {
+      const { channel, ts, threadTs } = link;
+      let msg: Msg | undefined;
+      if (threadTs) {
+        const res = await this.#client.conversations.replies({ channel, ts: threadTs, limit: 200 });
+        msg = res.messages?.find((m) => m.ts === ts);
+      } else {
+        const res = await this.#client.conversations.history({ channel, latest: ts, inclusive: true, limit: 1 });
+        msg = res.messages?.find((m) => m.ts === ts);
+        if (!msg) {
+          // A reply linked without its thread_ts: replies() with the reply's ts returns it.
+          const r = await this.#client.conversations.replies({ channel, ts, limit: 1 });
+          msg = r.messages?.find((m) => m.ts === ts);
+        }
+      }
+      if (!msg) return null;
+      const linked: LinkedMessage = { ...(await toLinked(msg)), replies: [] };
+      // A link to a thread's first message brings the whole thread: follow-ups usually live there.
+      if (!threadTs && (msg.reply_count ?? 0) > 0) {
+        const res = await this.#client.conversations.replies({ channel, ts, limit: 51 });
+        for (const r of (res.messages ?? []).filter((m) => m.ts !== ts).slice(0, 50)) {
+          linked.replies.push(await toLinked(r));
+        }
+      }
+      return linked;
+    } catch (err) {
+      console.warn("[cookie] couldn't read linked message", link, (err as Error).message);
+      return null;
     }
   }
 

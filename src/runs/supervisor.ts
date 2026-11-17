@@ -734,6 +734,41 @@ export class Supervisor {
     return { reply, forward: m ? m[1]!.toLowerCase() === "yes" : !isStatusQuestion(messages) };
   }
 
+  /**
+   * For a message in Cookie's thread that tags someone else ("@Bhanu is this good?"): asks a fast
+   * model whether it's meant for Cookie too. Defaults to yes if the check fails.
+   */
+  async isForMe(row: RequestRow, requester: Requester, messages: string[], names: Record<string, string>): Promise<boolean> {
+    const { t3, config } = this.#d;
+    const named = (t: string) => t.replace(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g, (_, id: string) => `@${names[id] ?? id}`);
+    const prompt = [
+      `You decide whether a Slack message is meant for Cookie, an AI assistant working on ${requester.name}'s request in`,
+      "this thread, or only for the other person it tags. Messages that ask the tagged person something (a review, an",
+      "opinion, a decision) are for them, not Cookie. Messages that also ask for work, changes, checks or answers from",
+      "the assistant are for Cookie. Use only the information below.",
+      "",
+      "## The request in this thread",
+      (row.requestText ?? "").slice(0, 600),
+      row.replySummary ? `\n## Cookie's latest reply (summary)\n${row.replySummary.slice(0, 600)}` : "",
+      "",
+      `## ${requester.name}'s new message`,
+      ...messages.map((m) => `> ${named(m)}`),
+      "",
+      "Answer with exactly one line: FOR_COOKIE: yes  or  FOR_COOKIE: no",
+    ]
+      .filter((l) => l !== "")
+      .join("\n");
+    try {
+      const { provider, model } = config.tierModels.chat;
+      const raw = await t3.ask(config.workspace, prompt, { title: `🍪 [desk] for me? ${messages[0]?.slice(0, 40) ?? ""}`, provider, model });
+      const m = /FOR_COOKIE:\s*(yes|no)/i.exec(raw);
+      return m ? m[1]!.toLowerCase() === "yes" : true;
+    } catch (err) {
+      this.#d.log(`for-me check failed for ${row.id}`, err);
+      return true;
+    }
+  }
+
   /** A progress report for a running request, for check-ins that arrive outside its thread. */
   progressFor(row: RequestRow): Promise<string> {
     return this.#progressLine(row);

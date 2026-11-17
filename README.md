@@ -38,13 +38,17 @@ Reply in the Slack thread: summary, PR link, screenshots, video
   finished ones (`.`, `?`), 15s otherwise. "go" starts right away. Slack doesn't tell bots
   when someone is typing, so the wait is based on how the message ends.
 - **Each Slack thread is one conversation with one agent thread.** Replies in the thread are
-  follow-ups. If the agent is busy, they become its next turn.
+  follow-ups. If the agent is busy, they become its next turn. A reply that tags someone else
+  without naming Cookie ("@Bhanu is this good?") is checked by the fast model first, and Cookie
+  stays quiet unless it's for Cookie too.
 - **Inline or thread, the model decides (DMs):** short, chat-like answers go inline, sometimes
   as two or three short messages sent like texting; detailed answers, anything with a PR or files,
   and all channel replies go in a thread. Replying under an inline answer continues that
   conversation.
-- **Forwarded messages:** forward a teammate's message to Cookie (or paste its link), with or
-  without a note, and Cookie treats it as the request, credited to its author, files included.
+- **Forwarded messages and links:** forward a teammate's message to Cookie, or paste links to
+  messages (any age, in channels Cookie is a member of), with or without a note. Cookie reads
+  them and treats them as part of the request, credited to their authors, files included. A link
+  to a thread's first message brings the whole thread (up to 50 replies).
 - **Attachments:** screenshots, documents and recordings attached to a message are downloaded
   (needs the `files:read` scope) into `<workspace>/inbox/…` and handed to the agent. A message
   with attachments starts on the agentic tier.

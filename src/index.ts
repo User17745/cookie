@@ -14,7 +14,7 @@ import { BurstCollector, quietWindowFor } from "./slack/burst.ts";
 import { channelKindOf, route, stripMention, type IncomingMessage } from "./slack/route.ts";
 import { lines, pickOpening } from "./copy/lines.ts";
 import { classifyTierWithReason, higherTier } from "./agent/tiers.ts";
-import { extractForwarded } from "./slack/forwarded.ts";
+import { extractForwarded, formatLinked, parseMessageLinks } from "./slack/forwarded.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
@@ -63,6 +63,8 @@ interface Collected {
   anchorTs: string;
   rowId?: string;
   files: SlackFile[];
+  /** Tags someone else in Cookie's thread without naming Cookie (see route). */
+  toOthers?: boolean;
 }
 
 const bursts = new BurstCollector<Collected>(
@@ -84,6 +86,18 @@ async function flush(items: Collected[]): Promise<void> {
   const hasThreadFiles = !!msg.threadTs && msg.threadTs !== msg.ts && !first.rowId;
   const { tier, reason: tierReason } = classifyTierWithReason(texts.join("\n"), attachments.length > 0 || hasThreadFiles);
   let existing = first.rowId ? store.get(first.rowId) : store.findByThread(msg.channel, first.anchorTs);
+
+  // "@Bhanu is this good?" in Cookie's thread is probably for Bhanu: a fast model checks, and
+  // Cookie stays quiet unless the message is for it too.
+  if (existing && items.every((i) => i.toOthers)) {
+    const ids = [...new Set([...texts.join(" ").matchAll(/<@([A-Z0-9]+)/g)].map((m) => m[1]!))];
+    const names = Object.fromEntries(await Promise.all(ids.map(async (id) => [id, await slack.userName(id)] as const)));
+    if (!(await supervisor.isForMe(existing, requester, texts, names))) {
+      console.log(`[cookie] ${existing.id}: message tags someone else, not for me`);
+      return;
+    }
+    await slack.react(msg.channel, msg.ts, "eyes");
+  }
 
   if (existing) {
     // Replying under an inline answer: carry on in that thread from now on.
@@ -165,6 +179,28 @@ app.event("message", async ({ event }) => {
   const forwarded = extractForwarded(e.attachments);
   const files: SlackFile[] = [...(Array.isArray(e.files) ? e.files : []), ...forwarded.files];
   const ownText: string = e.text ?? "";
+  // Pasted message links (from people allowed to use Cookie): look the messages up and fold
+  // them in like forwarded ones, skipping any Slack already unfurled.
+  if (e.user && (!config.allowedUserIds || config.allowedUserIds.has(e.user))) {
+    const unfurled = new Set(
+      (Array.isArray(e.attachments) ? e.attachments : []).map((a: { ts?: string }) => a?.ts).filter(Boolean),
+    );
+    const linkedParts: string[] = [];
+    for (const link of parseMessageLinks(ownText).filter((l) => !unfurled.has(l.ts)).slice(0, 10)) {
+      const linked = await slack.linkedMessage(link);
+      if (!linked) {
+        linkedParts.push(`(A linked Slack message in <#${link.channel}> couldn't be read: Cookie may not be a member of that channel.)`);
+        continue;
+      }
+      linkedParts.push(formatLinked(linked.who, linked.text, linked.files.length));
+      files.push(...linked.files);
+      for (const reply of linked.replies) {
+        linkedParts.push(formatLinked(reply.who, reply.text, reply.files.length, "Reply in that thread"));
+        files.push(...reply.files);
+      }
+    }
+    if (linkedParts.length) forwarded.text = [forwarded.text, ...linkedParts].filter(Boolean).join("\n\n");
+  }
   const msg: IncomingMessage = {
     channel: e.channel!,
     channelType: e.channel_type,
@@ -224,8 +260,9 @@ app.event("message", async ({ event }) => {
       await slack.post(msg.channel, msg.ts, r.on ? lines.listenOn : lines.listenOff);
       return;
     case "collect": {
-      const count = bursts.add(r.key, { msg, text: r.text, anchorTs: r.anchorTs, rowId: r.row?.id, files });
-      await slack.react(msg.channel, msg.ts, count === 1 ? pickOpening(r.text).reaction : "eyes");
+      const count = bursts.add(r.key, { msg, text: r.text, anchorTs: r.anchorTs, rowId: r.row?.id, files, toOthers: r.toOthers });
+      // A message that may be for someone else gets no reaction until Cookie knows it's for it.
+      if (!r.toOthers) await slack.react(msg.channel, msg.ts, count === 1 ? pickOpening(r.text).reaction : "eyes");
       return;
     }
   }

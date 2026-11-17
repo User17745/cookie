@@ -43,3 +43,37 @@ export function extractForwarded(attachments: unknown): Forwarded {
   }
   return { text: parts.join("\n\n"), files };
 }
+
+// Pasted Slack message links. Slack unfurls them into attachments only later (through a
+// message_changed event Cookie doesn't act on), so Cookie looks the linked messages up itself.
+
+export interface MessageLink {
+  channel: string;
+  ts: string;
+  /** Set when the link points at a reply inside a thread. */
+  threadTs?: string;
+}
+
+const LINK = /https:\/\/[\w.-]+\.slack\.com\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})([^\s|>]*)/g;
+
+/** Finds Slack message links in a message's text (raw or `<url|label>` form), deduplicated. */
+export function parseMessageLinks(text: string): MessageLink[] {
+  const seen = new Set<string>();
+  const links: MessageLink[] = [];
+  for (const m of text.matchAll(LINK)) {
+    const ts = `${m[2]}.${m[3]}`;
+    const key = `${m[1]}:${ts}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const threadTs = (m[4] ?? "").replace(/&amp;/g, "&").match(/[?&]thread_ts=(\d+\.\d+)/)?.[1];
+    links.push({ channel: m[1]!, ts, ...(threadTs && threadTs !== ts ? { threadTs } : {}) });
+  }
+  return links;
+}
+
+/** Formats a linked message like a forwarded one, credited to its author. */
+export function formatLinked(who: string, text: string, fileCount: number, label = "Linked message"): string {
+  const body = text.trim();
+  const fileNote = fileCount ? `\n> [${fileCount} attached file${fileCount > 1 ? "s" : ""}]` : "";
+  return `${label} from ${who}:\n${body ? body.split("\n").map((l) => `> ${l}`).join("\n") : "> (no text)"}${fileNote}`;
+}

@@ -21,7 +21,16 @@ export type Route =
   | { kind: "not_allowed"; replyTs: string }
   | { kind: "react_only"; reaction: string }
   /** Collect into a burst. `row` is set for a follow-up in an existing Cookie thread. */
-  | { kind: "collect"; key: string; anchorTs: string; text: string; row?: RequestRow }
+  | {
+      kind: "collect";
+      key: string;
+      anchorTs: string;
+      text: string;
+      row?: RequestRow;
+      /** A follow-up in Cookie's thread that tags someone else and doesn't name Cookie: it may be
+       * meant for that person, so a fast model checks before Cookie acts on it. */
+      toOthers?: boolean;
+    }
   | { kind: "retry"; row: RequestRow }
   /** "@cook listen here" / "@cook stop listening" in a channel. */
   | { kind: "listen"; on: boolean };
@@ -95,6 +104,11 @@ export function addressesBotByName(text: string): boolean {
   return ADDRESSED.some((re) => re.test(text.trim()));
 }
 
+/** True when the text @-mentions anyone other than Cookie and the sender. */
+export function tagsSomeoneElse(text: string, botUserId: string, sender: string): boolean {
+  return [...text.matchAll(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g)].some((m) => m[1] !== botUserId && m[1] !== sender);
+}
+
 export function stripMention(text: string, botUserId: string): string {
   return text.replaceAll(`<@${botUserId}>`, "").replace(/\s+/g, " ").trim();
 }
@@ -119,7 +133,8 @@ export function route(msg: IncomingMessage, ctx: RouteContext): Route {
     if (!text && !msg.hasFiles) return { kind: "ignore" };
     if (row && /^(retry|try again|again|please retry)\W*$/i.test(text)) return { kind: "retry", row };
     if (!msg.hasFiles && ctx.isNoRun(text)) return { kind: "react_only", reaction: SIGNATURE_REACTION };
-    return { kind: "collect", key: burstKey(msg.channel, msg.threadTs!, msg.user), anchorTs: msg.threadTs!, text, row };
+    const toOthers = !!row && !mentioned && tagsSomeoneElse(msg.text, ctx.botUserId, msg.user);
+    return { kind: "collect", key: burstKey(msg.channel, msg.threadTs!, msg.user), anchorTs: msg.threadTs!, text, row, ...(toOthers ? { toOthers } : {}) };
   }
 
   // Top-level message. Continuation of an open burst needs no mention.
