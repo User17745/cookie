@@ -93,7 +93,8 @@ export class SlackAdapter implements SlackPort {
       const url = f.url_private_download ?? f.url_private;
       if (!url || (f.size ?? 0) > maxBytes) continue;
       try {
-        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        // A stalled connection would otherwise hang the whole request silently.
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) });
         const type = res.headers.get("content-type") ?? "";
         // Without files:read, Slack answers with its HTML login page instead of the file.
         if (!res.ok || type.startsWith("text/html")) {
