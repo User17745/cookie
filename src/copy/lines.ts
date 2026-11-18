@@ -110,6 +110,7 @@ export const lines = {
   waitingApproval: "Waiting for a human to approve a step in the kitchen ✋🍪",
   /** Posted once, when a request's PR is first opened (and sent to the channel). */
   prOpened: (who: string, prUrl: string) => `🍪 ${who}, your PR is ready for review: <${prUrl}|pull request>`,
+  pickupFailed: "Something went wrong while I was picking that up, so I haven't started on it. Please send it again.",
   notAllowed: "Cookie is in a private pilot right now 🍪🔒 Ask Abhishek to pass your request along.",
   nothingToRetry: "Nothing to retry here, this batch isn't burnt 🍪",
 } as const;

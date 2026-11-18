@@ -69,8 +69,23 @@ interface Collected {
 
 const bursts = new BurstCollector<Collected>(
   (item) => quietWindowFor(item.text, config.burstQuietMs),
-  (_key, items) => void flush(items).catch((err) => console.error("[cookie] flush failed", err)),
+  (_key, items) => void track(flush(items).catch((err) => flushFailed(items, err))),
 );
+
+// Messages being picked up right now (downloading files, reading the thread, starting the
+// agent). Shutdown waits for these so a restart doesn't drop a message halfway.
+const inFlight = new Set<Promise<void>>();
+function track(p: Promise<void>): void {
+  inFlight.add(p);
+  void p.finally(() => inFlight.delete(p));
+}
+
+/** Picking up a message failed: say so in Slack rather than leave only a reaction. */
+async function flushFailed(items: Collected[], err: unknown): Promise<void> {
+  console.error("[cookie] flush failed", err);
+  const last = items.at(-1)!;
+  await slack.post(last.msg.channel, last.anchorTs, lines.pickupFailed).catch((e) => console.error("[cookie] couldn't report flush failure", e));
+}
 
 async function flush(items: Collected[]): Promise<void> {
   const first = items[0]!;
@@ -297,7 +312,11 @@ async function main(): Promise<void> {
 async function shutdown(signal: string): Promise<void> {
   console.log(`[cookie] ${signal}: flushing pending messages and stopping`);
   bursts.flushAll();
-  await new Promise((r) => setTimeout(r, 1500));
+  // Let messages being picked up finish (launchd allows 90 s; see scripts/cookie.sh).
+  if (inFlight.size) {
+    console.log(`[cookie] waiting for ${inFlight.size} message(s) being picked up`);
+    await Promise.race([Promise.allSettled([...inFlight]), new Promise((r) => setTimeout(r, 75_000))]);
+  }
   await app.stop();
   store.close();
   process.exit(0);

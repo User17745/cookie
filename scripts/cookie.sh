@@ -21,7 +21,8 @@ loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
 unload() {
   loaded || return 0
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-  for _ in $(seq 1 50); do loaded || return 0; sleep 0.2; done
+  # Cookie finishes picking up in-flight messages before it exits (up to ~75 s).
+  for _ in $(seq 1 450); do loaded || return 0; sleep 0.2; done
   echo "Timed out waiting for Cookie to stop" >&2
   return 1
 }
@@ -46,6 +47,7 @@ install() {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ExitTimeOut</key><integer>90</integer>
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>$LOG</string>
   <key>StandardErrorPath</key><string>$LOG</string>
