@@ -104,6 +104,21 @@ async function flush(items: Collected[]): Promise<void> {
     if (existing.threadTs !== first.anchorTs) {
       existing = store.update(existing.id, { threadTs: first.anchorTs, aliasTs: null, topLevel: 0 });
     }
+    // Messages others posted in the thread since Cookie's last reply (e.g. a teammate's feedback
+    // with screenshots) only reach Cookie this way: fold them in, files included.
+    const convo = await slack.conversation(msg.channel, first.msg.ts, first.anchorTs, config.displayName);
+    const lastReply = convo.chat.findLastIndex((c) => c.isBot);
+    const since = convo.chat.slice(lastReply + 1).filter((c) => !c.isBot);
+    if (since.length) {
+      const sinceTs = new Set(since.map((c) => c.ts));
+      const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs) && (f.size ?? 0) <= 20 * 1024 * 1024).slice(-10);
+      if (sinceFiles.length) {
+        attachments.push(
+          ...(await slack.downloadFiles(sinceFiles, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-thread`))),
+        );
+      }
+      texts.unshift(["Posted in this thread since your last reply (context):", ...since.map((c) => `- ${c.who}: ${c.text}`)].join("\n"));
+    }
     await supervisor.submitFollowUp(existing, requester, texts, higherTier(tier, existing.tier), attachments);
     return;
   }

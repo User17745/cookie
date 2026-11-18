@@ -204,6 +204,17 @@ export class SlackAdapter implements SlackPort {
     }
   }
 
+  async #allReplies(channel: string, ts: string) {
+    const messages: NonNullable<Awaited<ReturnType<WebClient["conversations"]["replies"]>>["messages"]> = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.#client.conversations.replies({ channel, ts, limit: 200, cursor });
+      messages.push(...(page.messages ?? []));
+      cursor = page.response_metadata?.next_cursor || undefined;
+    } while (cursor && messages.length < 1000);
+    return { messages };
+  }
+
   /**
    * The conversation Cookie was called into, for the agent to read: the whole thread when called
    * in a thread, otherwise the channel's recent history (last 50 messages within 24 hours). Each
@@ -214,10 +225,12 @@ export class SlackAdapter implements SlackPort {
     beforeTs: string,
     threadTs: string | null,
     botName: string,
-  ): Promise<{ chat: Array<{ who: string; text: string }>; files: Array<SlackFile & { from: string }> }> {
+  ): Promise<{ chat: Array<{ who: string; text: string; ts: string; isBot: boolean }>; files: Array<SlackFile & { from: string; msgTs: string }> }> {
     try {
+      // Slack returns a thread oldest first, a page at a time: read every page (up to 1000
+      // messages) so the newest replies aren't cut off in long threads.
       const res = threadTs
-        ? await this.#client.conversations.replies({ channel, ts: threadTs, limit: 100 })
+        ? await this.#allReplies(channel, threadTs)
         : await this.#client.conversations.history({
             channel,
             latest: beforeTs,
@@ -228,8 +241,8 @@ export class SlackAdapter implements SlackPort {
       const messages = (res.messages ?? [])
         .filter((m) => m.ts && Number(m.ts) < Number(beforeTs))
         .sort((x, y) => Number(x.ts) - Number(y.ts));
-      const chat: Array<{ who: string; text: string }> = [];
-      const files: Array<SlackFile & { from: string }> = [];
+      const chat: Array<{ who: string; text: string; ts: string; isBot: boolean }> = [];
+      const files: Array<SlackFile & { from: string; msgTs: string }> = [];
       for (const m of messages) {
         const subtype = (m as { subtype?: string }).subtype;
         if (subtype && !["bot_message", "thread_broadcast", "file_share", "me_message"].includes(subtype)) continue;
@@ -240,8 +253,8 @@ export class SlackAdapter implements SlackPort {
         const names = mfiles.map((f) => f.name ?? f.id);
         const text = (m.text ?? "").trim();
         if (!text && !names.length) continue;
-        chat.push({ who, text: `[${time}] ${text}${names.length ? ` [files: ${names.join(", ")}]` : ""}` });
-        for (const f of mfiles) files.push({ ...f, from: `${who} at ${time}` });
+        chat.push({ who, text: `[${time}] ${text}${names.length ? ` [files: ${names.join(", ")}]` : ""}`, ts: m.ts!, isBot: !!m.bot_id });
+        for (const f of mfiles) files.push({ ...f, from: `${who} at ${time}`, msgTs: m.ts! });
       }
       return { chat, files };
     } catch {
