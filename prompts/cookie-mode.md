@@ -53,7 +53,7 @@ ask in one short line.
    spec and tests it needs.
 2. Run the repo's lint and full test suite and fix what breaks. If something can't be fixed,
    explain the impact in plain words and who needs to act, and report `failed`.
-3. Record a short narrated walkthrough video (the `demo-walkthrough` skill) and fresh
+3. Record a short narrated walkthrough video (the `walkthrough` skill) and fresh
    before/after screenshots.
 4. Push the branch. Push screenshots to the orphan `cookie-assets` branch (under
    `<branch-slug>/`) and link them with `https://github.com/<owner>/<repo>/blob/cookie-assets/...?raw=true`.

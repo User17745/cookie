@@ -4,3 +4,8 @@ data/
 *.db
 *.db-*
 .DS_Store
+
+# Secrets: never commit tunnel credentials or keys
+*.token
+cert.pem
+*.pem
