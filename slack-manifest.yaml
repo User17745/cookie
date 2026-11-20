@@ -1,10 +1,10 @@
 # Paste into https://api.slack.com/apps → Create New App → From a manifest.
-# The bot user's display name is "cook", so teammates tag it as @cook. Messages show "Cookie"
-# (BOT_DISPLAY_NAME, via chat:write.customize). Upload assets/cookie-avatar.png as the app icon
-# under Basic Information → Display Information.
+# One app for the whole team: the relay holds its tokens, and each person's own Slacko (worker)
+# works through the relay. Teammates tag it as @slacko. Upload assets/slacko-icon-1024.png as the
+# app icon under Basic Information → Display Information, and assets/slacko-emoji.gif as :slacko:.
 display_information:
-  name: Cookie
-  description: Hands your requests to coding agents and comes back with PRs, screenshots and walkthroughs.
+  name: Slacko
+  description: Hands each teammate's requests to their own coding agent and comes back with PRs, screenshots and walkthroughs.
   background_color: "#8b5a2b"
 features:
   app_home:
@@ -12,7 +12,7 @@ features:
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
   bot_user:
-    display_name: cook
+    display_name: slacko
     always_online: true
 oauth_config:
   scopes:

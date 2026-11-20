@@ -1,0 +1,273 @@
+# Slacko: design
+
+Status: agreed design, not built yet. Updated 2026-11-20.
+
+## Goal
+
+One Slack app (`@slacko`) for the whole team, where every person's requests run on **their own
+machine, their own Claude seat and their own logins** (GitHub, Jira, Notion, AWS…). Start with 5–6
+people, grow to ~80 without a redesign. Mac, Windows and Linux.
+
+Slacko is a **plain message router with no AI in it**. It passes a person's own Slack messages to
+their own coding agent, and posts the agent's reply back. Nobody's Claude subscription ever serves
+anyone else's requests.
+
+## Shape
+
+```
+Slack ⇄ Socket Mode ⇄ Relay (one process) ⇄ WebSocket + personal key ⇄ each person's Slacko (worker)
+                         │                                               └ their T3 Code, seat, gh, tools
+                         └ holds the only Slack tokens
+```
+
+- **Relay** (new, `src/relay/`): holds the Slack connection and bot token, decides which worker
+  (if any) a message is for, and makes Slack calls for workers after checking them.
+- **Worker**, "their Slacko": today's Cookie code, slimmed down. With `RELAY_URL` set it gets
+  events from the relay and sends Slack calls through it. Without it, it runs standalone with its
+  own Slack app, as Cookie does now.
+- **Hosting:** the relay runs on this Mac behind the Cloudflare tunnel `slaco-bot`
+  (`https://slacko.abhishekaggarwal.com` → `localhost:8787`). Later the same process moves to an
+  EC2 instance or a VPS with a different `.env`. See [Tunnel setup](#tunnel-setup).
+
+## When Slacko acts
+
+Deterministic rules, checked by the relay:
+
+| Where | Acts on | Goes to |
+| --- | --- | --- |
+| DM with `@slacko` | Every message | The sender's worker |
+| Channel, private channel, group DM | Messages that **@mention `@slacko`** | The sender's worker |
+| Thread | Messages that @mention `@slacko` (for now; see back burner) | The sender's worker |
+| Channel where the sender is the **only human member** | Every message, like a DM | The sender's worker |
+
+- A message only ever goes to **the sender's own worker**. Nobody else's worker sees it, and no
+  worker acts on anyone else's messages.
+- **Batching.** People often send a request as several short messages. An @mention opens a batch
+  for that sender in that place; their next messages there, tagged or not, join it until the
+  adaptive wait below runs out. The relay then sends the whole batch to their worker as one
+  request. A message after the batch has gone needs a new @mention. The relay runs this itself
+  (reusing `src/slack/burst.ts`), since the rule is deterministic.
+- **Adaptive wait**, counted from the sender's latest message in the batch:
+
+  | Last message | Wait |
+  | --- | --- |
+  | "go", "go ahead", "done", "that's it", "ship it" | sends now |
+  | ends with `:` `,` `;` `…`, or "and / or / also / plus / then / but", or is a bullet | 30 s |
+  | ends with `.` `?` `!` `)` | 7.5 s |
+  | anything else | 15 s |
+
+- **Solo channels** are found by counting human members (`conversations.members` plus
+  `users.info`, bots excluded), cached for 10 minutes.
+- **Two developers in one thread** each get their own agent. If A and B both tag `@slacko` in the
+  same thread, A's request runs on A's machine and B's on B's, and each reply says whose it is.
+  B's agent can't see A's local work (worktrees, drafts), only what's in Slack.
+- Everything else is ignored, including messages that say "Slacko" without the @.
+
+## What the agent receives
+
+The worker forwards each request to a T3 Code thread (one per Slack thread) as a fixed prompt:
+
+```
+Here's my slack chat transcript:
+<recent messages in the conversation, oldest first, with names>
+
+For you:
+<the owner's batched messages since the @mention, with downloaded attachment paths>
+
+Request: <id> · From: <owner name> (<Slack ID>) in <DM | #channel | group DM>
+Slack thread: <permalink> · Outputs folder: <absolute path>
+
+Use the 'slack-reply' skill to come up with the final response.
+```
+
+- The line with request, place, permalink and outputs folder is needed: the agent can't work these
+  out by itself.
+- Follow-ups in the same Slack thread go to the same T3 thread, with only the new messages.
+- All decision-making, coding, drafting and git discipline live in the
+  [`slack-reply`](https://github.com/User17745/agent-skills/tree/main/skills/slack-reply) skill in
+  agent-skills, and PRs in its `pyar-e` skill. Nothing about identity or persona.
+- **Reply contract:** the agent ends with the `cookie-result` JSON block
+  (`src/agent/result.ts`). The worker posts the text, attaches `media`, and uses `status`,
+  `prUrl`, `draft` and `delivery`. The tag keeps its name for now; renaming it to `slacko-result`
+  means changing the parser and the skill together.
+- **Model:** Opus 5.5 by default, set per person in the worker's `.env` (`AGENT_MODEL`).
+- **Progress:** while the agent works, the worker shows the agent's own latest note as a
+  `⏳ (3 min) running the test suite` line, and updates it as the note changes. No model writes it.
+  A message sent mid-run gets the same line back and is passed to the agent as a follow-up.
+
+### Dropped from Cookie
+
+Tiers and escalation, the front desk (a fast model answering mid-run messages), memory
+(`remember` / `forget`), persona and per-user rules, listen mode (`listen here`), the 5-minute
+"next message is for Cookie" window, nicknames ("Cook", "Cookio"…), and the "private pilot" reply
+to people who aren't the owner.
+
+## Trust model
+
+The relay treats workers as **untrusted**: a worker is someone's machine running code they can
+change. The relay must never give a worker more than its owner could see or do in Slack.
+
+## Slack calls: the allow-list
+
+Workers can only make these calls, each checked against the key's owner (`O`):
+
+| Call | Rule |
+| --- | --- |
+| `chat.postMessage`, `reactions.add`, file upload | `O` is a member of the conversation |
+| `chat.update`, `chat.delete` | The message was posted by this worker (the relay records ts → owner) |
+| `conversations.open` | Only with `O` |
+| `conversations.history` / `replies` / `info` / `members`, `chat.getPermalink` | `O` is a member of the conversation. This also covers pasted message links |
+| `users.info` | Allowed (workspace directory) |
+| File download | The file is shared in a conversation `O` is a member of |
+
+- Every message the bot posts carries the owner's name ("for Abhishek"), since all replies come
+  from the one `@slacko` identity. The relay adds it; the worker can't change it.
+- Any other method is refused.
+- The bot token never leaves the relay. File downloads and uploads go through relay HTTP
+  endpoints (`GET /files/:id`, `POST /upload`) instead of the worker calling Slack directly.
+
+## People without a worker
+
+If a DM or an `@slacko` mention comes from someone with no **connected** worker, the relay replies
+once per person per day:
+
+- not set up: "Slacko isn't set up for you yet. See <setup guide link>."
+- set up but offline: "Your Slacko is offline (your machine may be asleep). I'll pass this on if
+  it reconnects in the next 2 minutes." It's queued, and dropped after 2 minutes with a second
+  notice.
+
+## Setup guide: pairing a new person
+
+This is how someone links their Slacko to their Slack account, without anyone handing out secrets.
+The installer runs it as one step.
+
+1. **Admin allows them once:** `pnpm relay allow U0123ABCD` (their Slack member ID). This keeps it
+   to the people we've invited.
+2. **They start their Slacko.** On first start it generates a random key on their machine and
+   keeps it there (`~/.slacko/key`, mode 600). It sends only a one-way hash of the key to the
+   relay, and gets back a short code, e.g. `4829-1137`.
+3. **Slacko shows:** "DM @slacko: `pair 4829-1137`".
+4. **They send that DM.** Slack has already confirmed who they are, so the relay checks they're
+   allowed and links the key's hash to their Slack ID. Codes expire after 10 minutes and work once.
+5. **Done.** From then on their Slacko connects with that key. The key itself never passes through
+   Slack or through anyone else.
+
+To revoke: the admin runs `pnpm relay revoke U0123ABCD`, or the person DMs `unpair`. Pairing again
+replaces the old key.
+
+## Keys and connections
+
+- The relay stores key hashes, allowed Slack IDs and pairing codes in SQLite (`relay.db`).
+- A worker connects to `wss://<host>/worker` with `Authorization: Bearer <key>`. A key may have
+  **one live connection**; a second one replaces the first.
+- The relay's hello message gives the worker the bot user ID and the owner's Slack ID and name.
+  In relay mode these replace `auth.test` and the `ADMIN_SLACK_ID` / `ALLOWED_SLACK_USER_IDS`
+  settings: the owner is the only person the worker serves.
+
+## Protocol (JSON over one WebSocket)
+
+```
+worker → relay  {type:"pair", keyHash}                      // first start only; no key yet
+relay → worker  {type:"pairCode", code, expiresAt}
+relay → worker  {type:"hello", botUserId, owner:{id,name}}
+relay → worker  {type:"request", trigger:"dm"|"mention"|"solo", messages:[event…]}   // one closed batch
+relay → worker  {type:"event", event}                       // a message in a thread with a running request
+worker → relay  {type:"call", id, method, args}             // allow-listed Slack call
+relay → worker  {type:"result", id, ok, data | error}
+```
+
+Workers reconnect with backoff (1 s doubling to 30 s, with jitter). Pings run every 30 s. The relay
+keeps a 2-minute queue per worker so a reconnect doesn't drop messages.
+
+## Rate limits
+
+Every worker's calls share one app's Slack quota. `conversations.history` is Tier 3 (about 50 a
+minute). That's fine for 5–6 people, and forwarding only the sender's own triggered messages keeps
+traffic low. Bolt's client already retries on `ratelimited`. At about 80 people the relay will
+probably need to cache history and members; that stays inside the relay, with no worker changes.
+
+## Config
+
+| Where | Setting |
+| --- | --- |
+| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_SLACK_ID` |
+| Worker `.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `SLACKO_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.slacko/key` |
+
+New dependency: `ws` (WebSocket server for the relay; workers use Node's built-in `WebSocket`).
+
+## Platforms
+
+T3 Code publishes Mac, Windows and Linux builds (v0.1.11, 2026-11-20): `.dmg`, `.exe`, `.deb`,
+AppImage, and `t3` CLI archives for darwin-arm64, linux-x64/arm64 and win32-x64/arm64. Not yet
+tested by us: the `t3 thread start / send / show --json` commands the worker uses, on Windows and
+Linux.
+
+The worker runs as a background service: launchd on Mac, systemd (user unit) on Linux, Task
+Scheduler on Windows.
+
+From T3 Code's source (`apps/desktop/src/app/DesktopCliShim.ts`): the desktop app writes the CLI
+launcher to `~/.t3/bin/t3` on Mac and Linux (including AppImage), and `~/.t3/bin/t3.cmd` on
+Windows. It always runs the app's bundled CLI, so Intel Macs get it from the desktop app too. T3's
+CI runs its tests on Windows (`windows-tests.yml`) as well as Linux. The worker should look for
+`t3.cmd` on Windows and `t3` elsewhere, and the installer should check that `t3 thread` works.
+
+## Build order
+
+Each step keeps `pnpm test`, `pnpm typecheck` and standalone mode working.
+
+1. **Worker seam.** An event-source interface and a `SlackPort`, both picked by `RELAY_URL`. Move
+   the Slack wiring out of `index.ts` behind them. No behaviour change.
+2. **Simplify the worker.** The trigger rules and prompt above; remove what's in "Dropped from
+   Cookie"; rename Cookie → Slacko in user-facing text.
+3. **Relay core.** Pairing, keys, hello, routing, the allow-listed calls. Tests for the refusals:
+   a non-member reading history, editing another worker's message, opening a DM with someone else,
+   a revoked key, an expired or reused pairing code, a second connection, an unknown method, a
+   message routed to anyone but its sender.
+4. **File proxy.** Download and upload endpoints, with membership checks.
+5. **Notices.** Not set up / offline, and the reconnect queue.
+6. **Run it.** A service for the relay and the tunnel on this Mac; onboard a second person.
+7. **Installer** (Mac, Windows, Linux): installs Slacko, T3 Code and the Jira, Notion and AWS
+   CLIs; installs the team skills from the latest agent-skills release package (built by a GitHub
+   Action into a releases-only repo, with `install.mjs`); asks for preferences (model, workspace
+   folder); sets up the service; and runs pairing.
+
+## Tunnel setup
+
+Done on 2026-11-20 and tested: a test server on `localhost:8787` answered `200` at
+`https://slacko.abhishekaggarwal.com`.
+
+| Item | Value |
+| --- | --- |
+| Tunnel | `slaco-bot`, ID `2a917f90-bd16-442b-a0ee-8744ee6edf55`, created in the dashboard (its config lives on Cloudflare) |
+| Route | `slacko.abhishekaggarwal.com` → `http://localhost:8787`, everything else → 404 |
+| DNS | CNAME `slacko` → the tunnel (made by `cloudflared tunnel route dns`) |
+| Run token | `~/.cloudflared/slaco-bot.token` (mode 600). Runs the tunnel: `cloudflared tunnel run --token-file …` |
+| Login cert | `~/.cloudflared/cert.pem` (from `cloudflared tunnel login`, zone `abhishekaggarwal.com`). Lets you manage tunnels and DNS for that zone |
+
+Both files are secrets and are git-ignored. To change the route, PUT
+`/accounts/<account>/cfd_tunnel/<id>/configurations` with the API token inside `cert.pem`. On a
+VPS: install `cloudflared`, copy `slaco-bot.token`, run the same command (route and DNS don't
+change).
+
+## Anthropic terms (what was checked)
+
+- The team is on Claude Enterprise, under the Commercial Terms. Claude Code's legal page says each
+  user signs in with their own account and that a product must not route other people's requests
+  through someone's claude.ai login.
+- Slacko fits that: each person's requests run in their own T3 Code / Claude Code session, signed
+  in with their own seat, on their own machine. The relay only moves Slack messages and never calls
+  a model.
+- Open question: whether T3 Code drives Claude through the Agent SDK with claude.ai sign-in, and
+  whether that changes anything. Worth confirming with Anthropic or the account team before
+  rolling out to everyone.
+
+## Back burner
+
+- Thread replies without an @: useful, but a burst that ends with "@Bhanu this was for you" would
+  wrongly trigger on the earlier messages. Revisit with a better rule.
+- Answering to "Slacko" without the @.
+
+## Out of scope for v1
+
+A second relay for failover, a dashboard and relay-side caching. All can be added without
+changing workers.
