@@ -42,6 +42,7 @@ export interface Config {
   statusDelayMs: number;
   /** Follow up once on a draft change that hasn't been finalized after this long. */
   draftFollowUpMs: number;
+  /** Give up on a turn after this long with no new progress note from the agent (hard cap: 4x). */
   runTimeoutMs: number;
   dbPath: string;
 }

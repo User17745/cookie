@@ -74,6 +74,8 @@ const MAX_BUBBLES = 3;
 /** A turn that ended without the result block: nudge it after this long idle, at most MAX_NUDGES times. */
 const NUDGE_AFTER_MS = 2 * 60_000;
 const MAX_NUDGES = 2;
+/** Hard cap on one turn, as a multiple of runTimeoutMs (45 min idle → 3 h in all). */
+const MAX_TURN_FACTOR = 4;
 /** A counted follow-up turn that never started after this long idle was folded into an earlier run. */
 const ABSORBED_AFTER_MS = 90_000;
 const NUDGE_PROMPT = [
@@ -337,9 +339,22 @@ export class Supervisor {
       await this.#setStatus(row, lines.waitingApproval);
     }
 
-    if (row.turnStartedAt && now - row.turnStartedAt > config.runTimeoutMs) {
-      await this.#fail(row, "timeout", `No result after ${Math.round(config.runTimeoutMs / 60_000)} min (T3 status: ${view.status}).`);
-      return;
+    // Give up only when the agent has shown no new progress for runTimeoutMs (long test runs are
+    // fine as long as it keeps writing notes), or after a hard cap. T3 can't be interrupted from
+    // here, so this stops waiting; it doesn't stop the agent.
+    const started = row.turnStartedAt;
+    if (started) {
+      const note = latestNote(view, row.baselineRunId) ?? null;
+      if (note && note !== row.activeNote) row = store.update(row.id, { activeNote: note, activeAt: now });
+      const idleSince = Math.max(started, row.activeAt ?? 0);
+      const idle = now - idleSince > config.runTimeoutMs;
+      const capped = now - started > MAX_TURN_FACTOR * config.runTimeoutMs;
+      if (idle || capped) {
+        const mins = (ms: number) => Math.round(ms / 60_000);
+        const why = idle ? `No progress for ${mins(now - idleSince)} min` : `Still going after ${mins(now - started)} min`;
+        await this.#fail(row, "timeout", `${why} (T3 status: ${view.status}).`);
+        return;
+      }
     }
 
     await this.#progressStatus(row, view, now);

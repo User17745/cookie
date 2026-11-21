@@ -283,7 +283,37 @@ describe("Supervisor", () => {
     now += 45 * 60_000;
     await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
-    expect(slack.last()).toMatch(/took too long/);
+    expect(store.get(row.id)!.error).toMatch(/^No progress for 48 min/);
+    expect(slack.last()).toMatch(/stopped waiting/);
+  });
+
+  it("keeps waiting past the timeout while the agent keeps making progress, up to a hard cap", async () => {
+    const row = await sup.submitNew(input());
+    const note = (text: string) => {
+      t3.view = { ...t3.view, activeRunId: "run-1", messages: [{ role: "assistant", runId: "run-1", text }] };
+    };
+    // A new note every 30 min: never 45 min without progress.
+    for (let i = 1; i <= 5; i++) {
+      now += 30 * 60_000;
+      note(`step ${i}`);
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("running");
+    }
+    // The same note for 45 more minutes: idle.
+    now += 46 * 60_000;
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("failed");
+    expect(store.get(row.id)!.error).toMatch(/^No progress for 46 min/);
+
+    // Busy forever still ends at 4x the timeout (3 h).
+    const busy = await sup.submitNew(input({ threadTs: "200.1" }));
+    for (let i = 1; i <= 7; i++) {
+      now += 29 * 60_000;
+      note(`busy ${i}`);
+      await sup.tick();
+    }
+    expect(store.get(busy.id)!.status).toBe("failed");
+    expect(store.get(busy.id)!.error).toMatch(/^Still going after 203 min/);
   });
 
   it("retries a failed request in the same T3 thread", async () => {

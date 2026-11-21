@@ -38,7 +38,9 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
   Screenshots and videos from the agent are attached. A new PR is announced once; merges and
   closes are reported; an unfinalized draft gets one reminder after 4 hours.
 - **Failures are never silent:** usage limits, login problems, T3 not running, timeouts and agent
-  failures each get a plain message. Reply `retry` in the thread to try again.
+  failures each get a plain message. Reply `retry` in the thread to try again. Long runs are fine:
+  Slacko only gives up after 45 min with no new progress from the agent (`RUN_TIMEOUT_MS`), or 3 h
+  in all.
 - **People without a Slacko** get a one-line pointer to the setup guide (once a day). If their
   Slacko is offline, the request waits 2 minutes for it to reconnect, then they're told.
 

@@ -18,7 +18,7 @@ const MESSAGES: Record<FailureKind, string> = {
   quota: "Your Claude usage limit was reached, so I stopped. Reply `@slacko retry` once it resets.",
   auth: "T3 Code couldn't sign in to the agent. Open T3 Code to check your login, then reply `@slacko retry`.",
   network: "I couldn't reach T3 Code. Check that it's running, then reply `@slacko retry`.",
-  timeout: "This took too long, so I stopped it. Reply `@slacko retry` to try again.",
+  timeout: "I've stopped waiting on this: the agent showed no progress for a long time. It may still be running in T3 Code. Reply `@slacko retry` to try again.",
   restart: "Slacko restarted before this got going. Reply `@slacko retry` to start it again.",
   agent: "The agent couldn't finish this (details above). Reply `@slacko retry` or tell me what to change.",
   unknown: "Something went wrong on my side. Reply `@slacko retry` to try again.",

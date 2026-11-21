@@ -51,6 +51,9 @@ export interface RequestRow {
    * turn go there.
    */
   chatTs: string | null;
+  /** The agent's latest progress note this turn, and when it last changed (for the idle timeout). */
+  activeNote: string | null;
+  activeAt: number | null;
   /** Pull request opened for this conversation, and its last known state (OPEN, MERGED, CLOSED). */
   prUrl: string | null;
   prState: string | null;
@@ -97,6 +100,8 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["turns", "INTEGER NOT NULL DEFAULT 0"],
   ["aliasTs", "TEXT"],
   ["chatTs", "TEXT"],
+  ["activeNote", "TEXT"],
+  ["activeAt", "INTEGER"],
   ["prUrl", "TEXT"],
   ["prState", "TEXT"],
   ["prCheckedAt", "INTEGER"],
@@ -211,6 +216,8 @@ export class Store {
       turns: 0,
       aliasTs: null,
       chatTs: null,
+      activeNote: null,
+      activeAt: null,
       prUrl: null,
       prState: null,
       prCheckedAt: null,
