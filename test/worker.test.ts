@@ -31,9 +31,9 @@ class FakeTransport implements SlackTransport {
   async upload() {}
 }
 
-function setup() {
+function setup(opts: { dmSessionMs?: number; now?: () => number } = {}) {
   const t = new FakeTransport();
-  const store = new Store(":memory:");
+  const store = new Store(":memory:", opts.now);
   const calls: Array<{ kind: string; args: unknown[] }> = [];
   const supervisor = {
     submitNew: async (...args: unknown[]) => void calls.push({ kind: "new", args }),
@@ -49,6 +49,7 @@ function setup() {
     botName: "Slacko",
     identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
     log: () => {},
+    ...opts,
   });
   return { t, store, worker, calls };
 }
@@ -82,6 +83,47 @@ describe("Worker", () => {
     await worker.handle({ id: "a", trigger: "mention", messages: [inThread("<@U0BOT001> retry")] });
     await worker.handle({ id: "b", trigger: "mention", messages: [inThread("<@U0BOT001> make it bigger")] });
     expect(calls.map((c) => c.kind)).toEqual(["retry", "followUp"]);
+  });
+
+  it("continues a 1:1 DM conversation for a new top-level message soon after, and starts fresh after a gap", async () => {
+    let now = 1_000_000;
+    const { worker, store, calls } = setup({ dmSessionMs: 30 * 60_000, now: () => now });
+    const dm = (text: string, ts: string, extra = {}) => ({ id: ts, trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text, ts, ...extra }] });
+    store.create({ id: "q1", channel: "D0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "dm", channelName: null, permalink: null, status: "done", topLevel: 1 });
+
+    now += 10 * 60_000;
+    await worker.handle(dm("what do you mean 42?", "1700000600.000001"));
+    expect(calls.at(-1)!.kind).toBe("followUp");
+    expect(store.get("q1")).toMatchObject({ chatTs: "1700000600.000001", topLevel: 1 });
+    expect(store.findByThread("D0000001", "1700000600.000001")?.id).toBe("q1");
+
+    // A reply in a thread is answered there: no longer a top-level conversation.
+    await worker.handle(dm("more detail", "1700000700.000001", { thread_ts: "1700000600.000001" }));
+    expect(calls.at(-1)!.kind).toBe("followUp");
+    expect(store.get("q1")).toMatchObject({ chatTs: null, topLevel: 0, threadTs: "1700000600.000001" });
+
+    // After a longer gap, a new thread starts.
+    now += 31 * 60_000;
+    await worker.handle(dm("new topic", "1700002600.000001"));
+    expect(calls.at(-1)!.kind).toBe("new");
+  });
+
+  it("doesn't continue DM conversations in channels, group DMs, or when turned off", async () => {
+    const now = 1_000_000;
+    const make = (dmSessionMs: number) => {
+      const s = setup({ dmSessionMs, now: () => now });
+      for (const [id, channel, kind] of [["c", "C0000001", "channel"], ["g", "G0000001", "group_dm"], ["d", "D0000001", "dm"]] as const) {
+        s.store.create({ id, channel, threadTs: "1.1", requesterId: OWNER, requesterName: "Priya", channelKind: kind, channelName: null, permalink: null, status: "done" });
+      }
+      return s;
+    };
+    const on = make(30 * 60_000);
+    await on.worker.handle({ id: "1", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> hi", ts: "2.1" }] });
+    await on.worker.handle({ id: "2", trigger: "mention", messages: [{ channel: "G0000001", channel_type: "mpim", user: OWNER, text: "<@U0BOT001> hi", ts: "2.2" }] });
+    expect(on.calls.map((c) => c.kind)).toEqual(["new", "new"]);
+    const off = make(0);
+    await off.worker.handle({ id: "3", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi", ts: "2.3" }] });
+    expect(off.calls.map((c) => c.kind)).toEqual(["new"]);
   });
 
   it("says so in Slack when picking up a request fails", async () => {
@@ -134,6 +176,13 @@ describe("config", () => {
     expect(() => loadConfig({})).toThrow(/SLACK_BOT_TOKEN/);
     expect(() => loadConfig({ SLACK_BOT_TOKEN: "x", SLACK_APP_TOKEN: "y" })).toThrow(/OWNER_SLACK_ID/);
     expect(loadConfig({ SLACK_BOT_TOKEN: "x", SLACK_APP_TOKEN: "y", OWNER_SLACK_ID: OWNER }).ownerSlackId).toBe(OWNER);
+  });
+
+  it("continues DM conversations for 30 minutes by default; 0 turns it off", () => {
+    expect(loadConfig({ RELAY_URL: "r" }).dmSessionMs).toBe(30 * 60_000);
+    expect(loadConfig({ RELAY_URL: "r", SLACKO_DM_SESSION_MIN: "0" }).dmSessionMs).toBe(0);
+    expect(() => loadConfig({ RELAY_URL: "r", SLACKO_DM_SESSION_MIN: "-5" })).toThrow(/SLACKO_DM_SESSION_MIN/);
+    expect(() => loadConfig({ RELAY_URL: "r", MAX_CONCURRENT_RUNS: "0" })).toThrow(/positive integer/);
   });
 
   it("takes a model or provider/model", () => {

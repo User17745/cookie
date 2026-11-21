@@ -24,6 +24,9 @@ export interface WorkerDeps {
   botName: string;
   /** The bot's Slack user ID (for stripping @slacko) and the owner's, once known. */
   identity: () => { botUserId: string; ownerId: string };
+  /** A new top-level DM within this long of the last one continues the same agent thread. 0: never. */
+  dmSessionMs?: number;
+  now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
 
@@ -39,7 +42,7 @@ export class Worker {
   readonly inFlight = new Set<Promise<void>>();
 
   constructor(deps: WorkerDeps) {
-    this.#d = { log: (msg, extra) => console.log(`[slacko] ${msg}`, extra ?? ""), ...deps };
+    this.#d = { log: (msg, extra) => console.log(`[slacko] ${msg}`, extra ?? ""), dmSessionMs: 0, now: Date.now, ...deps };
   }
 
   /** Picks up a request without blocking the caller; failures are reported in Slack. */
@@ -81,7 +84,9 @@ export class Worker {
 
     if (existing) {
       // Replying under an inline answer: carry on in that thread from now on.
-      if (existing.threadTs !== anchor) existing = store.update(existing.id, { threadTs: anchor, aliasTs: null, topLevel: 0 });
+      if (existing.threadTs !== anchor) existing = store.update(existing.id, { threadTs: anchor, aliasTs: null, chatTs: null, topLevel: 0 });
+      // Any reply in a thread is answered in that thread (no longer a top-level DM conversation).
+      else if (existing.chatTs || existing.topLevel) existing = store.update(existing.id, { chatTs: null, topLevel: 0 });
       // What others posted in the thread since Slacko's last reply (e.g. a teammate's feedback with
       // screenshots) only reaches the agent this way: fold it in, files included.
       // Only this owner's Slacko counts as "my last reply"; another owner's Slacko in the same
@@ -106,6 +111,19 @@ export class Worker {
       const running = store.runningFor(ownerId, first.channel);
       if (running) {
         await slack.post(first.channel, threadTs, await supervisor.progressFor(running));
+        return;
+      }
+    }
+
+    // In a 1:1 DM, a new top-level message soon after the last one is the same conversation: it
+    // continues that agent thread (with its memory) and is answered like a new message. After a
+    // longer gap, a new thread starts.
+    if (!inThread && first.channel_type === "im" && this.#d.dmSessionMs > 0) {
+      const recent = store.recentDm(ownerId, first.channel, this.#d.now() - this.#d.dmSessionMs);
+      if (recent) {
+        const row = store.update(recent.id, { chatTs: threadTs, topLevel: 1 });
+        this.#d.log(`continuing DM conversation ${row.id}`);
+        await supervisor.submitFollowUp(row, requester, texts, attachments);
         return;
       }
     }

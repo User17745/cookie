@@ -155,12 +155,12 @@ export class Supervisor {
     since?: Array<{ who: string; text: string }>,
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
-    const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages, { attachments, transcript: since }));
+    const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs }));
 
     if (row.status === "running" && row.t3ThreadId) {
       // A pure check-in ("how's it going?") gets the progress line and goes no further.
       if (!attachments?.length && isStatusQuestion(messages)) {
-        await slack.post(row.channel, row.threadTs, await this.#progressLine(row));
+        await slack.post(row.channel, anchorOf(row), await this.#progressLine(row));
         return;
       }
       try {
@@ -170,7 +170,7 @@ export class Supervisor {
         await this.#fail(store.get(row.id)!, err);
         return;
       }
-      await slack.post(row.channel, row.threadTs, `${await this.#progressLine(row)}\n${lines.addedToRun}`);
+      await slack.post(row.channel, anchorOf(row), `${await this.#progressLine(row)}\n${lines.addedToRun}`);
       return;
     }
 
@@ -178,7 +178,7 @@ export class Supervisor {
       // Not started yet: fold the follow-up into the waiting prompt.
       const merged = `${row.pendingPrompt ?? ""}\n\n${prompt}`;
       store.update(row.id, { pendingPrompt: merged, lastPrompt: merged });
-      await slack.post(row.channel, row.threadTs, lines.addedToQueue);
+      await slack.post(row.channel, anchorOf(row), lines.addedToQueue);
       return;
     }
 
@@ -198,7 +198,7 @@ export class Supervisor {
   async retry(row: RequestRow): Promise<void> {
     const { store, slack } = this.#d;
     if (row.status !== "failed") {
-      await slack.post(row.channel, row.threadTs, lines.nothingToRetry);
+      await slack.post(row.channel, anchorOf(row), lines.nothingToRetry);
       return;
     }
     const prompt = row.t3ThreadId
@@ -406,8 +406,11 @@ export class Supervisor {
     // files always goes in the thread, as do channels.
     const replyText = parsed.reply || "_(The agent finished without a reply.)_";
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm";
-    for (const e of earlier) if (e.reply) await slack.post(row.channel, row.threadTs, e.reply);
-    const canInline = inDm && !!row.topLevel && row.turns === 0 && remaining === 0 && !earlier.length && !result?.prUrl && !result?.media?.length;
+    for (const e of earlier) if (e.reply) await slack.post(row.channel, anchorOf(row), e.reply);
+    // A DM conversation answers each top-level message like a new one; otherwise only the first turn
+    // of a top-level request can go inline (later turns are thread replies).
+    const firstOrChat = row.chatTs ? true : row.turns === 0 && remaining === 0 && !earlier.length;
+    const canInline = inDm && !!row.topLevel && firstOrChat && !result?.prUrl && !result?.media?.length;
     const inline = canInline && (result?.delivery === "inline" || (!result?.delivery && replyText.length <= INLINE_MAX_CHARS));
 
     // Post the answer as new message(s) (Slack doesn't notify on edits), then remove the status
@@ -417,7 +420,7 @@ export class Supervisor {
     for (const [i, text] of bubbles.entries()) {
       if (i > 0) await this.#d.sleep(Math.min(2500, 600 + text.length * 15));
       const last = i === bubbles.length - 1;
-      const ts = await slack.post(row.channel, inline ? null : row.threadTs, text, last ? { footer: this.#footer(view) } : {});
+      const ts = await slack.post(row.channel, inline ? null : anchorOf(row), text, last ? { footer: this.#footer(view) } : {});
       replyTs ??= ts;
     }
     if (inline && replyTs) store.update(row.id, { aliasTs: replyTs });
@@ -448,7 +451,7 @@ export class Supervisor {
 
     // Announce a PR once, when it's first opened. Later turns on the same PR just reply.
     if (result?.prUrl && result.prUrl !== knownPr) {
-      await slack.post(row.channel, row.threadTs, lines.prOpened(`<@${row.requesterId}>`, result.prUrl), { broadcast: row.channelKind !== "dm" });
+      await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result.prUrl), { broadcast: row.channelKind !== "dm" });
     }
 
     if (remaining > 0) {
@@ -471,7 +474,7 @@ export class Supervisor {
       pendingTurns: 0,
       error: failed ? (result?.summary ?? `T3 run ${view.status}`) : null,
     });
-    if (failed) await slack.post(row.channel, row.threadTs, failureMessage("agent"));
+    if (failed) await slack.post(row.channel, anchorOf(row), failureMessage("agent"));
     await this.pump();
   }
 
@@ -541,7 +544,7 @@ export class Supervisor {
   async #checkDrafts(): Promise<void> {
     for (const row of this.#d.store.draftsDue(this.#d.now() - this.#d.config.draftFollowUpMs)) {
       this.#d.store.update(row.id, { draftNudged: 1 });
-      await this.#d.slack.post(row.channel, row.threadTs, lines.draftFollowUp(`<@${row.requesterId}>`, row.draftLabel));
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.draftFollowUp(`<@${row.requesterId}>`, row.draftLabel));
     }
   }
 
@@ -552,8 +555,8 @@ export class Supervisor {
       if (row.prCheckedAt && now - row.prCheckedAt < PR_CHECK_MS) continue;
       const state = await this.#d.prState(row.prUrl!).catch(() => null);
       this.#d.store.update(row.id, { prCheckedAt: now, ...(state ? { prState: state } : {}) });
-      if (state === "MERGED") await this.#d.slack.post(row.channel, row.threadTs, lines.prMerged(`<@${row.requesterId}>`, row.prUrl!));
-      if (state === "CLOSED") await this.#d.slack.post(row.channel, row.threadTs, lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
+      if (state === "MERGED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prMerged(`<@${row.requesterId}>`, row.prUrl!));
+      if (state === "CLOSED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
     }
   }
 
@@ -581,7 +584,7 @@ export class Supervisor {
     }
     if (!files.length) return;
     try {
-      await this.#d.slack.upload(row.channel, row.threadTs, files);
+      await this.#d.slack.upload(row.channel, anchorOf(row), files);
     } catch (err) {
       this.#d.log(`media upload failed for ${row.id}`, err);
     }
@@ -592,7 +595,7 @@ export class Supervisor {
     try {
       if (row.statusMsgTs) await slack.update(row.channel, row.statusMsgTs, text);
       else {
-        const ts = await slack.post(row.channel, row.threadTs, text);
+        const ts = await slack.post(row.channel, anchorOf(row), text);
         this.#d.store.update(row.id, { statusMsgTs: ts ?? null });
       }
     } catch (err) {
@@ -618,6 +621,11 @@ export class Supervisor {
     }
     await this.pump();
   }
+}
+
+/** Where this request's messages go now: the latest DM message that joined it, else its thread. */
+export function anchorOf(row: Pick<RequestRow, "threadTs" | "chatTs">): string {
+  return row.chatTs ?? row.threadTs;
 }
 
 /** Splits an inline reply into at most MAX_BUBBLES chat-style messages at "---" lines. */

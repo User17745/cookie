@@ -83,6 +83,11 @@ Use the 'slack-reply' skill to come up with the final response.
 - The line with request, place, permalink and outputs folder is needed: the agent can't work these
   out by itself.
 - Follow-ups in the same Slack thread go to the same T3 thread, with only the new messages.
+- **DM conversations:** in a 1:1 DM, a new top-level message within 30 minutes of the last
+  activity (`SLACKO_DM_SESSION_MIN`, 0 turns it off) continues the same T3 thread, so a chat
+  keeps its memory and doesn't make one thread per message. It's answered like a new message
+  (inline when short, else in a thread under it). After a longer gap a new thread starts.
+  Channels and group DMs aren't affected.
 - All decision-making, coding, drafting and git discipline live in the
   [`slack-reply`](https://github.com/User17745/agent-skills/tree/main/skills/slack-reply) skill in
   agent-skills, and PRs in its `pyar-e` skill. Nothing about identity or persona.

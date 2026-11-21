@@ -291,6 +291,30 @@ describe("Supervisor", () => {
     expect(store.findByThread("D1", answerTs)?.id).toBe(row.id);
   });
 
+  it("answers each message of a DM conversation like a new one, in the same agent thread", async () => {
+    const row = await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "5.5", topLevel: true, messages: ["sup?"] }));
+    t3.finish("run:1", "Not much!" + result({ status: "answered", delivery: "inline" }));
+    await sup.tick();
+    expect(slack.posts.at(-1)).toMatchObject({ threadTs: null, text: "Not much!" });
+
+    // The worker joins the next top-level DM to this request (chatTs) and sends it as a follow-up.
+    const joined = store.update(row.id, { chatTs: "9.9", topLevel: 1 });
+    await sup.submitFollowUp(joined, { id: "U1", name: "Priya" }, ["what do you mean?"]);
+    expect(t3.started).toHaveLength(1); // no new agent thread
+    expect(t3.sent.at(-1)!.prompt).toContain("For you (a new message in our DM, same conversation):\nwhat do you mean?");
+    t3.finish("run:2", "I meant it as a joke." + result({ status: "answered", delivery: "inline" }));
+    await sup.tick();
+    expect(slack.posts.at(-1)).toMatchObject({ threadTs: null, text: "I meant it as a joke." });
+
+    // A fuller answer goes in a thread under the newest message, not the first one.
+    store.update(row.id, { chatTs: "10.1" });
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["explain RTR"]);
+    t3.finish("run:3", "RTR is…" + result({ status: "answered", delivery: "thread" }));
+    await sup.tick();
+    expect(slack.posts.at(-1)).toMatchObject({ threadTs: "10.1", text: "RTR is…" });
+    expect(store.findByThread("D1", "10.1")?.id).toBe(row.id);
+  });
+
   it("keeps long answers, channel answers and follow-ups in the thread", async () => {
     await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "6.6", topLevel: true }));
     t3.finish("run:1", "x".repeat(800) + result({ status: "answered" }));
