@@ -398,7 +398,7 @@ describe("Supervisor", () => {
     t3.finish("run:1", "Waiting on the full test run before opening the PR.");
     await sup.tick();
     expect(store.get(row.id)).toMatchObject({ status: "running", interimAt: now });
-    expect(slack.last()).toContain("Still working… Waiting on the full test run");
+    expect(slack.last()).toContain("⏳ _Waiting on the full test run");
     expect(slack.posts.some((p) => p.footer)).toBe(false); // no final answer posted
 
     now += 2 * 60_000;
@@ -521,13 +521,45 @@ describe("Supervisor", () => {
     t3.view = { ...t3.view, status: "running", latestRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: "All checks green, running the code review." }] };
     now += 181_000;
     await sup.tick();
-    expect(slack.last()).toBe("⏳ (3 min) _All checks green, running the code review._");
+    expect(slack.last()).toBe("⏳ _All checks green, running the code review._ (3 min)");
 
-    // The agent starting its note with ⏳ doesn't give a double hourglass.
+    // The next note ticks off the last one. One starting with ⏳ doesn't double the hourglass.
     t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: "⏳ Making new After screenshots." }] };
     now += 60_000;
     await sup.tick();
-    expect(slack.last()).toBe("⏳ (4 min) _Making new After screenshots._");
+    expect(slack.last()).toBe("✅ All checks green, running the code review.\n⏳ _Making new After screenshots._ (4 min)");
+  });
+
+  it("keeps every step in the timeline, even ones that changed between throttled edits", async () => {
+    const row = await sup.submitNew(input());
+    const note = (text: string) => {
+      t3.view = { ...t3.view, status: "running", latestRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text }] };
+    };
+    now += 181_000;
+    note("Reading the page.");
+    await sup.tick();
+    // 10 s later: too soon to edit, but the step is still recorded.
+    now += 10_000;
+    note("Building it.");
+    await sup.tick();
+    expect(slack.last()).toBe("⏳ _Reading the page._ (3 min)");
+    now += 10_000;
+    note("Building it, then running the tests."); // the same step, extended: merged
+    await sup.tick();
+    now += 30_000;
+    note("Opening the PR.");
+    await sup.tick();
+    expect(slack.last()).toBe("✅ Reading the page.\n✅ Building it, then running the tests.\n⏳ _Opening the PR._ (4 min)");
+
+    // A new turn starts a fresh timeline.
+    t3.finish("run:1", "Done." + result({ status: "answered" }));
+    await sup.tick();
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["one more thing"]);
+    await sup.tick();
+    now += 181_000;
+    t3.view = { ...t3.view, status: "running", latestRunId: "run:2", messages: [{ role: "assistant", runId: "run:2", text: "On the follow-up." }] };
+    await sup.tick();
+    expect(slack.last()).toBe("⏳ _On the follow-up._ (3 min)");
   });
 
   it("replies to every mid-run message with progress from the run in progress", async () => {

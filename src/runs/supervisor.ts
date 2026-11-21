@@ -8,7 +8,7 @@ import type { Config } from "../config.ts";
 import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
 import { parseAgentReply, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
-import { SIGNATURE_REACTION, lines } from "../copy/lines.ts";
+import { SIGNATURE_REACTION, addStep, lines, renderTimeline } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
@@ -406,18 +406,21 @@ export class Supervisor {
     const { config, store } = this.#d;
     if (!row.turnStartedAt) return;
     const elapsed = now - row.turnStartedAt;
+    // Every new note becomes a step, even when the edit below is throttled, so none are missed.
+    const note = latestNote(view, row.baselineRunId);
+    const items = note ? this.#recordStep(row, note) : this.#steps(row);
     // Compacting a long conversation can take a minute or two: say so straight away.
     if (row.t3ThreadId && (await this.#d.compacting(row.t3ThreadId))) {
-      if (row.lastStatusText === lines.compacting) return;
-      store.update(row.id, { lastStatusText: lines.compacting, lastHeartbeatAt: now });
-      await this.#setStatus(row, lines.compacting);
+      const text = items.length ? renderTimeline(items, undefined, lines.compacting) : lines.compacting;
+      if (row.lastStatusText === text) return;
+      store.update(row.id, { lastStatusText: text, lastHeartbeatAt: now });
+      await this.#setStatus(row, text);
       return;
     }
     if (elapsed < config.statusDelayMs) return;
     const minutes = Math.max(1, Math.round(elapsed / 60_000));
-    const note = latestNote(view, row.baselineRunId);
-    const text = note
-      ? lines.progressNote(note, elapsed >= 2 * 60_000 ? minutes : undefined)
+    const text = items.length
+      ? renderTimeline(items, elapsed >= 2 * 60_000 ? minutes : undefined)
       : elapsed >= config.heartbeatMs
         ? lines.stillWorking(minutes)
         : (row.pendingStatus ?? null);
@@ -456,7 +459,7 @@ export class Supervisor {
     if (!result && !t3Failed) {
       const note = parsed.reply.replace(/\s+/g, " ").slice(0, 300);
       store.update(row.id, { baselineRunId: view.latestRunId, interimAt: this.#d.now() });
-      if (note) await this.#setStatus(store.get(row.id)!, lines.interim(note));
+      if (note) await this.#setStatus(store.get(row.id)!, renderTimeline(this.#recordStep(store.get(row.id)!, note)));
       this.#d.log(`turn for ${row.id} ended unfinished; watching`);
       return;
     }
@@ -656,6 +659,26 @@ export class Supervisor {
     } catch (err) {
       this.#d.log(`media upload failed for ${row.id}`, err);
     }
+  }
+
+  /** This turn's progress steps (empty when the turn has none yet, or they're from an earlier turn). */
+  #steps(row: RequestRow): string[] {
+    try {
+      const saved = row.steps ? (JSON.parse(row.steps) as { turn?: number; items?: string[] }) : null;
+      return saved && saved.turn === row.turnStartedAt && Array.isArray(saved.items) ? saved.items : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Adds a note to this turn's timeline (merging rewordings) and returns the steps. */
+  #recordStep(row: RequestRow, note: string): string[] {
+    const before = this.#steps(row);
+    const items = addStep(before, note);
+    if (items.length !== before.length || items.at(-1) !== before.at(-1)) {
+      this.#d.store.update(row.id, { steps: JSON.stringify({ turn: row.turnStartedAt, items }) });
+    }
+    return items;
   }
 
   async #setStatus(row: RequestRow, text: string): Promise<void> {
