@@ -60,9 +60,17 @@ function forYouLines(ctx: PromptContext): string[] {
   return [text, ...(ctx.attachments?.length ? ["", "Attached files:", ...ctx.attachments.map((p) => `- ${p}`)] : [])];
 }
 
+/**
+ * Marks which request a prompt belongs to. Usage tracking finds the agent's session log by it
+ * (see usage.ts), so keep the two in step through this function.
+ */
+export function requestMarker(requestId: string): string {
+  return `Request: ${requestId} ·`;
+}
+
 function footerLines(ctx: PromptContext): string[] {
   return [
-    `Request: ${ctx.requestId} · From: ${ctx.ownerName} (${ctx.ownerId}) in ${where(ctx)}`,
+    `${requestMarker(ctx.requestId)} From: ${ctx.ownerName} (${ctx.ownerId}) in ${where(ctx)}`,
     `Slack thread: ${ctx.permalink ?? "(no link)"} · Outputs folder: ${ctx.outputsDir}`,
     "",
     "Use the 'slack-reply' skill to come up with the final response.",
