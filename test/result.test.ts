@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseAgentReply } from "../src/agent/result.ts";
-import { buildFollowUpPrompt, buildInitialPrompt, type PromptContext } from "../src/agent/prompt.ts";
+import { buildFollowUpPrompt, buildInitialPrompt, channelKindOf, type PromptContext } from "../src/agent/prompt.ts";
+import { chunkText, withFooter } from "../src/slack/blocks.ts";
 
 describe("parseAgentReply", () => {
   it("splits the reply from the result block", () => {
@@ -9,12 +10,12 @@ describe("parseAgentReply", () => {
       "",
       "```json cookie-result",
       '{"status":"done","prUrl":"https://github.com/o/r/pull/1","tests":{"passed":12,"failed":0},',
-      '"media":[{"kind":"after","path":"/tmp/a.png"}]}',
+      '"media":[{"kind":"after","path":"/tmp/a.png"}],"delivery":"thread","draft":true}',
       "```",
     ].join("\n");
     const { reply, result } = parseAgentReply(text);
     expect(reply).toBe("Done! The CTA is now neon green.");
-    expect(result).toMatchObject({ status: "done", prUrl: "https://github.com/o/r/pull/1", tests: { passed: 12 } });
+    expect(result).toMatchObject({ status: "done", prUrl: "https://github.com/o/r/pull/1", tests: { passed: 12 }, delivery: "thread", draft: true });
     expect(result?.media).toEqual([{ kind: "after", path: "/tmp/a.png" }]);
   });
 
@@ -28,68 +29,69 @@ describe("parseAgentReply", () => {
     expect(parseAgentReply("hi\n```json cookie-result\n{oops\n```").result).toBeNull();
   });
 
-  it("defaults unknown statuses to answered", () => {
+  it("defaults unknown statuses (including Cookie's old escalate) to answered", () => {
     expect(parseAgentReply('```json cookie-result\n{"status":"weird"}\n```').result?.status).toBe("answered");
+    expect(parseAgentReply('```json cookie-result\n{"status":"escalate","escalateTo":"code"}\n```').result?.status).toBe("answered");
   });
 });
 
 describe("prompts", () => {
   const ctx: PromptContext = {
-    botName: "Cookie",
     requestId: "r1",
-    requesterId: "U1",
-    requesterName: "Priya",
-    adminSlackId: "UADMIN",
+    ownerId: "U1",
+    ownerName: "Priya",
     channelKind: "channel",
     channelName: "marketing",
     permalink: "https://slack/p1",
     outputsDir: "/w/runs/r1",
     messages: ["change the tagline", "and make it green"],
-    tier: "code",
+    transcript: [{ who: "Bhanu (U2)", text: "[10:01] the tagline reads oddly" }],
+    attachments: ["/w/inbox/x/F1-shot.png"],
   };
 
-  it("includes the mode, requester, outputs folder, messages and result format", () => {
-    const p = buildInitialPrompt(ctx, "# Cookie mode\nrules");
-    expect(p).toContain("# Cookie mode");
-    expect(p).toContain("Priya (Slack ID U1) in #marketing");
-    expect(p).toContain("NOT the requester");
-    expect(p).toContain("/w/runs/r1");
-    expect(p).toContain("> change the tagline");
-    expect(p).toContain("```json cookie-result");
-  });
-
-  it("includes the channel's recent messages for context", () => {
-    const p = buildInitialPrompt(
-      {
-        ...ctx,
-        messages: ["the last message was for you"],
-        recentChat: [
-          { who: "Abhishek", text: "Hey cookie… sup?" },
-          { who: "Cookie", text: "Hey! What's up?" },
-          { who: "Abhishek", text: "what apps do we have in RTR and how are they related?" },
-        ],
-      },
-      "m",
+  it("is exactly the design's fixed prompt", () => {
+    expect(buildInitialPrompt(ctx)).toBe(
+      [
+        "Here's my slack chat transcript:",
+        "Bhanu (U2): [10:01] the tagline reads oddly",
+        "",
+        "For you:",
+        "change the tagline",
+        "",
+        "and make it green",
+        "",
+        "Attached files:",
+        "- /w/inbox/x/F1-shot.png",
+        "",
+        "Request: r1 · From: Priya (U1) in #marketing",
+        "Slack thread: https://slack/p1 · Outputs folder: /w/runs/r1",
+        "",
+        "Use the 'slack-reply' skill to come up with the final response.",
+      ].join("\n"),
     );
-    expect(p).toContain("## The conversation so far");
-    expect(p).toContain("- Abhishek: what apps do we have in RTR and how are they related?");
   });
 
-  it("marks the owner as requester when they are", () => {
-    expect(buildInitialPrompt({ ...ctx, requesterId: "UADMIN" }, "m")).toContain("is the requester");
+  it("says when there's no earlier conversation, and names DMs", () => {
+    const p = buildInitialPrompt({ ...ctx, transcript: [], attachments: [], channelKind: "dm" });
+    expect(p).toContain("Here's my slack chat transcript:\n(no earlier messages)");
+    expect(p).toContain("From: Priya (U1) in DM");
+    expect(p).not.toContain("Attached files");
   });
 
-  it("builds a short follow-up prompt", () => {
-    const p = buildFollowUpPrompt({ ...ctx, messages: ["make it bigger"] });
-    expect(p).toContain("Follow-up from Priya");
-    expect(p).toContain("> make it bigger");
-    expect(p).not.toContain("# Cookie mode");
+  it("builds a follow-up with only the new messages and what others posted since", () => {
+    const p = buildFollowUpPrompt({ ...ctx, messages: ["make it bigger"], attachments: [], transcript: [{ who: "Bhanu (U2)", text: "looks small" }] });
+    expect(p.startsWith("Posted in the Slack thread since your last reply:\nBhanu (U2): looks small")).toBe(true);
+    expect(p).toContain("For you (follow-up in the same Slack thread):\nmake it bigger");
+    expect(p).toContain("Use the 'slack-reply' skill");
+    expect(p).not.toContain("Here's my slack chat transcript");
+  });
+
+  it("maps Slack channel types", () => {
+    expect([channelKindOf("im"), channelKindOf("mpim"), channelKindOf("group"), channelKindOf("channel")]).toEqual(["dm", "group_dm", "private_channel", "channel"]);
   });
 });
 
-describe("Slack blocks", async () => {
-  const { chunkText, withFooter } = await import("../src/slack/adapter.ts");
-
+describe("Slack blocks", () => {
   it("keeps short text in one block and puts the footer in a context block", () => {
     const blocks = withFooter("hello", "model · link") as Array<{ type: string }>;
     expect(blocks.map((b) => b.type)).toEqual(["section", "context"]);

@@ -1,0 +1,221 @@
+// The worker's side of the relay connection. It keeps a personal key on this machine, connects
+// to the relay with it, pairs on first start, receives the owner's requests, and makes every
+// Slack call through the relay (which checks it). Implements SlackTransport, so the rest of the
+// worker doesn't know whether it runs standalone or through the relay.
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import WebSocket from "ws";
+import type { SlackTransport } from "../slack/transport.ts";
+import { CLOSE, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
+
+const CALL_TIMEOUT_MS = 30_000;
+const MAX_BACKOFF_MS = 30_000;
+/** The relay pings every 30 s. After a laptop sleeps or changes network the socket can die
+ * without a close event, so silence for this long means the connection is gone. */
+const DEAD_AFTER_MS = 75_000;
+/** Request ids remembered, so one resent after a reconnect isn't handled twice. */
+const SEEN_IDS = 500;
+
+/** Reads this machine's relay key, creating it (readable only by this user) on first start. */
+export function loadOrCreateKey(file: string): string {
+  if (existsSync(file)) {
+    const key = readFileSync(file, "utf8").trim();
+    if (key.length >= 32) return key;
+  }
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const key = randomBytes(32).toString("base64url");
+  writeFileSync(file, `${key}\n`, { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    // Windows has no Unix modes; the file sits in the user's own profile folder.
+  }
+  return key;
+}
+
+/** The relay's WebSocket and HTTP addresses from RELAY_URL (https://…, http://…, wss://… or ws://…). */
+export function relayAddresses(url: string): { ws: string; http: string } {
+  const u = new URL(url);
+  const secure = u.protocol === "https:" || u.protocol === "wss:";
+  const host = u.host;
+  return { ws: `${secure ? "wss" : "ws"}://${host}/worker`, http: `${secure ? "https" : "http"}://${host}` };
+}
+
+/** Wait before the nth reconnect: 1 s doubling to 30 s, with up to 30% jitter. */
+export function backoffMs(attempt: number, rand: () => number = Math.random): number {
+  const base = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** Math.max(0, attempt));
+  return Math.round(base * (0.7 + 0.3 * rand()));
+}
+
+export interface RelayClientOptions {
+  url: string;
+  key: string;
+  onHello: (hello: { botUserId: string; owner: { id: string; name: string } }) => void;
+  onPairCode: (code: string, expiresAt: number) => void;
+  onRequest: (req: WorkerRequest) => void;
+  /** The relay closed for good (key revoked or unpaired); the worker should stop. */
+  onFatal?: (reason: string) => void;
+  log?: (msg: string) => void;
+  /** For tests: how long without any traffic from the relay before reconnecting. */
+  deadAfterMs?: number;
+}
+
+export class RelayClient implements SlackTransport {
+  readonly #o: Required<RelayClientOptions>;
+  readonly #addr: { ws: string; http: string };
+  readonly #pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  #ws: WebSocket | null = null;
+  #lastHeard = 0;
+  #watchdog: NodeJS.Timeout | null = null;
+  readonly #seen: string[] = [];
+  #attempt = 0;
+  #stopped = false;
+  #ready = false;
+
+  constructor(opts: RelayClientOptions) {
+    this.#o = { log: (m) => console.log(`[slacko] ${m}`), onFatal: () => {}, deadAfterMs: DEAD_AFTER_MS, ...opts };
+    this.#addr = relayAddresses(opts.url);
+  }
+
+  get connected(): boolean {
+    return this.#ready;
+  }
+
+  start(): void {
+    this.#stopped = false;
+    this.#connect();
+    this.#watchdog = setInterval(() => {
+      const ws = this.#ws;
+      if (ws?.readyState === WebSocket.OPEN && Date.now() - this.#lastHeard > this.#o.deadAfterMs) {
+        this.#o.log("no word from the relay for a while; reconnecting");
+        ws.terminate();
+      }
+    }, Math.max(50, Math.round(this.#o.deadAfterMs / 5)));
+  }
+
+  stop(): void {
+    this.#stopped = true;
+    if (this.#watchdog) clearInterval(this.#watchdog);
+    this.#watchdog = null;
+    this.#ws?.close(1000);
+  }
+
+  #connect(): void {
+    const ws = new WebSocket(this.#addr.ws, { headers: { Authorization: `Bearer ${this.#o.key}` } });
+    this.#ws = ws;
+    const heard = () => (this.#lastHeard = Date.now());
+    ws.on("open", () => {
+      this.#attempt = 0;
+      heard();
+      this.#o.log(`connected to the relay`);
+    });
+    ws.on("ping", heard);
+    ws.on("message", (data) => {
+      heard();
+      this.#onMessage(String(data));
+    });
+    ws.on("error", (err) => this.#o.log(`relay connection error: ${err.message}`));
+    ws.on("close", (code, reason) => {
+      this.#ready = false;
+      for (const [id, p] of this.#pending) {
+        clearTimeout(p.timer);
+        p.reject(new Error("relay_disconnected"));
+        this.#pending.delete(id);
+      }
+      if (this.#ws === ws) this.#ws = null;
+      if (this.#stopped) return;
+      if (code === CLOSE.revoked || code === CLOSE.replaced) {
+        const why = code === CLOSE.revoked ? "this Slacko was unpaired or revoked" : "another Slacko connected with the same key";
+        this.#o.log(`relay closed the connection: ${why}`);
+        this.#o.onFatal(why);
+        return;
+      }
+      const wait = backoffMs(this.#attempt++);
+      this.#o.log(`relay connection closed (${code}${reason.length ? ` ${reason}` : ""}); retrying in ${Math.round(wait / 1000)} s`);
+      setTimeout(() => !this.#stopped && this.#connect(), wait);
+    });
+  }
+
+  #onMessage(raw: string): void {
+    let msg: RelayToWorker;
+    try {
+      msg = JSON.parse(raw) as RelayToWorker;
+    } catch {
+      return;
+    }
+    switch (msg.type) {
+      case "pairCode":
+        this.#o.onPairCode(msg.code, msg.expiresAt);
+        return;
+      case "hello":
+        this.#ready = true;
+        this.#o.onHello({ botUserId: msg.botUserId, owner: msg.owner });
+        return;
+      case "request":
+        this.#send({ type: "ack", id: msg.id });
+        if (this.#seen.includes(msg.id)) return; // resent after a reconnect; already handled
+        this.#seen.push(msg.id);
+        if (this.#seen.length > SEEN_IDS) this.#seen.shift();
+        this.#o.onRequest({ id: msg.id, trigger: msg.trigger, messages: msg.messages });
+        return;
+      case "result": {
+        const p = this.#pending.get(msg.id);
+        if (!p) return;
+        clearTimeout(p.timer);
+        this.#pending.delete(msg.id);
+        if (msg.ok) p.resolve(msg.data);
+        else p.reject(Object.assign(new Error(msg.error), { data: { error: msg.error } }));
+        return;
+      }
+    }
+  }
+
+  #send(msg: unknown): boolean {
+    if (!this.#ws || this.#ws.readyState !== WebSocket.OPEN) return false;
+    this.#ws.send(JSON.stringify(msg));
+    return true;
+  }
+
+  /** A Slack call made by the relay on the owner's behalf. Rejects like Slack's client does. */
+  call(method: string, args: Record<string, unknown>): Promise<any> {
+    return new Promise((resolve, reject) => {
+      if (!this.#ready) return reject(Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } }));
+      const id = randomUUID();
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(Object.assign(new Error("relay_timeout"), { data: { error: "relay_timeout" } }));
+      }, CALL_TIMEOUT_MS);
+      this.#pending.set(id, { resolve, reject, timer });
+      if (!this.#send({ type: "call", id, method, args })) {
+        clearTimeout(timer);
+        this.#pending.delete(id);
+        reject(Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } }));
+      }
+    });
+  }
+
+  async download(file: SlackFileRef, dest: string): Promise<boolean> {
+    const res = await fetch(`${this.#addr.http}/files/${encodeURIComponent(file.id)}`, {
+      headers: { Authorization: `Bearer ${this.#o.key}` },
+      signal: AbortSignal.timeout(90_000),
+    });
+    if (!res.ok) return false;
+    writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+    return true;
+  }
+
+  async upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void> {
+    for (const f of files) {
+      const q = new URLSearchParams({ channel, thread_ts: threadTs, filename: path.basename(f.path), title: f.title });
+      const res = await fetch(`${this.#addr.http}/upload?${q}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.#o.key}`, "Content-Type": "application/octet-stream" },
+        body: await readFile(f.path),
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!res.ok) throw new Error(`upload refused: ${res.status} ${await res.text().catch(() => "")}`.trim());
+    }
+  }
+}

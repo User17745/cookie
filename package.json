@@ -1,24 +1,28 @@
 {
-  "name": "cookie-slack",
-  "version": "0.1.0",
+  "name": "slacko",
+  "version": "0.2.0",
   "private": true,
-  "description": "Cookie: a Slack bot that hands teammates' requests to coding agents through T3 Code and reports back with PRs, screenshots and walkthroughs.",
+  "description": "Slacko: one Slack app for the team; a relay routes each person's requests to their own coding agent (their Slacko) on their own machine.",
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "start": "node src/index.ts",
+    "pair": "node src/index.ts --pair",
+    "relay": "node src/relay/main.ts",
     "dev": "node --watch src/index.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@slack/bolt": "^5.1.0"
+    "@slack/bolt": "^5.1.0",
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "@types/ws": "^8.18.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.0"
   }

@@ -1,0 +1,466 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+// The installer is plain JavaScript (no type declarations, and tsconfig has no allowJs).
+// @ts-ignore TS7016: implicit any for a .mjs module is fine in this test.
+import * as installer from "../scripts/install.mjs";
+
+const {
+  parseArgs,
+  checkNode,
+  t3Path,
+  winQuote,
+  commandFor,
+  envFileContent,
+  backupName,
+  launchdPlist,
+  systemdUnit,
+  windowsCmd,
+  install,
+} = installer;
+
+interface Call {
+  cmd: string;
+  args: string[];
+  opts: { cwd?: string; env?: Record<string, string>; stdio?: string; shell?: boolean };
+}
+
+interface FakeOptions {
+  /** Programs `which`/`where` reports as installed. */
+  onPath?: string[];
+  ghAuthCode?: number;
+  t3Code?: number;
+  pairCode?: number;
+  skillsCode?: number;
+  /** launchctl print exit code (0 = already loaded). */
+  loadedCode?: number;
+}
+
+/** A runner that records every command and never executes anything. */
+function fakeRunner(o: FakeOptions = {}) {
+  const onPath = new Set(o.onPath ?? ["gh", "jira", "ntn", "aws"]);
+  const calls: Call[] = [];
+  const run = async (cmd: string, args: string[], opts: Call["opts"] = {}) => {
+    calls.push({ cmd, args, opts });
+    const ok = { code: 0, stdout: "", stderr: "" };
+    const fail = (code: number) => ({ code, stdout: "", stderr: "boom" });
+    if (cmd === "which" || cmd === "where") return onPath.has(args[0]!) ? ok : fail(1);
+    if (cmd === "gh" && args[0] === "auth") return o.ghAuthCode ? fail(o.ghAuthCode) : ok;
+    if (cmd === "gh" && args[0] === "release") {
+      // Pretend the download happened so the extract step has something to find.
+      const dir = args[args.indexOf("-D") + 1]!;
+      fs.writeFileSync(path.join(dir, "skill-issue-1.0.0.tar.gz"), "fake");
+      return ok;
+    }
+    if (cmd === "tar") {
+      const dir = args[args.indexOf("-C") + 1]!;
+      fs.mkdirSync(path.join(dir, "skill-issue-1.0.0"));
+      fs.writeFileSync(path.join(dir, "skill-issue-1.0.0", "install.mjs"), "");
+      return ok;
+    }
+    if (args.some((a) => a.replace(/"/g, "") === "thread")) return o.t3Code ? fail(o.t3Code) : ok;
+    if (args.includes("--pair")) return o.pairCode ? fail(o.pairCode) : ok;
+    if (args.some((a) => a.endsWith(path.join("skill-issue-1.0.0", "install.mjs")))) return o.skillsCode ? fail(o.skillsCode) : ok;
+    if (cmd === "launchctl" && args[0] === "print") return o.loadedCode === 0 ? ok : fail(113);
+    return ok;
+  };
+  return { run, calls };
+}
+
+const homes: string[] = [];
+function tempHome(withT3: string | null = "darwin"): string {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slacko-install-test-"));
+  homes.push(home);
+  if (withT3) {
+    const t3 = t3Path(withT3, home);
+    fs.mkdirSync(path.dirname(t3), { recursive: true });
+    fs.writeFileSync(t3, "");
+  }
+  return home;
+}
+afterEach(() => {
+  for (const h of homes.splice(0)) fs.rmSync(h, { recursive: true, force: true });
+});
+
+/** Every file and folder under dir, relative, sorted. */
+function listTree(dir: string): string[] {
+  return (fs.readdirSync(dir, { recursive: true }) as string[]).map(String).sort();
+}
+
+const APP = "/opt/slacko-app";
+const NODE = "/usr/local/bin/node";
+
+async function runInstall(platform: string, home: string, argv: string[], fake = fakeRunner()) {
+  const lines: string[] = [];
+  const code: number = await install({
+    home,
+    platform,
+    argv,
+    run: fake.run,
+    log: (l: string) => lines.push(l),
+    nodePath: NODE,
+    nodeVersion: "24.1.0",
+    appDir: APP,
+    now: () => new Date(2026, 10, 21, 1, 49, 5),
+    uid: 501,
+  });
+  return { code, output: lines.join("\n"), calls: fake.calls };
+}
+
+/** Commands that change something (everything except detection). */
+function mutating(calls: Call[]) {
+  return calls.filter(
+    (c) =>
+      !(c.cmd === "which" || c.cmd === "where") &&
+      !(c.cmd === "gh" && c.args[0] === "auth") &&
+      !c.args.some((a) => a.replace(/"/g, "") === "thread") &&
+      !(c.cmd === "launchctl" && c.args[0] === "print"),
+  );
+}
+const short = (calls: Call[]) => calls.map((c) => [path.basename(c.cmd.replace(/"/g, "")), ...c.args.slice(0, 2)].join(" "));
+
+describe("parseArgs", () => {
+  it("defaults everything off", () => {
+    expect(parseArgs([])).toEqual({ yes: false, dryRun: false, noService: false, noSkills: false, help: false });
+  });
+  it("reads every flag, both value forms", () => {
+    const a = parseArgs(["--yes", "--dry-run", "--no-service", "--no-skills", "--relay", "https://r", "--home=/h"]);
+    expect(a).toMatchObject({ yes: true, dryRun: true, noService: true, noSkills: true, relay: "https://r", home: "/h" });
+  });
+  it("rejects unknown flags and missing values", () => {
+    expect(() => parseArgs(["--nope"])).toThrow(/Unknown option/);
+    expect(() => parseArgs(["--relay"])).toThrow(/needs a value/);
+    expect(() => parseArgs(["--home", "--yes"])).toThrow(/needs a value/);
+  });
+});
+
+describe("checkNode", () => {
+  it("fails on 23 and passes on 24+", () => {
+    expect(checkNode("23.11.0").ok).toBe(false);
+    expect(checkNode("v23.0.0").message).toMatch(/Node 24 or newer/);
+    expect(checkNode("24.0.0").ok).toBe(true);
+    expect(checkNode("v26.9.0").ok).toBe(true);
+    expect(checkNode("garbage").ok).toBe(false);
+  });
+});
+
+describe("t3Path", () => {
+  it("uses t3.cmd on Windows and t3 elsewhere", () => {
+    expect(t3Path("darwin", "/h")).toBe(path.join("/h", ".t3", "bin", "t3"));
+    expect(t3Path("linux", "/h")).toBe(path.join("/h", ".t3", "bin", "t3"));
+    expect(t3Path("win32", "/h")).toBe(path.join("/h", ".t3", "bin", "t3.cmd"));
+  });
+});
+
+describe("winQuote / commandFor", () => {
+  it("wraps in double quotes and strips characters cmd.exe interprets", () => {
+    expect(winQuote("C:\\Program Files\\x")).toBe('"C:\\Program Files\\x"');
+    expect(winQuote('a"b%PATH%c!d!')).toBe('"abPATHcd"');
+    expect(winQuote('" & del /q *')).toBe('" & del /q *"');
+  });
+  it("only uses the shell for .cmd files on Windows", () => {
+    expect(commandFor("win32", "C:\\t3.cmd", ["thread", "list"])).toEqual({ cmd: '"C:\\t3.cmd"', args: ['"thread"', '"list"'], shell: true });
+    expect(commandFor("win32", "gh", ["auth"])).toEqual({ cmd: "gh", args: ["auth"], shell: false });
+    expect(commandFor("darwin", "/x/t3.cmd", ["a"])).toEqual({ cmd: "/x/t3.cmd", args: ["a"], shell: false });
+  });
+});
+
+describe("env file", () => {
+  it("has the four settings and no secrets", () => {
+    const c = envFileContent({ relayUrl: "https://r", model: "m", workspace: "/w s", t3Bin: "/t3" });
+    expect(c).toContain("RELAY_URL=https://r\n");
+    expect(c).toContain("AGENT_MODEL=m\n");
+    expect(c).toContain("SLACKO_WORKSPACE='/w s'\n");
+    expect(c).toContain("T3_BIN=/t3\n");
+    expect(c).not.toMatch(/KEY|TOKEN|SECRET/i);
+  });
+  it("quotes values so Node's own .env parser reads them back unchanged", async () => {
+    const { parseEnv } = await import("node:util");
+    const workspace = "C:\\Users\\John Smith\\notes";
+    const parsed = parseEnv(envFileContent({ relayUrl: "https://r", model: "m", workspace, t3Bin: "/a b/t3" }));
+    expect(parsed.SLACKO_WORKSPACE).toBe(workspace);
+    expect(parsed.T3_BIN).toBe("/a b/t3");
+  });
+  it("names backups by local timestamp", () => {
+    expect(backupName(new Date(2026, 0, 2, 3, 4, 5))).toBe(".env.20260102-030405");
+  });
+  it("backs up an existing .env before overwriting, and doesn't re-back-up when unchanged", async () => {
+    const home = tempHome();
+    const envFile = path.join(home, ".slacko", ".env");
+    fs.mkdirSync(path.dirname(envFile), { recursive: true });
+    fs.writeFileSync(envFile, "RELAY_URL=old\n");
+
+    const first = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
+    expect(first.code).toBe(0);
+    const backup = path.join(home, ".slacko", ".env.20261121-014905");
+    expect(fs.readFileSync(backup, "utf8")).toBe("RELAY_URL=old\n");
+    expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=https://slacko.abhishekaggarwal.com");
+    expect(fs.statSync(path.join(home, ".slacko")).mode & 0o777).toBe(0o700);
+
+    // Second run: same content, so no new backup and nothing lost.
+    const second = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
+    expect(second.code).toBe(0);
+    expect(fs.readdirSync(path.join(home, ".slacko")).filter((f) => f.startsWith(".env."))).toEqual([".env.20261121-014905"]);
+  });
+  it("never overwrites an older backup from the same second", async () => {
+    const home = tempHome();
+    const dir = path.join(home, ".slacko");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, ".env"), "A=1\n");
+    fs.writeFileSync(path.join(dir, ".env.20261121-014905"), "older\n");
+    await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
+    expect(fs.readFileSync(path.join(dir, ".env.20261121-014905"), "utf8")).toBe("older\n");
+    expect(fs.readFileSync(path.join(dir, ".env.20261121-014905-2"), "utf8")).toBe("A=1\n");
+  });
+});
+
+describe("service files", () => {
+  const opts = { nodePath: "/n/bin/node", appDir: "/app", home: "/h" };
+  it("launchd plist", () => {
+    const p = launchdPlist(opts);
+    expect(p).toContain("<string>com.slacko.worker</string>");
+    expect(p).toContain("<string>/n/bin/node</string>");
+    expect(p).toContain(`<string>${path.join("/app", "src", "index.ts")}</string>`);
+    expect(p).toContain("<key>WorkingDirectory</key>\n  <string>/app</string>");
+    expect(p).toContain(`<string>${path.join("/h", ".slacko", ".env")}</string>`);
+    expect(p).toContain(`/n/bin:${path.join("/h", ".local", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`);
+    expect(p).toMatch(/<key>SuccessfulExit<\/key>\s*<false\/>/);
+    expect(p).toMatch(/<key>ThrottleInterval<\/key>\s*<integer>30<\/integer>/);
+    expect(p).toMatch(/<key>ExitTimeOut<\/key>\s*<integer>90<\/integer>/);
+    expect(p).toMatch(/<key>ProcessType<\/key>\s*<string>Background<\/string>/);
+    expect(p).toContain(path.join("/h", "Library", "Logs", "slacko.log"));
+  });
+  it("systemd unit", () => {
+    const u = systemdUnit(opts);
+    expect(u).toContain(`ExecStart="/n/bin/node" "${path.join("/app", "src", "index.ts")}"`);
+    expect(u).toContain("WorkingDirectory=/app\n");
+    expect(u).toContain(`Environment="SLACKO_ENV_FILE=${path.join("/h", ".slacko", ".env")}"`);
+    expect(u).toContain('Environment="PATH=/n/bin:');
+    expect(u).toContain("Restart=on-failure");
+    expect(u).toContain("RestartSec=30");
+    expect(u).toContain("WantedBy=default.target");
+  });
+  it("windows launcher", () => {
+    const w = windowsCmd(opts);
+    expect(w).toContain(`set "SLACKO_ENV_FILE=${path.join("/h", ".slacko", ".env")}"`);
+    expect(w).toContain('cd /d "/app"');
+    expect(w).toContain(`"/n/bin/node" "${path.join("/app", "src", "index.ts")}" >> "${path.join("/h", ".slacko", "worker.log")}" 2>&1`);
+    expect(w).toContain("\r\n");
+  });
+});
+
+describe("install() dry run", () => {
+  const cases: Array<[string, string[]]> = [
+    ["darwin", ["npm install", "gh release", "tar -xzf", "node", "node", "launchctl bootstrap"]],
+    ["linux", ["npm install", "gh release", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user"]],
+    ["win32", ["npm.cmd install", "gh release", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /Run"]],
+  ];
+  for (const [platform, expected] of cases) {
+    it(`prints the plan and writes nothing on ${platform}`, async () => {
+      const home = tempHome(platform);
+      const before = listTree(home);
+      const { code, output, calls } = await runInstall(platform, home, ["--dry-run", "--yes"]);
+      expect(code).toBe(0);
+      expect(listTree(home)).toEqual(before);
+      // Only read-only detection commands reached the runner.
+      expect(mutating(calls)).toEqual([]);
+      // First word (basename) plus the second word unless it's a path, e.g. "gh release", "node".
+      const planned = [...output.matchAll(/would run: (\S+) ?(\S*)/g)].map((m) =>
+        [path.basename(m[1]!), /^\/.+\//.test(m[2]!) ? "" : m[2]].filter(Boolean).join(" "),
+      );
+      expect(planned).toEqual(expected);
+      expect(output).toContain("would write");
+      expect(output).toContain("Uninstall:");
+    });
+  }
+
+  it("keeps showing the plan when T3 is missing, but says a real run would stop", async () => {
+    const home = tempHome(null);
+    const { code, output } = await runInstall("darwin", home, ["--dry-run"]);
+    expect(code).toBe(0);
+    expect(output).toContain("install T3 Code from https://t3.codes and open it once");
+    expect(output).toContain("a real run would stop here");
+  });
+});
+
+describe("install() real run with a fake runner", () => {
+  it("macOS: writes the env file and plist under the temp home and records launchctl calls", async () => {
+    const home = tempHome("darwin");
+    const fake = fakeRunner({ loadedCode: 0 });
+    const { code, calls } = await runInstall("darwin", home, ["--yes"], fake);
+    expect(code).toBe(0);
+
+    const env = fs.readFileSync(path.join(home, ".slacko", ".env"), "utf8");
+    expect(env).toContain(`SLACKO_WORKSPACE=${path.join(home, ".slacko", "workspace")}`);
+    expect(env).toContain(`T3_BIN=${t3Path("darwin", home)}`);
+    expect(fs.existsSync(path.join(home, ".slacko", "workspace"))).toBe(true);
+    expect(fs.existsSync(path.join(home, ".slacko", "key"))).toBe(false);
+    const plist = path.join(home, "Library", "LaunchAgents", "com.slacko.worker.plist");
+    expect(fs.readFileSync(plist, "utf8")).toContain(APP);
+
+    expect(short(mutating(calls))).toEqual([
+      "npm install --omit=dev",
+      "gh release download",
+      "tar -xzf " + calls.find((c) => c.cmd === "tar")!.args[1],
+      "node " + calls.find((c) => c.args.some((a) => a.endsWith("install.mjs")))!.args[0] + " --yes",
+      `node ${path.join(APP, "src", "index.ts")} --pair`,
+      "launchctl bootout gui/501/com.slacko.worker",
+      `launchctl bootstrap gui/501`,
+    ]);
+    const pair = calls.find((c) => c.args.includes("--pair"))!;
+    expect(pair.cmd).toBe(NODE);
+    expect(pair.opts.env).toEqual({ SLACKO_ENV_FILE: path.join(home, ".slacko", ".env") });
+    expect(pair.opts.stdio).toBe("inherit");
+    expect(calls.find((c) => c.args[0] === "bootstrap")!.args).toEqual(["bootstrap", "gui/501", plist]);
+  });
+
+  it("macOS: skips bootout when the service isn't loaded", async () => {
+    const home = tempHome("darwin");
+    const { calls } = await runInstall("darwin", home, ["--yes", "--no-skills"]);
+    expect(calls.some((c) => c.args[0] === "bootout")).toBe(false);
+    expect(calls.some((c) => c.args[0] === "bootstrap")).toBe(true);
+  });
+
+  it("linux: writes the user unit and enables it", async () => {
+    const home = tempHome("linux");
+    const { code, calls, output } = await runInstall("linux", home, ["--yes", "--no-skills"]);
+    expect(code).toBe(0);
+    expect(fs.readFileSync(path.join(home, ".config", "systemd", "user", "slacko.service"), "utf8")).toContain("Restart=on-failure");
+    expect(short(mutating(calls)).slice(-2)).toEqual(["systemctl --user daemon-reload", "systemctl --user enable"]);
+    expect(output).toContain("loginctl enable-linger $USER");
+    expect(calls.some((c) => c.cmd === "loginctl")).toBe(false);
+  });
+
+  it("windows: writes the launcher, registers and starts the task, spawns .cmd via the shell", async () => {
+    const home = tempHome("win32");
+    const { code, calls } = await runInstall("win32", home, ["--yes", "--no-skills"]);
+    expect(code).toBe(0);
+    const launcher = path.join(home, ".slacko", "slacko-worker.cmd");
+    expect(fs.readFileSync(launcher, "utf8")).toContain("worker.log");
+    const create = calls.find((c) => c.args[0] === "/Create")!;
+    expect(create.args).toEqual(["/Create", "/SC", "ONLOGON", "/TN", "Slacko", "/TR", `"${launcher}"`, "/F"]);
+    expect(calls.at(-1)!.args).toEqual(["/Run", "/TN", "Slacko"]);
+    const npm = calls.find((c) => c.args.includes('"--omit=dev"'))!;
+    expect(npm).toMatchObject({ cmd: '"npm.cmd"', opts: { shell: true } });
+    const t3 = calls.find((c) => c.args.includes('"thread"'))!;
+    expect(t3.opts.shell).toBe(true);
+  });
+
+  it("--no-service skips the service step", async () => {
+    const home = tempHome("darwin");
+    const { code, calls } = await runInstall("darwin", home, ["--yes", "--no-service"]);
+    expect(code).toBe(0);
+    expect(calls.some((c) => c.cmd === "launchctl")).toBe(false);
+    expect(fs.existsSync(path.join(home, "Library", "LaunchAgents"))).toBe(false);
+  });
+
+  it("--no-skills skips the skills download", async () => {
+    const home = tempHome("darwin");
+    const { calls } = await runInstall("darwin", home, ["--yes", "--no-skills"]);
+    expect(calls.some((c) => c.cmd === "gh" && c.args[0] === "release")).toBe(false);
+    expect(calls.some((c) => c.cmd === "tar")).toBe(false);
+  });
+
+  it("a failing skills installer only warns", async () => {
+    const home = tempHome("darwin");
+    const { code, output } = await runInstall("darwin", home, ["--yes"], fakeRunner({ skillsCode: 2 }));
+    expect(code).toBe(0);
+    expect(output).toContain("team skills were not installed");
+  });
+
+  it("--relay overrides the relay URL", async () => {
+    const home = tempHome("darwin");
+    await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--relay", "https://relay.example"]);
+    expect(fs.readFileSync(path.join(home, ".slacko", ".env"), "utf8")).toContain("RELAY_URL=https://relay.example\n");
+  });
+
+  it("asks for preferences only when interactive and not --yes", async () => {
+    const home = tempHome("darwin");
+    const asked: string[] = [];
+    const fake = fakeRunner();
+    const code = await install({
+      home,
+      platform: "darwin",
+      argv: ["--no-skills", "--no-service"],
+      run: fake.run,
+      log: () => {},
+      prompt: async (q: string) => (asked.push(q), q === "Model" ? "claude-sonnet-x" : "~/work"),
+      interactive: true,
+      nodePath: NODE,
+      nodeVersion: "24.0.0",
+      appDir: APP,
+    });
+    expect(code).toBe(0);
+    expect(asked).toEqual(["Model", "Workspace folder"]);
+    const env = fs.readFileSync(path.join(home, ".slacko", ".env"), "utf8");
+    expect(env).toContain("AGENT_MODEL=claude-sonnet-x");
+    expect(env).toContain(`SLACKO_WORKSPACE=${path.join(home, "work")}`);
+  });
+
+  it("running twice is safe", async () => {
+    const home = tempHome("darwin");
+    expect((await runInstall("darwin", home, ["--yes"])).code).toBe(0);
+    expect((await runInstall("darwin", home, ["--yes"], fakeRunner({ loadedCode: 0 }))).code).toBe(0);
+    expect(fs.readdirSync(path.join(home, ".slacko")).filter((f) => f.startsWith(".env."))).toEqual([]);
+  });
+});
+
+describe("install() failures", () => {
+  it("pairing failure stops before the service step and says how to retry", async () => {
+    const home = tempHome("darwin");
+    const { code, calls, output } = await runInstall("darwin", home, ["--yes", "--no-skills"], fakeRunner({ pairCode: 1 }));
+    expect(code).toBe(1);
+    expect(calls.some((c) => c.cmd === "launchctl")).toBe(false);
+    expect(fs.existsSync(path.join(home, "Library", "LaunchAgents"))).toBe(false);
+    expect(output).toContain("Pairing failed");
+    expect(output).toContain(`node "${path.join(APP, "src", "index.ts")}" --pair`);
+  });
+
+  it("missing T3 fails with the guidance message and does nothing", async () => {
+    const home = tempHome(null);
+    const { code, calls, output } = await runInstall("darwin", home, ["--yes"]);
+    expect(code).toBe(1);
+    expect(output).toContain("install T3 Code from https://t3.codes and open it once");
+    expect(mutating(calls)).toEqual([]);
+    expect(listTree(home)).toEqual([]);
+  });
+
+  it("t3 thread list failing only warns", async () => {
+    const home = tempHome("darwin");
+    const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ t3Code: 1 }));
+    expect(code).toBe(0);
+    expect(output).toContain("warning: `t3 thread list --json` failed");
+  });
+
+  it("missing optional CLIs only warn", async () => {
+    const home = tempHome("darwin");
+    const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh"] }));
+    expect(code).toBe(0);
+    for (const name of ["jira", "ntn", "aws"]) expect(output).toMatch(new RegExp(`warning: ${name} .* not found`));
+  });
+
+  it("missing or signed-out gh fails", async () => {
+    const home = tempHome("darwin");
+    const missing = await runInstall("darwin", home, ["--yes"], fakeRunner({ onPath: [] }));
+    expect(missing.code).toBe(1);
+    expect(missing.output).toContain("GitHub CLI (gh) is missing");
+    const signedOut = await runInstall("darwin", home, ["--yes"], fakeRunner({ ghAuthCode: 1 }));
+    expect(signedOut.code).toBe(1);
+    expect(signedOut.output).toContain("gh auth login");
+  });
+
+  it("Node 23 fails", async () => {
+    const home = tempHome("darwin");
+    const fake = fakeRunner();
+    const lines: string[] = [];
+    const code = await install({ home, platform: "darwin", argv: ["--yes"], run: fake.run, log: (l: string) => lines.push(l), nodePath: NODE, nodeVersion: "23.11.0", appDir: APP });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("Node 24 or newer");
+    expect(mutating(fake.calls)).toEqual([]);
+  });
+
+  it("refuses to run without an injected runner", async () => {
+    await expect(install({ home: "/x", platform: "darwin", argv: [], nodePath: NODE, nodeVersion: "24.0.0" })).rejects.toThrow(/run function/);
+  });
+});
