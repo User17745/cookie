@@ -20,11 +20,11 @@ export function chunkText(text: string, limit = SECTION_LIMIT): string[] {
   return chunks;
 }
 
-/** Message blocks: the text as section(s), then the footer as small grey context text. */
+/** Message blocks: the text as section(s), then the footer (if any) as small grey context text. */
 export function withFooter(text: string, footer: string): unknown[] {
   return [
     ...chunkText(text).slice(0, 49).map((t) => ({ type: "section", text: { type: "mrkdwn", text: t } })),
-    { type: "context", elements: [{ type: "mrkdwn", text: footer }] },
+    ...(footer ? [{ type: "context", elements: [{ type: "mrkdwn", text: footer }] }] : []),
   ];
 }
 
