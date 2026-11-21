@@ -256,6 +256,32 @@ describe("relay", () => {
       expect(w.got.requests.map((r) => r.trigger).sort()).toEqual(["mention", "solo"]);
     });
 
+    it("takes a tag added by editing as a new message, but only the first time and only where it's needed", async () => {
+      const w = await pairPriya();
+      const edit = (channel: string, channel_type: string, before: string, after: string, at: string) =>
+        relay.onSlackMessage({
+          channel,
+          channel_type,
+          subtype: "message_changed",
+          message: { user: PRIYA, text: after, ts: at, edited: { user: PRIYA } },
+          previous_message: { user: PRIYA, text: before, ts: at },
+          ts: ts(),
+        });
+      // The wrong person tagged, then corrected.
+      await edit(CHAN, "channel", `<@${BHANU}> can you check the build?`, `<@${BOT}> can you check the build?`, "1700000100.000001");
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages[0]).toMatchObject({ text: `<@${BOT}> can you check the build?`, ts: "1700000100.000001", channel: CHAN });
+
+      // Editing a message that already tagged Slacko, or one that still doesn't: nothing.
+      await edit(CHAN, "channel", `<@${BOT}> can you check the build?`, `<@${BOT}> can you check the build please?`, "1700000100.000001");
+      await edit(CHAN, "channel", "typo", "no typo", "1700000100.000002");
+      // DMs and solo channels already got the message when it was sent.
+      await edit(DM_PRIYA, "im", "hello", `<@${BOT}> hello`, "1700000100.000003");
+      await edit(SOLO, "channel", "note", `<@${BOT}> note`, "1700000100.000004");
+      await new Promise((r) => setTimeout(r, 100));
+      expect(w.got.requests).toHaveLength(1);
+    });
+
     it("holds requests while the worker is offline, delivers on reconnect, and drops them after 2 minutes", async () => {
       const w = await pairPriya();
       w.client.stop();

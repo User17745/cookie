@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { RelayDb, hashKey } from "./db.ts";
 import { PolicyError, vetCall } from "./policy.ts";
-import { Batcher, decide, isFromPerson, stripMention } from "../shared/router.ts";
+import { Batcher, decide, isFromPerson, mentionAddedByEdit, stripMention } from "../shared/router.ts";
 import { CLOSE, pickMessage, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
 import { footerOf, withFooter } from "../slack/blocks.ts";
 import { slackErrorCode } from "../slack/transport.ts";
@@ -369,8 +369,12 @@ export class Relay {
 
   /** Every message event from Slack comes through here. */
   async onSlackMessage(event: Record<string, unknown>): Promise<void> {
-    const m = pickMessage(event);
+    // A tag added by editing counts as sent now, except where every message already reached
+    // Slacko when first sent (DMs and channels where the sender is the only human).
+    const edited = mentionAddedByEdit(event, this.#o.botUserId);
+    const m = edited ?? pickMessage(event);
     if (!isFromPerson(m, this.#o.botUserId)) return;
+    if (edited && (m.channel_type === "im" || (await this.#isSolo(m.channel)))) return;
     if (m.channel_type === "im") {
       this.#o.db.recordDm(m.channel, m.user!);
       const text = (m.text ?? "").trim();

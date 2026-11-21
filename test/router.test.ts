@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { Batcher, batchKey, decide, type DecideContext } from "../src/shared/router.ts";
+import { Batcher, batchKey, decide, mentionAddedByEdit, type DecideContext } from "../src/shared/router.ts";
 import type { SlackMessage } from "../src/shared/protocol.ts";
 
 const BOT = "UBOT";
@@ -52,6 +52,27 @@ describe("decide: when Slacko acts", () => {
     expect(await decide(msg({ text: `  <@${BOT}>  `, thread_ts: "1.0", ts: "2.0" }), ctx())).toMatchObject({ kind: "collect", trigger: "mention" });
     // An empty message that doesn't mention Slacko is still nothing.
     expect(await decide(msg({ text: "   " }), ctx({ isSolo: async () => true }))).toEqual({ kind: "ignore" });
+  });
+});
+
+describe("mentionAddedByEdit", () => {
+  const changed = (before: string | undefined, after: string, extra: Record<string, unknown> = {}) => ({
+    channel: "C1",
+    channel_type: "channel",
+    subtype: "message_changed",
+    message: { user: "U1", text: after, ts: "100.000001", thread_ts: "99.000001", ...extra },
+    ...(before === undefined ? {} : { previous_message: { user: "U1", text: before, ts: "100.000001" } }),
+  });
+  it("returns the edited message when the edit adds the tag, keeping its place", () => {
+    expect(mentionAddedByEdit(changed("hi <@U2>", `hi <@${BOT}>`), BOT)).toMatchObject({ channel: "C1", channel_type: "channel", user: "U1", text: `hi <@${BOT}>`, ts: "100.000001", thread_ts: "99.000001" });
+    expect(mentionAddedByEdit(changed(undefined, `hi <@${BOT}>`), BOT)).not.toBeNull();
+  });
+  it("ignores edits that keep, remove or never add the tag, and other events", () => {
+    expect(mentionAddedByEdit(changed(`hi <@${BOT}>`, `hey <@${BOT}>`), BOT)).toBeNull();
+    expect(mentionAddedByEdit(changed(`hi <@${BOT}>`, "hi"), BOT)).toBeNull();
+    expect(mentionAddedByEdit(changed("hi", "hey"), BOT)).toBeNull();
+    expect(mentionAddedByEdit({ channel: "C1", text: `<@${BOT}> hi`, ts: "1.0" }, BOT)).toBeNull();
+    expect(mentionAddedByEdit({ subtype: "message_changed", channel: "C1" }, BOT)).toBeNull();
   });
 });
 

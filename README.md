@@ -18,7 +18,8 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
 - **When it acts:** every DM to `@slacko`; messages that @mention `@slacko` in channels, group
   DMs and threads; every message in a channel where the sender is the only human. The word
   "Slacko" without the @ does nothing. A bare `@slacko` sent right after your message picks up
-  that message as the request.
+  that message as the request. Forgot the tag, or tagged the wrong person? Edit the message to add
+  `@slacko` and it counts as sent then.
 - **Only for the sender:** a message only ever goes to the sender's own Slacko. Two people tagging
   `@slacko` in one thread each get their own agent.
 - **Several messages, one request:** after the @mention, the sender's next messages in the same
