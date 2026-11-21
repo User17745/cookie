@@ -88,6 +88,12 @@ Use the 'slack-reply' skill to come up with the final response.
   keeps its memory and doesn't make one thread per message. It's answered like a new message
   (inline when short, else in a thread under it). After a longer gap a new thread starts.
   Channels and group DMs aren't affected.
+- **Compacting:** when a long thread compacts its context, the status line says so straight away
+  ("⏳ Tidying up my notes…"). The `t3` CLI only shows messages, so the worker reads the thread's
+  activity log from the local T3 server's MCP endpoint with a read-only token (`orchestration:read`,
+  30 days, renewed automatically, kept in `~/.slacko/t3-read.json`). If that fails, there's just no
+  compaction line. Steering a running turn isn't possible yet: `t3 thread send` only queues, and
+  tokens a script can get are refused on full-access threads (T3 discussion #37269).
 - All decision-making, coding, drafting and git discipline live in the
   [`slack-reply`](https://github.com/User17745/agent-skills/tree/main/skills/slack-reply) skill in
   agent-skills, and PRs in its `pyar-e` skill. Nothing about identity or persona.

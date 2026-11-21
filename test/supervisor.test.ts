@@ -96,6 +96,7 @@ describe("Supervisor", () => {
   let sup: Supervisor;
   let usage: TurnUsage | null;
   let prState: string | null;
+  let compacting: boolean;
 
   const input = (over: Partial<NewRequestInput> = {}): NewRequestInput => ({
     channel: "C1",
@@ -124,6 +125,7 @@ describe("Supervisor", () => {
       slack,
       usage: () => usage,
       prState: async () => prState,
+      compacting: async () => compacting,
       sleep: async () => {},
       now: () => now,
       log: () => {},
@@ -134,6 +136,7 @@ describe("Supervisor", () => {
     now = 1_000_000;
     usage = null;
     prState = null;
+    compacting = false;
     slack = new FakeSlack();
     t3 = new FakeT3();
     store = new Store(":memory:", () => now);
@@ -153,6 +156,22 @@ describe("Supervisor", () => {
     expect(slack.posts[0]).toMatchObject({ text: "Hi Priya!" });
     expect(slack.updates).toEqual([]);
     expect(store.get(row.id)!).toMatchObject({ status: "done", replySummary: "Said hi" });
+  });
+
+  it("says so straight away while the agent compacts a long conversation, then carries on", async () => {
+    await sup.submitNew(input());
+    compacting = true;
+    await sup.tick();
+    expect(slack.posts).toHaveLength(1);
+    expect(slack.last()).toContain("Tidying up my notes");
+    await sup.tick();
+    expect(slack.posts).toHaveLength(1); // not re-posted
+    compacting = false;
+    now += 60_000;
+    t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:x", text: "Back to the tests." }], latestRunId: "run:x" };
+    await sup.tick();
+    expect(slack.last()).toBe("⏳ _Back to the tests._");
+    expect(slack.posts).toHaveLength(1); // the same status message, edited
   });
 
   it("posts a status message for a slow run, then removes it when the answer arrives", async () => {

@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
 import { loadConfig, type Config } from "./config.ts";
 import { T3Cli } from "./agent/t3.ts";
+import { T3Activity } from "./agent/t3-activity.ts";
 import { Store } from "./store/db.ts";
 import { Supervisor } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
@@ -60,7 +61,9 @@ const prState = (prUrl: string) =>
 function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }) {
   const store = new Store(cfg.dbPath);
   const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji });
-  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState });
+  // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
+  const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
+  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id) });
   const worker = new Worker({ slack, supervisor, store, workspace: cfg.workspace, botName: cfg.botName, identity, dmSessionMs: cfg.dmSessionMs });
   return { store, slack, supervisor, worker };
 }
