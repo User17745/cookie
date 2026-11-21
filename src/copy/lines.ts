@@ -57,15 +57,45 @@ export function reactionDelayMs(rand: Rand = Math.random): number {
   return 1000 + Math.floor(rand() * 1000);
 }
 
+/** How many steps the status timeline shows: the latest done ones plus the current one. */
+const TIMELINE_SHOWN = 6;
+
+/** Adds a progress note to a timeline, merging it into the last step when it's the same note reworded or extended. */
+export function addStep(items: readonly string[], note: string): string[] {
+  const key = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const last = items.at(-1);
+  if (last !== undefined) {
+    const a = key(last);
+    const b = key(note);
+    if (a === b) return [...items];
+    if (b.startsWith(a) || a.startsWith(b)) return [...items.slice(0, -1), note];
+  }
+  return [...items, note];
+}
+
+/**
+ * The status message as a timeline: earlier steps ticked off, the current one with an hourglass
+ * and the elapsed time. Long runs show only the latest steps. `current` replaces the last step
+ * as the live line (e.g. while compacting), leaving every step ticked.
+ */
+export function renderTimeline(items: readonly string[], minutes?: number, current?: string): string {
+  const done = current ? items : items.slice(0, -1);
+  const live = current ?? `⏳ _${items.at(-1)}_${minutes ? ` (${minutes} min)` : ""}`;
+  const shown = done.slice(-(TIMELINE_SHOWN - 1));
+  const hidden = done.length - shown.length;
+  return [
+    ...(hidden ? [`_…${hidden} earlier ${hidden === 1 ? "step" : "steps"}_`] : []),
+    ...shown.map((s) => `✅ ${s}`),
+    live,
+  ].join("\n");
+}
+
 export const lines = {
   queued: (position: number) => (position <= 1 ? "⏳ You're next in line." : `⏳ Busy with other requests. You're #${position} in line.`),
   dequeued: "⏳ Starting now.",
-  /** Live status line: the agent's own latest note. */
-  progressNote: (note: string, minutes?: number) => `⏳ ${minutes ? `(${minutes} min) ` : ""}_${note}_`,
   stillWorking: (minutes: number) => `⏳ Still working (${minutes} min)`,
   compacting: "⏳ Tidying up my notes on this conversation so far (it got long). Back in a minute or two.",
   done: (minutes: number) => `Done in ${minutes} min. Answer below.`,
-  interim: (note: string) => `⏳ Still working… ${note}`,
   /** Reply to a check-in: the note is what the agent is doing right now. */
   progress: (minutes: number, latest: string) =>
     latest ? `⏳ (${minutes} min) _${latest}_` : `⏳ Still on it, ${minutes} min in. Nothing to show yet.`,

@@ -53,6 +53,8 @@ export interface RequestRow {
   chatTs: string | null;
   /** When Slacko last said "still on this, reply stop to stop it" (once per turn). */
   longNoticeAt: number | null;
+  /** This turn's progress notes for the status timeline, as JSON: { turn: turnStartedAt, items: string[] }. */
+  steps: string | null;
   /** Pull request opened for this conversation, and its last known state (OPEN, MERGED, CLOSED). */
   prUrl: string | null;
   prState: string | null;
@@ -100,6 +102,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["aliasTs", "TEXT"],
   ["chatTs", "TEXT"],
   ["longNoticeAt", "INTEGER"],
+  ["steps", "TEXT"],
   ["prUrl", "TEXT"],
   ["prState", "TEXT"],
   ["prCheckedAt", "INTEGER"],
@@ -215,6 +218,7 @@ export class Store {
       aliasTs: null,
       chatTs: null,
       longNoticeAt: null,
+      steps: null,
       prUrl: null,
       prState: null,
       prCheckedAt: null,
