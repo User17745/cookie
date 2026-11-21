@@ -39,6 +39,9 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
   closes are reported; an unfinalized draft gets one reminder after 4 hours.
 - **Failures are never silent:** usage limits, login problems, T3 not running, timeouts and agent
   failures each get a plain message. Reply `retry` in the thread to try again.
+- **Long runs are never cut off:** after 45 min (`LONG_RUN_NOTICE_MS`) Slacko says once that it's
+  still going. Reply `stop` to make Slacko stop working on it and stop posting. T3 doesn't let
+  Slacko interrupt the agent itself, so the reply links to the T3 thread, where you can.
 - **People without a Slacko** get a one-line pointer to the setup guide (once a day). If their
   Slacko is offline, the request waits 2 minutes for it to reconnect, then they're told.
 

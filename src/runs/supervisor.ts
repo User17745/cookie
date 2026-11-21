@@ -50,7 +50,7 @@ const INLINE_MAX_CHARS = 700;
 export interface SupervisorDeps {
   config: Pick<
     Config,
-    "botName" | "workspace" | "agent" | "maxConcurrentRuns" | "heartbeatMs" | "runTimeoutMs" | "statusDelayMs" | "draftFollowUpMs"
+    "botName" | "workspace" | "agent" | "maxConcurrentRuns" | "heartbeatMs" | "longRunNoticeMs" | "statusDelayMs" | "draftFollowUpMs"
   >;
   store: Store;
   t3: T3Port;
@@ -212,6 +212,25 @@ export class Supervisor {
     await this.pump();
   }
 
+  /**
+   * The owner asked to stop. Slacko stops following the request (frees its slot, posts nothing
+   * more) and marks it failed so `retry` can pick it up again. It can't interrupt the T3 run
+   * itself, so the reply links to the thread where the owner can.
+   */
+  async stop(row: RequestRow): Promise<void> {
+    const { store, slack, t3 } = this.#d;
+    if (row.status !== "running" && row.status !== "queued") {
+      await slack.post(row.channel, anchorOf(row), lines.nothingToStop);
+      return;
+    }
+    store.update(row.id, { status: "failed", error: "Stopped by you.", pendingTurns: 0, pendingPrompt: null, pendingStatus: null, statusMsgTs: null });
+    if (row.statusMsgTs) await slack.remove(row.channel, row.statusMsgTs).catch(() => {});
+    const link = row.t3ThreadId ? (await t3.show(row.t3ThreadId, 1).catch(() => null))?.link : undefined;
+    await slack.post(row.channel, anchorOf(row), lines.stopped(link ?? undefined));
+    this.#d.log(`stopped ${row.id} at the owner's request`);
+    await this.pump();
+  }
+
   async #queueNotice(row: RequestRow): Promise<void> {
     if (this.#d.store.countRunning() < this.#d.config.maxConcurrentRuns) return;
     const position = this.#d.store.listByStatus("queued").findIndex((r) => r.id === row.id) + 1;
@@ -337,9 +356,13 @@ export class Supervisor {
       await this.#setStatus(row, lines.waitingApproval);
     }
 
-    if (row.turnStartedAt && now - row.turnStartedAt > config.runTimeoutMs) {
-      await this.#fail(row, "timeout", `No result after ${Math.round(config.runTimeoutMs / 60_000)} min (T3 status: ${view.status}).`);
-      return;
+    // Runs are never stopped automatically: some take hours. Once per turn, after a while, a new
+    // message (so it notifies) says it's still going and how to stop it.
+    const started = row.turnStartedAt;
+    if (started && now - started >= config.longRunNoticeMs && (row.longNoticeAt ?? 0) < started) {
+      row = store.update(row.id, { longNoticeAt: now });
+      const minutes = Math.round((now - started) / 60_000);
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.longRunning(`<@${row.requesterId}>`, minutes));
     }
 
     await this.#progressStatus(row, view, now);

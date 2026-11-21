@@ -61,6 +61,12 @@ export const lines = {
   prOpened: (who: string, prUrl: string) => `${who}, your PR is ready for review: <${prUrl}|pull request>`,
   pickupFailed: "Something went wrong while I was picking that up, so I haven't started on it. Please send it again.",
   nothingToRetry: "Nothing to retry here: the last run didn't fail.",
+  longRunning: (who: string, minutes: number) =>
+    `${who} still on this after ${minutes} min. I'll keep going until it's done. If you'd like me to stop, reply \`@slacko stop\`.`,
+  /** Slacko can't interrupt a T3 run (T3 doesn't allow it for full-access threads), only stop following it. */
+  stopped: (link?: string) =>
+    `Stopped. I won't post any more on this. The agent may still finish the step it's on in T3 Code${link ? `; to cut it off now, press stop in <${link}|its T3 thread>` : ""}. Reply \`@slacko retry\` to pick it up again.`,
+  nothingToStop: "Nothing to stop here: I'm not working on anything in this thread.",
 } as const;
 
 /** What the relay says. These come from the shared @slacko app, not from anyone's worker. */

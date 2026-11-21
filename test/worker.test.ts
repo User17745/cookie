@@ -39,6 +39,7 @@ function setup(opts: { dmSessionMs?: number; now?: () => number } = {}) {
     submitNew: async (...args: unknown[]) => void calls.push({ kind: "new", args }),
     submitFollowUp: async (...args: unknown[]) => void calls.push({ kind: "followUp", args }),
     retry: async (...args: unknown[]) => void calls.push({ kind: "retry", args }),
+    stop: async (...args: unknown[]) => void calls.push({ kind: "stop", args }),
     progressFor: async () => "⏳ progress",
   } as unknown as Supervisor;
   const worker = new Worker({
@@ -86,6 +87,22 @@ describe("Worker", () => {
     await worker.handle({ id: "s", trigger: "mention", messages: [{ channel: "C0000001", user: OWNER, text: " <@U0BOT001> ", ts: "1700000000.000009", thread_ts: "1700000000.000001" }] });
     expect(calls[1]!.kind).toBe("followUp");
     expect(calls[1]!.args[2]).toEqual([BARE_TAG]);
+  });
+
+  it("routes `stop` to the request in that thread, or the one running at the top level", async () => {
+    const { worker, store, calls } = setup();
+    const mk = (id: string, threadTs: string, status: "running" | "done") =>
+      store.create({ id, channel: "C0000001", threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status });
+    mk("q1", "1700000000.000001", "done");
+    mk("q2", "1700000000.000005", "running");
+    // In a thread: that thread's request, whatever its state (the supervisor says if nothing's running).
+    await worker.handle({ id: "a", trigger: "mention", messages: [{ channel: "C0000001", user: OWNER, text: "<@U0BOT001> stop", ts: "1700000000.000009", thread_ts: "1700000000.000001" }] });
+    // At the top level: their running request in this channel.
+    await worker.handle({ id: "b", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> please stop!", ts: "1700000000.000010" }] });
+    expect(calls.map((c) => [c.kind, (c.args[0] as { id: string }).id])).toEqual([["stop", "q1"], ["stop", "q2"]]);
+    // "stop the build when tests fail" is a request, not a stop.
+    await worker.handle({ id: "c", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> stop the build when tests fail", ts: "1700000000.000011" }] });
+    expect(calls.at(-1)!.kind).toBe("new");
   });
 
   it("sends messages in an existing Slacko thread as a follow-up, and `retry` as a retry", async () => {

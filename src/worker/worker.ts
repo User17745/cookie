@@ -15,6 +15,7 @@ import { lines } from "../copy/lines.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
+const STOP = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
 /** Stands in for the request when someone only tagged Slacko. Written as the person, like the rest of the prompt. */
 export const BARE_TAG = "(I only tagged you, with no message: my own message just before the tag, in the conversation above, is the request.)";
 
@@ -85,6 +86,17 @@ export class Worker {
       await slack.react(last.channel, last.ts, "repeat");
       await supervisor.retry(existing);
       return;
+    }
+
+    // "stop" in a Slacko thread, or at the top level of a channel or DM where their request is
+    // running (e.g. a DM conversation, whose replies come inline).
+    if (texts.length === 1 && STOP.test(texts[0]!)) {
+      const target = existing ?? (!inThread ? store.runningFor(ownerId, first.channel) : undefined);
+      if (target) {
+        await slack.react(last.channel, last.ts, "octagonal_sign");
+        await supervisor.stop(target);
+        return;
+      }
     }
 
     if (existing) {
