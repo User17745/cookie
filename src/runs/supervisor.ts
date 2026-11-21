@@ -399,6 +399,7 @@ export class Supervisor {
       return;
     }
     if (row.interimAt) store.update(row.id, { interimAt: null, nudges: 0 });
+    this.#d.log(`turn for ${row.id} finished: ${result?.status ?? `T3 run ${view.status}`}${result?.delivery ? ` · ${result.delivery}` : ""}`);
 
     // In DMs the agent picks "inline" (chat-like, maybe a few short bubbles) or "thread" (one fuller
     // reply). Without a choice, short answers to top-level messages go inline. Anything with a PR or

@@ -343,6 +343,16 @@ describe("relay", () => {
       await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: mine, text: "done", blocks: [] });
       expect(slack.of("chat.update").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "for Priya" }] });
     });
+
+    it("leaves the owner label out of the owner's own DM, but not someone else's", async () => {
+      await pairPriya();
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: DM_PRIYA, text: "first bubble" });
+      const first = slack.of("chat.postMessage").at(-1)!.args;
+      expect(first.blocks.some((b: { type: string }) => b.type === "context")).toBe(false);
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: DM_PRIYA, text: "last bubble", footer: "claude-opus-5-5" });
+      expect(slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5" }] });
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: DM_BHANU, text: "hi" })).rejects.toThrow();
+    });
   });
 
   describe("file proxy", () => {
@@ -374,6 +384,9 @@ describe("relay", () => {
       expect(slack.uploads).toHaveLength(1);
       expect(slack.uploads[0]).toMatchObject({ channel_id: CHAN, filename: "a.png", title: "after", initial_comment: "_for Priya_" });
       expect(slack.uploads[0]!.file.toString()).toBe("png");
+      // In her own DM there's no "for Priya" comment.
+      expect((await up(DM_PRIYA)).status).toBe(200);
+      expect(slack.uploads[1]!.initial_comment).toBeUndefined();
     });
   });
 
@@ -436,7 +449,8 @@ describe("relay", () => {
     const reply = slack.of("chat.postMessage").find((c) => c.args.text === "A hero and a signup form.");
     expect(reply).toBeTruthy();
     expect(reply!.args.channel).toBe(DM_PRIYA);
-    expect(JSON.stringify(reply!.args.blocks)).toContain("claude-opus-5-5 · for Priya");
+    // In Priya's own DM only she sees it, so no "for Priya" label: just the worker's footer.
+    expect(reply!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5" }] });
     // A worker file round trip through the proxy, while we're here.
     slack.files.F0000009 = { id: "F0000009", ims: [DM_PRIYA], url_private_download: "https://files.slack.com/f9", size: 3 };
     const dest = path.join(workspace, "f9");

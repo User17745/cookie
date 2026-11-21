@@ -31,6 +31,7 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
   back; anything else mid-run is passed to the agent.
 - **Replies:** short DM answers inline, everything else in a thread, with a small grey footer:
   model · T3 thread · *for <owner>* (the relay adds the owner's name; workers can't change it).
+  The name is left out in the owner's own DM with Slacko, where only they see it.
   Screenshots and videos from the agent are attached. A new PR is announced once; merges and
   closes are reported; an unfinalized draft gets one reminder after 4 hours.
 - **Failures are never silent:** usage limits, login problems, T3 not running, timeouts and agent

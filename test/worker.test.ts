@@ -18,7 +18,7 @@ const OWNER = "U0000001";
 
 class FakeTransport implements SlackTransport {
   calls: Array<{ method: string; args: Record<string, any> }> = [];
-  async call(method: string, args: Record<string, any>) {
+  async call(method: string, args: Record<string, any>): Promise<any> {
     this.calls.push({ method, args });
     if (method === "users.info") return { user: { profile: { display_name: "Priya" } } };
     if (method === "conversations.replies" || method === "conversations.history") return { messages: [] };
@@ -189,5 +189,35 @@ describe("botAuthor", () => {
     expect(botAuthor(ctx("for Bhanu"), "Slacko")).toBe("Slacko (for Bhanu)");
     expect(botAuthor(ctx("claude-opus-5-5"), "Slacko")).toBe("Slacko");
     expect(botAuthor({}, "Slacko")).toBe("Slacko");
+  });
+});
+
+describe("SlackAdapter.conversation", () => {
+  it("marks top-level messages that have a thread, so the agent doesn't answer them again", async () => {
+    const t = new FakeTransport();
+    t.call = async (method: string, args: Record<string, any>): Promise<any> => {
+      t.calls.push({ method, args });
+      if (method === "users.info") return { user: { profile: { display_name: "Priya" } } };
+      if (method === "conversations.history")
+        return {
+          messages: [
+            { ts: "1700000002.000000", user: OWNER, text: "what is RTR?", reply_count: 3 },
+            { ts: "1700000001.000000", user: OWNER, text: "hi", reply_count: 1 },
+            { ts: "1700000000.500000", user: OWNER, text: "no thread here" },
+          ],
+        };
+      if (method === "conversations.replies") return { messages: [{ ts: "1700000002.000000", user: OWNER, text: "what is RTR?", reply_count: 3 }] };
+      return {};
+    };
+    const slack = new SlackAdapter(t);
+    const top = await slack.conversation("D0000001", "1700000009.000000", null, "Slacko");
+    expect(top.chat.map((c) => c.text.replace(/^\[\d\d:\d\d\] /, ""))).toEqual([
+      "no thread here",
+      "hi [1 reply in its thread, not shown]",
+      "what is RTR? [3 replies in its thread, not shown]",
+    ]);
+    // Inside a thread the replies are shown, so no marker.
+    const inThread = await slack.conversation("D0000001", "1700000009.000000", "1700000002.000000", "Slacko");
+    expect(inThread.chat[0]!.text).not.toContain("in its thread");
   });
 });

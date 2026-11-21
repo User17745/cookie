@@ -16,7 +16,7 @@ import { SIGNATURE_REACTION, pickOpening, relayLines } from "../copy/lines.ts";
 /** The relay's Slack connection (Bolt's client in production, a fake in tests). */
 export interface RelaySlack {
   call(method: string, args: Record<string, unknown>): Promise<any>;
-  upload(args: { channel_id: string; thread_ts?: string; file: Buffer; filename: string; title: string; initial_comment: string }): Promise<void>;
+  upload(args: { channel_id: string; thread_ts?: string; file: Buffer; filename: string; title: string; initial_comment?: string }): Promise<void>;
   /** GET a Slack-hosted file with the bot token. */
   fetchFile(url: string): Promise<Response>;
 }
@@ -49,6 +49,8 @@ const PAIR_PER_IP = 5;
 const PAIR_WINDOW_MS = 10 * 60_000;
 const CONVERSATION = /^[CGD][A-Z0-9]{6,}$/;
 const TS = /^\d{10}\.\d{6}$/;
+/** A 1:1 DM with Slacko. Membership is checked first, so it's the owner's own DM. */
+const ownDm = (channel: string) => channel.startsWith("D");
 const PAIR = /^\s*pair\s+(\d{4}-\d{4})\s*$/i;
 const UNPAIR = /^\s*unpair\s*$/i;
 
@@ -263,8 +265,10 @@ export class Relay {
     });
     if (vetted.method === "chat.postMessage" || vetted.method === "chat.update") {
       const { footer, ...rest } = vetted.args;
-      // The relay adds whose Slacko this is; the worker can't remove or change it.
-      const blocks = withFooter(String(rest.text), footerOf(typeof footer === "string" ? footer : undefined, `for ${name}`));
+      // The relay adds whose Slacko this is; the worker can't remove or change it. Not needed in the
+      // owner's own DM with Slacko (vetCall checked it's theirs): only they can see it.
+      const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
+      const blocks = withFooter(String(rest.text), footerOf(typeof footer === "string" ? footer : undefined, label));
       const res = await this.#post(vetted.method, { ...rest, blocks });
       if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
       return res;
@@ -540,7 +544,7 @@ export class Relay {
     }
     const filename = (url.searchParams.get("filename") ?? "file").replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "file";
     const title = (url.searchParams.get("title") ?? filename).slice(0, 200);
-    await this.#o.slack.upload({ channel_id: channel, thread_ts: threadTs, file: Buffer.concat(chunks), filename, title, initial_comment: `_for ${await this.#name(owner)}_` });
+    await this.#o.slack.upload({ channel_id: channel, thread_ts: threadTs, file: Buffer.concat(chunks), filename, title, ...(ownDm(channel) ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }) });
     res.writeHead(200).end("ok");
   }
 }

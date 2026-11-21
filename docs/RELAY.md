@@ -122,7 +122,9 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 
 - Every message the bot posts carries the owner's name ("for Abhishek"), since all replies come
   from the one `@slacko` identity. The relay builds the message blocks itself, with the name in
-  the footer; the worker can't change it, and uploads carry it as their comment.
+  the footer; the worker can't change it, and uploads carry it as their comment. The one
+  exception is the owner's own 1:1 DM with Slacko, where only they can see the message, so the
+  name is left out (otherwise every short inline bubble would carry it).
 - Every call is rebuilt from an explicit list of arguments per method. Nothing else the worker
   sends (`username`, `icon_url`, `blocks`, `as_user`…) is passed on.
 - `channel` must be a conversation ID (C/G/D). A user ID would let `chat.postMessage` open a DM

@@ -213,7 +213,10 @@ export class SlackAdapter implements SlackPort {
         const names = mfiles.map((f) => f.name ?? f.id);
         const text = (m.text ?? "").trim();
         if (!text && !names.length) continue;
-        chat.push({ who, text: `[${time}] ${text}${names.length ? ` [files: ${names.join(", ")}]` : ""}`, ts: m.ts!, isBot: !!m.bot_id });
+        // Channel history leaves out thread replies, so a question answered in its thread would look
+        // unanswered. Say a thread exists (not shown) so the agent doesn't answer it again.
+        const thread = !threadTs && m.reply_count ? ` [${m.reply_count} ${m.reply_count === 1 ? "reply" : "replies"} in its thread, not shown]` : "";
+        chat.push({ who, text: `[${time}] ${text}${names.length ? ` [files: ${names.join(", ")}]` : ""}${thread}`, ts: m.ts!, isBot: !!m.bot_id });
         for (const f of mfiles) files.push({ ...f, from: `${who} at ${time}`, msgTs: m.ts! });
       }
       return { chat, files };
