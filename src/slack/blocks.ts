@@ -20,12 +20,91 @@ export function chunkText(text: string, limit = SECTION_LIMIT): string[] {
   return chunks;
 }
 
-/** Message blocks: the text as section(s), then the footer (if any) as small grey context text. */
-export function withFooter(text: string, footer: string): unknown[] {
-  return [
-    ...chunkText(text).slice(0, 49).map((t) => ({ type: "section", text: { type: "mrkdwn", text: t } })),
-    ...(footer ? [{ type: "context", elements: [{ type: "mrkdwn", text: footer }] }] : []),
-  ];
+/** Slack's table block limits (docs.slack.dev, "Table block"). */
+const TABLE_MAX_ROWS = 100;
+const TABLE_MAX_COLUMNS = 20;
+const TABLE_MAX_CHARS = 10_000;
+const SEPARATOR = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$/;
+
+type Segment = { kind: "text"; text: string } | { kind: "table"; rows: string[][]; align: Array<"left" | "center" | "right"> };
+
+/** One Markdown table row's cells, with leading/trailing pipes dropped and `\|` kept as a pipe. */
+function cells(line: string): string[] {
+  const inner = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return inner.split(/(?<!\\)\|/).map((c) => c.replace(/\\\|/g, "|").trim());
+}
+
+/** Plain text for a table cell (table cells use raw_text, which shows Markdown markers literally). */
+function plainCell(c: string): string {
+  return c
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/(^|\W)[*_](\S(?:.*?\S)?)[*_](?=\W|$)/g, "$1$2")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/<([^|>]+)\|([^>]+)>/g, "$2")
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1");
+}
+
+/**
+ * Splits a reply into text and the first Markdown table outside code blocks (Slack shows one
+ * table block per message). Tables over Slack's limits stay as text.
+ */
+export function splitTables(text: string): Segment[] {
+  const lines = text.split("\n");
+  const out: Segment[] = [];
+  let buf: string[] = [];
+  let inCode = false;
+  let tabled = false;
+  const flush = () => {
+    const t = buf.join("\n").trim();
+    if (t) out.push({ kind: "text", text: t });
+    buf = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\s*```/.test(line)) inCode = !inCode;
+    const next = lines[i + 1] ?? "";
+    if (!inCode && !tabled && line.trim().startsWith("|") && SEPARATOR.test(next.trim())) {
+      let j = i + 2;
+      while (j < lines.length && lines[j]!.trim().startsWith("|")) j++;
+      const header = cells(line);
+      const align = cells(next).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left")) as Array<"left" | "center" | "right">;
+      const body = lines.slice(i + 2, j).map(cells);
+      const width = header.length;
+      const rows = [header, ...body].map((r) => Array.from({ length: width }, (_, k) => plainCell(r[k] ?? "")));
+      const chars = rows.flat().reduce((n, c) => n + c.length, 0);
+      if (rows.length <= TABLE_MAX_ROWS && width <= TABLE_MAX_COLUMNS && chars <= TABLE_MAX_CHARS) {
+        flush();
+        out.push({ kind: "table", rows, align: align.slice(0, width) });
+        tabled = true;
+        i = j - 1;
+        continue;
+      }
+    }
+    buf.push(line);
+  }
+  flush();
+  return out;
+}
+
+/** A Slack table block. Empty cells get a space: Slack rejects empty raw_text. */
+function tableBlock(rows: string[][], align: Array<"left" | "center" | "right">): unknown {
+  return {
+    type: "table",
+    column_settings: align.map((a) => ({ align: a, is_wrapped: true })),
+    rows: rows.map((r) => r.map((c) => ({ type: "raw_text", text: c || " " }))),
+  };
+}
+
+/**
+ * Message blocks: the text as section(s), the first Markdown table as a real Slack table, then the
+ * footer (if any) as small grey context text.
+ */
+export function withFooter(text: string, footer: string, opts: { tables?: boolean } = {}): unknown[] {
+  const segments: Segment[] = opts.tables === false ? [{ kind: "text", text }] : splitTables(text);
+  const body = segments.flatMap((seg) =>
+    seg.kind === "table" ? [tableBlock(seg.rows, seg.align)] : chunkText(seg.text).map((t) => ({ type: "section", text: { type: "mrkdwn", text: t } })),
+  );
+  return [...body.slice(0, 49), ...(footer ? [{ type: "context", elements: [{ type: "mrkdwn", text: footer }] }] : [])];
 }
 
 /** Joins footer parts with " · ", skipping empty ones. */
