@@ -277,8 +277,16 @@ export class Relay {
       // The relay adds whose Slacko this is; the worker can't remove or change it. Not needed in the
       // owner's own DM with Slacko (vetCall checked it's theirs): only they can see it.
       const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
-      const blocks = withFooter(String(rest.text), footerOf(typeof footer === "string" ? footer : undefined, label));
-      const res = await this.#post(vetted.method, { ...rest, blocks });
+      const foot = footerOf(typeof footer === "string" ? footer : undefined, label);
+      let res;
+      try {
+        res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot) });
+      } catch (err) {
+        // If Slack ever rejects a table block, send the reply as plain text rather than lose it.
+        if (!/invalid_blocks/.test(slackErrorCode(err) ?? "")) throw err;
+        this.#o.log(`Slack rejected the message blocks (${slackErrorCode(err)}); sending without tables`);
+        res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot, { tables: false }) });
+      }
       if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
       if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
       return res;
