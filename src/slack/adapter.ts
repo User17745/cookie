@@ -49,9 +49,13 @@ export class SlackAdapter implements SlackPort {
   /** Custom emoji used for SIGNATURE_REACTION; dropped if the workspace doesn't have it. */
   #signatureEmoji: string | undefined;
 
-  constructor(transport: SlackTransport, opts: { signatureEmoji?: string } = {}) {
+  #reactionDelayMs: () => number;
+
+  /** `reactionDelayMs`: pause before each reaction so it doesn't feel instant (default none). */
+  constructor(transport: SlackTransport, opts: { signatureEmoji?: string; reactionDelayMs?: () => number } = {}) {
     this.#t = transport;
     this.#signatureEmoji = opts.signatureEmoji;
+    this.#reactionDelayMs = opts.reactionDelayMs ?? (() => 0);
   }
 
   async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string } = {}) {
@@ -82,7 +86,17 @@ export class SlackAdapter implements SlackPort {
     if (channel) await this.post(channel, null, text);
   }
 
+  /** Reacts, after the configured pause (in the background, so callers don't wait). */
   async react(channel: string, ts: string, name: string) {
+    const delay = this.#reactionDelayMs();
+    if (delay > 0) {
+      setTimeout(() => void this.#react(channel, ts, name), delay).unref?.();
+      return;
+    }
+    await this.#react(channel, ts, name);
+  }
+
+  async #react(channel: string, ts: string, name: string): Promise<void> {
     const emoji = name === SIGNATURE_REACTION ? (this.#signatureEmoji ?? "+1") : name;
     try {
       await this.#t.call("reactions.add", { channel, timestamp: ts, name: emoji });
@@ -90,7 +104,7 @@ export class SlackAdapter implements SlackPort {
       if (slackErrorCode(err) === "invalid_name" && emoji === this.#signatureEmoji) {
         console.warn(`[slacko] custom emoji :${emoji}: not found in this workspace; using :+1:`);
         this.#signatureEmoji = undefined;
-        await this.react(channel, ts, SIGNATURE_REACTION);
+        await this.#react(channel, ts, SIGNATURE_REACTION);
       }
       // Otherwise (already reacted, etc.): not worth failing a request over.
     }

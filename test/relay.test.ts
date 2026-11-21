@@ -59,6 +59,9 @@ class FakeSlack implements RelaySlack {
         return { ok: true, messages: [] };
       case "chat.getPermalink":
         return { ok: true, permalink: `https://x.slack.com/archives/${args.channel}/p1` };
+      case "reactions.add":
+        if (args.name === "slacko") throw Object.assign(new Error("invalid_name"), { data: { error: "invalid_name" } });
+        return { ok: true };
       case "files.info":
         return this.files[args.file] ? { ok: true, file: this.files[args.file] } : Promise.reject(Object.assign(new Error("file_not_found"), { data: { error: "file_not_found" } }));
       default:
@@ -106,7 +109,7 @@ describe("relay", () => {
     now = 1_000_000_000_000;
     slack = new FakeSlack();
     db = new RelayDb(":memory:", () => now);
-    relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {} });
+    relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0 });
     server = createServer();
     relay.attach(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -232,7 +235,25 @@ describe("relay", () => {
       await dm(PRIYA, DM_PRIYA, "check the footer.");
       await waitFor(() => w.got.requests.length === 1);
       expect(w.got.requests[0]).toMatchObject({ trigger: "dm", messages: [{ user: PRIYA, text: "check the footer." }] });
-      expect(slack.of("reactions.add").map((c) => c.args.name)).toContain("eyes");
+      expect(slack.of("reactions.add")).toHaveLength(1);
+      expect(["eyes", "saluting_face", "ok_hand", "writing_hand", "handshake"]).toContain(slack.of("reactions.add")[0]!.args.name);
+    });
+
+    it("reacts after a short pause, and falls back to :+1: when Slacko's emoji isn't in the workspace", async () => {
+      const logs: string[] = [];
+      const slow = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: (m) => void logs.push(m), signatureEmoji: "slacko", reactionDelayMs: () => 60 });
+      await pairPriya();
+      await slow.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "thanks, great job!", ts: ts() });
+      expect(slack.of("reactions.add")).toHaveLength(0);
+      await waitFor(() => slack.of("reactions.add").length === 2);
+      // :slacko: was refused, so :+1: went on instead, and the log says how to fix it.
+      expect(slack.of("reactions.add").map((c) => c.args.name)).toEqual(["slacko", "+1"]);
+      expect(logs.some((l) => l.includes("Upload it as :slacko:"))).toBe(true);
+      // From then on, straight to :+1:.
+      await slow.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "perfect", ts: ts() });
+      await waitFor(() => slack.of("reactions.add").length === 3);
+      expect(slack.of("reactions.add").at(-1)!.args.name).toBe("+1");
+      slow.stop();
     });
 
     it("never routes someone else's message to a worker, and tells them how to set up (once a day)", async () => {

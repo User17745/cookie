@@ -22,6 +22,10 @@ class FakeSlack implements SlackPort {
   updates: Array<{ ts: string; text: string }> = [];
   removed: string[] = [];
   uploads: Array<Array<{ path: string; title: string }>> = [];
+  reactions: Array<{ ts: string; name: string }> = [];
+  async react(_c: string, ts: string, name: string) {
+    this.reactions.push({ ts, name });
+  }
   /** Everything Slacko showed in threads, in order (posts and edits). */
   said: string[] = [];
   #n = 0;
@@ -673,6 +677,7 @@ describe("Supervisor", () => {
     now += 5 * 60_000;
     await sup.tick();
     expect(slack.posts.at(-1)!.text).toContain("<@U1> your change was merged");
+    expect(slack.reactions).toEqual([{ ts: "100.1", name: "slacko-signature" }]);
     now += 5 * 60_000;
     await sup.tick(); // only once
     expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);

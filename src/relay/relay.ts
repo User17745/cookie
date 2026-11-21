@@ -11,7 +11,7 @@ import { Batcher, decide, isFromPerson, mentionAddedByEdit, stripMention } from 
 import { CLOSE, pickMessage, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
 import { footerOf, withFooter } from "../slack/blocks.ts";
 import { slackErrorCode } from "../slack/transport.ts";
-import { SIGNATURE_REACTION, pickOpening, relayLines } from "../copy/lines.ts";
+import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 
 /** The relay's Slack connection (Bolt's client in production, a fake in tests). */
 export interface RelaySlack {
@@ -34,6 +34,8 @@ export interface RelayOptions {
   displayName?: string;
   iconUrl?: string;
   signatureEmoji?: string;
+  /** Pause before each reaction (default 1 to 2 s, so it doesn't feel instant). 0 reacts at once. */
+  reactionDelayMs?: () => number;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -71,7 +73,7 @@ interface Held {
 }
 
 export class Relay {
-  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName">> & Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName">;
+  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">> & Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">;
   readonly #wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   /** Live worker connections, by owner's Slack ID. */
   readonly #conns = new Map<string, Conn>();
@@ -91,10 +93,13 @@ export class Relay {
   readonly #batcher: Batcher;
   #timers: NodeJS.Timeout[] = [];
   #persona: { username?: string; icon_url?: string } | null;
+  /** Slacko's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
+  #signatureEmoji: string | undefined;
 
   constructor(opts: RelayOptions) {
     this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), ...opts };
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
+    this.#signatureEmoji = opts.signatureEmoji;
     this.#o.db.allow(opts.adminId);
     this.#batcher = new Batcher(opts.quietMs, (owner, trigger, messages) => void this.#deliver(owner, trigger, messages));
   }
@@ -393,9 +398,25 @@ export class Relay {
     if (setUp) await this.#react(m, count === 1 ? pickOpening(stripMention(m.text ?? "", this.#o.botUserId)).reaction : "eyes");
   }
 
+  /** Reacts after a short, human-feeling pause. Never blocks or fails the message's handling. */
   async #react(m: SlackMessage, name: string): Promise<void> {
-    const emoji = name === SIGNATURE_REACTION ? (this.#o.signatureEmoji ?? "+1") : name;
-    await this.#o.slack.call("reactions.add", { channel: m.channel, timestamp: m.ts, name: emoji }).catch(() => {});
+    const delay = (this.#o.reactionDelayMs ?? (() => reactionDelayMs()))();
+    const add = async () => {
+      const signature = name === SIGNATURE_REACTION;
+      const emoji = signature ? (this.#signatureEmoji ?? "+1") : name;
+      try {
+        await this.#o.slack.call("reactions.add", { channel: m.channel, timestamp: m.ts, name: emoji });
+      } catch (err) {
+        // The custom emoji isn't in the workspace (yet): say so once and use :+1: until restart.
+        if (signature && emoji !== "+1" && slackErrorCode(err) === "invalid_name") {
+          this.#o.log(`custom emoji :${emoji}: isn't in this workspace; reacting with :+1: instead. Upload it as :${emoji}:.`);
+          this.#signatureEmoji = undefined;
+          await this.#o.slack.call("reactions.add", { channel: m.channel, timestamp: m.ts, name: "+1" }).catch(() => {});
+        }
+      }
+    };
+    if (delay <= 0) return add();
+    setTimeout(() => void add(), delay).unref?.();
   }
 
   /** A closed batch: to the owner's worker, its queue, or a notice. Only ever the sender's own worker. */
