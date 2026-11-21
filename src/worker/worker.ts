@@ -1,0 +1,158 @@
+// What a worker does with one request (a closed batch of its owner's messages), wherever it came
+// from: the relay, or the worker's own Slack app in standalone mode. It reads forwarded messages,
+// pasted links and attachments, gathers the conversation, and hands the request to the supervisor.
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+import type { SlackAdapter } from "../slack/adapter.ts";
+import type { Supervisor } from "../runs/supervisor.ts";
+import { isStatusQuestion } from "../runs/supervisor.ts";
+import type { Store } from "../store/db.ts";
+import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
+import { stripMention } from "../shared/router.ts";
+import { channelKindOf } from "../agent/prompt.ts";
+import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
+import { lines } from "../copy/lines.ts";
+
+const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
+const RETRY = /^(retry|try again|again|please retry)\W*$/i;
+
+export interface WorkerDeps {
+  slack: SlackAdapter;
+  supervisor: Supervisor;
+  store: Store;
+  workspace: string;
+  botName: string;
+  /** The bot's Slack user ID (for stripping @slacko) and the owner's, once known. */
+  identity: () => { botUserId: string; ownerId: string };
+  log?: (msg: string, extra?: unknown) => void;
+}
+
+interface Expanded {
+  msg: SlackMessage;
+  text: string;
+  files: SlackFileRef[];
+}
+
+export class Worker {
+  readonly #d: Required<WorkerDeps>;
+  /** Requests being picked up right now; shutdown waits for these so none is dropped halfway. */
+  readonly inFlight = new Set<Promise<void>>();
+
+  constructor(deps: WorkerDeps) {
+    this.#d = { log: (msg, extra) => console.log(`[slacko] ${msg}`, extra ?? ""), ...deps };
+  }
+
+  /** Picks up a request without blocking the caller; failures are reported in Slack. */
+  handle(req: WorkerRequest): Promise<void> {
+    const p = this.#handle(req).catch(async (err) => {
+      this.#d.log("picking up a request failed", err);
+      const last = req.messages.at(-1);
+      if (last) await this.#d.slack.post(last.channel, last.thread_ts ?? last.ts, lines.pickupFailed).catch(() => {});
+    });
+    this.inFlight.add(p);
+    void p.finally(() => this.inFlight.delete(p));
+    return p;
+  }
+
+  async #handle(req: WorkerRequest): Promise<void> {
+    const { slack, store, supervisor } = this.#d;
+    const { botUserId, ownerId } = this.#d.identity();
+    // Only the owner's own messages are requests. The relay already guarantees this; checking
+    // again keeps a standalone worker, or a relay bug, from acting for anyone else.
+    const messages = req.messages.filter((m) => m.user === ownerId);
+    if (!messages.length) return;
+    const first = messages[0]!;
+    const last = messages.at(-1)!;
+    const inThread = !!first.thread_ts && first.thread_ts !== first.ts;
+    const anchor = inThread ? first.thread_ts! : first.ts;
+
+    const expanded = await Promise.all(messages.map((m) => this.#expand(m, botUserId)));
+    const texts = expanded.map((e) => e.text).filter(Boolean);
+    const requester = { id: ownerId, name: await slack.userName(ownerId) };
+    const inbox = (suffix = "") => path.join(this.#d.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
+    const attachments = await slack.downloadFiles(expanded.flatMap((e) => e.files), inbox());
+    let existing = store.findByThread(first.channel, anchor);
+
+    if (existing && texts.length === 1 && RETRY.test(texts[0]!)) {
+      await slack.react(last.channel, last.ts, "repeat");
+      await supervisor.retry(existing);
+      return;
+    }
+
+    if (existing) {
+      // Replying under an inline answer: carry on in that thread from now on.
+      if (existing.threadTs !== anchor) existing = store.update(existing.id, { threadTs: anchor, aliasTs: null, topLevel: 0 });
+      // What others posted in the thread since Slacko's last reply (e.g. a teammate's feedback with
+      // screenshots) only reaches the agent this way: fold it in, files included.
+      // Only this owner's Slacko counts as "my last reply"; another owner's Slacko in the same
+      // thread is context like anyone else.
+      const convo = await slack.conversation(first.channel, first.ts, anchor, this.#d.botName);
+      const mine = (c: { who: string; isBot: boolean }) => c.isBot && (c.who === this.#d.botName || c.who === `${this.#d.botName} (for ${requester.name})`);
+      const since = convo.chat.slice(convo.chat.findLastIndex(mine) + 1).filter((c) => !mine(c));
+      const sinceTs = new Set(since.map((c) => c.ts));
+      const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs) && (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
+      attachments.push(...(await slack.downloadFiles(sinceFiles, inbox("-thread"))));
+      await supervisor.submitFollowUp(existing, requester, texts, attachments, since);
+      return;
+    }
+
+    // A new request's thread hangs off the last message of the batch when it came at the top
+    // level: that's where the person stopped typing.
+    const threadTs = inThread ? anchor : last.ts;
+
+    // "Are you on it?" at the top level while their work is running: answer with progress
+    // instead of starting a new request.
+    if (!inThread && !attachments.length && isStatusQuestion(texts)) {
+      const running = store.runningFor(ownerId, first.channel);
+      if (running) {
+        await slack.post(first.channel, threadTs, await supervisor.progressFor(running));
+        return;
+      }
+    }
+
+    // The agent reads the conversation it was called into and decides what's relevant: the whole
+    // thread when called in one, otherwise the channel's recent history, with files downloaded
+    // (newest first, up to 10, skipping anything over 20 MB).
+    const kind = channelKindOf(first.channel_type);
+    const convo = await slack.conversation(first.channel, first.ts, inThread ? anchor : null, this.#d.botName);
+    const recentFiles = convo.files.filter((f) => (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
+    attachments.push(...(await slack.downloadFiles(recentFiles, inbox("-chat"))));
+    await supervisor.submitNew({
+      channel: first.channel,
+      threadTs,
+      requester,
+      channelKind: kind,
+      channelName: kind === "channel" || kind === "private_channel" ? await slack.channelName(first.channel) : undefined,
+      permalink: await slack.permalink(first.channel, threadTs),
+      messages: texts,
+      topLevel: !inThread,
+      transcript: convo.chat,
+      attachments,
+    });
+  }
+
+  /** One message's text with forwarded messages and pasted links folded in, credited to their authors. */
+  async #expand(m: SlackMessage, botUserId: string): Promise<Expanded> {
+    const forwarded = extractForwarded(m.attachments);
+    const files: SlackFileRef[] = [...(m.files ?? []), ...forwarded.files];
+    const own = stripMention(m.text ?? "", botUserId);
+    // Skip links Slack already unfurled (they came in as attachments).
+    const unfurled = new Set((m.attachments ?? []).map((a) => (a as { ts?: string })?.ts).filter(Boolean));
+    const parts: string[] = [];
+    for (const link of parseMessageLinks(own).filter((l) => !unfurled.has(l.ts)).slice(0, 10)) {
+      const linked = await this.#d.slack.linkedMessage(link);
+      if (!linked) {
+        parts.push(`(A linked Slack message in <#${link.channel}> couldn't be read: you or Slacko may not be a member of that channel.)`);
+        continue;
+      }
+      parts.push(formatLinked(linked.who, linked.text, linked.files.length));
+      files.push(...linked.files);
+      for (const reply of linked.replies) {
+        parts.push(formatLinked(reply.who, reply.text, reply.files.length, "Reply in that thread"));
+        files.push(...reply.files);
+      }
+    }
+    const text = [own, forwarded.text, ...parts].filter(Boolean).join("\n\n");
+    return { msg: m, text, files };
+  }
+}

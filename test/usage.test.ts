@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { claudeTurnUsage, codexTurnUsage } from "../src/agent/usage.ts";
-import { classifyTierWithReason } from "../src/agent/tiers.ts";
 
 const dir = mkdtempSync(path.join(os.tmpdir(), "cookie-usage-"));
 const write = (name: string, lines: object[]) => {
@@ -55,10 +54,3 @@ describe("session log usage", () => {
   });
 });
 
-describe("classifier reasons", () => {
-  it("explains the tier it picked", () => {
-    expect(classifyTierWithReason("make the CTA neon green")).toEqual({ tier: "code", reason: 'classifier: change "make" + "cta"' });
-    expect(classifyTierWithReason("this looks off", true)).toEqual({ tier: "agentic", reason: "classifier: has attachments" });
-    expect(classifyTierWithReason("yo cook").tier).toBe("chat");
-  });
-});

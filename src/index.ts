@@ -1,330 +1,171 @@
-import { existsSync, readFileSync } from "node:fs";
+// Starts a worker: "their Slacko", running on its owner's machine with their own T3 Code and logins.
+//
+//   node src/index.ts          run (relay mode when RELAY_URL is set, otherwise standalone)
+//   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this)
+//
+// Settings come from SLACKO_ENV_FILE (default ~/.slacko/.env), then the repo's .env.
+import { existsSync } from "node:fs";
 import os from "node:os";
-import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
-import { loadConfig } from "./config.ts";
+import { loadConfig, type Config } from "./config.ts";
 import { T3Cli } from "./agent/t3.ts";
 import { Store } from "./store/db.ts";
-import { Supervisor, isStatusQuestion } from "./runs/supervisor.ts";
+import { Supervisor } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
-import { BurstCollector, quietWindowFor } from "./slack/burst.ts";
-import { channelKindOf, route, stripMention, type IncomingMessage } from "./slack/route.ts";
-import { lines, pickOpening } from "./copy/lines.ts";
-import { classifyTierWithReason, higherTier } from "./agent/tiers.ts";
-import { extractForwarded, formatLinked, parseMessageLinks } from "./slack/forwarded.ts";
+import { BoltTransport } from "./slack/transport.ts";
+import { Worker } from "./worker/worker.ts";
+import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
+import { Batcher, decide } from "./shared/router.ts";
+import { pickMessage } from "./shared/protocol.ts";
+import { SIGNATURE_REACTION, pickOpening } from "./copy/lines.ts";
+import { stripMention } from "./shared/router.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
+for (const file of [process.env.SLACKO_ENV_FILE || path.join(os.homedir(), ".slacko", ".env"), path.join(root, ".env")]) {
+  // Earlier files win: loadEnvFile never overwrites a variable that's already set.
+  if (existsSync(file)) process.loadEnvFile(file);
+}
 
-const config = loadConfig();
-const cookieMode = readFileSync(path.join(root, "prompts", "cookie-mode.md"), "utf8");
-const store = new Store(config.dbPath);
-const t3 = new T3Cli(config.t3Bin);
+const pairOnly = process.argv.includes("--pair");
+if (pairOnly && !process.env.RELAY_URL?.trim()) {
+  console.error("--pair needs RELAY_URL (relay mode), e.g. in ~/.slacko/.env.");
+  process.exit(1);
+}
+let config: Config;
+try {
+  config = loadConfig();
+} catch (err) {
+  console.error(`[slacko] ${(err as Error).message}`);
+  process.exit(1);
+}
+const log = (msg: string, extra?: unknown) => console.log(`[slacko] ${msg}`, extra ?? "");
 
-const app = new bolt.App({
-  token: config.slackBotToken,
-  appToken: config.slackAppToken,
-  socketMode: true,
-  logLevel: bolt.LogLevel.INFO,
-});
-const slack = new SlackAdapter(app.client, {
-  username: config.displayName,
-  iconUrl: config.iconUrl,
-  signatureEmoji: config.signatureEmoji,
-});
-const prSkillPath = path.join(root, "skills", "cookie-pr", "SKILL.md");
-const prSkill = existsSync(prSkillPath) ? readFileSync(prSkillPath, "utf8") : "";
+/** Warns once at startup if the slack-reply skill (which tells the agent how to reply) is missing. */
+function checkSkill(): void {
+  const places = [".agents", ".claude"].map((d) => path.join(os.homedir(), d, "skills", "slack-reply", "SKILL.md"));
+  if (!places.some(existsSync)) log("warning: the slack-reply skill isn't installed; run the installer (it installs the team skills)");
+}
 
-// gh lives in ~/.local/bin on this machine, which isn't on the service's PATH.
+// gh may live outside the service's PATH; used to tell the owner when their PR is merged.
 const ghBin = process.env.GH_BIN || [path.join(os.homedir(), ".local/bin/gh"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh"].find((p) => existsSync(p)) || "gh";
 const prState = (prUrl: string) =>
   new Promise<string | null>((resolve) =>
-    execFile(ghBin, ["pr", "view", prUrl, "--json", "state", "-q", ".state"], { timeout: 30_000 }, (err, out) =>
-      resolve(err ? null : out.trim() || null),
-    ),
+    execFile(ghBin, ["pr", "view", prUrl, "--json", "state", "-q", ".state"], { timeout: 30_000 }, (err, out) => resolve(err ? null : out.trim() || null)),
   );
 
-const supervisor = new Supervisor({ config, store, t3, slack, cookieMode, prSkill, prState });
-
-interface SlackFile {
-  id: string;
-  name?: string;
-  url_private_download?: string;
-  url_private?: string;
-  size?: number;
+/** Wires the parts that are the same in both modes. */
+function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }) {
+  const store = new Store(cfg.dbPath);
+  const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji });
+  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState });
+  const worker = new Worker({ slack, supervisor, store, workspace: cfg.workspace, botName: cfg.botName, identity });
+  return { store, slack, supervisor, worker };
 }
 
-interface Collected {
-  msg: IncomingMessage;
-  text: string;
-  anchorTs: string;
-  rowId?: string;
-  files: SlackFile[];
-  /** Tags someone else in Cookie's thread without naming Cookie (see route). */
-  toOthers?: boolean;
-}
+let shutdownHooks: Array<() => Promise<void> | void> = [];
 
-const bursts = new BurstCollector<Collected>(
-  (item) => quietWindowFor(item.text, config.burstQuietMs),
-  (_key, items) => void track(flush(items).catch((err) => flushFailed(items, err))),
-);
+async function runRelayMode(cfg: Config): Promise<void> {
+  const key = loadOrCreateKey(cfg.keyFile);
+  let identity = { botUserId: "", ownerId: "" };
+  let parts: ReturnType<typeof buildWorker> | null = null;
+  let started = false;
 
-// Messages being picked up right now (downloading files, reading the thread, starting the
-// agent). Shutdown waits for these so a restart doesn't drop a message halfway.
-const inFlight = new Set<Promise<void>>();
-function track(p: Promise<void>): void {
-  inFlight.add(p);
-  void p.finally(() => inFlight.delete(p));
-}
-
-/** Picking up a message failed: say so in Slack rather than leave only a reaction. */
-async function flushFailed(items: Collected[], err: unknown): Promise<void> {
-  console.error("[cookie] flush failed", err);
-  const last = items.at(-1)!;
-  await slack.post(last.msg.channel, last.anchorTs, lines.pickupFailed).catch((e) => console.error("[cookie] couldn't report flush failure", e));
-}
-
-async function flush(items: Collected[]): Promise<void> {
-  const first = items[0]!;
-  const { msg } = first;
-  const requester = { id: msg.user!, name: await slack.userName(msg.user!) };
-  const texts = items.map((i) => i.text).filter(Boolean);
-  if (!texts.length) texts.push("(see the attached files)");
-  // Attachments are downloaded into an inbox folder the agent can read.
-  const files = items.flatMap((i) => i.files);
-  const attachments = files.length
-    ? await slack.downloadFiles(files, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`))
-    : [];
-  const hasThreadFiles = !!msg.threadTs && msg.threadTs !== msg.ts && !first.rowId;
-  const { tier, reason: tierReason } = classifyTierWithReason(texts.join("\n"), attachments.length > 0 || hasThreadFiles);
-  let existing = first.rowId ? store.get(first.rowId) : store.findByThread(msg.channel, first.anchorTs);
-
-  // "@Bhanu is this good?" in Cookie's thread is probably for Bhanu: a fast model checks, and
-  // Cookie stays quiet unless the message is for it too.
-  if (existing && items.every((i) => i.toOthers)) {
-    const ids = [...new Set([...texts.join(" ").matchAll(/<@([A-Z0-9]+)/g)].map((m) => m[1]!))];
-    const names = Object.fromEntries(await Promise.all(ids.map(async (id) => [id, await slack.userName(id)] as const)));
-    if (!(await supervisor.isForMe(existing, requester, texts, names))) {
-      console.log(`[cookie] ${existing.id}: message tags someone else, not for me`);
-      return;
-    }
-    await slack.react(msg.channel, msg.ts, "eyes");
-  }
-
-  if (existing) {
-    // Replying under an inline answer: carry on in that thread from now on.
-    if (existing.threadTs !== first.anchorTs) {
-      existing = store.update(existing.id, { threadTs: first.anchorTs, aliasTs: null, topLevel: 0 });
-    }
-    // Messages others posted in the thread since Cookie's last reply (e.g. a teammate's feedback
-    // with screenshots) only reach Cookie this way: fold them in, files included.
-    const convo = await slack.conversation(msg.channel, first.msg.ts, first.anchorTs, config.displayName);
-    const lastReply = convo.chat.findLastIndex((c) => c.isBot);
-    const since = convo.chat.slice(lastReply + 1).filter((c) => !c.isBot);
-    if (since.length) {
-      const sinceTs = new Set(since.map((c) => c.ts));
-      const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs) && (f.size ?? 0) <= 20 * 1024 * 1024).slice(-10);
-      if (sinceFiles.length) {
-        attachments.push(
-          ...(await slack.downloadFiles(sinceFiles, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-thread`))),
-        );
+  const client = new RelayClient({
+    url: cfg.relayUrl!,
+    key,
+    onPairCode: (code, expiresAt) => {
+      const mins = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
+      console.log(`\nDM @slacko: pair ${code}\n(the code works once and expires in ${mins} min)\n`);
+    },
+    onHello: async (hello) => {
+      identity = { botUserId: hello.botUserId, ownerId: hello.owner.id };
+      log(`paired with ${hello.owner.name} (${hello.owner.id})`);
+      if (pairOnly) {
+        client.stop();
+        process.exit(0);
       }
-      texts.unshift(["Posted in this thread since your last reply (context):", ...since.map((c) => `- ${c.who}: ${c.text}`)].join("\n"));
-    }
-    await supervisor.submitFollowUp(existing, requester, texts, higherTier(tier, existing.tier), attachments);
-    return;
-  }
-  // A new request's thread hangs off the last message of the batch: it's where the person
-  // stopped typing, and it keeps the reply next to the most recent part of the request.
-  const anchorTs = items.at(-1)!.anchorTs;
-
-  // "Are you on it?" posted at the top level while their work is running: answer with progress
-  // instead of starting a new request.
-  if (!attachments.length && isStatusQuestion(texts)) {
-    const running = store.runningFor(requester.id, msg.channel);
-    if (running) {
-      await slack.post(msg.channel, anchorTs, await supervisor.progressFor(running));
-      return;
-    }
-  }
-
-  // The agent reads the conversation it was called into and decides what's relevant: the whole
-  // thread when called in one, otherwise the channel's recent history, with files downloaded
-  // (newest first, up to 10, skipping anything over 20 MB).
-  const kind = channelKindOf(msg.channelType);
-  const inThread = !!msg.threadTs && msg.threadTs !== msg.ts;
-  const convo = await slack.conversation(msg.channel, first.msg.ts, inThread ? msg.threadTs! : null, config.displayName);
-  const recentFiles = convo.files.filter((f) => (f.size ?? 0) <= 20 * 1024 * 1024).slice(-10);
-  if (recentFiles.length) {
-    attachments.push(
-      ...(await slack.downloadFiles(recentFiles, path.join(config.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}-chat`))),
-    );
-  }
-  await supervisor.submitNew({
-    channel: msg.channel,
-    threadTs: anchorTs,
-    requester,
-    channelKind: kind,
-    channelName: kind === "channel" || kind === "private_channel" ? await slack.channelName(msg.channel) : undefined,
-    permalink: await slack.permalink(msg.channel, anchorTs),
-    messages: texts,
-    opening: pickOpening(texts.join("\n")).reply ?? "Preheating the oven 🍪",
-    tier,
-    tierReason,
-    attachments,
-    topLevel: !msg.threadTs || msg.threadTs === msg.ts,
-    recentChat: convo.chat,
+      if (started) return;
+      started = true;
+      parts = buildWorker(cfg, client, () => identity);
+      await parts.supervisor.recover();
+      setInterval(() => void parts!.supervisor.tick(), cfg.pollIntervalMs);
+      log(`Slacko is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
+    },
+    onRequest: (req) => {
+      // The relay only sends requests after hello, and hello sets up `parts` synchronously.
+      if (!parts) return log("request arrived before hello; ignored");
+      void parts.worker.handle(req);
+    },
+    onFatal: (why) => {
+      console.error(`[slacko] stopping: ${why}. Run \`node src/index.ts --pair\` to pair again.`);
+      process.exit(pairOnly ? 1 : 0);
+    },
+    log: (m) => log(m),
+  });
+  client.start();
+  shutdownHooks.push(async () => {
+    if (parts?.worker.inFlight.size) await Promise.race([Promise.allSettled([...parts.worker.inFlight]), new Promise((r) => setTimeout(r, 75_000))]);
+    client.stop();
+    parts?.store.close();
   });
 }
 
-let botUserId = "";
-const notAllowedNotified = new Set<string>();
-
-// Who spoke last at the top level of each channel. If Cookie answered someone moments ago and
-// nobody else has spoken since, their next message is for Cookie even without a tag.
-const lastTopLevelSpeaker = new Map<string, string>();
-function inConversation(channel: string, user: string): boolean {
-  if (lastTopLevelSpeaker.get(channel) !== user) return false;
-  const last = store.lastAnsweredAt(user, channel);
-  return last !== undefined && Date.now() - last < config.conversationWindowMs;
-}
-
-// Channels where the operator is the only human: every message there is for Cookie.
-const singleHuman = new Map<string, { value: boolean; at: number }>();
-async function refreshSingleHuman(channel: string, channelType?: string): Promise<void> {
-  if (channelType === "im") return;
-  const cached = singleHuman.get(channel);
-  if (cached && Date.now() - cached.at < 10 * 60_000) return;
-  const humans = await slack.humanMemberCount(channel);
-  singleHuman.set(channel, { value: humans === 1, at: Date.now() });
-}
-
-app.event("message", async ({ event }) => {
-  const e = event as unknown as Record<string, any>;
-  // Forwarded messages (and pasted message links) come as attachments: fold their text and
-  // files into the request, credited to their author.
-  const forwarded = extractForwarded(e.attachments);
-  const files: SlackFile[] = [...(Array.isArray(e.files) ? e.files : []), ...forwarded.files];
-  const ownText: string = e.text ?? "";
-  // Pasted message links (from people allowed to use Cookie): look the messages up and fold
-  // them in like forwarded ones, skipping any Slack already unfurled.
-  if (e.user && (!config.allowedUserIds || config.allowedUserIds.has(e.user))) {
-    const unfurled = new Set(
-      (Array.isArray(e.attachments) ? e.attachments : []).map((a: { ts?: string }) => a?.ts).filter(Boolean),
-    );
-    const linkedParts: string[] = [];
-    for (const link of parseMessageLinks(ownText).filter((l) => !unfurled.has(l.ts)).slice(0, 10)) {
-      const linked = await slack.linkedMessage(link);
-      if (!linked) {
-        linkedParts.push(`(A linked Slack message in <#${link.channel}> couldn't be read: Cookie may not be a member of that channel.)`);
-        continue;
-      }
-      linkedParts.push(formatLinked(linked.who, linked.text, linked.files.length));
-      files.push(...linked.files);
-      for (const reply of linked.replies) {
-        linkedParts.push(formatLinked(reply.who, reply.text, reply.files.length, "Reply in that thread"));
-        files.push(...reply.files);
-      }
-    }
-    if (linkedParts.length) forwarded.text = [forwarded.text, ...linkedParts].filter(Boolean).join("\n\n");
-  }
-  const msg: IncomingMessage = {
-    channel: e.channel!,
-    channelType: e.channel_type,
-    user: e.user,
-    botId: e.bot_id,
-    subtype: e.subtype,
-    text: forwarded.text ? `${ownText}\n\n${forwarded.text}`.trim() : ownText,
-    ts: e.ts!,
-    threadTs: e.thread_ts,
-    hasFiles: files.length > 0,
-  };
-
-  await refreshSingleHuman(msg.channel, msg.channelType);
-  const r = route(msg, {
-    botUserId,
-    isAllowed: (u) => !config.allowedUserIds || config.allowedUserIds.has(u),
-    findThread: (c, ts) => store.findByThread(c, ts),
-    hasOpenBurst: (k) => bursts.has(k),
-    isNoRun: (t) => !pickOpening(t).run,
-    inConversation,
-    isListening: (c) => store.isListening(c) || singleHuman.get(c)?.value === true,
-  });
-  const isHumanTopLevel = msg.user && !msg.botId && msg.user !== botUserId && (!msg.threadTs || msg.threadTs === msg.ts);
-  if (isHumanTopLevel && !msg.subtype) lastTopLevelSpeaker.set(msg.channel, msg.user!);
-
-  switch (r.kind) {
-    case "ignore":
-      return;
-    case "react_only":
-      await slack.react(msg.channel, msg.ts, r.reaction);
-      return;
-    case "not_allowed":
-      if (!notAllowedNotified.has(msg.user!)) {
-        notAllowedNotified.add(msg.user!);
-        await slack.post(msg.channel, r.replyTs, lines.notAllowed);
-      }
-      return;
-    case "retry":
-      if (r.row.status === "failed") {
-        await slack.react(msg.channel, msg.ts, "repeat");
-        await supervisor.retry(r.row);
-        return;
-      }
-      // "try again" on something that didn't fail: treat it as a follow-up.
-      bursts.add(`${msg.channel}:${r.row.threadTs}:${msg.user}`, {
-        msg,
-        text: stripMention(msg.text, botUserId),
-        anchorTs: r.row.threadTs,
-        rowId: r.row.id,
-        files,
-      });
-      await slack.react(msg.channel, msg.ts, "eyes");
-      return;
-    case "listen":
-      store.setListening(msg.channel, r.on);
-      await slack.react(msg.channel, msg.ts, r.on ? "ear" : "zipper_mouth_face");
-      await slack.post(msg.channel, msg.ts, r.on ? lines.listenOn : lines.listenOff);
-      return;
-    case "collect": {
-      const count = bursts.add(r.key, { msg, text: r.text, anchorTs: r.anchorTs, rowId: r.row?.id, files, toOthers: r.toOthers });
-      // A message that may be for someone else gets no reaction until Cookie knows it's for it.
-      if (!r.toOthers) await slack.react(msg.channel, msg.ts, count === 1 ? pickOpening(r.text).reaction : "eyes");
-      return;
-    }
-  }
-});
-
-async function main(): Promise<void> {
+async function runStandalone(cfg: Config): Promise<void> {
+  const app = new bolt.App({ token: cfg.slackBotToken, appToken: cfg.slackAppToken, socketMode: true, logLevel: bolt.LogLevel.INFO });
+  const transport = new BoltTransport(app.client, { username: cfg.displayName, iconUrl: cfg.iconUrl });
   const auth = await app.client.auth.test();
-  botUserId = auth.user_id ?? "";
+  const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };
+  const { store, slack, supervisor, worker } = buildWorker(cfg, transport, () => identity);
+
+  // Channels where the owner is the only human count as DMs (re-checked every 10 minutes).
+  const solo = new Map<string, { value: boolean; at: number }>();
+  const isSolo = async (channel: string) => {
+    const hit = solo.get(channel);
+    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.value;
+    const value = (await slack.humanMemberCount(channel)) === 1;
+    solo.set(channel, { value, at: Date.now() });
+    return value;
+  };
+  let n = 0;
+  const batcher = new Batcher(cfg.burstQuietMs, (_owner, trigger, messages) => void worker.handle({ id: `local-${++n}`, trigger, messages }));
+
+  app.event("message", async ({ event }) => {
+    const m = pickMessage(event as unknown as Record<string, unknown>);
+    // Standalone serves its owner only; everyone else is ignored.
+    if (m.user !== identity.ownerId) return;
+    const d = await decide(m, { botUserId: identity.botUserId, hasOpenBatch: (k) => batcher.has(k), isSolo });
+    if (d.kind === "ignore") return;
+    if (d.kind === "thanks") return void slack.react(m.channel, m.ts, SIGNATURE_REACTION);
+    const count = batcher.add(d.key, d.trigger, m);
+    await slack.react(m.channel, m.ts, count === 1 ? pickOpening(stripMention(m.text ?? "", identity.botUserId)).reaction : "eyes");
+  });
+
   await app.start();
   await supervisor.recover();
-  setInterval(() => void supervisor.tick(), config.pollIntervalMs);
-  console.log(
-    `[cookie] ${config.botName} is up as <@${botUserId}> · workspace ${config.workspace} · max ${config.maxConcurrentRuns} runs · access: ${config.allowedUserIds ? `${config.allowedUserIds.size} users` : "everyone"}`,
-  );
+  setInterval(() => void supervisor.tick(), cfg.pollIntervalMs);
+  log(`Slacko is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
+  shutdownHooks.push(async () => {
+    batcher.flushAll();
+    if (worker.inFlight.size) await Promise.race([Promise.allSettled([...worker.inFlight]), new Promise((r) => setTimeout(r, 75_000))]);
+    await app.stop();
+    store.close();
+  });
 }
 
 async function shutdown(signal: string): Promise<void> {
-  console.log(`[cookie] ${signal}: flushing pending messages and stopping`);
-  bursts.flushAll();
-  // Let messages being picked up finish (launchd allows 90 s; see scripts/cookie.sh).
-  if (inFlight.size) {
-    console.log(`[cookie] waiting for ${inFlight.size} message(s) being picked up`);
-    await Promise.race([Promise.allSettled([...inFlight]), new Promise((r) => setTimeout(r, 75_000))]);
-  }
-  await app.stop();
-  store.close();
+  log(`${signal}: finishing what's being picked up, then stopping`);
+  for (const hook of shutdownHooks) await hook();
+  shutdownHooks = [];
   process.exit(0);
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
-main().catch((err) => {
-  console.error("[cookie] failed to start", err);
+if (!pairOnly) checkSkill();
+(config.relayUrl ? runRelayMode(config) : runStandalone(config)).catch((err) => {
+  console.error("[slacko] failed to start", err);
   process.exit(1);
 });

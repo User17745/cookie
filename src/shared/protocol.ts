@@ -1,0 +1,84 @@
+// Messages between the relay and a worker ("their Slacko"): JSON over one WebSocket.
+// See docs/RELAY.md, "Protocol".
+
+/** Why a batch was sent to the worker. */
+export type Trigger = "dm" | "mention" | "solo";
+
+export interface SlackFileRef {
+  id: string;
+  name?: string;
+  size?: number;
+  url_private_download?: string;
+  url_private?: string;
+}
+
+/** The parts of a Slack message event a worker needs. */
+export interface SlackMessage {
+  channel: string;
+  channel_type?: string;
+  user?: string;
+  bot_id?: string;
+  subtype?: string;
+  text?: string;
+  ts: string;
+  thread_ts?: string;
+  files?: SlackFileRef[];
+  /** Forwarded messages and unfurled message links arrive here. */
+  attachments?: unknown[];
+}
+
+/** One closed batch of the owner's messages, sent as one request. */
+export interface WorkerRequest {
+  id: string;
+  trigger: Trigger;
+  messages: SlackMessage[];
+}
+
+export type RelayToWorker =
+  | { type: "pairCode"; code: string; expiresAt: number }
+  | { type: "hello"; botUserId: string; owner: { id: string; name: string } }
+  | ({ type: "request" } & WorkerRequest)
+  | { type: "result"; id: string; ok: true; data: unknown }
+  | { type: "result"; id: string; ok: false; error: string };
+
+export type WorkerToRelay =
+  /** An allow-listed Slack call, checked by the relay against the key's owner. */
+  | { type: "call"; id: string; method: string; args: Record<string, unknown> }
+  /** The worker got a request; the relay stops holding it for a resend. */
+  | { type: "ack"; id: string };
+
+/** WebSocket close codes the relay uses. */
+export const CLOSE = {
+  /** Pairing code expired or the key was never paired. */
+  unpaired: 4001,
+  /** A newer connection with the same key took over. */
+  replaced: 4002,
+  /** The key was revoked (admin `revoke`, or the person sent `unpair`). */
+  revoked: 4003,
+} as const;
+
+/** Keeps only the fields a worker needs from a raw Slack event. */
+export function pickMessage(e: Record<string, unknown>): SlackMessage {
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  const files = Array.isArray(e.files)
+    ? (e.files as Array<Record<string, unknown>>)
+        .filter((f) => f && typeof f.id === "string")
+        .map((f) => ({
+          id: f.id as string,
+          name: str(f.name),
+          size: typeof f.size === "number" ? f.size : undefined,
+        }))
+    : undefined;
+  return {
+    channel: String(e.channel ?? ""),
+    channel_type: str(e.channel_type),
+    user: str(e.user),
+    bot_id: str(e.bot_id),
+    subtype: str(e.subtype),
+    text: str(e.text) ?? "",
+    ts: String(e.ts ?? ""),
+    thread_ts: str(e.thread_ts),
+    ...(files?.length ? { files } : {}),
+    ...(Array.isArray(e.attachments) ? { attachments: e.attachments } : {}),
+  };
+}

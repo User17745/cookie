@@ -53,9 +53,22 @@ export class T3CliError extends Error {
 
 export type Runner = (bin: string, args: string[], stdin?: string) => Promise<{ stdout: string; stderr: string; code: number | null }>;
 
+/**
+ * Quotes one argument for cmd.exe. Windows can only start a .cmd file (T3's CLI there is t3.cmd)
+ * through the shell, which would otherwise read characters like & | < > in Slack text as
+ * commands. Inside double quotes those are literal; ", % and ! can still escape, so they're
+ * dropped (prompts go through stdin, so only titles and IDs pass through here).
+ */
+export function winQuote(arg: string): string {
+  return `"${arg.replace(/["%!\r\n]/g, "")}"`;
+}
+
 export const spawnRunner: Runner = (bin, args, stdin) =>
   new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const viaShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    const child = viaShell
+      ? spawn(winQuote(bin), args.map(winQuote), { stdio: ["pipe", "pipe", "pipe"], shell: true, windowsVerbatimArguments: true })
+      : spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));

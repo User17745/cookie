@@ -1,6 +1,6 @@
 # Slacko: design
 
-Status: agreed design, not built yet. Updated 2026-11-20.
+Status: steps 1–5 and 7 built and tested (2026-11-21); step 6 (running it for real) is next.
 
 ## Goal
 
@@ -20,12 +20,12 @@ Slack ⇄ Socket Mode ⇄ Relay (one process) ⇄ WebSocket + personal key ⇄ e
                          └ holds the only Slack tokens
 ```
 
-- **Relay** (new, `src/relay/`): holds the Slack connection and bot token, decides which worker
+- **Relay** (`src/relay/`): holds the Slack connection and bot token, decides which worker
   (if any) a message is for, and makes Slack calls for workers after checking them.
 - **Worker**, "their Slacko": today's Cookie code, slimmed down. With `RELAY_URL` set it gets
   events from the relay and sends Slack calls through it. Without it, it runs standalone with its
   own Slack app, as Cookie does now.
-- **Hosting:** the relay runs on this Mac behind the Cloudflare tunnel `slaco-bot`
+- **Hosting:** the relay runs on this Mac behind the Cloudflare tunnel `slacko-bot`
   (`https://slacko.abhishekaggarwal.com` → `localhost:8787`). Later the same process moves to an
   EC2 instance or a VPS with a different `.env`. See [Tunnel setup](#tunnel-setup).
 
@@ -46,7 +46,7 @@ Deterministic rules, checked by the relay:
   for that sender in that place; their next messages there, tagged or not, join it until the
   adaptive wait below runs out. The relay then sends the whole batch to their worker as one
   request. A message after the batch has gone needs a new @mention. The relay runs this itself
-  (reusing `src/slack/burst.ts`), since the rule is deterministic.
+  (`src/shared/router.ts`, also used by a standalone worker), since the rule is deterministic.
 - **Adaptive wait**, counted from the sender's latest message in the batch:
 
   | Last message | Wait |
@@ -121,7 +121,14 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 | File download | The file is shared in a conversation `O` is a member of |
 
 - Every message the bot posts carries the owner's name ("for Abhishek"), since all replies come
-  from the one `@slacko` identity. The relay adds it; the worker can't change it.
+  from the one `@slacko` identity. The relay builds the message blocks itself, with the name in
+  the footer; the worker can't change it, and uploads carry it as their comment.
+- Every call is rebuilt from an explicit list of arguments per method. Nothing else the worker
+  sends (`username`, `icon_url`, `blocks`, `as_user`…) is passed on.
+- `channel` must be a conversation ID (C/G/D). A user ID would let `chat.postMessage` open a DM
+  with anyone, bypassing the `conversations.open` rule.
+- File downloads resolve the file through `files.info`, check the owner is in a conversation it's
+  shared in, and fetch only from `files.slack.com`.
 - Any other method is refused.
 - The bot token never leaves the relay. File downloads and uploads go through relay HTTP
   endpoints (`GET /files/:id`, `POST /upload`) instead of the worker calling Slack directly.
@@ -129,7 +136,7 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 ## People without a worker
 
 If a DM or an `@slacko` mention comes from someone with no **connected** worker, the relay replies
-once per person per day:
+once per person per day, as an ephemeral message only they see:
 
 - not set up: "Slacko isn't set up for you yet. See <setup guide link>."
 - set up but offline: "Your Slacko is offline (your machine may be asleep). I'll pass this on if
@@ -167,17 +174,28 @@ replaces the old key.
 ## Protocol (JSON over one WebSocket)
 
 ```
-worker → relay  {type:"pair", keyHash}                      // first start only; no key yet
-relay → worker  {type:"pairCode", code, expiresAt}
+relay → worker  {type:"pairCode", code, expiresAt}          // the key isn't paired yet
 relay → worker  {type:"hello", botUserId, owner:{id,name}}
-relay → worker  {type:"request", trigger:"dm"|"mention"|"solo", messages:[event…]}   // one closed batch
-relay → worker  {type:"event", event}                       // a message in a thread with a running request
+relay → worker  {type:"request", id, trigger:"dm"|"mention"|"solo", messages:[event…]}   // one closed batch
+worker → relay  {type:"ack", id}                            // got the request; stop holding it
 worker → relay  {type:"call", id, method, args}             // allow-listed Slack call
 relay → worker  {type:"result", id, ok, data | error}
 ```
 
+- **Pairing needs no separate message:** a connection whose key hash the relay doesn't know gets
+  a `pairCode` straight away. That unauthenticated path is rate-limited (5 codes per address per
+  10 minutes, read from Cloudflare's `CF-Connecting-IP`; at most 50 live codes).
+- **No `event` message.** Threads need an @mention for now, so a mid-run message arrives as a
+  normal `request` and the worker sees its thread is running. If thread replies without an @ come
+  back (back burner), the relay will need to learn which threads are running.
+- **Close codes:** 4001 code expired (reconnect for a new one), 4002 replaced by a newer
+  connection, 4003 revoked or unpaired (the worker stops).
+- Both sides use the `ws` package (Node's built-in WebSocket client can't send the
+  `Authorization` header).
+
 Workers reconnect with backoff (1 s doubling to 30 s, with jitter). Pings run every 30 s. The relay
-keeps a 2-minute queue per worker so a reconnect doesn't drop messages.
+keeps a 2-minute queue per worker, and requests sent but not acknowledged go back in it when a
+connection drops, so a reconnect doesn't lose messages.
 
 ## Rate limits
 
@@ -191,9 +209,10 @@ probably need to cache history and members; that stays inside the relay, with no
 | Where | Setting |
 | --- | --- |
 | Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_SLACK_ID` |
-| Worker `.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `SLACKO_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.slacko/key` |
+| Worker `~/.slacko/.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `SLACKO_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.slacko/key` |
 
-New dependency: `ws` (WebSocket server for the relay; workers use Node's built-in `WebSocket`).
+New dependency: `ws` (both sides). New Slack scopes: `im:read`, `mpim:read` (membership checks for DMs
+and group DMs), so the app must be reinstalled from the updated manifest.
 
 ## Platforms
 
@@ -215,21 +234,22 @@ CI runs its tests on Windows (`windows-tests.yml`) as well as Linux. The worker 
 
 Each step keeps `pnpm test`, `pnpm typecheck` and standalone mode working.
 
-1. **Worker seam.** An event-source interface and a `SlackPort`, both picked by `RELAY_URL`. Move
-   the Slack wiring out of `index.ts` behind them. No behaviour change.
-2. **Simplify the worker.** The trigger rules and prompt above; remove what's in "Dropped from
-   Cookie"; rename Cookie → Slacko in user-facing text.
-3. **Relay core.** Pairing, keys, hello, routing, the allow-listed calls. Tests for the refusals:
-   a non-member reading history, editing another worker's message, opening a DM with someone else,
-   a revoked key, an expired or reused pairing code, a second connection, an unknown method, a
-   message routed to anyone but its sender.
-4. **File proxy.** Download and upload endpoints, with membership checks.
-5. **Notices.** Not set up / offline, and the reconnect queue.
+1. ✅ **Worker seam.** `SlackTransport` (`src/slack/transport.ts`): Bolt in standalone mode, the
+   relay socket in relay mode; picked by `RELAY_URL`.
+2. ✅ **Simplify the worker.** The trigger rules and fixed prompt above; what's in "Dropped from
+   Cookie" removed; Cookie → Slacko in user-facing text.
+3. ✅ **Relay core.** Pairing, keys, hello, routing, the allow-listed calls. Tests cover the
+   refusals: a non-member reading history, editing another worker's message, opening a DM with
+   someone else, a user ID as a channel, spoofing arguments, a revoked key, an expired or reused
+   pairing code, a second connection, an unknown method, a message routed to anyone but its sender.
+4. ✅ **File proxy.** Download and upload endpoints, with membership checks.
+5. ✅ **Notices.** Not set up / offline, and the reconnect queue.
 6. **Run it.** A service for the relay and the tunnel on this Mac; onboard a second person.
-7. **Installer** (Mac, Windows, Linux): installs Slacko, T3 Code and the Jira, Notion and AWS
-   CLIs; installs the team skills from the latest agent-skills release package (built by a GitHub
-   Action into a releases-only repo, with `install.mjs`); asks for preferences (model, workspace
-   folder); sets up the service; and runs pairing.
+7. ✅ **Installer** (`scripts/install.mjs`, [INSTALL.md](INSTALL.md)): checks Node 24+, `gh` and
+   T3 Code; reports missing Jira, Notion and AWS CLIs rather than installing them; installs the
+   team skills from the latest skill-issue release; asks for the model and workspace folder;
+   writes `~/.slacko/.env`; runs pairing; and sets up the service (launchd, a systemd user unit,
+   or a Windows logon task). Only tested on macOS so far, with fake commands for Linux and Windows.
 
 ## Tunnel setup
 
@@ -238,15 +258,15 @@ Done on 2026-11-20 and tested: a test server on `localhost:8787` answered `200` 
 
 | Item | Value |
 | --- | --- |
-| Tunnel | `slaco-bot`, ID `2a917f90-bd16-442b-a0ee-8744ee6edf55`, created in the dashboard (its config lives on Cloudflare) |
+| Tunnel | `slacko-bot`, ID `2a917f90-bd16-442b-a0ee-8744ee6edf55`, created in the dashboard (its config lives on Cloudflare) |
 | Route | `slacko.abhishekaggarwal.com` → `http://localhost:8787`, everything else → 404 |
 | DNS | CNAME `slacko` → the tunnel (made by `cloudflared tunnel route dns`) |
-| Run token | `~/.cloudflared/slaco-bot.token` (mode 600). Runs the tunnel: `cloudflared tunnel run --token-file …` |
+| Run token | `~/.cloudflared/slacko-bot.token` (mode 600). Runs the tunnel: `cloudflared tunnel run --token-file …` |
 | Login cert | `~/.cloudflared/cert.pem` (from `cloudflared tunnel login`, zone `abhishekaggarwal.com`). Lets you manage tunnels and DNS for that zone |
 
 Both files are secrets and are git-ignored. To change the route, PUT
 `/accounts/<account>/cfd_tunnel/<id>/configurations` with the API token inside `cert.pem`. On a
-VPS: install `cloudflared`, copy `slaco-bot.token`, run the same command (route and DNS don't
+VPS: install `cloudflared`, copy `slacko-bot.token`, run the same command (route and DNS don't
 change).
 
 ## Anthropic terms (what was checked)

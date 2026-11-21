@@ -1,5 +1,3 @@
-import { pick, type Rand } from "./lines.ts";
-
 export type FailureKind = "quota" | "auth" | "network" | "timeout" | "restart" | "agent" | "unknown";
 
 // Checked in order; the first match wins. Network comes before timeout so ETIMEDOUT reads as network.
@@ -15,45 +13,17 @@ export function classifyFailure(detail: string): FailureKind {
   return "unknown";
 }
 
-const MESSAGES: Record<FailureKind, string[]> = {
-  quota: [
-    "Out of flour 😵 The coding service hit its usage limit. {admin} has been pinged. Reply `retry` in a while.",
-    "The pantry's empty 🫙 (usage limit reached). {admin} knows. Reply `retry` later.",
-  ],
-  auth: [
-    "Someone locked the kitchen 🔐 The coding service rejected my login. {admin} has been pinged.",
-    "My oven mitts don't fit anymore 🧤 (login problem with the coding service). {admin} is on it.",
-  ],
-  network: [
-    "The oven won't turn on 🔌 I couldn't reach the coding service. Reply `retry` in a bit.",
-    "Power cut in the kitchen ⚡ (couldn't reach the coding service). {admin} has been pinged. Reply `retry` soon.",
-  ],
-  timeout: [
-    "This batch burned 🔥 It took too long. {admin} has been pinged. Reply `retry` to try again.",
-    "Left it in the oven too long 🔥🍪 (timed out). Reply `retry` and I'll start over.",
-  ],
-  restart: [
-    "Sorry, I dropped the tray while restarting 🫠 Reply `retry` to bake it again.",
-    "Kitchen reboot ate this batch 🫠 Reply `retry` and I'll start fresh.",
-  ],
-  agent: [
-    "The recipe didn't work out this time 😞 Details above. {admin} has been pinged. Reply `retry` or tell me what to change.",
-  ],
-  unknown: [
-    "The cookie crumbled 🍪💥 Something went wrong on my side. {admin} has been pinged. Reply `retry` to try again.",
-    "Oops, flour everywhere 🌫️🍪 Something broke. {admin} has been pinged.",
-  ],
+// Slacko works for its owner only, so failures speak to them directly: what broke and what to do.
+const MESSAGES: Record<FailureKind, string> = {
+  quota: "Your Claude usage limit was reached, so I stopped. Reply `@slacko retry` once it resets.",
+  auth: "T3 Code couldn't sign in to the agent. Open T3 Code to check your login, then reply `@slacko retry`.",
+  network: "I couldn't reach T3 Code. Check that it's running, then reply `@slacko retry`.",
+  timeout: "This took too long, so I stopped it. Reply `@slacko retry` to try again.",
+  restart: "Slacko restarted before this got going. Reply `@slacko retry` to start it again.",
+  agent: "The agent couldn't finish this (details above). Reply `@slacko retry` or tell me what to change.",
+  unknown: "Something went wrong on my side. Reply `@slacko retry` to try again.",
 };
 
-/**
- * A cookie-themed failure line. Pass `adminMention: null` when the admin isn't being alerted
- * (e.g. it's their own request): sentences claiming they were pinged are then left out.
- */
-export function failureMessage(kind: FailureKind, adminMention: string | null, rand: Rand = Math.random): string {
-  const text = pick(MESSAGES[kind], rand);
-  if (adminMention) return text.replaceAll("{admin}", adminMention);
-  return text
-    .replace(/(?:^|\s)[^.!?]*\{admin\}[^.!?]*[.!?]/g, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+export function failureMessage(kind: FailureKind): string {
+  return `⚠️ ${MESSAGES[kind]}`;
 }
