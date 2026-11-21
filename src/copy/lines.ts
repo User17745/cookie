@@ -52,7 +52,7 @@ export const lines = {
   prMerged: (who: string, prUrl: string) => `${who} your change was merged 🎉 (<${prUrl}|pull request>).`,
   prClosed: (who: string, prUrl: string) =>
     `${who} heads-up: the <${prUrl}|pull request> was closed without merging. Reply here if you'd like me to pick it up again.`,
-  addedToRun: "Noted, I've passed that on.",
+  addedToRun: "Got it. I'll do that next, once I've finished what I'm on.",
   addedToQueue: "Noted, I'll include that when I start.",
   followUp: "⏳ Back on it with your notes.",
   retrying: "⏳ Trying again.",
