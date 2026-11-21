@@ -19,7 +19,7 @@ import { SlackAdapter } from "./slack/adapter.ts";
 import { BoltTransport } from "./slack/transport.ts";
 import { Worker } from "./worker/worker.ts";
 import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
-import { Batcher, decide } from "./shared/router.ts";
+import { Batcher, decide, mentionAddedByEdit } from "./shared/router.ts";
 import { pickMessage } from "./shared/protocol.ts";
 import { SIGNATURE_REACTION, pickOpening } from "./copy/lines.ts";
 import { stripMention } from "./shared/router.ts";
@@ -136,9 +136,13 @@ async function runStandalone(cfg: Config): Promise<void> {
   const batcher = new Batcher(cfg.burstQuietMs, (_owner, trigger, messages) => void worker.handle({ id: `local-${++n}`, trigger, messages }));
 
   app.event("message", async ({ event }) => {
-    const m = pickMessage(event as unknown as Record<string, unknown>);
+    const raw = event as unknown as Record<string, unknown>;
+    // A tag added by editing counts as sent now (see the relay for the same rule).
+    const edited = mentionAddedByEdit(raw, identity.botUserId);
+    const m = edited ?? pickMessage(raw);
     // Standalone serves its owner only; everyone else is ignored.
     if (m.user !== identity.ownerId) return;
+    if (edited && (m.channel_type === "im" || (await isSolo(m.channel)))) return;
     const d = await decide(m, { botUserId: identity.botUserId, hasOpenBatch: (k) => batcher.has(k), isSolo });
     if (d.kind === "ignore") return;
     if (d.kind === "thanks") return void slack.react(m.channel, m.ts, SIGNATURE_REACTION);

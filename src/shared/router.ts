@@ -3,7 +3,7 @@
 // The rules are in docs/RELAY.md, "When Slacko acts".
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
 import { pickOpening } from "../copy/lines.ts";
-import type { SlackMessage, Trigger } from "./protocol.ts";
+import { pickMessage, type SlackMessage, type Trigger } from "./protocol.ts";
 
 // Edits, deletions, joins and bot posts never trigger anything. Plain messages, file shares and
 // /me messages do.
@@ -31,6 +31,22 @@ export function batchKey(m: SlackMessage): string {
 
 export function mentions(m: SlackMessage, botUserId: string): boolean {
   return !!botUserId && (m.text ?? "").includes(`<@${botUserId}>`);
+}
+
+/**
+ * An edit that newly @mentions Slacko (a wrong tag corrected, or a forgotten one added) counts as
+ * the message being sent now. Returns the edited message, or null for any other event, including
+ * edits to a message that already mentioned Slacko (it was handled when first sent).
+ */
+export function mentionAddedByEdit(event: Record<string, unknown>, botUserId: string): SlackMessage | null {
+  if (event.subtype !== "message_changed") return null;
+  const after = event.message as Record<string, unknown> | undefined;
+  const before = event.previous_message as Record<string, unknown> | undefined;
+  if (!after || typeof after !== "object") return null;
+  const m = pickMessage({ ...after, channel: event.channel, channel_type: event.channel_type });
+  if (!mentions(m, botUserId)) return null;
+  if (before && typeof before === "object" && mentions(pickMessage(before), botUserId)) return null;
+  return m;
 }
 
 export function stripMention(text: string, botUserId: string): string {
