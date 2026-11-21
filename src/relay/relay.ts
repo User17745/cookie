@@ -44,6 +44,8 @@ const MEMBERS_TTL_MS = 2 * 60_000;
 const SOLO_TTL_MS = 10 * 60_000;
 const PING_MS = 30_000;
 const MAX_FILE = 50 * 1024 * 1024;
+/** A file posted this soon after its owner's labelled message in the same thread needs no label of its own. */
+const LABEL_COVERS_MS = 10 * 60_000;
 const MAX_PENDING_CODES = 50;
 const PAIR_PER_IP = 5;
 const PAIR_WINDOW_MS = 10 * 60_000;
@@ -81,6 +83,8 @@ export class Relay {
   readonly #solo = new Map<string, { value: boolean; at: number }>();
   readonly #isBot = new Map<string, boolean>();
   readonly #names = new Map<string, string>();
+  /** The last labelled message per thread (`${channel}:${thread_ts}`): whose it was, and when. */
+  readonly #lastLabel = new Map<string, { owner: string; at: number }>();
   /** "Not set up" / "offline" notices already sent today: `${user}:${kind}:${day}`. */
   readonly #noticed = new Set<string>();
   readonly #pairAttempts = new Map<string, number[]>();
@@ -271,6 +275,7 @@ export class Relay {
       const blocks = withFooter(String(rest.text), footerOf(typeof footer === "string" ? footer : undefined, label));
       const res = await this.#post(vetted.method, { ...rest, blocks });
       if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
+      if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
       return res;
     }
     const res = await this.#o.slack.call(vetted.method, vetted.args);
@@ -544,7 +549,11 @@ export class Relay {
     }
     const filename = (url.searchParams.get("filename") ?? "file").replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "file";
     const title = (url.searchParams.get("title") ?? filename).slice(0, 200);
-    await this.#o.slack.upload({ channel_id: channel, thread_ts: threadTs, file: Buffer.concat(chunks), filename, title, ...(ownDm(channel) ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }) });
+    // Files carry the owner's name too, unless the message right above them already does: the
+    // owner's own labelled reply, posted moments ago in this thread with nobody else's in between.
+    const last = this.#lastLabel.get(`${channel}:${threadTs ?? ""}`);
+    const covered = ownDm(channel) || (last?.owner === owner && this.#o.now() - last.at < LABEL_COVERS_MS);
+    await this.#o.slack.upload({ channel_id: channel, thread_ts: threadTs, file: Buffer.concat(chunks), filename, title, ...(covered ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }) });
     res.writeHead(200).end("ok");
   }
 }

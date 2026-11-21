@@ -388,6 +388,35 @@ describe("relay", () => {
       expect((await up(DM_PRIYA)).status).toBe(200);
       expect(slack.uploads[1]!.initial_comment).toBeUndefined();
     });
+
+    it("leaves the label off files right under the owner's own labelled reply", async () => {
+      await pairPriya();
+      const T = "1700000000.000001";
+      const up = () =>
+        fetch(`${url}/upload?channel=${CHAN}&thread_ts=${T}&filename=a.png`, { method: "POST", headers: { Authorization: `Bearer ${KEY_A}` }, body: Buffer.from("png") });
+      const lastComment = () => slack.uploads.at(-1)!.initial_comment;
+
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+      expect((await up()).status).toBe(200);
+      expect((await up()).status).toBe(200);
+      expect(slack.uploads.map((u) => u.initial_comment)).toEqual([undefined, undefined]);
+
+      // Someone else's Slacko posted in between: the next file says whose it is again.
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "mine" });
+      await up();
+      expect(lastComment()).toBe("_for Priya_");
+
+      // Long after her reply, too.
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "again" });
+      now += 11 * 60_000;
+      await up();
+      expect(lastComment()).toBe("_for Priya_");
+
+      // And in a different thread from her reply.
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "once more" });
+      await fetch(`${url}/upload?channel=${CHAN}&thread_ts=1700000000.000002&filename=a.png`, { method: "POST", headers: { Authorization: `Bearer ${KEY_A}` }, body: Buffer.from("png") });
+      expect(lastComment()).toBe("_for Priya_");
+    });
   });
 
   it("runs a whole request: DM → relay → worker → agent → reply in Slack, attributed", async () => {

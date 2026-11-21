@@ -133,7 +133,8 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 
 - Every message the bot posts carries the owner's name ("for Abhishek"), since all replies come
   from the one `@slacko` identity. The relay builds the message blocks itself, with the name in
-  the footer; the worker can't change it, and uploads carry it as their comment. The one
+  the footer; the worker can't change it. Uploads carry it as their comment, unless the owner's labelled reply
+  was posted just before them in the same thread (within 10 minutes, nobody else's in between). The one
   exception is the owner's own 1:1 DM with Slacko, where only they can see the message, so the
   name is left out (otherwise every short inline bubble would carry it).
 - Every call is rebuilt from an explicit list of arguments per method. Nothing else the worker
