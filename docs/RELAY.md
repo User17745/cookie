@@ -1,6 +1,6 @@
 # Slacko: design
 
-Status: steps 1–5 and 7 built and tested (2026-11-21); step 6 (running it for real) is next.
+Status: built, and running on this Mac since 2026-11-21. The admin's own Slacko is paired; onboarding a second person is next.
 
 ## Goal
 
@@ -244,7 +244,8 @@ Each step keeps `pnpm test`, `pnpm typecheck` and standalone mode working.
    pairing code, a second connection, an unknown method, a message routed to anyone but its sender.
 4. ✅ **File proxy.** Download and upload endpoints, with membership checks.
 5. ✅ **Notices.** Not set up / offline, and the reconnect queue.
-6. **Run it.** A service for the relay and the tunnel on this Mac; onboard a second person.
+6. ✅ **Run it.** The relay and the tunnel run as services on this Mac (see "Running on this Mac").
+   The admin's Slacko is paired. Still to do: onboard a second person.
 7. ✅ **Installer** (`scripts/install.mjs`, [INSTALL.md](INSTALL.md)): checks Node 24+, `gh` and
    T3 Code; reports missing Jira, Notion and AWS CLIs rather than installing them; installs the
    team skills from the latest skill-issue release; asks for the model and workspace folder;
@@ -258,7 +259,7 @@ Done on 2026-11-20 and tested: a test server on `localhost:8787` answered `200` 
 
 | Item | Value |
 | --- | --- |
-| Tunnel | `slacko-bot`, ID `2a917f90-bd16-442b-a0ee-8744ee6edf55`, created in the dashboard (its config lives on Cloudflare) |
+| Tunnel | `slacko-bot`, ID `2a917f90-bd16-442b-a0ee-8744ee6edf55`, created in the dashboard (its config lives on Cloudflare). Renamed from `slaco-bot` on 2026-11-21 (PATCH `/accounts/<account>/cfd_tunnel/<id>` with `{"name": …}`; `cloudflared` has no rename command) |
 | Route | `slacko.abhishekaggarwal.com` → `http://localhost:8787`, everything else → 404 |
 | DNS | CNAME `slacko` → the tunnel (made by `cloudflared tunnel route dns`) |
 | Run token | `~/.cloudflared/slacko-bot.token` (mode 600). Runs the tunnel: `cloudflared tunnel run --token-file …` |
@@ -268,6 +269,21 @@ Both files are secrets and are git-ignored. To change the route, PUT
 `/accounts/<account>/cfd_tunnel/<id>/configurations` with the API token inside `cert.pem`. On a
 VPS: install `cloudflared`, copy `slacko-bot.token`, run the same command (route and DNS don't
 change).
+
+## Running on this Mac
+
+| Service | LaunchAgent | Runs | Log |
+| --- | --- | --- | --- |
+| Relay | `com.slacko.relay` | `node src/relay/main.ts start` in this repo's checkout | `~/Library/Logs/slacko-relay.log` |
+| Tunnel | `com.slacko.tunnel` | `cloudflared tunnel run --token-file ~/.cloudflared/slacko-bot.token` | `~/Library/Logs/slacko-tunnel.log` |
+| Admin's worker | `com.slacko.worker` | `~/.slacko/app` (made by the installer) | `~/Library/Logs/slacko.log` |
+
+- The relay database is `~/.slacko-relay/relay.db`, outside `~/.slacko`, so uninstalling the worker
+  keeps every pairing.
+- After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.slacko.relay`.
+- Check it's up: `curl https://slacko.abhishekaggarwal.com/health` returns `ok`.
+- Manage these services only by label. T3 Code runs its own `cloudflared`, so never kill
+  cloudflared by name.
 
 ## Anthropic terms (what was checked)
 
