@@ -50,7 +50,7 @@ const INLINE_MAX_CHARS = 700;
 export interface SupervisorDeps {
   config: Pick<
     Config,
-    "botName" | "workspace" | "agent" | "maxConcurrentRuns" | "heartbeatMs" | "runTimeoutMs" | "statusDelayMs" | "draftFollowUpMs"
+    "botName" | "workspace" | "agent" | "maxConcurrentRuns" | "heartbeatMs" | "longRunNoticeMs" | "statusDelayMs" | "draftFollowUpMs"
   >;
   store: Store;
   t3: T3Port;
@@ -74,8 +74,6 @@ const MAX_BUBBLES = 3;
 /** A turn that ended without the result block: nudge it after this long idle, at most MAX_NUDGES times. */
 const NUDGE_AFTER_MS = 2 * 60_000;
 const MAX_NUDGES = 2;
-/** Hard cap on one turn, as a multiple of runTimeoutMs (45 min idle → 3 h in all). */
-const MAX_TURN_FACTOR = 4;
 /** A counted follow-up turn that never started after this long idle was folded into an earlier run. */
 const ABSORBED_AFTER_MS = 90_000;
 const NUDGE_PROMPT = [
@@ -214,6 +212,25 @@ export class Supervisor {
     await this.pump();
   }
 
+  /**
+   * The owner asked to stop. Slacko stops following the request (frees its slot, posts nothing
+   * more) and marks it failed so `retry` can pick it up again. It can't interrupt the T3 run
+   * itself, so the reply links to the thread where the owner can.
+   */
+  async stop(row: RequestRow): Promise<void> {
+    const { store, slack, t3 } = this.#d;
+    if (row.status !== "running" && row.status !== "queued") {
+      await slack.post(row.channel, anchorOf(row), lines.nothingToStop);
+      return;
+    }
+    store.update(row.id, { status: "failed", error: "Stopped by you.", pendingTurns: 0, pendingPrompt: null, pendingStatus: null, statusMsgTs: null });
+    if (row.statusMsgTs) await slack.remove(row.channel, row.statusMsgTs).catch(() => {});
+    const link = row.t3ThreadId ? (await t3.show(row.t3ThreadId, 1).catch(() => null))?.link : undefined;
+    await slack.post(row.channel, anchorOf(row), lines.stopped(link ?? undefined));
+    this.#d.log(`stopped ${row.id} at the owner's request`);
+    await this.pump();
+  }
+
   async #queueNotice(row: RequestRow): Promise<void> {
     if (this.#d.store.countRunning() < this.#d.config.maxConcurrentRuns) return;
     const position = this.#d.store.listByStatus("queued").findIndex((r) => r.id === row.id) + 1;
@@ -339,22 +356,13 @@ export class Supervisor {
       await this.#setStatus(row, lines.waitingApproval);
     }
 
-    // Give up only when the agent has shown no new progress for runTimeoutMs (long test runs are
-    // fine as long as it keeps writing notes), or after a hard cap. T3 can't be interrupted from
-    // here, so this stops waiting; it doesn't stop the agent.
+    // Runs are never stopped automatically: some take hours. Once per turn, after a while, a new
+    // message (so it notifies) says it's still going and how to stop it.
     const started = row.turnStartedAt;
-    if (started) {
-      const note = latestNote(view, row.baselineRunId) ?? null;
-      if (note && note !== row.activeNote) row = store.update(row.id, { activeNote: note, activeAt: now });
-      const idleSince = Math.max(started, row.activeAt ?? 0);
-      const idle = now - idleSince > config.runTimeoutMs;
-      const capped = now - started > MAX_TURN_FACTOR * config.runTimeoutMs;
-      if (idle || capped) {
-        const mins = (ms: number) => Math.round(ms / 60_000);
-        const why = idle ? `No progress for ${mins(now - idleSince)} min` : `Still going after ${mins(now - started)} min`;
-        await this.#fail(row, "timeout", `${why} (T3 status: ${view.status}).`);
-        return;
-      }
+    if (started && now - started >= config.longRunNoticeMs && (row.longNoticeAt ?? 0) < started) {
+      row = store.update(row.id, { longNoticeAt: now });
+      const minutes = Math.round((now - started) / 60_000);
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.longRunning(`<@${row.requesterId}>`, minutes));
     }
 
     await this.#progressStatus(row, view, now);

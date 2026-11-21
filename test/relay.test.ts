@@ -446,7 +446,7 @@ describe("relay", () => {
         identity = { botUserId: h.botUserId, ownerId: h.owner.id };
         const adapter = new SlackAdapter(client);
         supervisor = new Supervisor({
-          config: { botName: "Slacko", workspace, agent: { provider: "claudeAgent", model: "claude-opus-5-5" }, maxConcurrentRuns: 2, heartbeatMs: 180_000, runTimeoutMs: 60_000, statusDelayMs: 20_000, draftFollowUpMs: 3600_000 },
+          config: { botName: "Slacko", workspace, agent: { provider: "claudeAgent", model: "claude-opus-5-5" }, maxConcurrentRuns: 2, heartbeatMs: 180_000, longRunNoticeMs: 60_000, statusDelayMs: 20_000, draftFollowUpMs: 3600_000 },
           store,
           t3,
           slack: adapter,

@@ -42,8 +42,11 @@ export interface Config {
   statusDelayMs: number;
   /** Follow up once on a draft change that hasn't been finalized after this long. */
   draftFollowUpMs: number;
-  /** Give up on a turn after this long with no new progress note from the agent (hard cap: 4x). */
-  runTimeoutMs: number;
+  /**
+   * After a turn has run this long, Slacko says once that it's still going and how to stop it.
+   * Runs are never stopped automatically.
+   */
+  longRunNoticeMs: number;
   dbPath: string;
 }
 
@@ -101,7 +104,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     heartbeatMs: intEnv(env, "HEARTBEAT_MS", 180_000),
     statusDelayMs: intEnv(env, "STATUS_DELAY_MS", 20_000),
     draftFollowUpMs: intEnv(env, "DRAFT_FOLLOWUP_MS", 4 * 3600_000),
-    runTimeoutMs: intEnv(env, "RUN_TIMEOUT_MS", 45 * 60_000),
+    longRunNoticeMs: intEnv(env, "LONG_RUN_NOTICE_MS", 45 * 60_000),
     dbPath: path.resolve(expandHome(env.SLACKO_DB?.trim() || path.join(workspace, "slacko.db"))),
   };
 }

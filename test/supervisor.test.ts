@@ -115,7 +115,7 @@ describe("Supervisor", () => {
         workspace,
         maxConcurrentRuns,
         heartbeatMs: 180_000,
-        runTimeoutMs: 45 * 60_000,
+        longRunNoticeMs: 45 * 60_000,
         statusDelayMs: STATUS_DELAY,
         agent: { provider: "claudeAgent", model: "claude-opus-5-5" },
         draftFollowUpMs: 4 * 3600_000,
@@ -274,7 +274,7 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.status).toBe("failed");
   });
 
-  it("sends a heartbeat and times out long runs", async () => {
+  it("never gives up on a long run: says once that it's still going and how to stop it", async () => {
     const row = await sup.submitNew(input());
     now += 181_000;
     await sup.tick();
@@ -282,38 +282,46 @@ describe("Supervisor", () => {
 
     now += 45 * 60_000;
     await sup.tick();
-    expect(store.get(row.id)!.status).toBe("failed");
-    expect(store.get(row.id)!.error).toMatch(/^No progress for 48 min/);
-    expect(slack.last()).toMatch(/stopped waiting/);
+    const notices = () => slack.posts.filter((p) => /still on this after/.test(p.text));
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.text).toBe("<@U1> still on this after 48 min. I'll keep going until it's done. If you'd like me to stop, reply `@slacko stop`.");
+    expect(notices()[0]!.threadTs).toBe("100.1");
+
+    // Days later: still running, no second notice.
+    for (let i = 0; i < 5; i++) {
+      now += 24 * 3600_000;
+      await sup.tick();
+    }
+    expect(store.get(row.id)!.status).toBe("running");
+    expect(notices()).toHaveLength(1);
+
+    // The answer still arrives whenever the agent finishes.
+    t3.finish("run-1", "All done." + result({ status: "answered", summary: "done" }));
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(slack.posts.at(-1)!.text).toBe("All done.");
   });
 
-  it("keeps waiting past the timeout while the agent keeps making progress, up to a hard cap", async () => {
+  it("stops following a request on request, links the T3 thread, and can retry it", async () => {
     const row = await sup.submitNew(input());
-    const note = (text: string) => {
-      t3.view = { ...t3.view, activeRunId: "run-1", messages: [{ role: "assistant", runId: "run-1", text }] };
-    };
-    // A new note every 30 min: never 45 min without progress.
-    for (let i = 1; i <= 5; i++) {
-      now += 30 * 60_000;
-      note(`step ${i}`);
-      await sup.tick();
-      expect(store.get(row.id)!.status).toBe("running");
-    }
-    // The same note for 45 more minutes: idle.
-    now += 46 * 60_000;
-    await sup.tick();
+    t3.view = { ...t3.view, link: "https://app.t3.codes/t1" };
+    await sup.stop(store.get(row.id)!);
     expect(store.get(row.id)!.status).toBe("failed");
-    expect(store.get(row.id)!.error).toMatch(/^No progress for 46 min/);
+    expect(slack.last()).toMatch(/^Stopped\. I won't post any more on this\./);
+    expect(slack.last()).toContain("<https://app.t3.codes/t1|its T3 thread>");
 
-    // Busy forever still ends at 4x the timeout (3 h).
-    const busy = await sup.submitNew(input({ threadTs: "200.1" }));
-    for (let i = 1; i <= 7; i++) {
-      now += 29 * 60_000;
-      note(`busy ${i}`);
-      await sup.tick();
-    }
-    expect(store.get(busy.id)!.status).toBe("failed");
-    expect(store.get(busy.id)!.error).toMatch(/^Still going after 203 min/);
+    // The agent finishing later posts nothing.
+    const posted = slack.posts.length;
+    t3.finish("run-1", "Late answer." + result({ status: "answered", summary: "late" }));
+    await sup.tick();
+    expect(slack.posts.length).toBe(posted);
+
+    // Nothing running: says so.
+    await sup.stop(store.get(row.id)!);
+    expect(slack.last()).toMatch(/^Nothing to stop here/);
+
+    await sup.retry(store.get(row.id)!);
+    expect(["queued", "running"]).toContain(store.get(row.id)!.status);
   });
 
   it("retries a failed request in the same T3 thread", async () => {
