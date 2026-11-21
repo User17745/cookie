@@ -439,7 +439,9 @@ export class Supervisor {
     // files always goes in the thread, as do channels.
     const replyText = parsed.reply || "_(The agent finished without a reply.)_";
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm";
-    for (const e of earlier) if (e.reply) await slack.post(row.channel, anchorOf(row), e.reply);
+    // Only earlier runs that answered (they have a result block). A run without one ended
+    // unfinished, e.g. to wait for background tests: its text was a progress note, not a reply.
+    for (const e of earlier) if (e.reply && e.result) await slack.post(row.channel, anchorOf(row), e.reply);
     // A DM conversation answers each top-level message like a new one; otherwise only the first turn
     // of a top-level request can go inline (later turns are thread replies).
     const firstOrChat = row.chatTs ? true : row.turns === 0 && remaining === 0 && !earlier.length;
