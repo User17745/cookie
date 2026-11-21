@@ -48,12 +48,15 @@ export function isFromPerson(m: SlackMessage, botUserId: string): boolean {
  * - Channels, private channels, group DMs and threads: only messages that @mention Slacko.
  * - Channels where the sender is the only human: every message, like a DM.
  * - Once a batch is open, the sender's next messages in the same place join it, tagged or not.
+ * - A bare @mention counts too: it points at the message the sender posted just before it.
  */
 export async function decide(m: SlackMessage, ctx: DecideContext): Promise<Decision> {
   if (!isFromPerson(m, ctx.botUserId)) return { kind: "ignore" };
   const text = stripMention(m.text ?? "", ctx.botUserId);
   const hasFiles = !!m.files?.length || !!m.attachments?.length;
-  if (!text && !hasFiles) return { kind: "ignore" };
+  // A bare @mention ("@slacko" sent right after their message) is still a request: the worker
+  // treats the sender's message just before it as what they're asking.
+  if (!text && !hasFiles && !mentions(m, ctx.botUserId)) return { kind: "ignore" };
 
   const key = batchKey(m);
   const continuing = ctx.hasOpenBatch(key);
