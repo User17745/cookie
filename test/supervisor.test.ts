@@ -459,6 +459,8 @@ describe("Supervisor", () => {
       model: "claude-opus-5-5",
       messages: [
         { role: "assistant", runId: r(1), text: "first" },
+        // A run that ended unfinished (waiting for tests): a progress note, never posted.
+        { role: "assistant", runId: r(2), text: "The e2e suite is running; I'll report when it finishes." },
         { role: "assistant", runId: r(2), text: "PR is up with screenshots." + result({ status: "done", prUrl: "https://github.com/o/r/pull/9", media: [{ kind: "after", path: path.join(out, "after.png") }] }) },
         { role: "assistant", runId: r(3), text: "No worries, all done." + result({ status: "answered" }) },
       ],
@@ -469,6 +471,29 @@ describe("Supervisor", () => {
     expect(texts.indexOf("PR is up with screenshots.")).toBeLessThan(texts.indexOf("No worries, all done."));
     expect(slack.uploads).toHaveLength(1);
     expect(store.get(row.id)).toMatchObject({ status: "done", pendingTurns: 0, prUrl: "https://github.com/o/r/pull/9" });
+  });
+
+  it("doesn't post earlier runs that ended unfinished (progress notes) before the answer", async () => {
+    const row = await sup.submitNew(input());
+    const r = (n: number) => `run:thread:t1:ordinal:${n}`;
+    t3.finish(r(1), "first" + result({ status: "answered" }));
+    await sup.tick();
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["run the e2e suite"]);
+    t3.view = {
+      ...t3.view,
+      status: "completed",
+      latestRunId: r(4),
+      messages: [
+        { role: "assistant", runId: r(2), text: "The e2e suite is running against this branch; I'll report when it finishes." },
+        { role: "assistant", runId: r(3), text: "Waiting for the baseline run on dev." },
+        { role: "assistant", runId: r(4), text: "131 passed." + result({ status: "answered" }) },
+      ],
+    };
+    await sup.tick();
+    const after = slack.posts.map((p) => p.text).slice(slack.posts.findIndex((p) => p.text === "first") + 1);
+    expect(after).not.toContain("The e2e suite is running against this branch; I'll report when it finishes.");
+    expect(after).not.toContain("Waiting for the baseline run on dev.");
+    expect(after).toContain("131 passed.");
   });
 
   it("announces a PR once, not on every later turn", async () => {
