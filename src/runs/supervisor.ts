@@ -61,6 +61,8 @@ export interface SupervisorDeps {
   prState?: (prUrl: string) => Promise<string | null>;
   /** Pause between paced reply bubbles. */
   sleep?: (ms: number) => Promise<void>;
+  /** True while the agent is compacting its context (see T3Activity). */
+  compacting?: (threadId: string) => Promise<boolean>;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -87,6 +89,7 @@ export class Supervisor {
 
   constructor(deps: SupervisorDeps) {
     this.#d = {
+      compacting: async () => false,
       now: Date.now,
       usage: latestTurnUsage,
       prState: async () => null,
@@ -351,6 +354,13 @@ export class Supervisor {
     const { config, store } = this.#d;
     if (!row.turnStartedAt) return;
     const elapsed = now - row.turnStartedAt;
+    // Compacting a long conversation can take a minute or two: say so straight away.
+    if (row.t3ThreadId && (await this.#d.compacting(row.t3ThreadId))) {
+      if (row.lastStatusText === lines.compacting) return;
+      store.update(row.id, { lastStatusText: lines.compacting, lastHeartbeatAt: now });
+      await this.#setStatus(row, lines.compacting);
+      return;
+    }
     if (elapsed < config.statusDelayMs) return;
     const minutes = Math.max(1, Math.round(elapsed / 60_000));
     const note = latestNote(view, row.baselineRunId);

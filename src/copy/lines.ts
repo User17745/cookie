@@ -40,6 +40,7 @@ export const lines = {
   /** Live status line: the agent's own latest note. */
   progressNote: (note: string, minutes?: number) => `⏳ ${minutes ? `(${minutes} min) ` : ""}_${note}_`,
   stillWorking: (minutes: number) => `⏳ Still working (${minutes} min)`,
+  compacting: "⏳ Tidying up my notes on this conversation so far (it got long). Back in a minute or two.",
   done: (minutes: number) => `Done in ${minutes} min. Answer below.`,
   interim: (note: string) => `⏳ Still working… ${note}`,
   /** Reply to a check-in: the note is what the agent is doing right now. */
