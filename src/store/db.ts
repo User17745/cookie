@@ -5,7 +5,10 @@ import type { ChannelKind } from "../agent/prompt.ts";
 
 export type RequestStatus = "queued" | "running" | "done" | "needs_input" | "failed";
 
-/** One Slack thread = one request = one T3 thread, across all its follow-up turns. */
+/**
+ * One request = one T3 thread, across all its follow-up turns: a Slack thread, or in a 1:1 DM a
+ * conversation of top-level messages close together (see recentDm).
+ */
 export interface RequestRow {
   id: string;
   channel: string;
@@ -42,6 +45,12 @@ export interface RequestRow {
   turns: number;
   /** ts of an inline answer; thread replies under it belong to this request too. */
   aliasTs: string | null;
+  /**
+   * DM conversations: the owner's latest top-level message that joined this request (a new DM
+   * soon after Slacko's last reply continues the same agent thread). Replies for the current
+   * turn go there.
+   */
+  chatTs: string | null;
   /** Pull request opened for this conversation, and its last known state (OPEN, MERGED, CLOSED). */
   prUrl: string | null;
   prState: string | null;
@@ -87,6 +96,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["topLevel", "INTEGER NOT NULL DEFAULT 0"],
   ["turns", "INTEGER NOT NULL DEFAULT 0"],
   ["aliasTs", "TEXT"],
+  ["chatTs", "TEXT"],
   ["prUrl", "TEXT"],
   ["prState", "TEXT"],
   ["prCheckedAt", "INTEGER"],
@@ -200,6 +210,7 @@ export class Store {
       topLevel: 0,
       turns: 0,
       aliasTs: null,
+      chatTs: null,
       prUrl: null,
       prState: null,
       prCheckedAt: null,
@@ -228,8 +239,18 @@ export class Store {
   /** The request a Slack thread belongs to: started there, or answered inline with that message. */
   findByThread(channel: string, threadTs: string): RequestRow | undefined {
     return this.#db
-      .prepare(`SELECT * FROM requests WHERE channel = ? AND (threadTs = ? OR aliasTs = ?) ORDER BY threadTs = ? DESC LIMIT 1`)
-      .get(channel, threadTs, threadTs, threadTs) as RequestRow | undefined;
+      .prepare(`SELECT * FROM requests WHERE channel = ? AND (threadTs = ? OR aliasTs = ? OR chatTs = ?) ORDER BY threadTs = ? DESC LIMIT 1`)
+      .get(channel, threadTs, threadTs, threadTs, threadTs) as RequestRow | undefined;
+  }
+
+  /** The owner's latest 1:1 DM request active since `sinceMs` (not failed), to continue as a conversation. */
+  recentDm(requesterId: string, channel: string, sinceMs: number): RequestRow | undefined {
+    return this.#db
+      .prepare(
+        `SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND channelKind = 'dm' AND status != 'failed'
+         AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
+      )
+      .get(requesterId, channel, sinceMs) as RequestRow | undefined;
   }
 
   update(id: string, patch: Partial<Omit<RequestRow, "id" | "createdAt">>): RequestRow {

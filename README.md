@@ -29,6 +29,8 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
 - **Progress:** a 👀 (or topic emoji) when a message is picked up; for slow runs, a `⏳` line with
   the agent's own latest note, replaced by the answer. A mid-run "how's it going?" gets that line
   back; anything else mid-run is passed to the agent.
+- **DM conversations:** messages in a DM within 30 minutes of each other share one agent thread
+  (`SLACKO_DM_SESSION_MIN`).
 - **Replies:** short DM answers inline, everything else in a thread, with a small grey footer:
   model · T3 thread · *for <owner>* (the relay adds the owner's name; workers can't change it).
   The name is left out in the owner's own DM with Slacko, where only they see it.

@@ -61,7 +61,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   const store = new Store(cfg.dbPath);
   const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji });
   const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState });
-  const worker = new Worker({ slack, supervisor, store, workspace: cfg.workspace, botName: cfg.botName, identity });
+  const worker = new Worker({ slack, supervisor, store, workspace: cfg.workspace, botName: cfg.botName, identity, dmSessionMs: cfg.dmSessionMs });
   return { store, slack, supervisor, worker };
 }
 

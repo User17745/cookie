@@ -33,6 +33,8 @@ export interface Config {
   t3Bin: string;
   agent: AgentModel;
   maxConcurrentRuns: number;
+  /** A new top-level DM within this long of the last activity continues the same agent thread. 0 turns it off. */
+  dmSessionMs: number;
   burstQuietMs: number;
   pollIntervalMs: number;
   heartbeatMs: number;
@@ -48,11 +50,13 @@ export function expandHome(p: string): string {
   return p === "~" || p.startsWith("~/") || p.startsWith("~\\") ? path.join(os.homedir(), p.slice(1)) : p;
 }
 
-function intEnv(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
+function intEnv(env: NodeJS.ProcessEnv, key: string, fallback: number, { allowZero = false } = {}): number {
   const raw = env[key];
   if (raw === undefined || raw.trim() === "") return fallback;
   const n = Number(raw);
-  if (!Number.isInteger(n) || n <= 0) throw new Error(`${key} must be a positive integer, got "${raw}"`);
+  if (!Number.isInteger(n) || n < 0 || (n === 0 && !allowZero)) {
+    throw new Error(`${key} must be a ${allowZero ? "whole number (0 or more)" : "positive integer"}, got "${raw}"`);
+  }
   return n;
 }
 
@@ -90,6 +94,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     t3Bin: expandHome(env.T3_BIN?.trim() || defaultT3Bin()),
     agent: { provider, model },
     maxConcurrentRuns: intEnv(env, "MAX_CONCURRENT_RUNS", 3),
+    dmSessionMs: intEnv(env, "SLACKO_DM_SESSION_MIN", 30, { allowZero: true }) * 60_000,
     burstQuietMs: intEnv(env, "BURST_QUIET_MS", 15_000),
     pollIntervalMs: intEnv(env, "POLL_INTERVAL_MS", 10_000),
     heartbeatMs: intEnv(env, "HEARTBEAT_MS", 180_000),

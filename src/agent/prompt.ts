@@ -18,6 +18,8 @@ export interface PromptContext {
   attachments?: string[];
   /** The conversation before the request (or, for a follow-up, what others posted since the last reply). */
   transcript?: Array<{ who: string; text: string }>;
+  /** A follow-up that's a new top-level DM continuing the conversation, not a reply in a thread. */
+  dmChat?: boolean;
 }
 
 export function channelKindOf(channelType: string | undefined): ChannelKind {
@@ -80,11 +82,11 @@ export function buildInitialPrompt(ctx: PromptContext): string {
   ].join("\n");
 }
 
-/** A follow-up in the same Slack thread: only the new messages, in the same T3 thread. */
+/** A follow-up (same Slack thread, or the next message of a DM conversation): only the new messages, in the same T3 thread. */
 export function buildFollowUpPrompt(ctx: PromptContext): string {
   return [
-    ...(ctx.transcript?.length ? ["Posted in the Slack thread since your last reply:", ...transcriptLines(ctx), ""] : []),
-    "For you (follow-up in the same Slack thread):",
+    ...(ctx.transcript?.length ? [`Posted in the ${ctx.dmChat ? "DM" : "Slack thread"} since your last reply:`, ...transcriptLines(ctx), ""] : []),
+    ctx.dmChat ? "For you (a new message in our DM, same conversation):" : "For you (follow-up in the same Slack thread):",
     ...forYouLines(ctx),
     "",
     ...footerLines(ctx),
