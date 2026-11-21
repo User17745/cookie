@@ -743,6 +743,8 @@ function latestNote(view: ThreadView, baselineRunId: string | null): string | un
     ?.replace(/```json cookie-result[\s\S]*```/g, "")
     .replace(/\s+/g, " ")
     .trim()
+    // Status lines already start with ⏳; don't double it when the agent's note does too.
+    .replace(/^(?:[⏳⌛]\uFE0F?\s*)+/u, "")
     .slice(0, 200);
   return note || undefined;
 }

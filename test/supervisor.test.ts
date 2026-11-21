@@ -522,6 +522,12 @@ describe("Supervisor", () => {
     now += 181_000;
     await sup.tick();
     expect(slack.last()).toBe("⏳ (3 min) _All checks green, running the code review._");
+
+    // The agent starting its note with ⏳ doesn't give a double hourglass.
+    t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: "⏳ Making new After screenshots." }] };
+    now += 60_000;
+    await sup.tick();
+    expect(slack.last()).toBe("⏳ (4 min) _Making new After screenshots._");
   });
 
   it("replies to every mid-run message with progress from the run in progress", async () => {
