@@ -74,6 +74,8 @@ function footerLines(ctx: PromptContext): string[] {
     `Slack thread: ${ctx.permalink ?? "(no link)"} · Outputs folder: ${ctx.outputsDir}`,
     "",
     "Use the 'slack-reply' skill to come up with the final response.",
+    // Repeated every turn: an agent thread that loaded the skill before a change keeps its old copy.
+    "Tables: write a Markdown table (| a | b |). Slack shows it as a real table; spaced code blocks drift on phones.",
   ];
 }
 
