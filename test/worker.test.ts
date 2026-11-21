@@ -2,7 +2,7 @@ import { mkdtempSync, statSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { Worker } from "../src/worker/worker.ts";
+import { BARE_TAG, Worker } from "../src/worker/worker.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
 import type { SlackTransport } from "../src/slack/transport.ts";
 import { Store } from "../src/store/db.ts";
@@ -74,6 +74,18 @@ describe("Worker", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.kind).toBe("new");
     expect(calls[0]!.args[0]).toMatchObject({ messages: ["change the hero:", "make it green."], threadTs: "1700000000.000002", topLevel: true, requester: { id: OWNER, name: "Priya" } });
+  });
+
+  it("treats a bare tag as pointing at the message before it, new request or follow-up", async () => {
+    const { worker, store, calls } = setup();
+    await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001>", ts: "1700000000.000002" }] });
+    expect(calls[0]!.kind).toBe("new");
+    expect(calls[0]!.args[0]).toMatchObject({ messages: [BARE_TAG] });
+
+    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "done" });
+    await worker.handle({ id: "s", trigger: "mention", messages: [{ channel: "C0000001", user: OWNER, text: " <@U0BOT001> ", ts: "1700000000.000009", thread_ts: "1700000000.000001" }] });
+    expect(calls[1]!.kind).toBe("followUp");
+    expect(calls[1]!.args[2]).toEqual([BARE_TAG]);
   });
 
   it("sends messages in an existing Slacko thread as a follow-up, and `retry` as a retry", async () => {

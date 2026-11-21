@@ -46,9 +46,12 @@ describe("decide: when Slacko acts", () => {
     expect(await decide(msg({ channel_type: "im", subtype: "file_share", files: [{ id: "F1" }] }), ctx())).toMatchObject({ kind: "collect" });
   });
 
-  it("just reacts to a thanks, and ignores an empty mention", async () => {
+  it("just reacts to a thanks, and takes a bare mention as a request", async () => {
     expect(await decide(msg({ channel_type: "im", text: "thanks!" }), ctx())).toEqual({ kind: "thanks" });
-    expect(await decide(msg({ text: `<@${BOT}>` }), ctx())).toEqual({ kind: "ignore" });
+    expect(await decide(msg({ text: `<@${BOT}>` }), ctx())).toMatchObject({ kind: "collect", trigger: "mention" });
+    expect(await decide(msg({ text: `  <@${BOT}>  `, thread_ts: "1.0", ts: "2.0" }), ctx())).toMatchObject({ kind: "collect", trigger: "mention" });
+    // An empty message that doesn't mention Slacko is still nothing.
+    expect(await decide(msg({ text: "   " }), ctx({ isSolo: async () => true }))).toEqual({ kind: "ignore" });
   });
 });
 

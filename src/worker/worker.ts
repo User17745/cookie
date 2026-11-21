@@ -15,6 +15,8 @@ import { lines } from "../copy/lines.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
+/** Stands in for the request when someone only tagged Slacko. Written as the person, like the rest of the prompt. */
+export const BARE_TAG = "(I only tagged you, with no message: my own message just before the tag, in the conversation above, is the request.)";
 
 export interface WorkerDeps {
   slack: SlackAdapter;
@@ -71,6 +73,9 @@ export class Worker {
 
     const expanded = await Promise.all(messages.map((m) => this.#expand(m, botUserId)));
     const texts = expanded.map((e) => e.text).filter(Boolean);
+    // Just a tag, no words or files (people often write the message, then tag Slacko on its own):
+    // the request is their message right before it, which the transcript below includes.
+    if (!texts.length && !expanded.some((e) => e.files.length)) texts.push(BARE_TAG);
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
     const inbox = (suffix = "") => path.join(this.#d.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
     const attachments = await slack.downloadFiles(expanded.flatMap((e) => e.files), inbox());
