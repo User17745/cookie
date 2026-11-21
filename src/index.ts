@@ -21,7 +21,7 @@ import { Worker } from "./worker/worker.ts";
 import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
 import { Batcher, decide, mentionAddedByEdit } from "./shared/router.ts";
 import { pickMessage } from "./shared/protocol.ts";
-import { SIGNATURE_REACTION, pickOpening } from "./copy/lines.ts";
+import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.ts";
 import { stripMention } from "./shared/router.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -60,7 +60,7 @@ const prState = (prUrl: string) =>
 /** Wires the parts that are the same in both modes. */
 function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }) {
   const store = new Store(cfg.dbPath);
-  const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji });
+  const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji, reactionDelayMs: () => reactionDelayMs() });
   // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
   const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id) });

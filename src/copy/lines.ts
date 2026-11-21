@@ -19,19 +19,42 @@ export interface Opening {
   run: boolean;
 }
 
-// Checked in order; the first match wins.
-const RULES: Array<{ re: RegExp } & Opening> = [
-  { re: /^\W*(thanks?( you)?|thx|ty|cheers|great|awesome|perfect|nice)\b[\s\S]{0,24}$/i, reaction: SIGNATURE_REACTION, run: false },
-  { re: /\b(urgent|asap|prod(uction)?|live site|on fire|right now)\b/i, reaction: "rotating_light", run: true },
-  { re: /\b(bug|broken|error|crash(es|ed)?|not working|doesn'?t work|fails?|failing)\b/i, reaction: "beetle", run: true },
-  { re: /\?\s*$/, reaction: "thinking_face", run: true },
-];
+const PRAISE = /\b(thanks?( you)?|thx|ty|cheers|great( job| work)?|awesome|perfect|nice( one| work)?|good job|well done|nailed it|love (it|this)|brilliant|amazing|excellent|fantastic|superb|lgtm|kudos)\b|🙌|🎉|❤️/i;
 
-/** The reaction for a message that opens a batch, and whether it needs an agent run at all. */
-export function pickOpening(text: string): Opening {
+// Checked in order; the first match wins. Each rule picks one of its reactions at random, so
+// Slacko doesn't answer every message with the same emoji.
+const RULES: Array<{ re: RegExp; reactions: readonly string[] }> = [
+  { re: /\b(urgent|asap|prod(uction)? (is )?down|live site|on fire|right now|emergency)\b/i, reactions: ["rotating_light", "zap", "running"] },
+  { re: /\b(bug|broken|error|crash(es|ed)?|not working|doesn'?t work|fails?|failing|regression)\b/i, reactions: ["beetle", "bug", "mag", "hammer_and_wrench"] },
+  { re: /\b(lighthouse|perf(ormance)?|speed|slow|faster|load time|core web vitals|lcp)\b/i, reactions: ["zap", "racing_car", "stopwatch"] },
+  { re: /\b(deploy|release|ship( it)?|merge|pr|pull request|publish|go live)\b/i, reactions: ["rocket", "ship", "package"] },
+  { re: /\b(design|colou?r|css|ui|ux|layout|font|logo|banner|image|screenshot|mockup)\b/i, reactions: ["art", "framed_picture", "paintbrush"] },
+  { re: /\b(tests?|e2e|qa|coverage|spec)\b/i, reactions: ["test_tube", "microscope", "white_check_mark"] },
+  { re: /\b(data|report|numbers?|metrics?|analytics|scores?|dashboard|sql|query)\b/i, reactions: ["bar_chart", "chart_with_upwards_trend", "abacus"] },
+  { re: /\b(docs?|readme|copy|wording|write|draft|blog|email|text)\b/i, reactions: ["memo", "pencil2", "writing_hand"] },
+  { re: /\?\s*$/, reactions: ["thinking_face", "face_with_monocle", "mag"] },
+];
+/** "not great", "isn't perfect": a complaint, not praise. */
+const NEGATED = /\b(not|isn'?t|wasn'?t|aren'?t|no longer|hardly)\s+(so\s+|very\s+|that\s+)?(great|good|nice|perfect|awesome|amazing|excellent)\b/i;
+const DEFAULT_REACTIONS = ["eyes", "saluting_face", "ok_hand", "writing_hand", "handshake"] as const;
+
+/**
+ * The reaction for a message that opens a batch, and whether it needs an agent run at all.
+ * Praise gets Slacko's own emoji; a short thanks or "great job" needs no run.
+ */
+export function pickOpening(text: string, rand: Rand = Math.random): Opening {
   const trimmed = text.trim();
-  for (const rule of RULES) if (rule.re.test(trimmed)) return { reaction: rule.reaction, run: rule.run };
-  return { reaction: "eyes", run: true };
+  if (PRAISE.test(trimmed) && !NEGATED.test(trimmed)) {
+    const short = trimmed.length <= 40 && !/\?\s*$/.test(trimmed) && !/\b(can you|could you|please|now|also|but)\b/i.test(trimmed);
+    return { reaction: SIGNATURE_REACTION, run: !short };
+  }
+  for (const rule of RULES) if (rule.re.test(trimmed)) return { reaction: pick(rule.reactions, rand), run: true };
+  return { reaction: pick(DEFAULT_REACTIONS, rand), run: true };
+}
+
+/** How long Slacko waits before reacting, so it doesn't feel instant: 1 to 2 s. */
+export function reactionDelayMs(rand: Rand = Math.random): number {
+  return 1000 + Math.floor(rand() * 1000);
 }
 
 export const lines = {

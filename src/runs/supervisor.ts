@@ -8,7 +8,7 @@ import type { Config } from "../config.ts";
 import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
 import { parseAgentReply, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
-import { lines } from "../copy/lines.ts";
+import { SIGNATURE_REACTION, lines } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
@@ -21,6 +21,8 @@ export interface SlackPort {
   update(channel: string, ts: string, text: string): Promise<void>;
   remove(channel: string, ts: string): Promise<void>;
   upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void>;
+  /** Adds an emoji reaction (SIGNATURE_REACTION for Slacko's own). */
+  react?(channel: string, ts: string, name: string): Promise<void>;
 }
 
 export interface Requester {
@@ -617,7 +619,11 @@ export class Supervisor {
       if (row.prCheckedAt && now - row.prCheckedAt < PR_CHECK_MS) continue;
       const state = await this.#d.prState(row.prUrl!).catch(() => null);
       this.#d.store.update(row.id, { prCheckedAt: now, ...(state ? { prState: state } : {}) });
-      if (state === "MERGED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prMerged(`<@${row.requesterId}>`, row.prUrl!));
+      if (state === "MERGED") {
+        await this.#d.slack.post(row.channel, anchorOf(row), lines.prMerged(`<@${row.requesterId}>`, row.prUrl!));
+        // A good moment: Slacko's own emoji on the message that started it all.
+        await this.#d.slack.react?.(row.channel, row.threadTs, SIGNATURE_REACTION);
+      }
       if (state === "CLOSED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
     }
   }
@@ -737,6 +743,8 @@ function latestNote(view: ThreadView, baselineRunId: string | null): string | un
     ?.replace(/```json cookie-result[\s\S]*```/g, "")
     .replace(/\s+/g, " ")
     .trim()
+    // Status lines already start with ⏳; don't double it when the agent's note does too.
+    .replace(/^(?:[⏳⌛]\uFE0F?\s*)+/u, "")
     .slice(0, 200);
   return note || undefined;
 }
