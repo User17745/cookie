@@ -4,10 +4,11 @@
 //   Claude Code: ~/.claude/projects/<cwd>/<session>.jsonl, usage on each assistant message
 //   Codex:       ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, cumulative token_count events
 //
-// Sessions are found by the Cookie request ID, which every prompt contains.
+// Sessions are found by the request marker (requestMarker in prompt.ts), which every prompt contains.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { requestMarker } from "./prompt.ts";
 
 export interface TurnUsage {
   inputTokens: number;
@@ -50,11 +51,11 @@ function recentFiles(dir: string, sinceMs: number, depth: number, ext = ".jsonl"
 }
 
 /**
- * The session Cookie started for this request: its *first* user prompt carries the
- * "Request ID: <id>" line. (Other sessions, e.g. one debugging Cookie, may mention the ID later.)
+ * The session Slacko started for this request: its *first* user prompt carries the request
+ * marker. (Other sessions, e.g. one debugging Slacko, may mention the ID later.)
  */
 function findSession(dir: string, depth: number, requestId: string, sinceMs: number): string | undefined {
-  const marker = `Request ID: ${requestId}`;
+  const marker = requestMarker(requestId);
   for (const f of recentFiles(dir, sinceMs, depth)) {
     try {
       const text = readFileSync(f, "utf8");
@@ -162,14 +163,14 @@ export function codexTurnUsage(file: string): TurnUsage {
 }
 
 /** Finds the session for this request and returns the latest turn's usage, if it can. */
-export function latestTurnUsage(provider: string | undefined, requestId: string, sinceMs: number): TurnUsage | null {
+export function latestTurnUsage(provider: string | undefined, requestId: string, sinceMs: number, home = HOME): TurnUsage | null {
   try {
     if (provider === "codex") {
-      const f = findSession(path.join(HOME, ".codex", "sessions"), 3, requestId, sinceMs);
+      const f = findSession(path.join(home, ".codex", "sessions"), 3, requestId, sinceMs);
       return f ? codexTurnUsage(f) : null;
     }
     if (provider === "claudeAgent") {
-      const f = findSession(path.join(HOME, ".claude", "projects"), 1, requestId, sinceMs);
+      const f = findSession(path.join(home, ".claude", "projects"), 1, requestId, sinceMs);
       return f ? claudeTurnUsage(f) : null;
     }
   } catch {

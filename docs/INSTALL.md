@@ -23,19 +23,27 @@ macOS, Linux or Windows.
 
 ## Install
 
+The repo is private, so `git` needs your GitHub login to clone it. `gh auth setup-git` (once)
+lets `git` use the account `gh` is signed in to.
+
 macOS / Linux:
 
 ```sh
-gh repo clone User17745/slacko "$HOME/.slacko/app"
+gh auth setup-git
+git clone https://github.com/User17745/slacko.git "$HOME/.slacko/app"
 node "$HOME/.slacko/app/scripts/install.mjs"
 ```
 
 Windows (PowerShell):
 
 ```powershell
-gh repo clone User17745/slacko "$env:USERPROFILE\.slacko\app"
+gh auth setup-git
+git clone https://github.com/User17745/slacko.git "$env:USERPROFILE\.slacko\app"
 node "$env:USERPROFILE\.slacko\app\scripts\install.mjs"
 ```
+
+If the clone says "Repository not found", the account `gh` is signed in to doesn't have access
+yet: check `gh auth status` and ask the admin to add it.
 
 The installer checks your tools, installs Slacko's dependencies and the team skills, asks for your
 model and workspace folder, writes `~/.slacko/.env`, pairs you with Slack and starts Slacko as a

@@ -2,7 +2,9 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { claudeTurnUsage, codexTurnUsage } from "../src/agent/usage.ts";
+import { mkdirSync } from "node:fs";
+import { claudeTurnUsage, codexTurnUsage, latestTurnUsage } from "../src/agent/usage.ts";
+import { buildInitialPrompt } from "../src/agent/prompt.ts";
 
 const dir = mkdtempSync(path.join(os.tmpdir(), "cookie-usage-"));
 const write = (name: string, lines: object[]) => {
@@ -52,5 +54,16 @@ describe("session log usage", () => {
       source: "codex-log",
     });
   });
-});
 
+  it("finds the session a real Slacko prompt started, and not one that only mentions the request", () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "slacko-home-"));
+    const proj = path.join(home, ".claude", "projects", "-work");
+    mkdirSync(proj, { recursive: true });
+    const prompt = buildInitialPrompt({ requestId: "mwx-abc123", ownerId: "U1", ownerName: "Priya", channelKind: "dm", outputsDir: "/tmp/o", messages: ["hi"] });
+    const assistant = (id: string, out: number) => ({ type: "assistant", message: { id, usage: { input_tokens: 1, output_tokens: out } } });
+    writeFileSync(path.join(proj, "other.jsonl"), [{ type: "user", message: { content: "debugging" } }, { type: "user", message: { content: prompt } }, assistant("x", 999)].map((l) => JSON.stringify(l)).join("\n"));
+    writeFileSync(path.join(proj, "real.jsonl"), [{ type: "user", message: { content: prompt } }, assistant("a", 42)].map((l) => JSON.stringify(l)).join("\n"));
+    expect(latestTurnUsage("claudeAgent", "mwx-abc123", 0, home)).toMatchObject({ outputTokens: 42, source: "claude-log" });
+    expect(latestTurnUsage("claudeAgent", "mwx-nope", 0, home)).toBeNull();
+  });
+});
