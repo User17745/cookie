@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { Config } from "../config.ts";
-import { buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
+import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
 import { parseAgentReply, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
 import { lines } from "../copy/lines.ts";
@@ -166,14 +166,19 @@ export class Supervisor {
         await slack.post(row.channel, anchorOf(row), await this.#progressLine(row));
         return;
       }
+      // A question while the agent is busy gets a quick answer from a side agent ("btw"); anything
+      // that changes the work, or comes with files, waits for the busy agent.
+      if (!attachments?.length && (await this.#btw(row, messages, since))) return;
+      const current = store.get(row.id)!;
+      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since);
       try {
         await t3.send(row.t3ThreadId, prompt);
-        store.update(row.id, { pendingTurns: row.pendingTurns + 1, lastPrompt: prompt });
+        store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt });
       } catch (err) {
         await this.#fail(store.get(row.id)!, err);
         return;
       }
-      await slack.post(row.channel, anchorOf(row), `${await this.#progressLine(row)}\n${lines.addedToRun}`);
+      await slack.post(row.channel, anchorOf(row), lines.addedToRun);
       return;
     }
 
@@ -195,6 +200,28 @@ export class Supervisor {
     });
     await this.#queueNotice(updated);
     await this.pump();
+  }
+
+  /**
+   * Answers a message sent while the agent is busy, from a second agent in its own short T3
+   * thread that reads the busy one's conversation. True when it answered; false when the message
+   * is for the busy agent (the side agent said QUEUE) or the side agent couldn't run.
+   */
+  async #btw(row: RequestRow, messages: string[], since?: Array<{ who: string; text: string }>): Promise<boolean> {
+    const { t3, slack, config } = this.#d;
+    try {
+      const main = await t3.show(row.t3ThreadId!, 40);
+      const prompt = buildBtwPrompt({ history: main.messages, messages, transcript: since });
+      const first = (messages[0] ?? "").replace(/\s+/g, " ").trim();
+      const reply = (await t3.ask(config.workspace, prompt, { title: `${config.botName} btw: ${first}`.slice(0, 80), provider: config.agent.provider, model: config.agent.model })).trim();
+      if (!reply || reply === BTW_QUEUE || reply.startsWith(`${BTW_QUEUE}\n`)) return false;
+      await slack.post(row.channel, anchorOf(row), reply, { footer: footerOf(main.model ?? config.agent.model, "quick answer while I keep working") });
+      this.#d.log(`btw answered for ${row.id}`);
+      return true;
+    } catch (err) {
+      this.#d.log(`btw failed for ${row.id}; queueing it instead`, err);
+      return false;
+    }
   }
 
   /** `retry` in a failed thread. */

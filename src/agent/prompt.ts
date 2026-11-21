@@ -100,3 +100,45 @@ export function buildFollowUpPrompt(ctx: PromptContext): string {
     ...footerLines(ctx),
   ].join("\n");
 }
+
+/** What a quick side agent needs to answer a message sent while the main agent is busy. */
+export interface BtwContext {
+  /** The busy agent's conversation, oldest first: the prompts it got and what it said. */
+  history: Array<{ role: string; text: string }>;
+  /** The person's new message(s). */
+  messages: string[];
+  /** What others posted in the Slack thread since the busy agent's last reply. */
+  transcript?: Array<{ who: string; text: string }>;
+}
+
+/** Each history entry is clipped, then the oldest entries go until the whole fits. */
+const BTW_ITEM_CHARS = 2_000;
+const BTW_HISTORY_CHARS = 24_000;
+/** The side agent's whole reply when the message is for the busy agent instead. */
+export const BTW_QUEUE = "QUEUE";
+
+/**
+ * A "btw": the person asked something while their agent is busy. A second agent answers questions
+ * right away from the busy agent's conversation; anything that changes the work is handed back
+ * (reply QUEUE) and goes to the busy agent as its next turn.
+ */
+export function buildBtwPrompt(ctx: BtwContext): string {
+  const items = ctx.history
+    .filter((m) => m.text.trim())
+    .map((m) => `${m.role === "user" ? "Prompt" : "Agent"}: ${m.text.trim().slice(0, BTW_ITEM_CHARS)}`);
+  while (items.length > 1 && items.join("\n\n").length > BTW_HISTORY_CHARS) items.shift();
+  return [
+    "A quick side question from Slack (a \"btw\"). Another agent is busy on this request in a different T3 thread. Its conversation is below. Don't interrupt or redo its work.",
+    "",
+    "- If the message is a question you can answer from that conversation, or by quickly reading files, answer it. Keep it short, in plain Slack formatting, and start with the answer.",
+    "- Read only: don't edit files, run builds or tests, commit, push, or change anything.",
+    `- If the message asks for a change to the work, or answering it needs the work itself, reply with exactly ${BTW_QUEUE} and nothing else. It'll go to the busy agent as its next step.`,
+    "",
+    "The busy agent's conversation so far (oldest first, trimmed):",
+    ...items,
+    "",
+    ...(ctx.transcript?.length ? ["Posted in the Slack thread since its last reply:", ...ctx.transcript.map((c) => `${c.who}: ${c.text}`), ""] : []),
+    "The message:",
+    ctx.messages.join("\n\n"),
+  ].join("\n");
+}

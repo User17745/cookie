@@ -64,8 +64,13 @@ class FakeT3 implements T3Port {
   async send(threadId: string, prompt: string) {
     this.sent.push({ threadId, prompt });
   }
-  async ask(): Promise<string> {
-    throw new Error("not used");
+  /** Side ("btw") answers: what the quick agent replies, or an error. Default: hand it back. */
+  askReply: string | Error = "QUEUE";
+  asked: Array<{ prompt: string; title?: string }> = [];
+  async ask(_dir: string, prompt: string, opts: { title?: string } = {}): Promise<string> {
+    this.asked.push({ prompt, title: opts.title });
+    if (this.askReply instanceof Error) throw this.askReply;
+    return this.askReply;
   }
   async show() {
     if (this.showError) throw this.showError;
@@ -532,8 +537,54 @@ describe("Supervisor", () => {
 
     await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make the button blue"]);
     expect(t3.sent).toHaveLength(1);
-    expect(slack.last()).toContain("⏳ (4 min) _Updating the PR screenshots");
-    expect(slack.last()).toContain("Noted, I've passed that on.");
+    // A plain acknowledgement: no copy of the status line, which would go stale.
+    expect(slack.last()).toBe("Got it. I'll do that next, once I've finished what I'm on.");
+  });
+
+  it("answers a question asked mid-run from a side agent (btw), without touching the busy one", async () => {
+    const row = await sup.submitNew(input());
+    t3.view = {
+      ...t3.view,
+      status: "running",
+      latestRunId: "run:t:ordinal:2",
+      model: "claude-opus-5-5",
+      messages: [
+        { role: "user", text: "Raise a PR" },
+        { role: "assistant", runId: "run:t:ordinal:2", text: "Decision for you: keep fetchFlow settable for test builds?" },
+      ],
+    };
+    t3.askReply = "fetchFlow picks which MF Central flow the app uses; tests need the mock one.";
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["can you explain the fetchFlow bit?"], undefined, [{ who: "Bhanu", text: "same question" }]);
+
+    expect(t3.sent).toEqual([]);
+    expect(store.get(row.id)!.pendingTurns).toBe(1);
+    expect(slack.posts.at(-1)).toMatchObject({ text: "fetchFlow picks which MF Central flow the app uses; tests need the mock one.", footer: "claude-opus-5-5 · quick answer while I keep working" });
+    const asked = t3.asked.at(-1)!;
+    expect(asked.title).toBe("Slacko btw: can you explain the fetchFlow bit?");
+    expect(asked.prompt).toContain("Agent: Decision for you: keep fetchFlow settable for test builds?");
+    expect(asked.prompt).toContain("Prompt: Raise a PR");
+    expect(asked.prompt).toContain("Bhanu: same question");
+    expect(asked.prompt.trimEnd().endsWith("can you explain the fetchFlow bit?")).toBe(true);
+  });
+
+  it("queues a mid-run message for the busy agent when the side agent hands it back or can't run", async () => {
+    const row = await sup.submitNew(input());
+    t3.view = { ...t3.view, status: "running", latestRunId: "run:t:ordinal:2", messages: [] };
+    t3.askReply = "QUEUE";
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make the button blue"]);
+    expect(t3.sent).toHaveLength(1);
+    expect(slack.last()).toBe("Got it. I'll do that next, once I've finished what I'm on.");
+
+    t3.askReply = new Error("quick ask failed: timeout");
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["why smallcase and not the mock flow?"]);
+    expect(t3.sent).toHaveLength(2);
+    expect(store.get(row.id)!.pendingTurns).toBe(3);
+
+    // Files always go to the busy agent; no side agent.
+    const before = t3.asked.length;
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["like this?"], ["/tmp/x.png"]);
+    expect(t3.asked.length).toBe(before);
+    expect(t3.sent).toHaveLength(3);
   });
 
   it("follows up once on a draft that wasn't finalized", async () => {
