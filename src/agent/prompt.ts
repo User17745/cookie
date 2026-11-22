@@ -50,9 +50,20 @@ function clip(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
+/** The latest transcript messages are kept whole (up to RECENT_CHARS), line breaks included: one of
+ * them is often the request itself, e.g. a long message followed by a bare @slacko tag. */
+const RECENT = 5;
+const RECENT_CHARS = 8_000;
+const OLDER_CHARS = 500;
+
 function transcriptLines(ctx: PromptContext): string[] {
   if (!ctx.transcript?.length) return ["(no earlier messages)"];
-  return ctx.transcript.map((m) => `${m.who}: ${clip(m.text.replace(/\s+/g, " "), 500)}`);
+  const firstRecent = ctx.transcript.length - RECENT;
+  return ctx.transcript.map((m, i) =>
+    i >= firstRecent
+      ? `${m.who}: ${clip(m.text.trim(), RECENT_CHARS)}`
+      : `${m.who}: ${clip(m.text.replace(/\s+/g, " "), OLDER_CHARS)}`,
+  );
 }
 
 function forYouLines(ctx: PromptContext): string[] {

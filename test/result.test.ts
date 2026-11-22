@@ -72,6 +72,15 @@ describe("prompts", () => {
     );
   });
 
+  it("keeps the latest messages whole (a long message, then a bare tag) and clips older ones", () => {
+    const long = `"Data dumps: masked ones."\n - Ya, use rtr-query.\n${"detail ".repeat(200)}END`;
+    const old = Array.from({ length: 6 }, (_, i) => ({ who: "Bhanu (U2)", text: `old ${i} ${"x".repeat(600)}` }));
+    const p = buildInitialPrompt({ ...ctx, transcript: [...old, { who: "Priya (U1)", text: long }] });
+    expect(p).toContain(long);
+    expect(p).toContain("old 0 " + "x".repeat(493) + "…");
+    expect(p).toContain("old 5 " + "x".repeat(600));
+  });
+
   it("says when there's no earlier conversation, and names DMs", () => {
     const p = buildInitialPrompt({ ...ctx, transcript: [], attachments: [], channelKind: "dm" });
     expect(p).toContain("Here's my slack chat transcript:\n(no earlier messages)");
