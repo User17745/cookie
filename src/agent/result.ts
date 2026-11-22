@@ -16,6 +16,8 @@ export interface AgentResult {
   draft?: boolean;
   /** DMs only: reply inline (chat-like) or in a thread (longer, detailed answers). */
   delivery?: "inline" | "thread";
+  /** A private value the agent needs; Slacko asks the owner for it through a Slack form. */
+  secret?: { label: string };
 }
 
 const STATUSES = new Set<ResultStatus>(["done", "needs_input", "failed", "answered"]);
@@ -49,6 +51,8 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
   };
   if (r.delivery === "inline" || r.delivery === "thread") result.delivery = r.delivery;
   if (r.draft === true) result.draft = true;
+  const secret = r.secret as Record<string, unknown> | undefined;
+  if (secret && typeof secret === "object" && str(secret.label)) result.secret = { label: str(secret.label)!.slice(0, 140) };
   if (Array.isArray(r.questions)) result.questions = r.questions.filter((q): q is string => typeof q === "string");
   if (r.tests && typeof r.tests === "object") result.tests = r.tests as AgentResult["tests"];
   if (Array.isArray(r.media)) {

@@ -58,12 +58,12 @@ const prState = (prUrl: string) =>
   );
 
 /** Wires the parts that are the same in both modes. */
-function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }) {
+function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false) {
   const store = new Store(cfg.dbPath);
   const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji, reactionDelayMs: () => reactionDelayMs() });
   // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
-  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id) });
+  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm });
   const worker = new Worker({ slack, supervisor, store, workspace: cfg.workspace, botName: cfg.botName, identity, dmSessionMs: cfg.dmSessionMs });
   return { store, slack, supervisor, worker };
 }
@@ -92,11 +92,12 @@ async function runRelayMode(cfg: Config): Promise<void> {
       }
       if (started) return;
       started = true;
-      parts = buildWorker(cfg, client, () => identity);
+      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm);
       await parts.supervisor.recover();
       setInterval(() => void parts!.supervisor.tick(), cfg.pollIntervalMs);
       log(`Slacko is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
     },
+    onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
     onRequest: (req) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.
       if (!parts) return log("request arrived before hello; ignored");

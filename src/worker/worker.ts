@@ -3,6 +3,8 @@
 // pasted links and attachments, gathers the conversation, and hands the request to the supervisor.
 import path from "node:path";
 import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { open as openSealed, sealAad, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
 import { isStatusQuestion } from "../runs/supervisor.ts";
@@ -14,6 +16,8 @@ import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forw
 import { lines } from "../copy/lines.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
+/** Private values are deleted from disk after a day. */
+const SECRET_FILE_TTL_MS = 24 * 3600_000;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
 const STOP = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
 /** Stands in for the request when someone only tagged Slacko. Written as the person, like the rest of the prompt. */
@@ -164,6 +168,41 @@ export class Worker {
       transcript: convo.chat,
       attachments,
     });
+  }
+
+  /**
+   * A private value the owner typed into Slacko's form. Opened with this run's key, saved to a file
+   * only this user can read, and the agent is told where it is (never what it is). Files are deleted
+   * after a day. Returns false if it can't be opened or saved, so the owner is asked again.
+   */
+  async receiveSecret(msg: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys): Promise<boolean> {
+    const { ownerId } = this.#d.identity();
+    const row = this.#d.store.get(msg.requestId);
+    if (!row || row.requesterId !== ownerId) return false;
+    let value: string;
+    try {
+      value = openSealed(keys, msg.sealed, sealAad(ownerId, msg.requestId));
+    } catch {
+      this.#d.log(`a private value for ${msg.requestId} couldn't be opened`);
+      return false;
+    }
+    const dir = path.join(this.#d.workspace, "secrets");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    for (const f of readdirSync(dir)) {
+      const p = path.join(dir, f);
+      if (this.#d.now() - statSync(p).mtimeMs > SECRET_FILE_TTL_MS) rmSync(p, { force: true });
+    }
+    const file = path.join(dir, `${msg.id}.txt`);
+    writeFileSync(file, value, { mode: 0o600 });
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      // Windows has no Unix modes; the file sits in the user's own profile folder.
+    }
+    const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
+    const note = `(Slacko) I entered "${msg.label}" in the private form. It's in this file: ${file}. Use it only inside commands, e.g. "$(cat '${file}')". Never print, log or post it. Carry on with the task.`;
+    await this.#d.supervisor.submitFollowUp(row, requester, [note]);
+    return true;
   }
 
   /** One message's text with forwarded messages and pasted links folded in, credited to their authors. */

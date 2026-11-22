@@ -7,14 +7,15 @@
 //
 // Settings come from the repo's .env: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID,
 // and optionally RELAY_PORT (8787), RELAY_DB, RELAY_GUIDE_URL, BOT_DISPLAY_NAME, BOT_ICON_URL,
-// SLACKO_EMOJI, BURST_QUIET_MS.
+// SLACKO_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
+// relay.ts to change that); both need the Slack app's interactivity on, see slack-manifest.yaml.
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
 import { RelayDb } from "./db.ts";
-import { Relay } from "./relay.ts";
+import { FOLLOW_UP_ACTIONS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
 import { expandHome } from "../config.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -59,6 +60,34 @@ async function start(): Promise<void> {
     },
   });
   app.event("message", async ({ event }) => relay.onSlackMessage(event as unknown as Record<string, unknown>));
+  // Yes / No on a follow-up ask. Always acknowledged, so Slack never shows an error on the button.
+  app.action(new RegExp(`^(${FOLLOW_UP_ACTIONS.yes}|${FOLLOW_UP_ACTIONS.no})$`), async ({ ack, action, body, respond }) => {
+    await ack();
+    const a = action as { action_id?: string; value?: string };
+    const text = await relay.onFollowUpAnswer({ actionId: a.action_id ?? "", value: a.value ?? "", userId: body.user.id });
+    await respond({ replace_original: true, text }).catch(() => {});
+  });
+  // "Enter it privately": open the form at once (the trigger_id lasts 3 seconds). The relay checks
+  // the ask and the clicker. Keep Bolt's log level at INFO or above: DEBUG would log form values.
+  app.action(SECRET_ACTION, async ({ ack, action, body }) => {
+    await ack();
+    const b = body as { user: { id: string }; trigger_id?: string; channel?: { id?: string }; message?: { thread_ts?: string; ts?: string } };
+    await relay
+      .onSecretOpen({
+        id: (action as { value?: string }).value ?? "",
+        userId: b.user.id,
+        triggerId: b.trigger_id ?? "",
+        channel: b.channel?.id,
+        threadTs: b.message?.thread_ts ?? b.message?.ts,
+      })
+      .catch((err) => console.log("[relay] couldn't open the private form", err?.data?.error ?? err?.message));
+  });
+  // The form's submit: only the one field is read, and it's handed straight to the relay to seal.
+  app.view(SECRET_VIEW, async ({ ack, view, body }) => {
+    const value = (view.state.values as Record<string, Record<string, { value?: string | null }>>).secret?.value?.value ?? "";
+    const error = relay.onSecretSubmit({ id: view.private_metadata, userId: body.user.id, value });
+    await ack(error ? { response_action: "errors", errors: { secret: error } } : undefined);
+  });
 
   const port = Number(env.RELAY_PORT) || 8787;
   const server = createServer();

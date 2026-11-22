@@ -22,6 +22,13 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
   `@slacko` and it counts as sent then.
 - **Only for the sender:** a message only ever goes to the sender's own Slacko. Two people tagging
   `@slacko` in one thread each get their own agent.
+- **Follow-ups without a tag:** an untagged reply in a thread soon after your Slacko answered
+  gets a private "were those for me?" with Yes / No buttons. Nothing runs unless you click Yes.
+- **Personal details are masked:** emails, phone numbers, card, Aadhaar and PAN numbers are replaced
+  (e.g. `[email]`) before a request reaches anyone's agent, and in what it posts back. Files aren't masked.
+- **Private values:** when the agent needs a real value (a key, a password), you get an **Enter it
+  privately** button in the thread (experimental), or a private card in T3 Code.
+  Only you can answer, and the value goes encrypted to your own Slacko, never into the chat.
 - **Several messages, one request:** after the @mention, the sender's next messages in the same
   place join the request until they pause. The wait adapts to how the last message ends: "go"
   sends now, `.` `?` `!` waits 7.5 s, `:` `,` `…` or "and" waits 30 s, anything else 15 s.

@@ -109,7 +109,12 @@ export const lines = {
   addedToQueue: "Noted, I'll include that when I start.",
   followUp: "⏳ Back on it with your notes.",
   retrying: "⏳ Trying again.",
-  waitingApproval: "✋ Waiting for you to approve a step in T3 Code.",
+  waitingApproval: (link?: string) =>
+    `✋ I need something from you before I can carry on. ${link ? `<${link}|Open it in T3 Code>` : "Open T3 Code"} on your computer or phone to answer.`,
+  secretAskFailed: "I couldn't open the private form in Slack. Reply here to carry on, or enter the value in T3 Code.",
+  /** The agent asked for a private value with T3's request_secret card. The value never goes through Slack. */
+  waitingSecret: (what: string, link?: string) =>
+    `🔒 I need a private detail from you: *${what}*. To keep it safe it doesn't go through Slack: ${link ? `<${link}|enter it in T3 Code>` : "enter it in T3 Code"} on your computer or phone.`,
   /** Posted once, when a request's PR is first opened (and sent to the channel). */
   prOpened: (who: string, prUrl: string) => `${who}, your PR is ready for review: <${prUrl}|pull request>`,
   pickupFailed: "Something went wrong while I was picking that up, so I haven't started on it. Please send it again.",
@@ -132,4 +137,24 @@ export const relayLines = {
   notAllowed: (admin: string) => `You're not on the Slacko list yet. Ask <@${admin}> to add you.`,
   unpaired: "Unpaired. Your Slacko is disconnected; run its setup again to pair a new machine.",
   nothingToUnpair: "There's no Slacko paired with your account.",
+  /** The follow-up ask: an untagged reply soon after Slacko answered in a thread. Only the sender sees it. */
+  followUpAsk: (n: number) => `Just checking: ${n === 1 ? "was that message" : `were those ${n} messages`} for me? I won't do anything unless you say so.`,
+  followUpYes: "Yes",
+  followUpNo: "No",
+  followUpSent: "Got it, passed to your Slacko.",
+  followUpDropped: "Okay, I'll leave those alone.",
+  followUpNotYours: "That question was for someone else.",
+  secretAsk: (owner: string, label: string) => `<@${owner}> 🔒 I need a private detail from you: *${label}*`,
+  secretButton: "Enter it privately",
+  secretFormNote: "Sent only to your own Slacko, encrypted on the way. It isn't posted in Slack or kept by the relay.",
+  secretSending: (label: string) => `🔒 *${label}*: sending it to your Slacko…`,
+  secretSaved: (label: string) => `🔒 *${label}*: received privately. Carrying on.`,
+  secretRetry: "That didn't reach your Slacko. Please enter it again.",
+  secretLapsed: (label: string) => `🔒 *${label}*: this request expired. Ask again if you still need it.`,
+  secretExpired: "That request has expired or was already answered.",
+  secretNotYours: "Only the person who asked for this can answer it.",
+  secretEmpty: "Please enter a value.",
+  secretBusy: "Still sending the last one. Please wait a moment.",
+  secretOffline: "Your Slacko isn't connected right now, so this wasn't sent. Try again once it's running.",
+  followUpExpired: "That question has expired or was already answered. Tag @slacko if you want me on it.",
 } as const;

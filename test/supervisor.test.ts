@@ -106,6 +106,7 @@ describe("Supervisor", () => {
   let usage: TurnUsage | null;
   let prState: string | null;
   let compacting: boolean;
+  let secret: string | null;
 
   const input = (over: Partial<NewRequestInput> = {}): NewRequestInput => ({
     channel: "C1",
@@ -135,6 +136,7 @@ describe("Supervisor", () => {
       usage: () => usage,
       prState: async () => prState,
       compacting: async () => compacting,
+      waitingSecret: async () => secret,
       sleep: async () => {},
       now: () => now,
       log: () => {},
@@ -146,6 +148,7 @@ describe("Supervisor", () => {
     usage = null;
     prState = null;
     compacting = false;
+    secret = null;
     slack = new FakeSlack();
     t3 = new FakeT3();
     store = new Store(":memory:", () => now);
@@ -181,6 +184,24 @@ describe("Supervisor", () => {
     await sup.tick();
     expect(slack.last()).toBe("⏳ _Back to the tests._");
     expect(slack.posts).toHaveLength(1); // the same status message, edited
+  });
+
+  it("tags the owner once, with a link, when the agent waits on a private detail in T3", async () => {
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, link: "https://app.t3.codes/t1" };
+    secret = "Customer email";
+    await sup.tick();
+    expect(slack.posts).toHaveLength(1);
+    expect(slack.last()).toBe("<@U1> 🔒 I need a private detail from you: *Customer email*. To keep it safe it doesn't go through Slack: <https://app.t3.codes/t1|enter it in T3 Code> on your computer or phone.");
+    await sup.tick();
+    expect(slack.posts).toHaveLength(1); // once per turn
+  });
+
+  it("tags the owner, with a link, when the agent waits on an answer in T3", async () => {
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, pendingRequestCount: 1, link: "https://app.t3.codes/t1" };
+    await sup.tick();
+    expect(slack.last()).toBe("<@U1> ✋ I need something from you before I can carry on. <https://app.t3.codes/t1|Open it in T3 Code> on your computer or phone to answer.");
   });
 
   it("posts a status message for a slow run, then removes it when the answer arrives", async () => {

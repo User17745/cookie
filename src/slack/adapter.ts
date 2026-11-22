@@ -68,6 +68,10 @@ export class SlackAdapter implements SlackPort {
     return res?.ts as string | undefined;
   }
 
+  async askSecret(channel: string, threadTs: string, label: string, requestId: string) {
+    await this.#t.call("slacko.askSecret", { channel, thread_ts: threadTs, label, requestId });
+  }
+
   async update(channel: string, ts: string, text: string) {
     await this.#t.call("chat.update", { channel, ts, text });
   }

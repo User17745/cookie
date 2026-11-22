@@ -1,5 +1,6 @@
 // Messages between the relay and a worker ("their Slacko"): JSON over one WebSocket.
 // See docs/RELAY.md, "Protocol".
+import type { Sealed } from "./seal.ts";
 
 /** Why a batch was sent to the worker. */
 export type Trigger = "dm" | "mention" | "solo";
@@ -36,7 +37,9 @@ export interface WorkerRequest {
 
 export type RelayToWorker =
   | { type: "pairCode"; code: string; expiresAt: number }
-  | { type: "hello"; botUserId: string; owner: { id: string; name: string } }
+  | { type: "hello"; botUserId: string; owner: { id: string; name: string }; features?: RelayFeatures }
+  /** A private value the owner typed into Slacko's Slack form, sealed to this worker's key. */
+  | { type: "secret"; id: string; requestId: string; label: string; sealed: Sealed }
   | ({ type: "request" } & WorkerRequest)
   | { type: "result"; id: string; ok: true; data: unknown }
   | { type: "result"; id: string; ok: false; error: string };
@@ -45,7 +48,17 @@ export type WorkerToRelay =
   /** An allow-listed Slack call, checked by the relay against the key's owner. */
   | { type: "call"; id: string; method: string; args: Record<string, unknown> }
   /** The worker got a request; the relay stops holding it for a resend. */
-  | { type: "ack"; id: string };
+  | { type: "ack"; id: string }
+  /** This worker's public key for sealed values (new each time it starts). */
+  | { type: "publicKey"; key: string }
+  /** A sealed value was opened and saved (ok), or couldn't be (the owner is asked to try again). */
+  | { type: "secretAck"; id: string; ok: boolean };
+
+/** What this relay supports, sent in hello so a worker only tells its agent about what works. */
+export interface RelayFeatures {
+  /** The private-value form in Slack (the "slacko.askSecret" call). */
+  secretForm?: boolean;
+}
 
 /** WebSocket close codes the relay uses. */
 export const CLOSE = {

@@ -37,6 +37,15 @@ function fakeT3(activity: Array<{ type: string; status?: string }>) {
 }
 
 describe("T3Activity", () => {
+  it("reports the label of a private-detail card only while it waits", async () => {
+    const t = fakeT3([{ type: "secret_request", status: "waiting", title: "Customer email" } as { type: string; status?: string }]);
+    expect(await t.activityReader.waitingSecret("th1")).toBe("Customer email");
+    t.state.activity = [{ type: "secret_request", status: "completed" }];
+    expect(await t.activityReader.waitingSecret("th1")).toBeNull();
+    t.state.activity = [{ type: "reasoning" }];
+    expect(await t.activityReader.waitingSecret("th1")).toBeNull();
+  });
+
   it("reports compacting only while the newest compaction hasn't finished", async () => {
     const t = fakeT3([{ type: "compaction", status: "running" }, { type: "assistant_message" }]);
     expect(await t.activityReader.compacting("th1")).toBe(true);

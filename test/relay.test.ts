@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Relay, QUEUE_TTL_MS, type RelaySlack } from "../src/relay/relay.ts";
+import { Relay, QUEUE_TTL_MS, SECRET_ACK_MS, SECRET_ACTION, SECRET_TTL_MS, FOLLOW_UP_ACTIONS, FOLLOW_UP_TTL_MS, FOLLOW_UP_WINDOW_MS, type RelaySlack } from "../src/relay/relay.ts";
 import { RelayDb, CODE_TTL_MS } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
@@ -123,8 +123,8 @@ describe("relay", () => {
   });
 
   /** A worker connection, recording what it receives. */
-  function connect(key: string) {
-    const got = { codes: [] as string[], hello: null as null | { owner: { id: string; name: string } }, requests: [] as WorkerRequest[], fatal: null as string | null };
+  function connect(key: string, onSecret?: ConstructorParameters<typeof RelayClient>[0]["onSecret"]) {
+    const got = { codes: [] as string[], hello: null as null | { owner: { id: string; name: string }; features?: { secretForm?: boolean } }, requests: [] as WorkerRequest[], fatal: null as string | null };
     const client = new RelayClient({
       url,
       key,
@@ -132,6 +132,7 @@ describe("relay", () => {
       onHello: (h) => (got.hello = h),
       onRequest: (r) => got.requests.push(r),
       onFatal: (why) => (got.fatal = why),
+      ...(onSecret ? { onSecret } : {}),
       log: () => {},
     });
     clients.push(client);
@@ -463,6 +464,278 @@ describe("relay", () => {
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "once more" });
       await fetch(`${url}/upload?channel=${CHAN}&thread_ts=1700000000.000002&filename=a.png`, { method: "POST", headers: { Authorization: `Bearer ${KEY_A}` }, body: Buffer.from("png") });
       expect(lastComment()).toBe("_for Priya_");
+    });
+  });
+
+  describe("follow-ups without a tag", () => {
+    const THREAD = "1700000000.000500";
+    /** Rebuilds the relay with the follow-up ask on (it's off by default). */
+    async function withFollowUps() {
+      relay.stop();
+      await new Promise((r) => server.close(r));
+      relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, followUpAsk: true });
+      server = createServer();
+      relay.attach(server);
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const w = await pairPriya();
+      // Priya's Slacko answers in a thread in the shared channel.
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: THREAD, text: "Done, see the PR." });
+      return w;
+    }
+    const inThread = (user: string, text: string) => relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user, text, ts: ts(), thread_ts: THREAD });
+    const asks = () => slack.of("chat.postEphemeral").filter((c) => c.args.blocks);
+    const askId = () => asks().at(-1)!.args.blocks[1].elements[0].value as string;
+
+    it("asks only the sender, in the thread, and sends nothing until they say yes", async () => {
+      const w = await withFollowUps();
+      await inThread(PRIYA, "can you also add a test for the empty case?");
+      await waitFor(() => asks().length === 1);
+      const ask = asks()[0]!.args;
+      expect(ask).toMatchObject({ channel: CHAN, user: PRIYA, thread_ts: THREAD });
+      expect(ask.text).toContain("was that message for me?");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(w.got.requests).toHaveLength(0);
+
+      // Bhanu can't answer Priya's ask, even with the right id.
+      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: BHANU })).toContain("for someone else");
+      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: PRIYA })).toContain("passed to your Slacko");
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages.map((m) => m.text)).toEqual(["can you also add a test for the empty case?"]);
+      // A second click on the same ask does nothing.
+      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: PRIYA })).toContain("expired");
+      await new Promise((r) => setTimeout(r, 50));
+      expect(w.got.requests).toHaveLength(1);
+    });
+
+    it("drops the messages on No", async () => {
+      const w = await withFollowUps();
+      await inThread(PRIYA, "and rename the helper");
+      await waitFor(() => asks().length === 1);
+      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.no, value: askId(), userId: PRIYA })).toContain("leave those");
+      await new Promise((r) => setTimeout(r, 50));
+      expect(w.got.requests).toHaveLength(0);
+    });
+
+    it("asks once per burst, and folds later bursts into the open ask", async () => {
+      const w = await withFollowUps();
+      await inThread(PRIYA, "one more thing:");
+      await inThread(PRIYA, "the button colour is off");
+      await waitFor(() => asks().length === 1);
+      expect(asks()[0]!.args.text).toContain("were those 2 messages for me?");
+      await inThread(PRIYA, "also the footer");
+      await new Promise((r) => setTimeout(r, 120));
+      expect(asks()).toHaveLength(1);
+      await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: PRIYA });
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages).toHaveLength(3);
+    });
+
+    it("doesn't ask when the burst is for someone else, is only a thanks, or isn't from the owner", async () => {
+      await withFollowUps();
+      await inThread(PRIYA, "thanks!");
+      await inThread(BHANU, "looks good to me, can you merge it?");
+      await new Promise((r) => setTimeout(r, 100));
+      await inThread(PRIYA, "fix the typo first");
+      await inThread(PRIYA, `<@${BHANU}> this was for you`);
+      await inThread(PRIYA, "<!here> please review");
+      await new Promise((r) => setTimeout(r, 150));
+      expect(asks()).toHaveLength(0);
+    });
+
+    it("doesn't ask after the 5-minute window, and an unanswered ask lapses", async () => {
+      await withFollowUps();
+      now += FOLLOW_UP_WINDOW_MS + 1;
+      await inThread(PRIYA, "can you also update the docs?");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(asks()).toHaveLength(0);
+
+      // A new reply from her Slacko opens the window again.
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: THREAD, text: "Docs too?" });
+      await inThread(PRIYA, "yes please update the docs");
+      await waitFor(() => asks().length === 1);
+      now += FOLLOW_UP_TTL_MS + 1;
+      await relay.sweep();
+      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: PRIYA })).toContain("expired");
+    });
+
+    it("counts an update to Slacko's post (the status line becoming the answer) as a reply", async () => {
+      await withFollowUps();
+      const posted = await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: THREAD, text: "⏳ working" }) as { ts: string };
+      now += FOLLOW_UP_WINDOW_MS - 1000;
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: posted.ts, text: "Here's the answer." });
+      now += 2000; // past the window from the post, inside it from the update
+      await inThread(PRIYA, "can you also check staging?");
+      await waitFor(() => asks().length === 1);
+    });
+
+    it("a tag cancels the open ask, so nothing is sent twice", async () => {
+      const w = await withFollowUps();
+      await inThread(PRIYA, "can you also check staging?");
+      await waitFor(() => asks().length === 1);
+      const id = askId();
+      await inThread(PRIYA, `<@${BOT}> and prod too`);
+      await waitFor(() => w.got.requests.length === 1);
+      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: id, userId: PRIYA })).toContain("expired");
+      await new Promise((r) => setTimeout(r, 50));
+      expect(w.got.requests).toHaveLength(1);
+    });
+
+    it("can be turned off", async () => {
+      relay.stop();
+      await new Promise((r) => server.close(r));
+      relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, followUpAsk: false });
+      server = createServer();
+      relay.attach(server);
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const w = await pairPriya();
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: THREAD, text: "Done." });
+      await inThread(PRIYA, "can you also add tests?");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(asks()).toHaveLength(0);
+      expect(w.got.requests).toHaveLength(0);
+    });
+  });
+
+  describe("personal details", () => {
+    it("are masked in requests, in what a worker reads, and in what it posts", async () => {
+      const w = await pairPriya();
+      await dm(PRIYA, DM_PRIYA, "email jane@example.com and call 9876543210");
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages[0]!.text).toBe("email [email] and call [phone]");
+
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.replies"
+          ? { ok: true, messages: [{ ts: "1700000000.000100", user: BHANU, text: "my PAN is ABCPE1234F", attachments: [{ text: "card 4111 1111 1111 1111" }] }] }
+          : method === "users.info"
+            ? { ok: true, user: { id: args.user, name: "b", is_bot: false, profile: { display_name: "Bhanu", email: "bhanu@example.com", phone: "+91 98765 43210" } } }
+            : realCall(method, args);
+      const replies = (await relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: "1700000000.000100" })) as any;
+      expect(replies.messages[0].text).toBe("my PAN is [pan]");
+      expect(replies.messages[0].attachments[0].text).toBe("card [card]");
+      const info = (await relay.callFor(PRIYA, "users.info", { user: BHANU })) as any;
+      expect(info.user.profile).toEqual({ display_name: "Bhanu", real_name: undefined });
+
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "Sent it to jane@example.com" });
+      const posted = slack.of("chat.postMessage").at(-1)!.args;
+      expect(posted.text).toBe("Sent it to [email]");
+      expect(JSON.stringify(posted.blocks)).not.toContain("jane@example.com");
+    });
+  });
+
+  describe("private values through a Slack form", () => {
+    const THREAD = "1700000000.000700";
+    /** Rebuilds the relay with the form on, and pairs Priya with a worker that opens what it's sent. */
+    async function withForm(save: (v: string) => boolean = () => true) {
+      relay.stop();
+      await new Promise((r) => server.close(r));
+      relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, secretForm: true });
+      server = createServer();
+      relay.attach(server);
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const opened: string[] = [];
+      db.allow(PRIYA);
+      const w = connect(KEY_A, async (secret, keys) => {
+        const { open, sealAad } = await import("../src/shared/seal.ts");
+        const value = open(keys, secret.sealed, sealAad(PRIYA, secret.requestId));
+        opened.push(value);
+        return save(value);
+      });
+      await waitFor(() => w.got.codes.length);
+      await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+      await waitFor(() => w.got.hello);
+      await new Promise((r) => setTimeout(r, 30)); // its public key arrives right after hello
+      return { w, opened };
+    }
+    const askFor = async () => {
+      await relay.callFor(PRIYA, "slacko.askSecret", { channel: CHAN, thread_ts: THREAD, label: "Stripe test key", requestId: "req-1" });
+      const post = slack.of("chat.postMessage").at(-1)!.args;
+      return { post, id: post.blocks[1].elements[0].value as string };
+    };
+    const lastUpdate = () => slack.of("chat.update").at(-1)!.args;
+
+    it("tells workers in hello whether the form is on", async () => {
+      const { w } = await withForm();
+      expect(w.got.hello!.features).toEqual({ secretForm: true });
+    });
+
+    it("posts a button, opens the form only for the owner, and seals the value to the owner's worker", async () => {
+      const { opened } = await withForm();
+      const { post, id } = await askFor();
+      expect(post).toMatchObject({ channel: CHAN, thread_ts: THREAD });
+      expect(post.text).toContain("Stripe test key");
+      expect(post.blocks[1].elements[0].action_id).toBe(SECRET_ACTION);
+
+      // Bhanu clicks: told privately it isn't his; no form.
+      await relay.onSecretOpen({ id, userId: BHANU, triggerId: "t1", channel: CHAN, threadTs: THREAD });
+      expect(slack.of("views.open")).toHaveLength(0);
+      expect(slack.of("chat.postEphemeral").at(-1)!.args).toMatchObject({ user: BHANU, text: expect.stringContaining("Only the person") });
+
+      await relay.onSecretOpen({ id, userId: PRIYA, triggerId: "t2" });
+      const view = slack.of("views.open")[0]!.args;
+      expect(view.trigger_id).toBe("t2");
+      expect(view.view.private_metadata).toBe(id);
+      expect(view.view.blocks[1].element).toMatchObject({ type: "plain_text_input", multiline: true, max_length: 3000 });
+
+      expect(relay.onSecretSubmit({ id, userId: BHANU, value: "sk_test_x" })).toContain("Only the person");
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "   " })).toContain("enter a value");
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "sk_test_123" })).toBeNull();
+      await waitFor(() => opened.length === 1);
+      expect(opened[0]).toBe("sk_test_123");
+      await waitFor(() => lastUpdate().text.includes("received privately"));
+      // The value never shows up in anything the relay sent to Slack.
+      expect(JSON.stringify(slack.calls)).not.toContain("sk_test_123");
+      // Answered: the button is gone and the ask can't be reused.
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "again" })).toContain("expired");
+    });
+
+    it("refuses when the worker is offline, so the value is never held", async () => {
+      const { w, opened } = await withForm();
+      const { id } = await askFor();
+      w.client.stop();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "sk_test_123" })).toContain("isn't connected");
+      expect(opened).toHaveLength(0);
+    });
+
+    it("brings the button back when the worker can't save it", async () => {
+      const { opened } = await withForm(() => false);
+      const { id } = await askFor();
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "sk_test_123" })).toBeNull();
+      await waitFor(() => opened.length === 1);
+      await waitFor(() => lastUpdate().text.includes("I need a private detail"));
+      expect(JSON.stringify(lastUpdate().blocks)).toContain("enter it again");
+      // Still open for another try.
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "sk_test_456" })).toBeNull();
+    });
+
+    it("masks personal details in the label, refuses when the form is off, and lapses after an hour", async () => {
+      await withForm();
+      await relay.callFor(PRIYA, "slacko.askSecret", { channel: CHAN, label: "Login for jane@example.com", requestId: "req-2" });
+      expect(slack.of("chat.postMessage").at(-1)!.args.text).toContain("Login for [email]");
+      const id = slack.of("chat.postMessage").at(-1)!.args.blocks[1].elements[0].value;
+      await expect(relay.callFor(PRIYA, "slacko.askSecret", { channel: SECRET, label: "x", requestId: "req-3" })).rejects.toThrow("not_in_channel");
+      now += SECRET_TTL_MS + 1;
+      await relay.sweep();
+      expect(lastUpdate().text).toContain("expired");
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "v" })).toContain("expired");
+      expect(SECRET_ACK_MS).toBeGreaterThan(0);
+    });
+
+    it("is refused, and off in hello, when the relay has the form off", async () => {
+      relay.stop();
+      await new Promise((r) => server.close(r));
+      relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, secretForm: false });
+      server = createServer();
+      relay.attach(server);
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const w = await pairPriya();
+      expect(w.got.hello!.features).toEqual({ secretForm: false });
+      await expect(relay.callFor(PRIYA, "slacko.askSecret", { channel: CHAN, label: "x", requestId: "r" })).rejects.toThrow("secret_form_off");
     });
   });
 

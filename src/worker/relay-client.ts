@@ -8,7 +8,8 @@ import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
-import { CLOSE, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
+import { CLOSE, type RelayFeatures, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
+import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
 
 const CALL_TIMEOUT_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -52,7 +53,9 @@ export function backoffMs(attempt: number, rand: () => number = Math.random): nu
 export interface RelayClientOptions {
   url: string;
   key: string;
-  onHello: (hello: { botUserId: string; owner: { id: string; name: string } }) => void;
+  onHello: (hello: { botUserId: string; owner: { id: string; name: string }; features: RelayFeatures }) => void;
+  /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
+  onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
   onPairCode: (code: string, expiresAt: number) => void;
   onRequest: (req: WorkerRequest) => void;
   /** The relay closed for good (key revoked or unpaired); the worker should stop. */
@@ -71,11 +74,13 @@ export class RelayClient implements SlackTransport {
   #watchdog: NodeJS.Timeout | null = null;
   readonly #seen: string[] = [];
   #attempt = 0;
+  /** This run's key pair for private values; the private half never leaves this process. */
+  readonly #keys: SealKeys = generateSealKeys();
   #stopped = false;
   #ready = false;
 
   constructor(opts: RelayClientOptions) {
-    this.#o = { log: (m) => console.log(`[slacko] ${m}`), onFatal: () => {}, deadAfterMs: DEAD_AFTER_MS, ...opts };
+    this.#o = { log: (m) => console.log(`[slacko] ${m}`), onFatal: () => {}, onSecret: async () => false, deadAfterMs: DEAD_AFTER_MS, ...opts };
     this.#addr = relayAddresses(opts.url);
   }
 
@@ -151,7 +156,14 @@ export class RelayClient implements SlackTransport {
         return;
       case "hello":
         this.#ready = true;
-        this.#o.onHello({ botUserId: msg.botUserId, owner: msg.owner });
+        this.#send({ type: "publicKey", key: this.#keys.publicKey });
+        this.#o.onHello({ botUserId: msg.botUserId, owner: msg.owner, features: msg.features ?? {} });
+        return;
+      case "secret":
+        void this.#o
+          .onSecret({ id: msg.id, requestId: msg.requestId, label: msg.label, sealed: msg.sealed }, this.#keys)
+          .catch(() => false)
+          .then((ok) => this.#send({ type: "secretAck", id: msg.id, ok }));
         return;
       case "request":
         this.#send({ type: "ack", id: msg.id });
