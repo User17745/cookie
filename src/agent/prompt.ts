@@ -46,23 +46,22 @@ function where(ctx: PromptContext): string {
   }
 }
 
+/** Shortens an older message, saying so in words: a plain "…" would read like the person's own
+ * trailing dots. */
 function clip(s: string, n: number): string {
-  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+  return s.length > n ? `${s.slice(0, n)} [Slacko cut this older message here: ${s.length - n} more characters not shown]` : s;
 }
 
-/** The latest transcript messages are kept whole (up to RECENT_CHARS), line breaks included: one of
- * them is often the request itself, e.g. a long message followed by a bare @slacko tag. */
+/** The latest transcript messages go in whole, line breaks included: one of them is often the
+ * request itself, e.g. a long message followed by a bare @slacko tag. Older ones are shortened. */
 const RECENT = 5;
-const RECENT_CHARS = 8_000;
 const OLDER_CHARS = 500;
 
 function transcriptLines(ctx: PromptContext): string[] {
   if (!ctx.transcript?.length) return ["(no earlier messages)"];
   const firstRecent = ctx.transcript.length - RECENT;
   return ctx.transcript.map((m, i) =>
-    i >= firstRecent
-      ? `${m.who}: ${clip(m.text.trim(), RECENT_CHARS)}`
-      : `${m.who}: ${clip(m.text.replace(/\s+/g, " "), OLDER_CHARS)}`,
+    i >= firstRecent ? `${m.who}: ${m.text.trim()}` : `${m.who}: ${clip(m.text.replace(/\s+/g, " "), OLDER_CHARS)}`,
   );
 }
 

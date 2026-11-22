@@ -73,12 +73,14 @@ describe("prompts", () => {
   });
 
   it("keeps the latest messages whole (a long message, then a bare tag) and clips older ones", () => {
-    const long = `"Data dumps: masked ones."\n - Ya, use rtr-query.\n${"detail ".repeat(200)}END`;
+    const long = `"Data dumps: masked ones."\n - Ya, use rtr-query.\n${"detail ".repeat(3000)}END`;
     const old = Array.from({ length: 6 }, (_, i) => ({ who: "Bhanu (U2)", text: `old ${i} ${"x".repeat(600)}` }));
     const p = buildInitialPrompt({ ...ctx, transcript: [...old, { who: "Priya (U1)", text: long }] });
-    expect(p).toContain(long);
-    expect(p).toContain("old 0 " + "x".repeat(493) + "…");
-    expect(p).toContain("old 5 " + "x".repeat(600));
+    expect(p).toContain(long); // no length cap on the latest messages
+    // The cut is spelled out, so it can't be mistaken for someone's own trailing "…".
+    expect(p).toContain("old 0 " + "x".repeat(494) + " [Slacko cut this older message here: 106 more characters not shown]");
+    expect(p).toContain("old 5 " + "x".repeat(600) + "\n");
+    expect(p).not.toContain("…");
   });
 
   it("says when there's no earlier conversation, and names DMs", () => {
