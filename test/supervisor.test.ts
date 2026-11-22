@@ -647,6 +647,29 @@ describe("Supervisor", () => {
     expect(slack.posts.filter((p) => p.text.includes("still waiting"))).toHaveLength(1);
   });
 
+  it("counts the draft wait from the latest reply, and skips it when that reply asked a question", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "Draft ready." + result({ status: "done", draft: true }));
+    await sup.tick();
+
+    // The conversation goes on 3 h later: the 4 h wait restarts from this reply.
+    now += 3 * 3600_000;
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["what about the API?"]);
+    t3.finish("run:2", "It's fine." + result({ status: "answered" }));
+    await sup.tick();
+    now += 3 * 3600_000;
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(false);
+
+    // The agent then asks the owner something: no reminder on top of its question, however long it waits.
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["here's more"]);
+    t3.finish("run:3", "Which DB?" + result({ status: "needs_input", questions: ["Which DB?"] }));
+    await sup.tick();
+    now += 10 * 3600_000;
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(false);
+  });
+
   it("doesn't follow up on a draft once it became a PR", async () => {
     const row = await sup.submitNew(input());
     t3.finish("run:1", "Draft ready." + result({ status: "done", draft: true }));

@@ -183,8 +183,9 @@ export class Store {
   draftsDue(beforeMs: number): RequestRow[] {
     return this.#db
       .prepare(
+        // Not when the latest reply asked the owner something: that question is already waiting on them.
         `SELECT * FROM requests WHERE draftAt IS NOT NULL AND draftAt <= ? AND draftNudged = 0 AND prUrl IS NULL
-         AND status IN ('done', 'needs_input')`,
+         AND status = 'done'`,
       )
       .all(beforeMs) as unknown as RequestRow[];
   }

@@ -506,12 +506,15 @@ export class Supervisor {
       turns: row.turns + 1,
       replySummary: (result?.summary ?? parsed.reply).replace(/\s+/g, " ").slice(0, 300) || null,
       ...(result?.prUrl && result.prUrl !== row.prUrl ? { prUrl: result.prUrl, prState: "OPEN", prCheckedAt: this.#d.now() } : {}),
-      // A shared draft (no PR yet) gets one follow-up later if nobody finalizes it.
+      // A shared draft (no PR yet) gets one follow-up later if nobody finalizes it. The wait counts
+      // from the latest reply in the thread, so a conversation that moved on isn't nudged mid-way.
       ...(result?.draft && !result.prUrl
         ? { draftAt: this.#d.now(), draftNudged: 0, draftLabel: [result.repo, result.branch].filter(Boolean).join(" · ") || null }
         : result?.prUrl
           ? { draftAt: null }
-          : {}),
+          : row.draftAt
+            ? { draftAt: this.#d.now() }
+            : {}),
     });
 
     await this.#uploadMedia(row, result);
