@@ -73,20 +73,27 @@ export function addStep(items: readonly string[], note: string): string[] {
   return [...items, note];
 }
 
+/** Heads the finished steps, so it's clear the list runs newest first. */
+export const TIMELINE_DONE_LABEL = "_Done so far, latest first:_";
+
 /**
- * The status message as a timeline: earlier steps ticked off, the current one with an hourglass
- * and the elapsed time. Long runs show only the latest steps. `current` replaces the last step
- * as the live line (e.g. while compacting), leaving every step ticked.
+ * The status message as a timeline, newest first: the current step on top with an hourglass and
+ * the elapsed time, then the finished steps from latest to oldest. Slack folds long messages to
+ * their first lines, so this keeps what's happening now in view. Long runs show only the latest
+ * steps. `current` replaces the last step as the live line (e.g. while compacting), leaving every
+ * step ticked.
  */
 export function renderTimeline(items: readonly string[], minutes?: number, current?: string): string {
   const done = current ? items : items.slice(0, -1);
   const live = current ?? `⏳ _${items.at(-1)}_${minutes ? ` (${minutes} min)` : ""}`;
   const shown = done.slice(-(TIMELINE_SHOWN - 1));
   const hidden = done.length - shown.length;
+  if (!shown.length) return live;
   return [
-    ...(hidden ? [`_…${hidden} earlier ${hidden === 1 ? "step" : "steps"}_`] : []),
-    ...shown.map((s) => `✅ ${s}`),
     live,
+    TIMELINE_DONE_LABEL,
+    ...shown.reverse().map((s) => `✅ ${s}`),
+    ...(hidden ? [`_…${hidden} earlier ${hidden === 1 ? "step" : "steps"}_`] : []),
   ].join("\n");
 }
 

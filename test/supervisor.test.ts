@@ -354,6 +354,21 @@ describe("Supervisor", () => {
     expect(["queued", "running"]).toContain(store.get(row.id)!.status);
   });
 
+  it("says plainly when a T3 run stops on the Claude usage limit", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later. (reset after 1h53m19s)", "error");
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("failed");
+    expect(slack.last()).toContain("Claude usage limit was reached");
+  });
+
+  it("keeps the generic note when a failed run's reply is the agent's own long write-up", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", `${"I tried the network calls but they kept timing out. ".repeat(12)}`, "error");
+    await sup.tick();
+    expect(slack.last()).toContain("couldn't finish this");
+  });
+
   it("retries a failed request in the same T3 thread", async () => {
     const row = await sup.submitNew(input());
     t3.finish("run:1", "could not do it" + result({ status: "failed", summary: "tests fail" }));
@@ -548,7 +563,7 @@ describe("Supervisor", () => {
     t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: "⏳ Making new After screenshots." }] };
     now += 60_000;
     await sup.tick();
-    expect(slack.last()).toBe("✅ All checks green, running the code review.\n⏳ _Making new After screenshots._ (4 min)");
+    expect(slack.last()).toBe("⏳ _Making new After screenshots._ (4 min)\n_Done so far, latest first:_\n✅ All checks green, running the code review.");
   });
 
   it("keeps every step in the timeline, even ones that changed between throttled edits", async () => {
@@ -570,7 +585,7 @@ describe("Supervisor", () => {
     now += 30_000;
     note("Opening the PR.");
     await sup.tick();
-    expect(slack.last()).toBe("✅ Reading the page.\n✅ Building it, then running the tests.\n⏳ _Opening the PR._ (4 min)");
+    expect(slack.last()).toBe("⏳ _Opening the PR._ (4 min)\n_Done so far, latest first:_\n✅ Building it, then running the tests.\n✅ Reading the page.");
 
     // A new turn starts a fresh timeline.
     t3.finish("run:1", "Done." + result({ status: "answered" }));

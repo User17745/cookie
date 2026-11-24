@@ -1,6 +1,6 @@
 {
   "name": "slacko",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "private": true,
   "description": "Slacko: one Slack app for the team; a relay routes each person's requests to their own coding agent (their Slacko) on their own machine.",
   "type": "module",

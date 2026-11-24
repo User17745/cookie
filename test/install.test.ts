@@ -228,7 +228,7 @@ describe("service files", () => {
     expect(p).toMatch(/<key>SuccessfulExit<\/key>\s*<false\/>/);
     expect(p).toMatch(/<key>ThrottleInterval<\/key>\s*<integer>30<\/integer>/);
     expect(p).toMatch(/<key>ExitTimeOut<\/key>\s*<integer>90<\/integer>/);
-    expect(p).toMatch(/<key>ProcessType<\/key>\s*<string>Background<\/string>/);
+    expect(p).toMatch(/<key>ProcessType<\/key>\s*<string>Standard<\/string>/);
     expect(p).toContain(path.join("/h", "Library", "Logs", "slacko.log"));
   });
   it("systemd unit", () => {

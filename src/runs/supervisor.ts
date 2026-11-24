@@ -569,7 +569,7 @@ export class Supervisor {
       pendingTurns: 0,
       error: failed ? (result?.summary ?? `T3 run ${view.status}`) : null,
     });
-    if (failed) await slack.post(row.channel, anchorOf(row), failureMessage("agent"));
+    if (failed) await slack.post(row.channel, anchorOf(row), failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent"));
     await this.pump();
   }
 
@@ -798,4 +798,15 @@ function latestNote(view: ThreadView, baselineRunId: string | null): string | un
     .replace(/^(?:[⏳⌛]\uFE0F?\s*)+/u, "")
     .slice(0, 200);
   return note || undefined;
+}
+
+/**
+ * Why a T3 run failed, from the error text T3 left as its reply (e.g. "API Error: … rate limit
+ * … 429"). Usage limits, sign-in and connection problems get their own plain note; anything else
+ * is the agent's own failure.
+ */
+function turnFailureKind(reply: string): FailureKind {
+  // A long reply is the agent's own write-up, not an error line; don't read keywords into it.
+  const kind = reply.length <= 500 ? classifyFailure(reply) : "unknown";
+  return kind === "unknown" ? "agent" : kind;
 }

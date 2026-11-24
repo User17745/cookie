@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SIGNATURE_REACTION, addStep, pickOpening, reactionDelayMs, renderTimeline } from "../src/copy/lines.ts";
+import { SIGNATURE_REACTION, addStep, pickOpening, reactionDelayMs, renderTimeline, TIMELINE_DONE_LABEL } from "../src/copy/lines.ts";
 import { classifyFailure, failureMessage } from "../src/copy/failures.ts";
 
 describe("pickOpening", () => {
@@ -50,14 +50,13 @@ describe("status timeline", () => {
     expect(items).toEqual(["Reading the page and its styles.", "Building."]);
   });
 
-  it("ticks earlier steps, marks the current one, and caps long runs", () => {
+  it("puts the current step first, then finished steps newest first, and caps long runs", () => {
     expect(renderTimeline(["One"], 2)).toBe("⏳ _One_ (2 min)");
-    expect(renderTimeline(["One", "Two"])).toBe("✅ One\n⏳ _Two_");
+    expect(renderTimeline(["One", "Two"])).toBe(`⏳ _Two_\n${TIMELINE_DONE_LABEL}\n✅ One`);
     const many = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
-    expect(renderTimeline(many, 9).split("\n")).toEqual(["_…2 earlier steps_", "✅ s3", "✅ s4", "✅ s5", "✅ s6", "✅ s7", "⏳ _s8_ (9 min)"]);
-    expect(renderTimeline(["s1", "s2", "s3", "s4", "s5", "s6", "s7"]).split("\n")[0]).toBe("_…1 earlier step_");
-    // While compacting, every step is done and the live line says so.
-    expect(renderTimeline(["One", "Two"], 5, "⏳ Tidying up")).toBe("✅ One\n✅ Two\n⏳ Tidying up");
+    expect(renderTimeline(many, 9).split("\n")).toEqual(["⏳ _s8_ (9 min)", TIMELINE_DONE_LABEL, "✅ s7", "✅ s6", "✅ s5", "✅ s4", "✅ s3", "_…2 earlier steps_"]);
+    expect(renderTimeline(["s1", "s2", "s3", "s4", "s5", "s6", "s7"]).split("\n").at(-1)).toBe("_…1 earlier step_");
+    expect(renderTimeline(["One", "Two"], 5, "⏳ Tidying up")).toBe(`⏳ Tidying up\n${TIMELINE_DONE_LABEL}\n✅ Two\n✅ One`);
   });
 });
 
