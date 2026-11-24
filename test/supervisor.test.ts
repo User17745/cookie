@@ -204,6 +204,14 @@ describe("Supervisor", () => {
     expect(slack.last()).toBe("<@U1> ✋ I need something from you before I can carry on. <https://app.t3.codes/t1|Open it in T3 Code> on your computer or phone to answer.");
   });
 
+  it("doesn't ask the owner for anything while the thread only waits on its own background agents", async () => {
+    // T3 reports "waiting" when a turn has ended but awaited sub-agents are still running.
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, status: "waiting", pendingRequestCount: 0 };
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text.includes("I need something from you"))).toBe(false);
+  });
+
   it("posts a status message for a slow run, then removes it when the answer arrives", async () => {
     const row = await sup.submitNew(input({ messages: ["change tagline", "make CTA green"] }));
     expect(row.status).toBe("running");

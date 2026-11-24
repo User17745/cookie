@@ -391,9 +391,13 @@ export class Supervisor {
     }
 
     if (!row.waitingNotified) {
-      // A private-detail card isn't counted as a pending request by T3, so it's checked separately.
-      const secret = view.pendingRequestCount > 0 || view.status === "waiting" ? null : await this.#d.waitingSecret(row.t3ThreadId!);
-      if (view.pendingRequestCount > 0 || view.status === "waiting" || secret) {
+      // Only a pending approval or question (pendingRequestCount) or a private-detail card needs the
+      // person. A thread status of "waiting" doesn't: T3 reports it when a turn has ended but awaited
+      // background work (e.g. sub-agents) is still running (threadStatus in T3's
+      // OrchestratorMcpService.ts). A private-detail card isn't counted as a pending request by T3,
+      // so it's checked separately.
+      const secret = view.pendingRequestCount > 0 ? null : await this.#d.waitingSecret(row.t3ThreadId!);
+      if (view.pendingRequestCount > 0 || secret) {
         row = store.update(row.id, { waitingNotified: 1, pendingStatus: null });
         // A new message, not a status-line edit: edits don't notify, and the person has to act.
         const who = `<@${row.requesterId}>`;
