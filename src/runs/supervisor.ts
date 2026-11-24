@@ -573,7 +573,8 @@ export class Supervisor {
       pendingTurns: 0,
       error: failed ? (result?.summary ?? `T3 run ${view.status}`) : null,
     });
-    if (failed) await slack.post(row.channel, anchorOf(row), failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent"));
+    // Tags the owner: a failure needs them to act, and Slack only notifies on a mention.
+    if (failed) await slack.post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent")}`);
     await this.pump();
   }
 
@@ -731,8 +732,13 @@ export class Supervisor {
     const isKind = typeof errOrKind === "string" && kinds.includes(errOrKind);
     const raw = isKind ? (detail ?? String(errOrKind)) : errOrKind instanceof Error ? errOrKind.message : String(errOrKind);
     const kind: FailureKind = isKind ? (errOrKind as FailureKind) : classifyFailure(raw);
-    this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0 });
-    await this.#setStatus(row, failureMessage(kind));
+    this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0, statusMsgTs: null });
+    // A new message that tags the owner, not an edit of the status line: edits don't notify, and
+    // a failure needs them to act. The status line has done its job, so it goes.
+    if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
+    await this.#d.slack
+      .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`)
+      .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
     this.#d.log(`request ${row.id} failed (${kind})`, raw);
     await this.pump();
   }

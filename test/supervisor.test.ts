@@ -302,7 +302,7 @@ describe("Supervisor", () => {
     t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
     const row = await sup.submitNew(input());
     expect(store.get(row.id)!).toMatchObject({ status: "failed", error: "connect ECONNREFUSED 127.0.0.1:3773" });
-    expect(slack.last()).toBe("⚠️ I couldn't reach T3 Code. Check that it's running, then reply `@slacko retry`.");
+    expect(slack.last()).toBe("<@U1> ⚠️ I couldn't reach T3 Code. Check that it's running, then reply `@slacko retry`.");
   });
 
   it("fails after repeated poll errors", async () => {
@@ -310,6 +310,16 @@ describe("Supervisor", () => {
     t3.showError = new Error("socket hang up");
     for (let i = 0; i < 5; i++) await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
+  });
+
+  it("tells the owner about a failure in a new message that tags them, replacing the status line", async () => {
+    const row = await sup.submitNew(input());
+    store.update(row.id, { statusMsgTs: "status-1" });
+    t3.showError = new Error("socket hang up");
+    for (let i = 0; i < 5; i++) await sup.tick();
+    expect(slack.removed).toContain("status-1");
+    expect(slack.updates.some((u) => u.text.includes("⚠️"))).toBe(false);
+    expect(slack.last()).toMatch(/^<@U1> ⚠️ /);
   });
 
   it("never gives up on a long run: says once that it's still going and how to stop it", async () => {
@@ -367,7 +377,7 @@ describe("Supervisor", () => {
     t3.finish("run:1", "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later. (reset after 1h53m19s)", "error");
     await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
-    expect(slack.last()).toContain("Claude usage limit was reached");
+    expect(slack.last()).toBe("<@U1> ⚠️ Your Claude usage limit was reached, so I stopped. Reply `@slacko retry` once it resets.");
   });
 
   it("keeps the generic note when a failed run's reply is the agent's own long write-up", async () => {
