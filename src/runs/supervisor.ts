@@ -8,7 +8,7 @@ import type { Config } from "../config.ts";
 import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
 import { parseAgentReply, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
-import { SIGNATURE_REACTION, addStep, lines, renderTimeline } from "../copy/lines.ts";
+import { SIGNATURE_REACTION, addStep, clipStep, lines, renderTimeline } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
@@ -478,7 +478,7 @@ export class Supervisor {
     // A turn that ends without a result block isn't finished (e.g. the agent stopped to wait for
     // background tests). Show its note as progress and keep watching; #check nudges it.
     if (!result && !t3Failed) {
-      const note = parsed.reply.replace(/\s+/g, " ").slice(0, 300);
+      const note = clipStep(parsed.reply.replace(/\s+/g, " ").trim());
       store.update(row.id, { baselineRunId: view.latestRunId, interimAt: this.#d.now() });
       if (note) await this.#setStatus(store.get(row.id)!, renderTimeline(this.#recordStep(store.get(row.id)!, note)));
       this.#d.log(`turn for ${row.id} ended unfinished; watching`);
@@ -805,9 +805,8 @@ function latestNote(view: ThreadView, baselineRunId: string | null): string | un
     .replace(/\s+/g, " ")
     .trim()
     // Status lines already start with ⏳; don't double it when the agent's note does too.
-    .replace(/^(?:[⏳⌛]\uFE0F?\s*)+/u, "")
-    .slice(0, 200);
-  return note || undefined;
+    .replace(/^(?:[⏳⌛]\uFE0F?\s*)+/u, "");
+  return note ? clipStep(note) : undefined;
 }
 
 /**

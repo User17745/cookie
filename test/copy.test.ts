@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SIGNATURE_REACTION, addStep, pickOpening, reactionDelayMs, renderTimeline, TIMELINE_DONE_LABEL } from "../src/copy/lines.ts";
+import { SIGNATURE_REACTION, STEP_CHARS, addStep, clipStep, pickOpening, reactionDelayMs, renderTimeline, TIMELINE_DONE_LABEL } from "../src/copy/lines.ts";
 import { classifyFailure, failureMessage } from "../src/copy/failures.ts";
 
 describe("pickOpening", () => {
@@ -57,6 +57,32 @@ describe("status timeline", () => {
     expect(renderTimeline(many, 9).split("\n")).toEqual(["⏳ _s8_ (9 min)", TIMELINE_DONE_LABEL, "✅ s7", "✅ s6", "✅ s5", "✅ s4", "✅ s3", "_…2 earlier steps_"]);
     expect(renderTimeline(["s1", "s2", "s3", "s4", "s5", "s6", "s7"]).split("\n").at(-1)).toBe("_…1 earlier step_");
     expect(renderTimeline(["One", "Two"], 5, "⏳ Tidying up")).toBe(`⏳ Tidying up\n${TIMELINE_DONE_LABEL}\n✅ Two\n✅ One`);
+  });
+});
+
+describe("clipStep", () => {
+  it("leaves a note within the limit alone", () => {
+    const note = "x".repeat(STEP_CHARS);
+    expect(clipStep(note)).toBe(note);
+    expect(clipStep("Reading the page.")).toBe("Reading the page.");
+  });
+
+  it("cuts a long note at a word, never mid-word, and marks the cut", () => {
+    const out = clipStep("since throwing would block the deploy ".repeat(12));
+    expect(out.length).toBeLessThanOrEqual(STEP_CHARS);
+    expect(out.endsWith("…")).toBe(true);
+    // Every word before the "…" is whole.
+    for (const w of out.slice(0, -1).split(" ")) expect(["since", "throwing", "would", "block", "the", "deploy"]).toContain(w);
+  });
+
+  it("drops trailing punctuation before the …", () => {
+    expect(clipStep("aaaa bbbb, cccc", 12)).toBe("aaaa bbbb…");
+  });
+
+  it("hard-cuts when there's no space to cut at, e.g. one long URL", () => {
+    const out = clipStep(`see https://example.com/${"a".repeat(400)}`);
+    expect(out).toHaveLength(STEP_CHARS);
+    expect(out.endsWith("a…")).toBe(true);
   });
 });
 

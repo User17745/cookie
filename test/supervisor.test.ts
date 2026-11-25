@@ -584,6 +584,29 @@ describe("Supervisor", () => {
     expect(slack.last()).toBe("⏳ _Making new After screenshots._ (4 min)\n_Done so far, latest first:_\n✅ All checks green, running the code review.");
   });
 
+  it("shows a long progress note whole up to the limit, and marks a cut instead of stopping mid-word", async () => {
+    await sup.submitNew(input());
+    // The note from the real run that showed up as "…since throwing would bloc".
+    const real =
+      "I'm leaving Sol's migration finding alone: those two migrations already ran in production, and skipping with a warning when credentials are missing is the intended behaviour, since throwing would block the deploy.";
+    t3.view = { ...t3.view, status: "running", latestRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: real }] };
+    now += 181_000;
+    await sup.tick();
+    expect(slack.last()).toBe(`⏳ _${real}_ (3 min)`);
+
+    const long = `${real} ${"Then re-running the journeys and pushing. ".repeat(5)}`;
+    t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: long }] };
+    now += 60_000;
+    await sup.tick();
+    const live = slack.last().split("\n")[0]!.replace(/^⏳ _|_ \(4 min\)$/g, "");
+    expect(live.endsWith("…")).toBe(true);
+    expect(live.length).toBeLessThanOrEqual(300);
+    // What's before the "…" is the note's own text, ending on a whole word.
+    const kept = live.slice(0, -1);
+    expect(long.startsWith(kept)).toBe(true);
+    expect(long[kept.length]).toMatch(/[\s.,]/);
+  });
+
   it("keeps every step in the timeline, even ones that changed between throttled edits", async () => {
     const row = await sup.submitNew(input());
     const note = (text: string) => {

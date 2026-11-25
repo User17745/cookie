@@ -60,6 +60,22 @@ export function reactionDelayMs(rand: Rand = Math.random): number {
 /** How many steps the status timeline shows: the latest done ones plus the current one. */
 const TIMELINE_SHOWN = 6;
 
+/** The longest a progress step may be before it's shortened. */
+export const STEP_CHARS = 300;
+
+/**
+ * Shortens a progress note for the timeline: at a word boundary and ending in "…", so a cut
+ * reads as a cut rather than a sentence that stops mid-word.
+ */
+export function clipStep(note: string, max = STEP_CHARS): string {
+  if (note.length <= max) return note;
+  const head = note.slice(0, max - 1);
+  const space = head.lastIndexOf(" ");
+  // Fall back to a hard cut when there's no space in the last stretch (e.g. one long URL).
+  const cut = space > max * 0.6 ? head.slice(0, space) : head;
+  return `${cut.replace(/[\s,;:.–—-]+$/u, "")}…`;
+}
+
 /** Adds a progress note to a timeline, merging it into the last step when it's the same note reworded or extended. */
 export function addStep(items: readonly string[], note: string): string[] {
   const key = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
