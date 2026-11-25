@@ -1152,6 +1152,23 @@ describe("GithubWatcher", () => {
     expect(gh.replies).toEqual([{ commentId: f.commentId, body: expect.stringContaining("Now 3 retries.") }]);
   });
 
+  it("doesn't say ready while automatic fixes are paused", async () => {
+    await w.announcePr(row, PR);
+    await w.command(row, "pause");
+    gh.snap.ci = "SUCCESS";
+    minutes(11);
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(0);
+  });
+
+  it("a second PR in the conversation: the first card says it's no longer watched", async () => {
+    await w.announcePr(row, PR);
+    const firstCard = slack.posts[0]!.ts;
+    gh.snap = snapOf({ url: "https://github.com/acme/app/pull/8", number: 8 });
+    await w.announcePr(store.get("r1")!, "https://github.com/acme/app/pull/8");
+    expect(slack.updates.find((u) => u.ts === firstCard)!.text).toContain("No longer watched");
+  });
+
   describe("/cook comments", () => {
     const comment = (over: Partial<GhComment> = {}): GhComment => ({
       id: 501,
@@ -1415,6 +1432,18 @@ describe("GithubWatcher", () => {
       expect(last).not.toContain("Private detail");
     });
 
+    it("a channel /cook that asks something posts a link in the channel, and counts as the owner's own (not auto)", async () => {
+      store.update("r1", { channelKind: "channel" });
+      row = store.get("r1")!;
+      await w.announcePr(row, PR);
+      gh.comments_ = [comment({ number: 7, onPr: true })];
+      await w.poll();
+      expect(w.isQuiet("r1")).toBe(true);
+      expect(w.isAuto("r1")).toBe(false);
+      expect(w.slackReplacement("r1", false)).toContain("I need something from you");
+      expect(w.slackReplacement("r1", true)).toContain("couldn't answer");
+    });
+
     it("doesn't post an answer that looks like it holds a secret", async () => {
       w = make(["acme/app"]);
       gh.comments_ = [comment()];
@@ -1468,6 +1497,46 @@ class SupT3 implements T3Port {
 }
 
 describe("Supervisor with GitHub support", () => {
+  it("stop during an automatic review turn undoes what it booked: findings back, no false Ready", async () => {
+    let now = 5_000_000;
+    const store = new Store(":memory:", () => now);
+    const gstore = new GithubStore(":memory:", () => now);
+    const gh = new FakeGh();
+    gh.snap.createdAt = now;
+    const slack = new SupSlack();
+    const t3 = new SupT3();
+    let watcher: GithubWatcher;
+    const sup = new Supervisor({
+      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup4-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      store,
+      t3,
+      slack,
+      usage: () => null,
+      now: () => now,
+      log: () => {},
+      hooks: { isQuiet: (id) => watcher.isQuiet(id), isAuto: (id) => watcher.isAuto(id), ownerJoined: (id) => watcher.ownerJoined(id), afterReply: (r, e) => watcher.afterReply(r, e), announcePr: (r, u) => watcher.announcePr(r, u) },
+    });
+    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, repos: [], maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["add retry"] });
+    t3.finish("run:1", `Opened it.\n\`\`\`json reply-result\n${JSON.stringify({ status: "done", prUrl: PR })}\n\`\`\``);
+    now += 1000;
+    await sup.tick();
+    const id = store.listByStatus("done")[0]!.id;
+    const f = finding();
+    gh.snap.findings = [f];
+    await watcher.poll();
+    expect(store.get(id)!.status).toBe("running");
+    watcher.pause(id); // what the worker does on `stop`
+    await sup.stop(store.get(id)!);
+    expect(gstore.watch(id)).toMatchObject({ rounds: 0, stuck: "failed" });
+    expect(gstore.seen(`finding:${f.commentId}`)).toBe(false);
+    gh.snap.ci = "SUCCESS";
+    now += 30 * 60_000;
+    await watcher.poll();
+    expect(slack.posts.some((p) => p.text.includes("ready for you"))).toBe(false);
+  });
+
   it("a check-in while a turn runs doesn't count as the owner joining it", async () => {
     const joined: string[] = [];
     const t3 = new SupT3();

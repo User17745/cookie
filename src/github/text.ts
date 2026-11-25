@@ -272,6 +272,9 @@ export const ghLines = {
       : `${who} a reply on a review comment wasn't posted on <${url}|the PR> (GitHub kept refusing for hours). The fix itself was pushed; the thread just has no answer.`,
   answeredInSlack: "Answered in Slack, where the conversation continued.",
   answeredOnGithub: (url: string, label: string) => `↪️ Answered on GitHub: <${url}|${label}>.`,
+  linkOnly: (url: string, label: string, failed: boolean) =>
+    failed ? `I couldn't answer your \`/cook\` on <${url}|${label}>. Reply \`retry\` here to try again.` : `I need something from you to answer your \`/cook\`: see <${url}|${label}>.`,
+  retired: "_No longer watched: this conversation moved on to another PR. Write `/cook` on this one to watch it again._",
   paused: "⏸️ Paused: I won't fix review comments or CI on this PR until you reply `resume`.",
   resumed: (rounds: number) => `▶️ Back on: I'll handle AI review comments and CI on this PR again (${rounds} more rounds).`,
   rerun: (n: number) => (n ? `🔁 Rerunning ${n} failed CI ${n === 1 ? "run" : "runs"}.` : "Nothing to rerun: no failed GitHub Actions runs on the latest commit."),

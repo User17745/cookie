@@ -106,6 +106,20 @@ export class GithubWatcher implements SupervisorHooks {
     return this.#d.store.get(requestId)?.channelKind !== "dm";
   }
 
+  /** A turn nobody typed (fixing review comments or CI). A /cook is the owner's own, even when quiet. */
+  isAuto(requestId: string): boolean {
+    const o = this.#d.gstore.origin(requestId);
+    return !!o && !o.joined && (o.kind === "review" || o.kind === "ci");
+  }
+
+  /** A channel /cook turn that failed or asks something: a link in the channel, not repo text. */
+  slackReplacement(requestId: string, failed: boolean): string | undefined {
+    const o = this.#d.gstore.origin(requestId);
+    if (!o || o.joined || o.kind !== "trigger" || this.#d.store.get(requestId)?.channelKind === "dm") return undefined;
+    const where = o.commentKind === "review" ? `https://github.com/${o.repo}/pull/${o.number}` : `https://github.com/${o.repo}/issues/${o.number}`;
+    return ghLines.linkOnly(where, `${o.repo}#${o.number}`, failed);
+  }
+
   /**
    * The owner wrote in the thread while an automatic turn ran: its reply is for them now (posted in
    * Slack), and the replies on GitHub threads are still posted when it ends.
@@ -196,6 +210,8 @@ export class GithubWatcher implements SupervisorHooks {
    */
   async announcePr(row: RequestRow, prUrl: string): Promise<boolean> {
     if (!parsePrUrl(prUrl)) return false;
+    const old = this.#d.gstore.watch(row.id);
+    if (old && old.prUrl !== prUrl) await this.#retire(row, old);
     this.#d.gstore.addWatch(row.id, prUrl, false);
     await this.#checkPr(row, this.#d.gstore.watch(row.id)!).catch((err) => this.#d.log(`first look at ${prUrl} failed`, err));
     // No card could be made (GitHub unreachable): the plain message goes instead.
@@ -258,7 +274,10 @@ export class GithubWatcher implements SupervisorHooks {
       // them already counts as seen.
       for (const row of store.openPrRequests()) {
         const w = gstore.watch(row.id);
-        if (!w || w.prUrl !== row.prUrl) gstore.addWatch(row.id, row.prUrl!, true);
+        if (!w || w.prUrl !== row.prUrl) {
+          if (w) await this.#retire(row, w);
+          gstore.addWatch(row.id, row.prUrl!, true);
+        }
       }
       for (const w of gstore.watches()) {
         if (w.state && w.state !== "OPEN") continue;
@@ -364,7 +383,7 @@ export class GithubWatcher implements SupervisorHooks {
     const caughtUp = !snap.botReviews.length ? waited >= READY_NO_REVIEW_MS : botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
     const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
     const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
-    if (mine && idle && !started && w.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
+    if (mine && idle && !started && !w.paused && w.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
       const open = openList(snap, gstore.findings(snap.url));
       if (await this.#ping(row, ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered))) patch.readySha = head;
     }
@@ -572,6 +591,12 @@ export class GithubWatcher implements SupervisorHooks {
   }
 
   /** A message that tags the owner. False when Slack didn't take it (then it's tried again next poll). */
+  /** A conversation moved on to another PR: one PR is watched per conversation, so the old card says so. */
+  async #retire(row: RequestRow, old: Watch): Promise<void> {
+    if (!old.cardTs || !old.cardText || (old.state && old.state !== "OPEN")) return;
+    await this.#d.slack.update(row.channel, old.cardTs, `${old.cardText}\n${ghLines.retired}`).catch(() => {});
+  }
+
   async #ping(row: RequestRow, text: string): Promise<boolean> {
     try {
       return !!(await this.#d.slack.post(row.channel, anchorOf(row), text));

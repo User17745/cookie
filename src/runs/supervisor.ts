@@ -73,6 +73,13 @@ export interface SupervisorHooks {
   ownerJoined?(requestId: string): void;
   /** The agent opened a PR. True when the hook announced it (the PR card), so the plain message isn't needed. */
   announcePr?(row: RequestRow, prUrl: string): Promise<boolean>;
+  /** True while a turn nobody typed runs (GitHub fixing review comments or CI): afterReply's `auto`. */
+  isAuto?(requestId: string): boolean;
+  /**
+   * A quiet turn that failed or needs the owner is posted. This can replace what's posted (a link
+   * instead of text from a private repo, in a channel); undefined keeps the reply.
+   */
+  slackReplacement?(requestId: string, failed: boolean): string | undefined;
 }
 
 /**
@@ -85,6 +92,14 @@ export function combineHooks(...all: SupervisorHooks[]): SupervisorHooks {
       for (const h of all) await h.afterReply?.(row, info);
     },
     isQuiet: (id) => all.some((h) => h.isQuiet?.(id) ?? false),
+    isAuto: (id) => all.some((h) => h.isAuto?.(id) ?? false),
+    slackReplacement: (id, failed) => {
+      for (const h of all) {
+        const r = h.slackReplacement?.(id, failed);
+        if (r !== undefined) return r;
+      }
+      return undefined;
+    },
     ownerJoined: (id) => all.forEach((h) => h.ownerJoined?.(id)),
     announcePr: async (row, url) => {
       for (const h of all) if (await h.announcePr?.(row, url)) return true;
@@ -342,6 +357,12 @@ export class Supervisor {
     const link = row.t3ThreadId ? (await t3.show(row.t3ThreadId, 1).catch(() => null))?.link : undefined;
     await slack.post(row.channel, anchorOf(row), lines.stopped(link ?? undefined));
     this.#d.log(`stopped ${row.id} at the owner's request`);
+    // An automatic turn stopped by the owner ends without a reply: GitHub support undoes what it booked.
+    if (this.#isQuiet(row.id)) {
+      await this.#hook("afterReply", row, () =>
+        this.#d.hooks.afterReply?.(store.get(row.id)!, { reply: "Stopped by you.", result: null, media: [], prOpened: false, quiet: false, auto: this.#isAuto(row.id) }),
+      );
+    }
     await this.pump();
   }
 
@@ -531,6 +552,7 @@ export class Supervisor {
     const { store, slack, hooks } = this.#d;
     const knownPr = row.prUrl;
     const quietTurn = this.#isQuiet(row.id);
+    const autoTurn = this.#isAuto(row.id);
     const runTexts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
     // The reply is the run's last assistant message; the result block is usually there too,
     // but fall back to searching the whole run in case the agent wrote it earlier.
@@ -569,7 +591,8 @@ export class Supervisor {
     // In DMs the agent picks "inline" (chat-like, maybe a few short bubbles) or "thread" (one fuller
     // reply). Without a choice, short answers to top-level messages go inline. Anything with a PR or
     // files always goes in the thread, as do channels with other people in them.
-    const replyText = `${quietTurn && needsOwner ? `<@${row.requesterId}> ` : ""}${parsed.reply || "_(The agent finished without a reply.)_"}`;
+    const replacement = quietTurn && needsOwner ? hooks.slackReplacement?.(row.id, t3Failed || result?.status === "failed") : undefined;
+    const replyText = `${quietTurn && needsOwner ? `<@${row.requesterId}> ` : ""}${replacement ?? (parsed.reply || "_(The agent finished without a reply.)_")}`;
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm" || !!row.solo;
     // Only earlier runs that answered (they have a result block). A run without one ended
     // unfinished, e.g. to wait for background tests: its text was a progress note, not a reply.
@@ -633,7 +656,7 @@ export class Supervisor {
       await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result!.prUrl!), { broadcast: row.channelKind !== "dm" });
     }
 
-    await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: quietTurn }));
+    await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn }));
 
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
@@ -777,6 +800,14 @@ export class Supervisor {
     return files.map((f) => f.path);
   }
 
+  #isAuto(requestId: string): boolean {
+    try {
+      return this.#d.hooks.isAuto?.(requestId) ?? false;
+    } catch {
+      return false;
+    }
+  }
+
   #isQuiet(requestId: string): boolean {
     try {
       return this.#d.hooks.isQuiet?.(requestId) ?? false;
@@ -843,7 +874,7 @@ export class Supervisor {
     // restarted): GitHub support still needs to hear it ended, to undo what it booked.
     if (this.#isQuiet(row.id)) {
       await this.#hook("afterReply", row, () =>
-        this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, { reply: raw, result: null, media: [], prOpened: false, quiet: false, auto: true }),
+        this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, { reply: raw, result: null, media: [], prOpened: false, quiet: false, auto: this.#isAuto(row.id) }),
       );
     }
     await this.pump();

@@ -79,6 +79,8 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   // Each integration's hooks; Jira's join this list when it lands.
   const hooks = combineHooks({
     isQuiet: (id) => github?.isQuiet(id) ?? false,
+    isAuto: (id) => github?.isAuto(id) ?? false,
+    slackReplacement: (id, failed) => github?.slackReplacement(id, failed),
     ownerJoined: (id) => github?.ownerJoined(id),
     afterReply: async (row, info) => github?.afterReply(row, info),
     announcePr: async (row, url) => (github ? github.announcePr(row, url) : false),

@@ -40,7 +40,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      - Every AI finding has been handled.
      - Every AI reviewer that reviewed the PR has reviewed the latest commit, or 20 minutes have passed.
      - No person has asked for changes.
-     - No automatic review turn has failed, and the conversation isn't waiting on an answer from you.
+     - No automatic review turn has failed, automatic fixes aren't paused, and the conversation
+       isn't waiting on an answer from you.
 
      The ping lists what's still open for you to decide, with the most urgent first:
      1. Findings the agent was given but didn't answer, marked "not answered". The headline says
@@ -66,7 +67,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      in the same Slack thread and the same agent thread.
      - When the conversation is a DM, your comment is copied into the thread and so is the answer.
      - In a channel, only links are posted (to your comment, then to the answer on GitHub), because
-       people there may not have access to the repo.
+       people there may not have access to the repo. That holds when the turn fails or asks you
+       something too.
      - If the agent is busy, the turn runs as soon as it's free.
    - Anywhere else, a new conversation starts in your DM with Cookie. If the issue asks for a change,
      the agent opens a draft PR that says `Closes #N`, and that PR gets the card and review handling.
@@ -83,7 +85,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    | `rerun` | Reruns the failed CI jobs |
    | `ready` | Marks a draft PR ready for review |
 
-   `stop` keeps its meaning and also pauses automatic fixes.
+   `stop` keeps its meaning and also pauses automatic fixes. Stopping an automatic turn undoes
+   what it booked, the same way a failed one does.
 
 ## Who can make it act (trust)
 
@@ -231,6 +234,8 @@ Jira hooks join that list.
 | `afterReply(row, { reply, result, media, prOpened, quiet, auto })` | both | Jira copies replies to the ticket. GitHub posts `/cook` answers and finding replies. `auto` marks a turn nobody typed, even when it failed and was posted. Once the owner writes in the thread during one, `auto` is false: the reply is theirs, so Jira copies it. |
 | `prChanged(row, "MERGED" \| "CLOSED")` | Jira | Fed by the supervisor's existing PR poll, the one source of merge events. The GitHub watcher only edits the card. |
 | `notes(row)` | Jira | Standing lines added to every prompt |
+| `isAuto` | GitHub | Sets `afterReply`'s `auto`: true only for review and CI fixes. A `/cook` answer is your own, even when it's quiet in a channel. |
+| `slackReplacement` | GitHub | A channel `/cook` turn that fails or asks something posts a link, not text from the repo |
 | `isQuiet`, `ownerJoined`, `announcePr` | GitHub | Automatic turns, and the PR card that replaces the "PR opened" message (`prOpened` is still `true` in `afterReply`) |
 
 **At merge (not done yet on `feat/jira`):**
@@ -272,6 +277,10 @@ install paths.
   The cost is at most one extra fix attempt, within the budget.
 - **AI findings on a real PR.** These were tested only from saved answers of real public PRs
   (`test/fixtures/github/`). CodeRabbit rate-limited the sandbox repo during testing.
+
+- **One PR per conversation.** When the agent opens a second PR in the same conversation, that one
+  is watched and the first PR's card says it no longer is. A `/cook` on the first PR watches it again,
+  in its own conversation.
 
 ## Later
 
