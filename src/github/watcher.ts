@@ -141,15 +141,26 @@ export class GithubWatcher implements SupervisorHooks {
     const toldOwner = origin.kind === "ci" && (!info.result || info.result.status === "failed" || info.result.status === "needs_input");
     if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { stuck: `nofix:${watch.headSha}` } : {}) });
     if (origin.kind === "review") {
+      const items = JSON.parse(origin.items ?? "[]") as string[];
       if (!info.result || info.result.status === "failed") {
-        // A review turn that failed or crashed: the owner was tagged with the failure. It isn't run
-        // again by itself (a failing agent would ping every minute): `retry` runs this turn again
-        // (still quiet, replies still posted), `resume` hands its findings to a fresh one. The round
-        // it used is given back.
+        // A review turn that failed or crashed (the owner was tagged with the failure). It isn't run
+        // again by itself: a failing agent would ping every minute. Its findings count as not handled
+        // again (so nothing is lost, and Ready waits), the budget it used is given back, and automatic
+        // review fixes on this PR wait for `retry` (this turn again, still quiet) or `resume` (a
+        // fresh one). CI fixes carry on.
+        gstore.unsee(...items);
         gstore.setOrigin(origin);
-        if (watch) gstore.updateWatch(row.id, { stuck: "failed", rounds: Math.max(0, watch.rounds - 1) });
+        if (watch) {
+          gstore.updateWatch(row.id, {
+            stuck: "failed",
+            ...(origin.major ? { rounds: Math.max(0, watch.rounds - 1) } : { polish: Math.max(0, watch.polish - 1) }),
+          });
+          if (watch.stuck !== "failed") await this.#ping(row, ghLines.reviewFailed(`<@${row.requesterId}>`, watch.prUrl));
+        }
         return;
       }
+      // A turn that worked (a `retry` of a failed one, too): its findings are handled.
+      gstore.markSeen(...items);
       if (watch?.stuck === "failed") gstore.updateWatch(row.id, { stuck: null });
       await this.#postFindingReplies(row, origin, info.result);
     }
@@ -196,10 +207,7 @@ export class GithubWatcher implements SupervisorHooks {
     if (word === "resume") {
       // A failed review turn's findings go to a fresh turn.
       const o = gstore.origin(row.id);
-      if (o?.kind === "review" && row.status !== "running" && row.status !== "queued") {
-        gstore.unsee(...(JSON.parse(o.items ?? "[]") as string[]));
-        gstore.clearOrigin(row.id);
-      }
+      if (o?.kind === "review" && row.status !== "running" && row.status !== "queued") gstore.clearOrigin(row.id);
       gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null });
       return ghLines.resumed(settings.maxRounds);
     }
@@ -302,8 +310,9 @@ export class GithubWatcher implements SupervisorHooks {
     if (fresh.length || bodyReviews.length || isFailing(snap.ci)) patch.readySha = null;
     let started = false;
 
-    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed") {
-      if (fresh.length || bodyReviews.length) {
+    if (mine && !w.paused && idle && !firstLook) {
+      // A failed review turn waits for `retry` or `resume`; CI fixes don't.
+      if ((fresh.length || bodyReviews.length) && w.stuck !== "failed") {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
           if (w.stuck === "rounds" || (await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds)))) patch.stuck = "rounds";
@@ -313,7 +322,7 @@ export class GithubWatcher implements SupervisorHooks {
         } else {
           const prompt = reviewPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap, findings: fresh, reviewIds: bodyReviews.map((r) => r.id) });
           const items = [...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`)];
-          if (await this.#auto(row, "review", snap, prompt, items)) {
+          if (await this.#auto(row, "review", snap, prompt, items, major)) {
             started = true;
             gstore.markSeen(...items);
             Object.assign(patch, major ? { rounds: w.rounds + 1 } : { polish: w.polish + 1 });
@@ -390,10 +399,10 @@ export class GithubWatcher implements SupervisorHooks {
     return false;
   }
 
-  async #auto(row: RequestRow, kind: "review" | "ci", snap: PrSnapshot, prompt: string, items: string[] = []): Promise<boolean> {
+  async #auto(row: RequestRow, kind: "review" | "ci", snap: PrSnapshot, prompt: string, items: string[] = [], major = false): Promise<boolean> {
     const { gstore, runs } = this.#d;
     const pr = parsePrUrl(snap.url)!;
-    gstore.setOrigin({ requestId: row.id, kind, repo: pr.repo, number: pr.number, commentId: null, commentKind: null, items: JSON.stringify(items) });
+    gstore.setOrigin({ requestId: row.id, kind, repo: pr.repo, number: pr.number, commentId: null, commentKind: null, items: JSON.stringify(items), major: major ? 1 : 0 });
     const ok = await runs.submitAuto(row, prompt).catch((err) => {
       this.#d.log(`starting a ${kind} turn for ${row.id} failed`, err);
       return false;

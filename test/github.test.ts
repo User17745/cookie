@@ -1078,6 +1078,41 @@ describe("GithubWatcher", () => {
     expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(1);
   });
 
+  it("after a failed review turn: one ping, a card line, CI fixes carry on, and the budget given back to match", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.findings = [finding({ severity: "minor" })];
+    await w.poll();
+    expect(gstore.watch("r1")).toMatchObject({ polish: 1, rounds: 0 });
+    await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+    expect(gstore.watch("r1")).toMatchObject({ polish: 0, rounds: 0, stuck: "failed" });
+    expect(slack.posts.filter((p) => p.text.includes("review fix on"))).toHaveLength(1);
+    idle();
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: null }];
+    await w.poll();
+    minutes(4);
+    await w.poll();
+    expect(runs.autos.map((a) => a.prompt.split(" ")[0])).toEqual(["AI", "CI"]); // the CI fix still ran
+    expect(slack.updates.at(-1)!.text).toContain("Fixing CI"); // working state while it runs
+    idle();
+    gh.snap.ci = "SUCCESS";
+    await w.poll();
+    expect(slack.updates.at(-1)!.text).toContain("last review fix failed");
+    expect(slack.posts.filter((p) => p.text.includes("review fix on"))).toHaveLength(1);
+  });
+
+  it("findings of a failed review turn aren't lost when a /cook takes over the conversation", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.findings = [finding()];
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+    idle();
+    w.ownerJoined("r1"); // the owner asks "what happened?"
+    expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
+    await w.poll();
+    expect(runs.autos).toHaveLength(2);
+  });
+
   describe("/cook comments", () => {
     const comment = (over: Partial<GhComment> = {}): GhComment => ({
       id: 501,
@@ -1359,8 +1394,8 @@ class SupT3 implements T3Port {
   async ask() {
     return "QUEUE";
   }
-  finish(runId: string, text: string) {
-    this.view = { ...this.view, status: "completed", latestRunId: runId, messages: [{ role: "assistant", runId, text }] };
+  finish(runId: string, text: string, status = "completed") {
+    this.view = { ...this.view, status, latestRunId: runId, messages: [{ role: "assistant", runId, text }] };
   }
 }
 
@@ -1426,5 +1461,19 @@ describe("Supervisor with GitHub support", () => {
     t3.finish("run:3", `I need to know which API version to target.\n\`\`\`json reply-result\n${JSON.stringify({ status: "needs_input" })}\n\`\`\``);
     await sup.tick();
     expect(slack.posts.at(-1)!.text).toBe("<@U1> I need to know which API version to target.");
+
+    // A failed automatic turn, then `retry`: quiet (no queue notice or status line) until it finishes.
+    const h = finding();
+    gh.snap.findings.push(h);
+    store.update(store.listByStatus("needs_input")[0]!.id, { status: "done" });
+    await watcher.poll();
+    t3.finish("run:4", "API Error: overloaded", "failed");
+    await sup.tick();
+    const failedRow = store.listByStatus("failed")[0]!;
+    const posted = slack.posts.length;
+    await sup.retry(failedRow);
+    now += 60_000;
+    await sup.tick();
+    expect(slack.posts.slice(posted).map((p) => p.text)).toEqual([]);
   });
 });

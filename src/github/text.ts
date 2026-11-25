@@ -219,6 +219,7 @@ export function renderCard(c: CardInput): string {
   else if (c.working === "review") out.push("⏳ _Working through the review comments…_");
   else if (c.working === "ci") out.push("⏳ _Fixing CI…_");
   else if (watch.paused) out.push("⏸️ Auto-fix paused. Reply `resume` to turn it back on.");
+  else if (watch.stuck === "failed") out.push("⚠️ The last review fix failed. Reply `retry` or `resume`.");
   else if (watch.rounds) out.push(`Review round ${watch.rounds} of ${c.maxRounds}`);
   return out.join("\n");
 }
@@ -270,6 +271,8 @@ export const ghLines = {
       ? `${who} I couldn't post my answer on <${url}|GitHub> (GitHub kept refusing for hours). It's here in Slack only.`
       : `${who} a reply on a review comment wasn't posted on <${url}|the PR> (GitHub kept refusing for hours). The fix itself was pushed; the thread just has no answer.`,
   answeredInSlack: "Answered in Slack, where the conversation continued.",
+  reviewFailed: (who: string, url: string) =>
+    `${who} the review fix on <${url}|the PR> failed, so I've stopped fixing review comments there. Reply \`retry\` to run it again, or \`resume\` to start fresh. CI fixes carry on.`,
   paused: "⏸️ Paused: I won't fix review comments or CI on this PR until you reply `resume`.",
   resumed: (rounds: number) => `▶️ Back on: I'll handle AI review comments and CI on this PR again (${rounds} more rounds).`,
   rerun: (n: number) => (n ? `🔁 Rerunning ${n} failed CI ${n === 1 ? "run" : "runs"}.` : "Nothing to rerun: no failed GitHub Actions runs on the latest commit."),

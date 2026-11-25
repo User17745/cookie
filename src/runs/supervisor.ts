@@ -310,8 +310,10 @@ export class Supervisor {
     const prompt = row.t3ThreadId
       ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.`
       : row.lastPrompt;
-    const updated = store.update(row.id, { status: "queued", pendingPrompt: prompt, statusMsgTs: null, pendingStatus: lines.retrying, error: null });
-    await this.#queueNotice(updated);
+    // An automatic turn (GitHub) is retried quietly too: no queue notice or status line.
+    const quiet = this.#isQuiet(row.id);
+    const updated = store.update(row.id, { status: "queued", pendingPrompt: prompt, statusMsgTs: null, pendingStatus: quiet ? null : lines.retrying, error: null });
+    if (!quiet) await this.#queueNotice(updated);
     await this.pump();
   }
 

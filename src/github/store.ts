@@ -59,6 +59,8 @@ export interface Origin {
   joined?: number;
   /** A review turn: the "seen" keys of what it was given, JSON (retried if the turn fails). */
   items?: string | null;
+  /** A review turn: 1 when it used a review round (major findings), 0 when a polish turn. */
+  major?: number;
 }
 
 /**
@@ -133,7 +135,7 @@ export class GithubStore {
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#table("gh_seen", `key TEXT PRIMARY KEY, at INTEGER NOT NULL`);
     this.#table("gh_origin", `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
-      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0, items TEXT`);
+      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0, items TEXT, major INTEGER NOT NULL DEFAULT 0`);
     // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
     this.#table("gh_link", `target TEXT PRIMARY KEY, requestId TEXT NOT NULL`);
     // Per repo and kind of comment: comments are read from here on.
@@ -199,8 +201,8 @@ export class GithubStore {
 
   setOrigin(o: Origin): void {
     this.#db
-      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined, items) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind, o.joined ?? 0, o.items ?? null);
+      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined, items, major) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind, o.joined ?? 0, o.items ?? null, o.major ?? 0);
   }
 
   joinOrigin(requestId: string): void {
