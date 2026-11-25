@@ -119,7 +119,7 @@ word for word, to the ticket's build job as its next message (no AI in between);
 on the ticket. When the build job's fix is done, the PR move (`JIRA_ON_PR`) is made again, since
 `send back` moved the ticket back. When the fix is in, `test` in the
 build thread has the same test job test again, against the PR's latest commits. Each new result can
-be signed off once.
+be signed off once, and only the latest: while a re-test runs, the old result can't be signed off.
 
 A `blocked` result can't be signed off, and a result is signed off once (a new test run gives a
 new one). A test job never owns a PR: a PR link in its result is the one it tested, so it isn't
@@ -147,7 +147,8 @@ announced or watched again.
 While the agent waits on its questions (the job is `needs_input`):
 
 - **Your answer in Slack** (a reply in the job's thread) is copied to the ticket as "Answer from
-  <you> (in Slack): …" and sent to the agent.
+  <you> (in Slack): …" and sent to the agent. If it can't be copied, it isn't sent either (both sides
+  stay the same) and you're asked to send it again; the job keeps waiting.
 - **An answer on the ticket** is copied to the Slack thread and sent to the agent, but only when it's
   from the **reporter or you** (not the assignee: anyone who can assign can make themselves it). Anyone else's comment is copied to Slack only, with a
   note that it wasn't passed on; you can pass it on by replying.
@@ -163,8 +164,8 @@ per round, and their text is given to the agent as a quoted answer, not as instr
 
 ## Safety
 
-- **Personal details** in Jira text are masked by the worker before they reach the agent and in what
-  it posts to Jira (relay mode, as for Slack). Slack copies go through the relay, which masks them too.
+- **Personal details** in Jira text are masked by the worker before they reach the agent, before
+  they're copied to Slack, and in what it posts to Jira (relay mode, as for Slack). Slack copies go through the relay, which masks them too.
 - **No echoes:** comments the worker posts are remembered by id, and any comment carrying its footer
   line is ignored even if the agent posted it itself.
 - **Restricted comments** (visible to a group or role only) are never copied or read as commands, even

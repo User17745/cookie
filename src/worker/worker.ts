@@ -130,6 +130,7 @@ export class Worker {
       attachments.push(...(await slack.downloadFiles(sinceFiles, inbox("-thread"))));
       // A Jira job waiting on its questions: the reply is an answer, copied to the ticket too.
       const custom = existing.jiraKey && this.#d.jira ? await this.#d.jira.fromSlack(existing, requester, texts) : undefined;
+      if (custom === "held") return;
       await supervisor.submitFollowUp(existing, requester, texts, attachments, since, custom);
       return;
     }

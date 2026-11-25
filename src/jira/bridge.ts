@@ -183,13 +183,14 @@ export class JiraBridge {
         // ticket with no job yet gets its mode from its status.
         const latest = ev.mode ? undefined : store.findByJira(ev.key);
         const m: JobMode = ev.mode ?? (latest ? mode(latest) : isQaStatus(issue.status, config.qaStatuses) ? "test" : "build");
-        store.setJiraState(`unwatched:${ev.key}`, "");
         const existing = latest ?? store.findByJira(ev.key, m);
         // A closed ticket asks first: a new job, or the label put back on (a comment to an existing job is deliberate).
         if (!ev.mode && issue.statusCategory === "done" && (!existing || ev.via === "label")) {
           await this.#dmOwner(jiraLines.closed(ev.key, this.#url(ev.key), issue.status));
           return;
         }
+        // Accepted: the ticket is followed again (if it wasn't).
+        store.setJiraState(`unwatched:${ev.key}`, "");
         if (existing) {
           // The label put back with nothing to do: follow the ticket again, without a turn.
           if (ev.via === "label" && !ev.text) {
@@ -198,7 +199,7 @@ export class JiraBridge {
           }
           const requester = await this.#requester();
           const note = ev.text || "(handed over again, with no note)";
-          await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, ev.raw ?? note, this.#commentUrl(ev.key, ev.id)));
+          await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)));
           store.update(existing.id, { jiraPost: 1 });
           await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, (ctx) =>
             buildJiraFollowUp(ev.key, [{ who: requester.name, text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
@@ -233,7 +234,8 @@ export class JiraBridge {
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.restrictedComment(who, url));
           return;
         }
-        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.comment(who, ev.text, url));
+        // Masked here, before it leaves the worker (the relay masks again).
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.comment(who, this.#clean(ev.text), url));
         if (row.status !== "needs_input") return;
         // Only the reporter (who the questions were addressed to) or the owner may resume the agent,
         // once per round of questions: the job leaves needs_input as soon as the answer is sent. Not
@@ -432,7 +434,8 @@ export class JiraBridge {
         // A re-test (e.g. after a fix): the same test job tests again, against the current PR.
         const requester = await this.#requester();
         const prUrl = row.prUrl ?? undefined;
-        this.#d.store.update(existing.id, { jiraPost: 1 });
+        // The old result is void once a re-test starts.
+        this.#d.store.update(existing.id, { jiraPost: 1, jiraQa: null, jiraSigned: 0 });
         await this.#d.supervisor.submitFollowUp(existing, requester, ["Test it again"], undefined, undefined, (ctx) =>
           buildRetest(row.jiraKey!, prUrl, ctx),
         );
@@ -452,14 +455,15 @@ export class JiraBridge {
    * an answer: it's copied to the ticket, and the agent is told so. Returns the prompt to use, or
    * undefined for an ordinary follow-up.
    */
-  async fromSlack(row: RequestRow, requester: Requester, texts: string[]): Promise<((ctx: PromptContext) => string) | undefined> {
+  async fromSlack(row: RequestRow, requester: Requester, texts: string[]): Promise<((ctx: PromptContext) => string) | "held" | undefined> {
     if (!row.jiraKey || row.status !== "needs_input" || this.#unwatched(row.jiraKey)) return undefined;
     const text = texts.join("\n\n");
     try {
       await this.#comment(row.jiraKey, toAdf(jiraLines.slackAnswer(requester.name, this.#clean(text))), requester.name);
     } catch (err) {
-      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(row.jiraKey, errText(err)));
-      return undefined;
+      // Not copied, so not sent either: both sides keep reading the same. The job keeps waiting.
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerHeld(row.jiraKey, errText(err)));
+      return "held";
     }
     this.#d.store.update(row.id, { jiraPost: 1 });
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerCopied(row.jiraKey, this.#url(row.jiraKey)));
@@ -470,6 +474,15 @@ export class JiraBridge {
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
   async verdict(row: RequestRow, pass: boolean, reason?: string): Promise<void> {
     const key = row.jiraKey!;
+    if (this.#unwatched(key)) {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unfollowed(key));
+      return;
+    }
+    // Only the latest finished result counts: not while a test runs (its old result is void).
+    if (row.status === "running" || row.status === "queued") {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.testRunning);
+      return;
+    }
     if (row.jiraMode !== "test" || !row.jiraQa || row.jiraQa === "blocked") {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.nothingToSignOff);
       return;
@@ -603,12 +616,15 @@ export class JiraBridge {
 
   /** Posts a comment with the footer, and remembers it so it's never read back as an event. */
   async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null): Promise<void> {
+    // The last line of defence: nothing is posted on a ticket the owner stopped following.
+    if (this.#unwatched(key)) throw new Error("you stopped following this ticket");
     const id = await this.#d.jira.comment(key, withAdfFooter(doc, jiraLines.footer(owner, prUrl)));
     this.#d.store.markJiraSeen(`comment:${id}`);
   }
 
   /** Makes a move by transition or status name. Returns a short line saying what happened (never throws for a refused move). */
   async #move(key: string, name: string): Promise<string> {
+    if (this.#unwatched(key)) return jiraLines.moveFailed(name, "you stopped following this ticket");
     const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
     const options = await this.#d.jira.transitions(key);
     const t = options.find((o) => norm(o.name) === norm(name)) ?? options.find((o) => norm(o.to) === norm(name));

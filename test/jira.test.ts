@@ -522,7 +522,7 @@ describe("JiraBridge", () => {
     const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
     expect(jira.text()).toContain("Answer from Abhishek (in Slack):");
     expect(jira.text()).toContain("4.2");
-    await sup.submitFollowUp(store.get(row.id)!, owner, ["4.2"], undefined, undefined, custom);
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["4.2"], undefined, undefined, custom as Exclude<typeof custom, "held">);
     expect(t3.sent.at(-1)!.prompt).toContain("received in Slack (already copied to the Jira ticket");
     // Ordinary chat (not waiting on questions) isn't copied.
     expect(await bridge.fromSlack({ ...store.get(row.id)!, status: "done" }, owner, ["thanks"])).toBeUndefined();
@@ -561,7 +561,7 @@ describe("JiraBridge", () => {
     await sup.submitFollowUp(store.get(row.id)!, owner, ["should we close it?"]);
     await agentSays("t1", "run:3", `Which status?${result({ status: "needs_input" })}`);
     const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["Tested and Closed"]);
-    await sup.submitFollowUp(store.get(row.id)!, owner, ["Tested and Closed"], undefined, undefined, custom);
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["Tested and Closed"], undefined, undefined, custom as Exclude<typeof custom, "held">);
     before = jira.posted.length;
     await agentSays("t1", "run:4", `Ok, it can go to Tested and Closed.${result({ status: "answered" })}`);
     expect(jira.posted.length).toBe(before + 1);
@@ -680,7 +680,7 @@ describe("JiraBridge", () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
-    expect(slack.inThread(row.threadTs).join("\n")).toContain("and sent to the agent as an answer");
+    expect(slack.inThread(row.threadTs).join("\n")).toContain("as your answer");
   });
 
   it("after the label comes off, nothing more goes on the ticket", async () => {
@@ -883,6 +883,69 @@ describe("JiraBridge", () => {
     jira.say("BUG-1", OTHER, "after close");
     await bridge.poll();
     expect(slack.posts.some((p) => p.text.includes("after close"))).toBe(false);
+  });
+
+  it("`@cookie approve` on the ticket after unfollowing writes nothing", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    await handOver();
+    await agentSays("t1", "run:1", `ok${result({ status: "done", qa: "pass" })}`);
+    now += 60_000;
+    jira.label("BUG-1", OWNER, false);
+    await bridge.poll();
+    const posted = jira.posted.length;
+    const moves = jira.moves.length;
+    now += 60_000;
+    jira.say("BUG-1", OWNER, "@cookie approve");
+    await bridge.poll();
+    expect(jira.posted.length).toBe(posted);
+    expect(jira.moves.length).toBe(moves);
+  });
+
+  it("re-labelling a closed ticket keeps it unfollowed", async () => {
+    await handOver();
+    now += 60_000;
+    jira.move("BUG-1", "Tested and Closed", OTHER, "done");
+    await bridge.poll();
+    now += 60_000;
+    jira.label("BUG-1", OWNER, false);
+    jira.label("BUG-1", OWNER);
+    await bridge.poll();
+    expect(store.jiraState("unwatched:BUG-1")).toBe("1");
+  });
+
+  it("masks personal details in Jira comments before they go to Slack", async () => {
+    make(true);
+    const row = await handOver();
+    now += 60_000;
+    jira.say("BUG-1", OTHER, "ping me at ravi@example.com");
+    await bridge.poll();
+    const said = slack.inThread(row.threadTs).join("\n");
+    expect(said).not.toContain("ravi@example.com");
+    expect(said).toContain("ping me at");
+  });
+
+  it("an old result can't be signed off once a re-test starts", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `pass${result({ status: "done", qa: "pass" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test"); // re-test starts
+    const moves = jira.moves.length;
+    await bridge.slackCommand(store.get(test.id)!, "approve");
+    expect(jira.moves.length).toBe(moves);
+    expect(slack.last()).toContain("A test is running");
+  });
+
+  it("a Slack answer that can't be copied to the ticket isn't sent to the agent", async () => {
+    const row = await handOver();
+    await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
+    jira.comment = async () => {
+      throw new Error("403 Forbidden");
+    };
+    expect(await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"])).toBe("held");
+    expect(slack.last()).toContain("haven't sent it to the agent");
+    expect(store.get(row.id)!.status).toBe("needs_input");
   });
 
   it("`take` from Slack works on the ticket in the DM and points there", async () => {
