@@ -98,7 +98,9 @@ export function buildJiraFollowUp(
   const other = opts.from === "Jira" ? "the Slack thread" : "the Jira ticket";
   const head = opts.answer
     ? `Answers to your questions, received in ${opts.from} (already copied to ${other}; you don't need to copy them):`
-    : `From ${ctx.ownerName}, on the Jira ticket ${key}:`;
+    : opts.from === "Slack"
+      ? `From ${ctx.ownerName}, in Slack, about the Jira ticket ${key} (already copied to the ticket):`
+      : `From ${ctx.ownerName}, on the Jira ticket ${key}:`;
   return [
     head,
     ...items.map((i) => `${i.who}: ${i.text.trim()}`),

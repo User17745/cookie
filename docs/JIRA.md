@@ -116,10 +116,16 @@ Unset means "don't move". A QA verdict decides whether work ships, so it waits f
 `approve` / `send back` in the test job's Slack thread, or `@cookie approve` / `@cookie send back` on
 the ticket (exactly those words). **The QA loop:** `send back` (optionally `send back: <reason>`) passes the test report and your reason,
 word for word, to the ticket's build job as its next message (no AI in between); the reason also goes
-on the ticket. If the build's PR is already merged (QA usually runs on staging after a merge), the
+on the ticket. If the build's PR is already merged or closed (QA usually runs on staging after a merge), the
 agent is told to open a new PR (`BUG-123: …`) rather than push to the merged one. When the fix is on
 a PR that can still merge (a new one, or the still-open one), the PR move (`JIRA_ON_PR`) is made
-again, and that PR's merge makes the merge move. When the fix is in, `test` in the
+again, and that PR's merge makes the merge move. If the fix ends up anywhere else, Slack says the
+ticket wasn't moved and why.
+
+A `take BUG-123 <note>` to a ticket that already has a job is commented on the ticket ("From <you>
+(in Slack): …") before it goes to the agent. On Jira, your own `@cookie <note>` to a job waiting on
+its questions is a new instruction, not an answer; a plain comment from you or the reporter is the
+answer. When the fix is in, `test` in the
 build thread has the same test job test again, against the PR's latest commits. Each new result can
 be signed off once, and only the latest: while a re-test runs, the old result can't be signed off.
 
@@ -146,8 +152,8 @@ announced or watched again.
 
 **Command words in Slack threads:** while a job waits on its questions, every reply is an answer,
 even "approve". Otherwise `approve` / `send back` sign off only in a test job's thread (in a build
-thread they point there), and `test` works as above, except while the build job is still working
-(its fix isn't in yet). `test BUG-123` anywhere takes the same re-test path. On Jira, `@cookie test`
+thread they point there), and `test` works as above. Every way of asking for a test (`test` in a thread, `test BUG-123`,
+`@cookie test`) waits while a test is running or the build job is still making its fix, and says so. On Jira, `@cookie test`
 is an explicit command, so it re-tests even when the test job is waiting on a question (a reply in
 the Slack thread would be an answer there). ✅ is added only when a command worked; when it
 can't run, the reason is posted in the thread you typed in.

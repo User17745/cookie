@@ -56,6 +56,7 @@ export const jiraLines = {
   sentBackToBuild: (key: string, permalink: string | undefined) =>
     `↩️ ${key} was sent back from ${permalink ? `<${permalink}|testing>` : "testing"}. The test report went to the agent, word for word, to fix. Reply \`test\` here once the fix is in to test it again.`,
   reportPassed: "the report went to the build job to fix",
+  fixNotOnOpenPr: "the fix isn't on an open PR, so the ticket wasn't moved (ask for a new PR to move it forward)",
   postFailed: (key: string, why: string) => `⚠️ I couldn't post this on ${key}: ${why}`,
   /** After a test result: the reply that matches the verdict first. */
   signOff: (verdict: "pass" | "fail", pass?: string, fail?: string) => {
@@ -77,6 +78,7 @@ export const jiraLines = {
     m === "test" ? "Picked up for testing. The results will be posted here." : "Picked up. Questions, if any, and the result will be posted here.",
   questionsIntro: "has a few questions before going ahead:",
   slackAnswer: (who: string, text: string) => `Answer from ${who} (in Slack):\n\n${text}`,
+  slackNote: (who: string, text: string) => `From ${who} (in Slack):\n\n${text}`,
   prComment: (state: "MERGED" | "CLOSED", url: string) => (state === "MERGED" ? `PR merged: ${url}` : `PR closed without merging: ${url}`),
   verdictComment: (who: string, pass: boolean, reason?: string) => (pass ? `QA approved by ${who}.` : `QA: sent back by ${who}.${reason ? `\n\nReason: ${reason}` : ""}`),
   footer: (owner: string, prUrl?: string | null) => `Posted by ${owner}'s ${footerMark()}${prUrl ? ` · PR: ${prUrl}` : ""}`,

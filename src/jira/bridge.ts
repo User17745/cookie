@@ -206,8 +206,9 @@ export class JiraBridge {
           // Handed to a test job again: a re-test, the same as `test` in Slack.
           if (mode(existing) === "test") {
             await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || "someone", this.#clean(ev.raw ?? ev.text), this.#commentUrl(ev.key, ev.id)));
-            if (existing.status === "running" || existing.status === "queued") {
-              await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.testRunning);
+            const blocked = this.#testBlocked(ev.key, existing);
+            if (blocked) {
+              await this.#d.slack.post(existing.channel, existing.threadTs, blocked);
               return;
             }
             await this.#retest(existing, ev.text);
@@ -420,7 +421,8 @@ export class JiraBridge {
       const say = (line: string) => this.#d.slack.post(origin.channel, origin.threadTs, line);
       // `test BUG-123` again: the same re-test as everywhere else.
       if (want === "test") {
-        if (existing.status === "running" || existing.status === "queued") await say(jiraLines.testRunning);
+        const blocked = this.#testBlocked(key, existing);
+        if (blocked) await say(blocked);
         else {
           await this.#retest(existing, note);
           await say(jiraLines.retesting(key, existing.permalink ?? undefined));
@@ -429,6 +431,12 @@ export class JiraBridge {
       }
       await say(jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined, !!note));
       if (note) {
+        // On the ticket too, so people there see what the reply answers.
+        try {
+          await this.#comment(key, toAdf(jiraLines.slackNote((await this.#requester()).name, this.#clean(note))), (await this.#requester()).name);
+        } catch (err) {
+          await say(jiraLines.postFailed(key, errText(err)));
+        }
         store.update(existing.id, { jiraPost: 1 });
         await this.#d.supervisor.submitFollowUp(existing, await this.#requester(), [note], undefined, undefined, (ctx) =>
           buildJiraFollowUp(key, [{ who: ctx.ownerName, text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
@@ -479,17 +487,12 @@ export class JiraBridge {
       const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
       return (await this.verdict(row, APPROVE.test(t), reason)) ? "done" : "refused";
     }
-    // test: not while the build job is still working (its fix isn't in yet).
-    const buildJob = row.jiraMode === "test" ? this.#d.store.findByJira(key, "build") : row;
-    if (buildJob && (buildJob.status === "running" || buildJob.status === "queued")) {
-      await say(jiraLines.buildRunning(key));
+    const blocked = this.#testBlocked(key, testJob);
+    if (blocked) {
+      await say(blocked);
       return "refused";
     }
     if (testJob) {
-      if (testJob.status === "running" || testJob.status === "queued") {
-        await say(jiraLines.testRunning);
-        return "refused";
-      }
       await this.#retest(testJob, "");
       if (testJob.id !== row.id) await say(jiraLines.retesting(key, testJob.permalink ?? undefined));
       return "done";
@@ -497,6 +500,17 @@ export class JiraBridge {
     const issue = await this.#d.jira.issue(key);
     await this.startJob({ issue, mode: "test", instruction: "", via: "Slack", origin: { channel: row.channel, threadTs: row.threadTs } });
     return "done";
+  }
+
+  /**
+   * Why a test can't start now, or null: a test is already running, or the build job is still making
+   * its fix (a result would be against old code). The same check for every way a test is asked for.
+   */
+  #testBlocked(key: string, testJob?: RequestRow): string | null {
+    const busy = (r?: RequestRow) => !!r && (r.status === "running" || r.status === "queued");
+    if (busy(testJob)) return jiraLines.testRunning;
+    if (busy(this.#d.store.findByJira(key, "build"))) return jiraLines.buildRunning(key);
+    return null;
   }
 
   /** The test job tests again, against the build job's current PR. The old result is void. */
@@ -575,7 +589,8 @@ export class JiraBridge {
       this.#d.store.update(build.id, { jiraPost: 1 });
       // When its fix is done, the PR move is made again (the ticket was moved back).
       this.#d.store.setJiraState(`sentBack:${build.id}`, "1");
-      const merged = build.prState === "MERGED";
+      // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
+      const merged = build.prState === "MERGED" || build.prState === "CLOSED";
       await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, (ctx) => buildSentBack(key, requester.name, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
       await this.#d.slack.post(build.channel, build.threadTs, jiraLines.sentBackToBuild(key, row.permalink ?? undefined));
       extra.push(jiraLines.reportPassed);
@@ -621,6 +636,7 @@ export class JiraBridge {
         (status === "done" || status === "answered") && this.#d.store.jiraState(`sentBack:${row.id}`) === "1" && (info.prOpened || (!!row.prUrl && row.prState === "OPEN"));
       if (mode(row) === "build" && (info.prOpened || fixedAfterSendBack) && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
       if (fixedAfterSendBack) this.#d.store.setJiraState(`sentBack:${row.id}`, "");
+      else if (status === "done" && this.#d.store.jiraState(`sentBack:${row.id}`) === "1") extra.push(jiraLines.fixNotOnOpenPr);
     } catch (err) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
       return;

@@ -1068,6 +1068,45 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("still working");
   });
 
+  it("every way of asking for a test waits while the build job is still working", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    await agentSays("t2", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
+    await sup.submitFollowUp(store.get(build.id)!, owner, ["fixing"]); // the build job is working again
+    const sent = t3.sent.length;
+    await bridge.startFromSlack("test BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
+    expect(slack.last()).toContain("still working");
+    now += 60_000;
+    jira.say("BUG-1", OWNER, "@cookie test");
+    await bridge.poll();
+    expect(slack.last()).toContain("still working");
+    expect(t3.sent.length).toBe(sent);
+  });
+
+  it("a `take` note to an existing job goes on the ticket, and the agent knows it's from Slack", async () => {
+    await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done" })}`);
+    await bridge.startFromSlack("take BUG-1 also cover tablets", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
+    expect(jira.text()).toContain("From Abhishek (in Slack):");
+    expect(jira.text()).toContain("also cover tablets");
+    expect(t3.sent.at(-1)!.prompt).toContain("in Slack, about the Jira ticket BUG-1");
+  });
+
+  it("a send-back fix that isn't on an open PR says why the ticket didn't move", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    prState = "MERGED";
+    now += 10 * 60_000;
+    await sup.tick();
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
+    await bridge.slackCommand(store.get(test.id)!, "send back");
+    await agentSays("t1", "run:2", `Pushed to the old branch.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(slack.last()).toContain("isn't on an open PR");
+  });
+
   it("`take` from Slack works on the ticket in the DM and points there", async () => {
     const origin = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
     expect(await bridge.startFromSlack("take BUG-1 start with the iOS app", origin)).toBe(true);
