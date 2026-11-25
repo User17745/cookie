@@ -635,11 +635,11 @@ export class JiraBridge {
     this.#d.store.setJiraState(`started:${row.id}`, "1");
     try {
       const line = await this.#move(key, target);
-      if (announce) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), [line]));
+      if (announce) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.workStarted(key, this.#url(key), line));
       return line;
     } catch (err) {
       const line = jiraLines.moveFailed(target, errText(err));
-      if (announce) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), [line]));
+      if (announce) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.workStarted(key, this.#url(key), line));
       return line;
     }
   }

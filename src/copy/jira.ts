@@ -35,6 +35,8 @@ export const jiraLines = {
   /** After a reply went on the ticket: what happened there, in one line. */
   posted: (key: string, url: string, extra: string[]) => `📝 Copied to ${link(url, key)}${extra.length ? ` · ${extra.join(" · ")}` : ""}.`,
   movedTo: (to: string) => `moved to *${to}*`,
+  /** The start move, made when the agent starts work. */
+  workStarted: (key: string, url: string, line: string) => `▶️ Work started on ${link(url, key)}: ${line}.`,
   moveUnavailable: (name: string, available: string[]) => `couldn't move it to "${name}" (moves available now: ${available.join(", ") || "none"})`,
   pickedUp: (key: string, url: string, extra: string[]) => `📌 Picked up ${link(url, key)}${extra.length ? `: ${extra.join(" · ")}` : ""}.`,
   receiptPosted: "noted on the ticket",
