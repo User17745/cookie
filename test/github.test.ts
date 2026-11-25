@@ -312,11 +312,14 @@ class FakeGh implements GhPort {
   }
   editors = new Map<string, string | null>();
   async editedBy(nodeId: string) {
+    if (this.failEditedBy) throw new Error("HTTP 403 rate limit");
     return this.editors.get(nodeId) ?? null;
   }
+  issueOver: Partial<GhIssue> = {};
   async issue(repo: string, number: number): Promise<GhIssue> {
-    return { title: "Login breaks", isPr: false, url: `https://github.com/${repo}/issues/${number}` };
+    return { title: "Login breaks", isPr: false, url: `https://github.com/${repo}/issues/${number}`, author: "someone", ...this.issueOver };
   }
+  failEditedBy = false;
   failPosts = 0;
   async comment(repo: string, number: number, body: string) {
     if (this.failPosts > 0) {
@@ -807,15 +810,49 @@ describe("GithubWatcher", () => {
     expect(runs.autos).toHaveLength(1);
   });
 
-  it("picks up again the findings of a review turn that failed", async () => {
+  it("doesn't rerun a failed review turn by itself; resume hands its findings to a fresh one", async () => {
     await w.announcePr(row, PR);
     gh.snap.findings = [finding()];
     await w.poll();
     await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+    expect(w.isQuiet("r1")).toBe(true); // kept, so `retry` reruns it quietly
+    expect(gstore.watch("r1")).toMatchObject({ stuck: "failed", rounds: 0 });
     idle();
+    await w.poll();
+    await w.poll();
+    expect(runs.autos).toHaveLength(1);
+    expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
     await w.poll();
     expect(runs.autos).toHaveLength(2);
     expect(runs.autos[1]!.prompt).toContain("AI reviewers left comments");
+  });
+
+  it("a retried review turn that succeeds posts its replies and clears the stop", async () => {
+    await w.announcePr(row, PR);
+    const f = finding();
+    gh.snap.findings = [f];
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+    // `retry` reruns the same prompt; the origin is still there, so it ends here again.
+    await w.afterReply(store.get("r1")!, { reply: "ok", result: { status: "done", findings: [{ url: f.url, outcome: "fixed", reply: "Fixed." }] } });
+    expect(gh.replies).toHaveLength(1);
+    expect(gstore.watch("r1")!.stuck).toBeNull();
+  });
+
+  it("marks findings the agent didn't answer in the ready ping", async () => {
+    await w.announcePr(row, PR);
+    const a = finding();
+    const b = finding();
+    gh.snap.findings = [a, b];
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "done", result: { status: "done", findings: [{ url: a.url, outcome: "pushed_back", reason: "wrong" }] } });
+    idle();
+    gh.snap.ci = "SUCCESS";
+    minutes(25);
+    await w.poll();
+    const ready = slack.posts.find((p) => p.text.includes("ready for you"))!.text;
+    expect(ready).toContain("except 1 the agent didn't answer");
+    expect(ready.indexOf("(not answered)")).toBeLessThan(ready.indexOf(": wrong"));
   });
 
   it("doesn't say ready while a review body is unhandled, and says it again only after something new", async () => {
@@ -1199,6 +1236,40 @@ describe("GithubWatcher", () => {
       await w.afterReply(store.get("r1")!, { reply: "Answer using what you said in Slack", result: { status: "answered" } });
       expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Answered in Slack")]);
       expect(gh.posted[0]!.body).not.toContain("what you said");
+    });
+
+    it("keeps a /cook for later when GitHub can't say who edited it", async () => {
+      w = make(["acme/app"]);
+      gh.failEditedBy = true;
+      gh.comments_ = [comment({ updatedAt: now + 1000 })];
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+      gh.failEditedBy = false;
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+    });
+
+    it("a /cook on the owner's own PR turns on automatic handling for it", async () => {
+      w = make(["acme/app"]);
+      const own = "https://github.com/acme/app/pull/20";
+      gh.issueOver = { isPr: true, author: "owner-gh", url: own };
+      gh.comments_ = [comment({ number: 20, onPr: true, url: `${own}#issuecomment-1` })];
+      gh.snap = snapOf({ url: own, number: 20, createdAt: 1 }); // opened long before
+      await w.poll();
+      expect(gstore.watch("new1")).toMatchObject({ prUrl: own, enrolled: 1 });
+      store.update("new1", { status: "done" });
+      await w.poll(); // first look: baseline
+      gh.snap.findings = [finding({ url: `${own}#discussion_r1` })];
+      await w.poll();
+      expect(runs.autos.map((a) => a.id)).toEqual(["new1"]);
+    });
+
+    it("doesn't enroll someone else's PR", async () => {
+      w = make(["acme/app"]);
+      gh.issueOver = { isPr: true, author: "teammate" };
+      gh.comments_ = [comment({ number: 21, onPr: true })];
+      await w.poll();
+      expect(gstore.watch("new1")).toBeUndefined();
     });
 
     it("doesn't post an answer that looks like it holds a secret", async () => {

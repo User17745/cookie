@@ -224,23 +224,32 @@ export function renderCard(c: CardInput): string {
 }
 
 /** Open findings worth listing in a ping: pushed back, or minor ones left alone. */
-/** Open threads worth listing in the Ready ping: from people first, then AI findings left open. */
-export function openList(snap: PrSnapshot, outcomes: FindingOutcome[]): string {
-  const reason = new Map(outcomes.map((o) => [o.url, o.reason]));
+/**
+ * Open threads for the Ready ping: AI findings the agent never answered first, then people's
+ * threads, then findings it pushed back on or left (minor). `unanswered` counts the first kind.
+ */
+export function openList(snap: PrSnapshot, outcomes: FindingOutcome[]): { text: string; unanswered: number } {
+  const known = new Map(outcomes.map((o) => [o.url, o]));
+  const open = snap.findings.filter((f) => !f.resolved && !f.outdated);
+  const label = (f: Finding) => `<${f.url}|${botName(f.bot)}${f.path ? ` on ${f.path}` : ""}>`;
+  const unanswered = open.filter((f) => !known.has(f.url) && f.severity === "major");
+  const rest = open.filter((f) => !unanswered.includes(f));
   const items = [
+    ...unanswered.map((f) => `• ${label(f)} (not answered)`),
     ...snap.humanThreads.map((t) => `• <${t.url}|${t.author}${t.path ? ` on ${t.path}` : ""}> (a person)`),
-    ...snap.findings
-      .filter((f) => !f.resolved && !f.outdated)
-      .map((f) => `• <${f.url}|${botName(f.bot)}${f.path ? ` on ${f.path}` : ""}>${reason.get(f.url) ? `: ${reason.get(f.url)}` : ""}`),
+    ...rest.map((f) => {
+      const o = known.get(f.url);
+      return `• ${label(f)}${o?.reason ? `: ${o.reason}` : o ? "" : " (minor, left for you)"}`;
+    }),
   ];
   const shown = items.slice(0, 5);
   if (items.length > shown.length) shown.push(`…and ${items.length - shown.length} more on <${snap.url}|the PR>`);
-  return shown.join("\n");
+  return { text: shown.join("\n"), unanswered: unanswered.length };
 }
 
 export const ghLines = {
-  ready: (who: string, url: string, open: string, draft: boolean) =>
-    `${who} <${url}|your PR> is ready for you: CI is green (or there is none) and the AI reviews are handled.${draft ? " It's still a draft: reply `ready` to mark it ready for review." : ""}${open ? `\nStill open, for you to decide:\n${open}` : ""}`,
+  ready: (who: string, url: string, open: string, draft: boolean, unanswered = 0) =>
+    `${who} <${url}|your PR> is ready for you: CI is green (or there is none) and the AI reviews are handled${unanswered ? `, except ${unanswered} the agent didn't answer` : ""}.${draft ? " It's still a draft: reply `ready` to mark it ready for review." : ""}${open ? `\nStill open, for you to decide:\n${open}` : ""}`,
   stuckRounds: (who: string, url: string, n: number) =>
     `${who} I've done ${n} rounds of AI review fixes on <${url}|the PR> and the reviewers keep finding things, so I've stopped. Have a look, then reply \`resume\` for ${n} more rounds.`,
   stuckCi: (who: string, url: string, n: number) =>

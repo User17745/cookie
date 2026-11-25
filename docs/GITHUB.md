@@ -41,8 +41,11 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      - Every AI reviewer that reviewed the PR has reviewed the latest commit, or 20 minutes have passed.
      - No person has asked for changes.
 
-     The ping lists what's still open for you to decide: findings it pushed back on, and minor ones
-     it left, plus open review threads from people. On a draft PR it tells you to reply `ready`.
+     The ping lists what's still open for you to decide, with the most urgent first:
+     1. Findings the agent was given but didn't answer, marked "not answered". The headline says
+        how many.
+     2. Open review threads from people.
+     3. Findings it pushed back on (with its reason), and minor ones it left. On a draft PR it tells you to reply `ready`.
 
      It's said once per PR. It's said again only after something new: red CI, new findings, or a
      person asking for changes. A ping that Slack didn't accept is retried on the next poll.
@@ -55,6 +58,9 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
 5. **`/cook` or `/cookie` on GitHub.** Write it at the start of a line in your own comment, on an issue
    or PR in a repo you list, or on a PR Cookie opened for you. Within a minute your worker puts 👀 on
    your comment, even if the agent is busy.
+   - **Your own PR that Cookie didn't open:** a `/cook` on it also turns on everything above for that
+     PR: the card, AI findings and red CI. What's already on it counts as seen; to have existing
+     reviews handled, say so in the `/cook`.
    - **An issue or PR that already has a conversation:** the `/cook` continues that conversation,
      in the same Slack thread and the same agent thread.
      - Your comment is copied into the thread when it's a DM. In a channel, only a link is posted,
@@ -84,7 +90,7 @@ exactly two things:
 
 - **Your own comment** with `/cook`. "You" is the `gh` login on your machine (`gh api user`).
 - **A finding from an allow-listed AI reviewer, on a PR you authored that was opened after the
-  conversation started.** That date check exists because the agent's result names the PR, so it could
+  conversation started, or that you enrolled with your own `/cook` on it.** That date check exists because the agent's result names the PR, so it could
   otherwise point at an older PR of yours. The reviewer must be a GitHub App (GraphQL
   `__typename == "Bot"`), not just a matching name: `greptile-apps` is also an ordinary user
   account, so matching on the name alone could be spoofed.
@@ -140,8 +146,10 @@ relay, and there's no public endpoint.
   - If you write in the thread while one runs, the reply is for you and is posted as usual. Its
     replies on the GitHub threads are still posted.
   - If an automatic turn fails or needs something from you, its reply is posted, tagging you.
-    `retry` runs it again. The findings a failed review turn was given are picked up again on the
-    next poll, so Ready waits for them.
+  - A failed review turn isn't run again by itself: a failing agent would ping you every minute. Its
+    round is given back, and automatic review fixes on that PR wait.
+    - `retry` runs that same turn again. It's still quiet, and its replies are still posted.
+    - `resume` hands its findings to a fresh turn.
   - The flaky-job rerun is skipped only for the exact commit a CI fix turn left behind. A push by
     you or a review fix gets the rerun first.
 - **Budgets:**

@@ -29,6 +29,8 @@ export interface GhIssue {
   title: string;
   isPr: boolean;
   url: string;
+  /** Who opened it. */
+  author: string;
 }
 
 export interface GhPort {
@@ -127,7 +129,7 @@ export class GhCli implements GhPort {
 
   async issue(repo: string, number: number): Promise<GhIssue> {
     const r = (await this.#json(["api", `repos/${repo}/issues/${number}`])) as Record<string, any>;
-    return { title: String(r.title ?? ""), isPr: !!r.pull_request, url: String(r.html_url ?? "") };
+    return { title: String(r.title ?? ""), isPr: !!r.pull_request, url: String(r.html_url ?? ""), author: String(r.user?.login ?? "") };
   }
 
   async comment(repo: string, number: number, body: string): Promise<void> {

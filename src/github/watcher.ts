@@ -117,7 +117,12 @@ export class GithubWatcher implements SupervisorHooks {
       const row = this.#d.store.get(requestId);
       if (row && row.status !== "running" && row.status !== "queued") this.#d.gstore.clearOrigin(requestId);
       else this.#d.gstore.joinOrigin(requestId);
+      return;
     }
+    // A review or CI turn: while it runs, the owner's message joins it. Kept after a failed review turn
+    // (for `retry`) but the conversation is idle: the owner's message is a turn of its own.
+    const row = this.#d.store.get(requestId);
+    if (row && row.status !== "running" && row.status !== "queued") this.#d.gstore.clearOrigin(requestId);
     else this.#d.gstore.joinOrigin(requestId);
   }
 
@@ -133,9 +138,17 @@ export class GithubWatcher implements SupervisorHooks {
     const toldOwner = origin.kind === "ci" && (!info.result || info.result.status === "failed" || info.result.status === "needs_input");
     if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { stuck: `nofix:${watch.headSha}` } : {}) });
     if (origin.kind === "review") {
-      // A review turn that failed or crashed: what it was given is picked up again on the next poll.
-      if (!info.result || info.result.status === "failed") gstore.unsee(...(JSON.parse(origin.items ?? "[]") as string[]));
-      else await this.#postFindingReplies(row, origin, info.result);
+      if (!info.result || info.result.status === "failed") {
+        // A review turn that failed or crashed: the owner was tagged with the failure. It isn't run
+        // again by itself (a failing agent would ping every minute): `retry` runs this turn again
+        // (still quiet, replies still posted), `resume` hands its findings to a fresh one. The round
+        // it used is given back.
+        gstore.setOrigin(origin);
+        if (watch) gstore.updateWatch(row.id, { stuck: "failed", rounds: Math.max(0, watch.rounds - 1) });
+        return;
+      }
+      if (watch?.stuck === "failed") gstore.updateWatch(row.id, { stuck: null });
+      await this.#postFindingReplies(row, origin, info.result);
     }
     if (origin.kind === "ci" && watch) {
       // The commit the CI fix pushed (or the same one, if it pushed nothing).
@@ -178,6 +191,12 @@ export class GithubWatcher implements SupervisorHooks {
       return ghLines.paused;
     }
     if (word === "resume") {
+      // A failed review turn's findings go to a fresh turn.
+      const o = gstore.origin(row.id);
+      if (o?.kind === "review" && row.status !== "running" && row.status !== "queued") {
+        gstore.unsee(...(JSON.parse(o.items ?? "[]") as string[]));
+        gstore.clearOrigin(row.id);
+      }
       gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null });
       return ghLines.resumed(settings.maxRounds);
     }
@@ -256,7 +275,8 @@ export class GithubWatcher implements SupervisorHooks {
 
     // Auto-fix only on the owner's own PR, opened during this conversation (the agent's result
     // names the PR, so it could name anyone's).
-    const mine = !!viewer && snap.author?.toLowerCase() === viewer.toLowerCase() && (snap.createdAt ?? 0) >= row.createdAt - 60_000;
+    // (or enrolled: the owner asked for it with a /cook on their own PR).
+    const mine = !!viewer && snap.author?.toLowerCase() === viewer.toLowerCase() && (!!w.enrolled || (snap.createdAt ?? 0) >= row.createdAt - 60_000);
 
     if (snap.state !== "OPEN") {
       await this.#card(row, { ...w, ...patch }, snap, mine, false, firstLook);
@@ -279,7 +299,7 @@ export class GithubWatcher implements SupervisorHooks {
     if (fresh.length || bodyReviews.length || isFailing(snap.ci)) patch.readySha = null;
     let started = false;
 
-    if (mine && !w.paused && idle && !firstLook) {
+    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed") {
       if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
@@ -308,7 +328,8 @@ export class GithubWatcher implements SupervisorHooks {
     const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
     const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
     if (mine && idle && !started && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
-      if (await this.#ping(row, ghLines.ready(who, snap.url, openList(snap, gstore.findings(snap.url)), snap.isDraft))) patch.readySha = head;
+      const open = openList(snap, gstore.findings(snap.url));
+      if (await this.#ping(row, ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered))) patch.readySha = head;
     }
 
     await this.#card(row, { ...w, ...patch }, snap, mine, started, firstLook);
@@ -530,7 +551,15 @@ export class GithubWatcher implements SupervisorHooks {
         // updated_at can't tell this (a comment in a submitted review is "updated" at submit time),
         // so GitHub is asked who edited it, only for comments that would trigger.
         if (c.updatedAt !== c.createdAt) {
-          const editor = await gh.editedBy(c.nodeId).catch(() => "");
+          let editor: string | null;
+          try {
+            editor = await gh.editedBy(c.nodeId);
+          } catch (err) {
+            // GitHub didn't answer: read it again next time, don't drop it.
+            this.#d.log(`checking who edited ${c.url} failed`, err);
+            deferredAt = Math.min(deferredAt ?? c.updatedAt, c.updatedAt);
+            continue;
+          }
           if (editor !== null && editor.toLowerCase() !== viewer.toLowerCase()) {
             gstore.markSeen(key);
             continue;
@@ -542,7 +571,7 @@ export class GithubWatcher implements SupervisorHooks {
           gstore.markSeen(key);
           continue;
         }
-        const done = await this.#trigger(c, text, requestId, acked).catch((err) => {
+        const done = await this.#trigger(c, text, requestId, acked, viewer).catch((err) => {
           this.#d.log(`picking up ${c.url} failed`, err);
           return false;
         });
@@ -554,8 +583,20 @@ export class GithubWatcher implements SupervisorHooks {
     }
   }
 
+  /**
+   * A /cook on the owner's own PR that this conversation didn't open: from now on it's watched and
+   * handled like one it did (a card, AI findings and red CI). What's on it already counts as seen.
+   */
+  async #enroll(requestId: string, c: GhComment, viewer: string, author?: string): Promise<void> {
+    const prAuthor = author ?? (await this.#d.gh.issue(c.repo, c.number).then((i) => i.author).catch(() => ""));
+    if (prAuthor.toLowerCase() !== viewer.toLowerCase()) return;
+    this.#d.gstore.addWatch(requestId, `https://github.com/${c.repo}/pull/${c.number}`, true);
+    this.#d.gstore.updateWatch(requestId, { enrolled: 1 });
+    this.#d.log(`watching ${c.repo}#${c.number} for ${requestId} (the owner's /cook)`);
+  }
+
   /** Starts or continues a conversation for a /cook comment. False: try again later. */
-  async #trigger(c: GhComment, text: string, requestId: string | undefined, acked: boolean): Promise<boolean> {
+  async #trigger(c: GhComment, text: string, requestId: string | undefined, acked: boolean, viewer: string): Promise<boolean> {
     const { gh, gstore, store, runs, slack } = this.#d;
     const ownerId = this.#d.ownerId();
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
@@ -575,6 +616,7 @@ export class GithubWatcher implements SupervisorHooks {
       await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })]);
       // Handled from here, whatever happens next: never queued twice.
       gstore.markSeen(`comment:${c.kind}:${c.id}`);
+      if (c.onPr && !gstore.watch(row.id)) await this.#enroll(row.id, c, viewer);
       // Set after queueing (queueing clears a stale one): the answer goes back to GitHub for this turn only.
       gstore.setOrigin({ requestId: row.id, ...origin });
       this.#d.log(`/cook on ${c.url} continues ${row.id}`);
@@ -606,6 +648,7 @@ export class GithubWatcher implements SupervisorHooks {
     await gh.react(c.repo, c, "eyes").catch(() => {});
     gstore.link(`${c.repo}#${c.number}`.toLowerCase(), created.id);
     gstore.setOrigin({ requestId: created.id, ...origin });
+    if (issue.isPr && issue.author.toLowerCase() === viewer.toLowerCase()) await this.#enroll(created.id, c, viewer, issue.author);
     this.#d.log(`/cook on ${c.url} started ${created.id}`);
     return true;
   }

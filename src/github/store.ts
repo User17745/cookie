@@ -40,6 +40,8 @@ export interface Watch {
   lastAuto: string | null;
   /** The head commit right after a CI fix turn ended: only that commit skips the flaky-job rerun. */
   ciFixSha: string | null;
+  /** 1 for the owner's own PR enrolled by a /cook on it (not opened in the conversation). */
+  enrolled: number;
   updatedAt: number;
 }
 
@@ -112,6 +114,7 @@ const WATCH_DEFAULTS: Omit<Watch, "requestId" | "prUrl" | "updatedAt"> = {
   note: null,
   lastAuto: null,
   ciFixSha: null,
+  enrolled: 0,
 };
 
 export class GithubStore {
@@ -126,7 +129,7 @@ export class GithubStore {
     this.#table("gh_watch", `requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
       rounds INTEGER NOT NULL DEFAULT 0, polish INTEGER NOT NULL DEFAULT 0, ciFixes INTEGER NOT NULL DEFAULT 0,
       ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT,
-      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, ciFixSha TEXT, updatedAt INTEGER NOT NULL DEFAULT 0`);
+      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, ciFixSha TEXT, enrolled INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0`);
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#table("gh_seen", `key TEXT PRIMARY KEY, at INTEGER NOT NULL`);
     this.#table("gh_origin", `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
