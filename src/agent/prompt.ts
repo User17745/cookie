@@ -24,6 +24,8 @@ export interface PromptContext {
   redacted?: boolean;
   /** The relay offers the private-value form in Slack. */
   secretForm?: boolean;
+  /** Extra lines for this conversation, repeated every turn (e.g. the rules of a Jira job). */
+  notes?: string[];
 }
 
 export function channelKindOf(channelType: string | undefined): ChannelKind {
@@ -90,8 +92,10 @@ export const PII_NOTE_FORM =
 export const PII_NOTE =
   "Personal details in Slack text (email addresses, phone numbers, card, Aadhaar and PAN numbers) are masked, e.g. [email], before they reach you, and masked again in anything you post. If the task truly needs a real value, ask me for it with the request_secret tool (a private card in T3 Code). Never ask for it in Slack, and never post it there.";
 
-function footerLines(ctx: PromptContext): string[] {
+/** The lines every prompt ends with: where it came from, the skill, and the standing notes. */
+export function footerLines(ctx: PromptContext): string[] {
   return [
+    ...(ctx.notes?.length ? [...ctx.notes, ""] : []),
     `${requestMarker(ctx.requestId)} From: ${ctx.ownerName} (${ctx.ownerId}) in ${where(ctx)}`,
     `Slack thread: ${ctx.permalink ?? "(no link)"} · Outputs folder: ${ctx.outputsDir}`,
     "",

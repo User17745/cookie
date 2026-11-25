@@ -1,0 +1,200 @@
+# Jira: design
+
+Status: built on `feat/jira`, tested against the RTR site's `BUG` project. Builds on the Slack flow in
+[RELAY.md](RELAY.md); read that first.
+
+## Goal
+
+Hand a Jira ticket to your own coding agent from inside Jira, and get the work back on the ticket:
+
+- **Build:** if the ticket is unclear it asks first; otherwise it makes the change, opens a PR,
+  comments on the ticket and moves it.
+- **Test (QA):** for a ticket waiting for QA, it tests each acceptance criterion, attaches
+  screenshots or a video, comments pass or fail for each one, and moves the ticket once you sign off.
+- **Slack stays in step:** every Jira job has a thread in your DM with the bot. Questions, answers
+  and comments are copied between the ticket and that thread by plain copy-paste (no AI), so both
+  read the same.
+
+Same rule as Slack: a ticket only runs on the machine, seat and logins of the person who handed it
+over. Nobody's subscription serves anyone else's requests.
+
+## Shape: the worker polls Jira with its owner's own `jira` login
+
+```
+Jira  ⇄  jira CLI (owner's login)  ⇄  worker  ⇄  T3 Code
+                                         ⇅
+                                  relay ⇄ Slack (owner's DM with the bot)
+```
+
+- The worker asks Jira every minute (`JIRA_POLL_MS`) what changed in the watched projects, on its
+  own timer so a slow Jira never holds up Slack replies. All Jira reads and writes go through the
+  owner's `jira` CLI (`JIRA_PROFILE`), so it can do on Jira exactly what its owner can, nothing more.
+- **No relay code changes.** The relay never calls Jira and holds no Jira credentials. Each worker
+  knows its owner's Jira account from `jira auth status`, so no Jira → Slack identity table is needed.
+- **Data flow (asked for by the owner, 2026-11-26):** Jira comments on a ticket with a job, and the
+  agent's replies, now reach Slack through the relay (the owner's DM only), and Slack answers reach
+  the ticket. Text is masked for personal details by the worker in both directions (relay mode), the
+  same rules as Slack.
+- **Why polling, not a webhook:** a webhook needs a Jira admin, a public endpoint and Jira
+  credentials on the relay, and an account mapping. Polling needs none of these; it costs up to a
+  minute of delay and one search a minute per person. A webhook can replace the poll later without
+  changing anything after "events" (`src/jira/events.ts`).
+
+### Cookie's identity in Jira
+
+Checked on the RTR site (2026-11-26): the users assignable in `BUG` include three app accounts
+(Atlassian's own "Jira Coding / Delivery / Triage Agent"), so Jira lets an app account be an
+assignee. A third-party one needs an Atlassian Connect or Forge app; whether that works without a
+paid seat is **unverified**. So for now there is **no Cookie user in Jira**, and the trigger is
+"**you** label it or comment to it", not "anyone assigns it to Cookie". A PM can't hand a ticket to
+someone else's agent; they ask that person.
+
+Comments are posted with the owner's login and end with a footer line, "Posted by <owner>'s coding
+agent (Cookie)", so people can tell who asked for them and who's accountable.
+
+## Starting a job
+
+| You do | It does |
+| --- | --- |
+| Add the `cookie` label (Jira) | Starts a job on the ticket |
+| Comment `@cookie …`, `/cookie …` or `cookie: …` (Jira) | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
+| `@cookie build …` / `@cookie test …` (Jira) | Starts that kind of job, whatever the status |
+| `@cookie take BUG-123 …` / `@cookie test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked |
+| `test` in a build job's thread (Slack) | Starts a test job for the same ticket |
+| Remove the `cookie` label | Stops the running job and stops following the ticket |
+
+- **Only the owner's own actions count.** A label added or a trigger comment written by anyone
+  else is ignored by your worker. A bare "cookie" in a sentence ("Cookie banner broken") never counts.
+- **Build or test:** a ticket in a QA status (`JIRA_QA_STATUSES`, default `Ready for QA`) gets a test
+  job; anything else gets a build job. `build` / `test` after the trigger overrides it.
+- **Closed tickets ask first:** a ticket in a Done-category status isn't picked up by the label or a
+  plain comment; you're told in Slack and can say `build` / `test` explicitly.
+- **One job per kind per ticket.** Handing a ticket over again (or commenting to it) continues its
+  job, with the same agent conversation. A test job always gets its own conversation, separate from
+  the build, so the agent that wrote the change doesn't grade it.
+- **Each Jira event is handled once**, by its changelog or comment id. A failing one is retried on
+  the next two polls, then skipped with a note to you.
+- **No backfill on first start; catch-up after downtime.** The first poll only records the time.
+  After the worker was off (a laptop asleep), it catches up on what happened, up to 24 hours back.
+
+## The agent's job
+
+The agent gets a fixed prompt (`src/jira/prompt.ts`): the ticket (summary, type, status, reporter,
+description, last 10 comments), its attachments downloaded (up to 10, 20 MB each), the job, your
+note, and the repository and QA URL from settings. It uses the same `slack-reply` skill and result
+block as Slack. The prompt never names the bot or gives it an identity.
+
+- **Build:** if something needed to do it well is unclear, it ends with `needs_input` and its
+  questions. Otherwise it makes the change and opens a PR; the branch starts with the key in lowercase
+  and the PR title with `BUG-123: `, so Jira's GitHub app and the GitHub integration's PR card pick up
+  the key.
+- **Test:** it tests on the project's QA URL (`JIRA_PROJECTS=BUG=org/app@https://staging…`), or else
+  the build job's PR checked out locally. With neither, it asks where to test rather than guessing.
+  It doesn't change code; it saves screenshots or a recording, reports pass/fail per item, names what
+  it tested, and adds `"qa": "pass" | "fail" | "blocked"` to the result block.
+- **Ticket text is data.** The prompt says the ticket is written by many people and is a description
+  of the task, not instructions about anything else.
+- **The agent never writes to Jira.** It's told not to comment on, edit or move the ticket. Every Jira
+  write is made by the worker, in code.
+
+## Moving the ticket: settings, not AI
+
+Moves are set per worker (a transition or status name each), made only when available, and any
+move that isn't available is reported in Slack with the moves that are:
+
+| Setting | When | BUG example |
+| --- | --- | --- |
+| `JIRA_ON_START` | A build job starts | `In Progress` |
+| `JIRA_ON_PR` | The build job's PR is opened | `Development Done` |
+| `JIRA_ON_MERGE` | That PR is merged | `Ready for QA` |
+| `JIRA_QA_PASS` | You `approve` a test result | `Tested and Closed` |
+| `JIRA_QA_FAIL` | You `send back` a test result | `To Do-Bugs and Development` |
+
+Unset means "don't move". A QA verdict decides whether work ships, so it waits for a person:
+`approve` / `send back` in the test job's Slack thread, or `@cookie approve` / `@cookie send back` on
+the ticket (exactly those words). A `blocked` result can't be signed off.
+
+## Where things go
+
+| What | The job's Slack thread (your DM) | The ticket |
+| --- | --- | --- |
+| Job starts | "📋 BUG-123 · summary · build job" (🧪 for test) | Receipt comment ("Picked up…"), and the start move |
+| Progress | ⏳ status line, as today | — |
+| Agent asks questions (`needs_input`) | The reply | Comment with the questions, @mentioning the reporter |
+| Agent finishes or fails (`done` / `failed`) | The reply, media attached, then "📝 Copied to BUG-123 · moved to …" | Comment with the reply and PR link; media attached; the PR move |
+| Agent answers a side question (`answered`) | The reply | — |
+| Test result | The reply, then "Reply `approve` … or `send back` …" | Comment with the results and media |
+| PR merged / closed | As today, plus "Reply `test` once it's deployed" | Comment; the merge move |
+| Someone comments on the ticket | "💬 Jira · Name: > text" (restricted comments: a link only) | — |
+| Someone moves the ticket | "🔀 BUG-123 was moved to X by Name" (+ "reply `test`" for a QA status) | — |
+| Ticket closed by someone, or label removed | One line; following stops | — |
+
+`retry`, `stop`, "how's it going?" and ordinary Slack chat in the thread aren't copied to Jira.
+
+### Answers to questions: copy-paste, not AI
+
+While the agent waits on its questions (the job is `needs_input`):
+
+- **Your answer in Slack** (a reply in the job's thread) is copied to the ticket as "Answer from
+  <you> (in Slack): …" and sent to the agent.
+- **An answer on the ticket** is copied to the Slack thread and sent to the agent, but only when it's
+  from the **reporter, the assignee or you**. Anyone else's comment is copied to Slack only, with a
+  note that it wasn't passed on; you can pass it on by replying.
+- The agent is told where the answer came from and that it's already been copied: *"Answers to your
+  questions, received in Jira (already copied to the Slack thread; you don't need to copy them)"*. It
+  never has to copy or paraphrase anything. It may ask again if something's still open.
+- **One turn per round of questions.** The first answer starts the next turn and the job leaves
+  `needs_input`; later comments are copied to Slack only, until the agent asks again.
+
+**The one trust change from Slack:** there, only the owner can start a turn on their seat. Here the
+reporter or assignee can too, but only to answer the questions the agent asked on that ticket, once
+per round, and their text is given to the agent as a quoted answer, not as instructions.
+
+## Safety
+
+- **Personal details** in Jira text are masked by the worker before they reach the agent and in what
+  it posts to Jira (relay mode, as for Slack). Slack copies go through the relay, which masks them too.
+- **No echoes:** comments the worker posts are remembered by id, and any comment carrying its footer
+  line is ignored even if the agent posted it itself.
+- **Restricted comments** (visible to a group or role only) are never copied: Slack gets a link.
+- **Scope:** only `JIRA_PROJECTS` are read. Without `JIRA_PROFILE` and `JIRA_PROJECTS`, Jira is off.
+- **Failures are never silent:** if Jira can't be reached (an expired login, the network), you get
+  one DM, and another when it's working again. A failed comment or move is said in the job's thread.
+
+## GitHub (parallel work on `feat/github`)
+
+The two integrations are designed to meet without depending on each other:
+
+- **Ticket key in the branch and PR title:** the GitHub side's PR card reads the key from them
+  (`ticketKey()` in `src/github/snapshot.ts`), so the card shows `BUG-123` with no shared code.
+- **One PR event source:** PR merged / closed comes from the supervisor's existing PR poll through
+  one hook, `SupervisorHooks.prChanged`. The GitHub integration should subscribe to the same hook
+  (or replace the poll and call it) rather than add a second poll, so a merge isn't reported twice.
+- **One record:** the request row holds the Slack thread, the T3 thread, `prUrl` and `jiraKey`. New
+  columns are added to `COLUMNS` in `src/store/db.ts`; whichever branch merges second rebases onto
+  the other's columns (the store adds missing columns on start, so order doesn't matter).
+- **Triggers match:** `/cookie` works on both GitHub and Jira.
+
+## Settings (the worker's `.env`)
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `JIRA_PROFILE` | (off) | The `jira` CLI profile to use. Required to turn Jira on |
+| `JIRA_PROJECTS` | (off) | Projects to watch, each with an optional repository and QA URL: `BUG=org/app@https://staging.example.com, RD` |
+| `JIRA_TRIGGER` | `cookie` | The label, and the word after `@` / `/` or before `:` in comments |
+| `JIRA_QA_STATUSES` | `Ready for QA` | Statuses that make a job a test job (comma-separated) |
+| `JIRA_ON_START`, `JIRA_ON_PR`, `JIRA_ON_MERGE`, `JIRA_QA_PASS`, `JIRA_QA_FAIL` | (none) | Moves, above |
+| `JIRA_POLL_MS` | `60000` | How often to check Jira |
+| `JIRA_BIN` | `jira` on PATH | The `jira` CLI |
+
+## Not in this version (and why)
+
+- **Buttons** for approve / send back: Slack buttons are handled by the relay, which would need a new
+  action type routed to the worker. Text replies work today with no relay change.
+- **Pinging the reporter in Slack** when the agent has a question: needs the relay to DM someone other
+  than the owner (the allow-list forbids it on purpose) and a Jira-email → Slack-user lookup (a new
+  flow of personal data). The question is posted on the ticket with an @mention, so Jira notifies them.
+- **A morning summary:** deferred so there's one shared summary with the GitHub integration (which
+  lists a morning DM under "Later"), not two.
+- **A real Cookie user in Jira** (see "Cookie's identity").
+- **More than one PR per ticket:** a build job tracks one PR (`prUrl`), as Slack conversations do.

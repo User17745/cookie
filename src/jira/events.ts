@@ -1,0 +1,109 @@
+// Turns what changed on a ticket (its changelog and comments) into events the worker acts on. Pure:
+// no Jira calls, no state, so the rules are easy to test. See docs/JIRA.md, "Starting a job".
+import { adfToText } from "./adf.ts";
+import type { JiraComment, JiraIssue, JiraUser } from "./cli.ts";
+
+export type JobMode = "build" | "test";
+
+export type JiraEvent =
+  /** The owner handed the ticket over: the label, or a comment starting with the trigger word. */
+  | { kind: "trigger"; key: string; id: string; at: number; by: JiraUser; via: "label" | "comment"; text: string; mode?: JobMode }
+  /** The owner took the label off: stop following the ticket. */
+  | { kind: "untrigger"; key: string; id: string; at: number; by: JiraUser }
+  /** The owner's verdict on a test job, from a comment ("cookie: approve" / "cookie: send back"). */
+  | { kind: "verdict"; key: string; id: string; at: number; by: JiraUser; pass: boolean }
+  /** Any other comment (by anyone, the owner included). */
+  | { kind: "comment"; key: string; id: string; at: number; by: JiraUser; text: string; restricted?: boolean }
+  /** Someone moved the ticket. */
+  | { kind: "status"; key: string; id: string; at: number; by: JiraUser; from: string; to: string };
+
+const UNKNOWN: JiraUser = { accountId: "", displayName: "someone" };
+
+/**
+ * What follows the trigger at the start of a comment, or null when it doesn't start with one. Only
+ * `@cookie`, `/cookie` or `cookie:` count (a bare "cookie banner is broken" doesn't).
+ */
+export function afterTrigger(text: string, word: string): string | null {
+  const esc = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = new RegExp(`^\\s*(?:[@/]${esc}\\b[\\s:,.!-]*|${esc}\\s*:\\s*)([\\s\\S]*)$`, "i").exec(text);
+  return m ? m[1]!.trim() : null;
+}
+
+/** What the words after the trigger mean: a mode switch, a verdict, or an instruction. */
+export function parseInstruction(rest: string): { mode?: JobMode; verdict?: boolean; text: string } {
+  const first = rest.split(/\s+/)[0]?.toLowerCase().replace(/[^a-z]/g, "") ?? "";
+  if (/^approve\W*$/i.test(rest)) return { verdict: true, text: rest };
+  if (/^send\s+back\W*$/i.test(rest)) return { verdict: false, text: rest };
+  const strip = () => rest.replace(/^\S+\s*[:,-]?\s*/, "").trim();
+  if (/^(test|qa|verify)$/.test(first)) return { mode: "test", text: strip() };
+  if (/^(build|fix|take|do|implement)$/.test(first)) return { mode: "build", text: strip() };
+  return { text: rest };
+}
+
+/**
+ * The events on one ticket newer than `sinceMs` that haven't been handled yet (`seen` holds ids
+ * already handled, including the worker's own comments). Oldest first.
+ */
+export function eventsFor(
+  issue: JiraIssue,
+  comments: JiraComment[],
+  opts: {
+    ownerId: string;
+    trigger: string;
+    sinceMs: number;
+    seen: (id: string) => boolean;
+    /** True for a comment the worker posted (it carries the worker's footer). */
+    isOwn?: (text: string) => boolean;
+  },
+): JiraEvent[] {
+  const out: JiraEvent[] = [];
+  const fresh = (id: string, created: string) => {
+    const at = Date.parse(created);
+    return !opts.seen(id) && Number.isFinite(at) && at >= opts.sinceMs ? at : null;
+  };
+  const label = opts.trigger.toLowerCase();
+
+  for (const h of issue.histories) {
+    const id = `history:${h.id}`;
+    const at = fresh(id, h.created);
+    if (at === null) continue;
+    const by = h.author ?? UNKNOWN;
+    for (const item of h.items) {
+      if (item.field === "labels" && by.accountId === opts.ownerId) {
+        const before = words(item.from).includes(label);
+        const after = words(item.to).includes(label);
+        if (after && !before) out.push({ kind: "trigger", key: issue.key, id, at, by, via: "label", text: "" });
+        if (before && !after) out.push({ kind: "untrigger", key: issue.key, id, at, by });
+      }
+      if (item.field === "status" && item.to) out.push({ kind: "status", key: issue.key, id, at, by, from: item.from ?? "", to: item.to });
+    }
+  }
+
+  for (const c of comments) {
+    const id = `comment:${c.id}`;
+    const at = fresh(id, c.created);
+    if (at === null) continue;
+    const by = c.author ?? UNKNOWN;
+    const text = adfToText(c.body).trim();
+    if (opts.isOwn?.(text)) continue;
+    const rest = by.accountId === opts.ownerId ? afterTrigger(text, opts.trigger) : null;
+    if (rest === null) {
+      out.push({ kind: "comment", key: issue.key, id, at, by, text, ...(c.restricted ? { restricted: true } : {}) });
+      continue;
+    }
+    const parsed = parseInstruction(rest);
+    if (parsed.verdict !== undefined) out.push({ kind: "verdict", key: issue.key, id, at, by, pass: parsed.verdict });
+    else out.push({ kind: "trigger", key: issue.key, id, at, by, via: "comment", text: parsed.text, ...(parsed.mode ? { mode: parsed.mode } : {}) });
+  }
+  return out.sort((a, b) => a.at - b.at);
+}
+
+function words(s: string | null | undefined): string[] {
+  return (s ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+/** True when a status name is one of the QA statuses (compared without case or extra spaces). */
+export function isQaStatus(status: string, qaStatuses: string[]): boolean {
+  const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+  return qaStatuses.some((q) => norm(q) === norm(status));
+}

@@ -22,6 +22,8 @@ export interface AgentResult {
   delivery?: "inline" | "thread";
   /** A private value the agent needs; the bot asks the owner for it through a Slack form. */
   secret?: { label: string };
+  /** Jira test jobs: the verdict ("blocked" when it couldn't be tested). */
+  qa?: "pass" | "fail" | "blocked";
 }
 
 const STATUSES = new Set<ResultStatus>(["done", "needs_input", "failed", "answered"]);
@@ -57,6 +59,7 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
   if (r.draft === true) result.draft = true;
   const secret = r.secret as Record<string, unknown> | undefined;
   if (secret && typeof secret === "object" && str(secret.label)) result.secret = { label: str(secret.label)!.slice(0, 140) };
+  if (r.qa === "pass" || r.qa === "fail" || r.qa === "blocked") result.qa = r.qa;
   if (Array.isArray(r.questions)) result.questions = r.questions.filter((q): q is string => typeof q === "string");
   if (r.tests && typeof r.tests === "object") result.tests = r.tests as AgentResult["tests"];
   if (Array.isArray(r.media)) {

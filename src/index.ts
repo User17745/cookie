@@ -24,6 +24,8 @@ import { Batcher, decide, mentionAddedByEdit } from "./shared/router.ts";
 import { pickMessage } from "./shared/protocol.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.ts";
 import { stripMention } from "./shared/router.ts";
+import { JiraBridge } from "./jira/bridge.ts";
+import { JiraCli } from "./jira/cli.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The old home (before the rename) is read last, so an install the installer hasn't moved yet still starts.
@@ -70,9 +72,32 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji, reactionDelayMs: () => reactionDelayMs() });
   // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
-  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm });
-  const worker = new Worker({ slack, supervisor, store, workspace: cfg.workspace, botName: cfg.botName, identity, dmSessionMs: cfg.dmSessionMs });
-  return { store, slack, supervisor, worker };
+  const hooks = {};
+  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, hooks });
+  // Jira (docs/JIRA.md): on when JIRA_PROFILE and JIRA_PROJECTS are set.
+  const jira = cfg.jira
+    ? new JiraBridge({
+        config: cfg.jira,
+        jira: new JiraCli({ bin: cfg.jira.bin, profile: cfg.jira.profile }),
+        store,
+        supervisor,
+        slack,
+        workspace: cfg.workspace,
+        ownerId: () => identity().ownerId,
+        redact: !!cfg.relayUrl,
+      })
+    : null;
+  if (jira) Object.assign(hooks, jira.hooks());
+  const worker = new Worker({ slack, supervisor, store, workspace: cfg.workspace, botName: cfg.botName, identity, dmSessionMs: cfg.dmSessionMs, jira });
+  return { store, slack, supervisor, worker, jira };
+}
+
+/** Polls Jira on its own timer, so a slow Jira never holds up Slack replies. */
+function startJira(jira: JiraBridge | null, cfg: Config): void {
+  if (!jira || !cfg.jira) return;
+  void jira.poll();
+  setInterval(() => void jira.poll(), cfg.jira.pollMs);
+  log(`jira on · ${[...cfg.jira.projects.keys()].join(", ")} · profile ${cfg.jira.profile}`);
 }
 
 let shutdownHooks: Array<() => Promise<void> | void> = [];
@@ -104,6 +129,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm);
       await parts.supervisor.recover();
       setInterval(() => void parts!.supervisor.tick(), cfg.pollIntervalMs);
+      startJira(parts.jira, cfg);
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
     },
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
@@ -132,7 +158,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   const auth = await app.client.auth.test();
   const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };
   if (auth.user && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = auth.user;
-  const { store, slack, supervisor, worker } = buildWorker(cfg, transport, () => identity);
+  const { store, slack, supervisor, worker, jira } = buildWorker(cfg, transport, () => identity);
 
   // Channels where the owner is the only human count as DMs (re-checked every 10 minutes).
   const solo = new Map<string, { value: boolean; at: number }>();
@@ -164,6 +190,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   await app.start();
   await supervisor.recover();
   setInterval(() => void supervisor.tick(), cfg.pollIntervalMs);
+  startJira(jira, cfg);
   log(`${brand.name} is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
   shutdownHooks.push(async () => {
     batcher.flushAll();

@@ -71,6 +71,12 @@ export interface RequestRow {
   draftAt: number | null;
   draftLabel: string | null;
   draftNudged: number;
+  /** Jira jobs (docs/JIRA.md): the ticket, and whether it's a build or a test job. */
+  jiraKey: string | null;
+  jiraMode: string | null;
+  /** A test job's latest verdict ("pass" / "fail" / "blocked"), and 1 once the owner signed it off. */
+  jiraQa: string | null;
+  jiraSigned: number;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -114,6 +120,10 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["draftAt", "INTEGER"],
   ["draftLabel", "TEXT"],
   ["draftNudged", "INTEGER NOT NULL DEFAULT 0"],
+  ["jiraKey", "TEXT"],
+  ["jiraMode", "TEXT"],
+  ["jiraQa", "TEXT"],
+  ["jiraSigned", "INTEGER NOT NULL DEFAULT 0"],
   ["error", "TEXT"],
   ["solo", "INTEGER NOT NULL DEFAULT 0"],
   ["createdAt", "INTEGER NOT NULL"],
@@ -168,6 +178,40 @@ export class Store {
       status TEXT, inputTokens INTEGER, cacheReadTokens INTEGER, cacheWriteTokens INTEGER,
       outputTokens INTEGER, reasoningTokens INTEGER, usageSource TEXT,
       durationMs INTEGER, prUrl TEXT, createdAt INTEGER NOT NULL);`);
+    // Jira: events already handled (changelog entries, comments, and the worker's own comments), and
+    // small bits of state (where polling got to, the last morning summary).
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+  }
+
+  jiraSeen(id: string): boolean {
+    return !!this.#db.prepare(`SELECT 1 FROM jira_seen WHERE id = ?`).get(id);
+  }
+
+  markJiraSeen(id: string): void {
+    this.#db.prepare(`INSERT OR IGNORE INTO jira_seen (id, at) VALUES (?, ?)`).run(id, this.#now());
+  }
+
+  jiraState(key: string): string | undefined {
+    return (this.#db.prepare(`SELECT value FROM jira_state WHERE key = ?`).get(key) as { value: string } | undefined)?.value;
+  }
+
+  setJiraState(key: string, value: string): void {
+    this.#db.prepare(`INSERT INTO jira_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, value);
+  }
+
+  /** A ticket's job of this mode, or (no mode) its most recent job. */
+  findByJira(key: string, mode?: string): RequestRow | undefined {
+    return (
+      mode
+        ? this.#db.prepare(`SELECT * FROM requests WHERE jiraKey = ? AND jiraMode = ? ORDER BY createdAt DESC LIMIT 1`).get(key, mode)
+        : this.#db.prepare(`SELECT * FROM requests WHERE jiraKey = ? ORDER BY updatedAt DESC LIMIT 1`).get(key)
+    ) as RequestRow | undefined;
+  }
+
+  /** All Jira jobs, newest first. */
+  jiraRequests(): RequestRow[] {
+    return this.#db.prepare(`SELECT * FROM requests WHERE jiraKey IS NOT NULL ORDER BY updatedAt DESC`).all() as unknown as RequestRow[];
   }
 
   recordTurn(m: TurnMetrics): void {
@@ -233,6 +277,10 @@ export class Store {
       draftAt: null,
       draftLabel: null,
       draftNudged: 0,
+      jiraKey: null,
+      jiraMode: null,
+      jiraQa: null,
+      jiraSigned: 0,
       error: null,
       createdAt: now,
       updatedAt: now,
@@ -264,7 +312,7 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND (channelKind = 'dm' OR solo = 1) AND status != 'failed'
-         AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
+         AND jiraKey IS NULL AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
       )
       .get(requesterId, channel, sinceMs) as RequestRow | undefined;
   }

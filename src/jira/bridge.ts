@@ -1,0 +1,495 @@
+// The Jira integration (docs/JIRA.md): polls Jira with the owner's own login, starts jobs for
+// tickets handed over, copies comments and answers between the ticket and the job's Slack thread, and
+// posts the agent's results, files and moves back on the ticket. Every Jira write is made here, in
+// code; the agent only works and replies.
+import path from "node:path";
+import { mkdirSync } from "node:fs";
+import type { JiraConfig } from "../config.ts";
+import type { Store, RequestRow } from "../store/db.ts";
+import type { Requester, Supervisor, SupervisorHooks } from "../runs/supervisor.ts";
+import type { AgentResult } from "../agent/result.ts";
+import type { PromptContext } from "../agent/prompt.ts";
+import { redactText } from "../relay/redact.ts";
+import { brand } from "../brand.ts";
+import { footerMark, jiraLines } from "../copy/jira.ts";
+import { adfToText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
+import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
+import { eventsFor, isQaStatus, type JiraEvent, type JobMode } from "./events.ts";
+import { buildJiraFollowUp, buildTicketPrompt, jiraRules } from "./prompt.ts";
+
+/** The Slack calls the bridge makes (SlackAdapter has them all). */
+export interface JiraSlack {
+  post(channel: string, threadTs: string | null, text: string): Promise<string | undefined>;
+  openDm(userId: string): Promise<string | undefined>;
+  permalink(channel: string, ts: string): Promise<string | undefined>;
+  userName(userId: string): Promise<string>;
+}
+
+export interface JiraBridgeDeps {
+  config: JiraConfig;
+  jira: JiraPort;
+  store: Store;
+  supervisor: Supervisor;
+  slack: JiraSlack;
+  workspace: string;
+  /** The owner's Slack user ID, once known. */
+  ownerId: () => string;
+  /** Relay mode: personal details are masked in Jira text, both ways, as Slack text is. */
+  redact: boolean;
+  now?: () => number;
+  log?: (msg: string, extra?: unknown) => void;
+}
+
+/** Catch up on at most this much after the worker was off. */
+const CATCH_UP_MS = 24 * 3600_000;
+/** Look a little further back than the last poll: Jira's search index can lag behind a change. */
+const OVERLAP_MS = 10 * 60_000;
+const MAX_ATTEMPTS = 3;
+const MAX_ATTACHMENT = 20 * 1024 * 1024;
+const PROMPT_COMMENTS = 10;
+const TAKE = /^(take|test)\s+([A-Z][A-Z0-9_]+-\d+)\b[\s:,.-]*([\s\S]*)$/i;
+const APPROVE = /^approve\W*$/i;
+const SEND_BACK = /^send\s+back\W*$/i;
+const TEST = /^(?:test|test it|qa)\W*$/i;
+
+export class JiraBridge {
+  readonly #d: Required<JiraBridgeDeps>;
+  #me: (JiraUser & { site: string }) | null = null;
+  #polling = false;
+  #down = false;
+  readonly #attempts = new Map<string, number>();
+  /** Moves the worker made itself, so the changelog entry they cause isn't announced again. */
+  readonly #ourMoves = new Map<string, string>();
+
+  constructor(deps: JiraBridgeDeps) {
+    this.#d = { now: Date.now, log: (m, e) => console.log(`${brand.tag} jira: ${m}`, e ?? ""), ...deps };
+  }
+
+  /** The supervisor hooks that tie a conversation to its ticket. */
+  hooks(): SupervisorHooks {
+    return {
+      notes: (row) => (row.jiraKey ? jiraRules(row.jiraKey, mode(row)) : undefined),
+      afterReply: (row, info) => this.#afterReply(row, info),
+      prChanged: (row, state) => this.#prChanged(row, state),
+    };
+  }
+
+  async #whoami(): Promise<JiraUser & { site: string }> {
+    this.#me ??= await this.#d.jira.me();
+    return this.#me;
+  }
+
+  #url(key: string): string {
+    return `${this.#me?.site ?? ""}/browse/${key}`;
+  }
+
+  #clean(text: string): string {
+    return this.#d.redact ? redactText(text) : text;
+  }
+
+  // ---- Polling -----------------------------------------------------------------------------
+
+  /** One poll: every new event on the watched projects, oldest first. Safe to call on an interval. */
+  async poll(): Promise<void> {
+    if (this.#polling) return;
+    this.#polling = true;
+    const { store, config, jira } = this.#d;
+    const now = this.#d.now();
+    try {
+      const me = await this.#whoami();
+      const startedAt = Number(store.jiraState("startedAt"));
+      if (!Number.isFinite(startedAt) || !startedAt) {
+        // First start: only what happens from now on counts (no backfill).
+        store.setJiraState("startedAt", String(now));
+        store.setJiraState("lastPoll", String(now));
+        this.#d.log(`watching ${[...config.projects.keys()].join(", ")} as ${me.displayName}`);
+        return;
+      }
+      const lastPoll = Number(store.jiraState("lastPoll")) || now;
+      const floor = Math.max(startedAt, lastPoll - OVERLAP_MS, now - CATCH_UP_MS);
+      const issues = await jira.updatedIssues([...config.projects.keys()], (now - floor) / 60_000 + 1);
+      for (const issue of issues) {
+        const comments = await jira.comments(issue.key);
+        const events = eventsFor(issue, comments, {
+          ownerId: me.accountId,
+          trigger: config.trigger,
+          sinceMs: floor,
+          seen: (id) => store.jiraSeen(id),
+          isOwn: (text) => text.includes(footerMark()),
+        });
+        for (const ev of events) await this.#handleOnce(issue, ev);
+      }
+      store.setJiraState("lastPoll", String(now));
+      if (this.#down) {
+        this.#down = false;
+        await this.#dmOwner(jiraLines.jiraBack);
+      }
+    } catch (err) {
+      this.#d.log("poll failed", err);
+      if (!this.#down) {
+        this.#down = true;
+        await this.#dmOwner(jiraLines.jiraDown(errText(err))).catch(() => {});
+      }
+    } finally {
+      this.#polling = false;
+    }
+  }
+
+  /** Handles an event, marking it done; a failing one is retried on the next polls, then skipped. */
+  async #handleOnce(issue: JiraIssue, ev: JiraEvent): Promise<void> {
+    try {
+      await this.#handle(issue, ev);
+      this.#d.store.markJiraSeen(ev.id);
+      this.#attempts.delete(ev.id);
+    } catch (err) {
+      const n = (this.#attempts.get(ev.id) ?? 0) + 1;
+      this.#attempts.set(ev.id, n);
+      this.#d.log(`${ev.kind} on ${ev.key} failed (try ${n})`, err);
+      if (n >= MAX_ATTEMPTS) {
+        this.#d.store.markJiraSeen(ev.id);
+        this.#attempts.delete(ev.id);
+        await this.#dmOwner(jiraLines.eventFailed(ev.key, errText(err))).catch(() => {});
+      }
+    }
+  }
+
+  async #handle(issue: JiraIssue, ev: JiraEvent): Promise<void> {
+    const { store, config } = this.#d;
+    switch (ev.kind) {
+      case "trigger": {
+        const m: JobMode = ev.mode ?? (isQaStatus(issue.status, config.qaStatuses) ? "test" : "build");
+        store.setJiraState(`unwatched:${ev.key}`, "");
+        const existing = store.findByJira(ev.key, m);
+        if (existing) {
+          const requester = await this.#requester();
+          const note = ev.text || "(handed over again, with no note)";
+          await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(requester.name, note, this.#url(ev.key)));
+          await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, (ctx) =>
+            buildJiraFollowUp(ev.key, [{ who: requester.name, text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
+          );
+          return;
+        }
+        if (!ev.mode && issue.statusCategory === "done") {
+          await this.#dmOwner(jiraLines.closed(ev.key, this.#url(ev.key), issue.status));
+          return;
+        }
+        await this.startJob({ issue, mode: m, instruction: ev.text, via: "Jira" });
+        return;
+      }
+      case "untrigger": {
+        const row = store.findByJira(ev.key);
+        store.setJiraState(`unwatched:${ev.key}`, "1");
+        if (!row) return;
+        if (row.status === "running" || row.status === "queued") await this.#d.supervisor.stop(row);
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unlabeled(ev.key, config.trigger));
+        return;
+      }
+      case "verdict": {
+        const row = store.findByJira(ev.key, "test");
+        if (!row) return;
+        await this.verdict(row, ev.pass);
+        return;
+      }
+      case "comment": {
+        const row = this.#watched(ev.key);
+        if (!row) return;
+        const url = `${this.#url(ev.key)}?focusedCommentId=${ev.id.replace(/^comment:/, "")}`;
+        const who = ev.by.displayName || "someone";
+        if (ev.restricted) {
+          await this.#d.slack.post(row.channel, row.threadTs, jiraLines.restrictedComment(who, url));
+          return;
+        }
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.comment(who, ev.text, url));
+        if (row.status !== "needs_input") return;
+        // Only people who own the ticket (or the owner) may resume the agent, once per round of
+        // questions: the job leaves needs_input as soon as the answer is sent.
+        const me = await this.#whoami();
+        const allowed = [issue.reporter?.accountId, issue.assignee?.accountId, me.accountId].filter(Boolean);
+        if (!allowed.includes(ev.by.accountId)) {
+          await this.#d.slack.post(row.channel, row.threadTs, jiraLines.notAnAnswer(who));
+          return;
+        }
+        const requester = await this.#requester();
+        await this.#d.supervisor.submitFollowUp(row, requester, [ev.text], undefined, undefined, (ctx) =>
+          buildJiraFollowUp(ev.key, [{ who, text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
+        );
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.sentAsAnswer);
+        return;
+      }
+      case "status": {
+        const row = this.#watched(ev.key);
+        if (!row) return;
+        if (this.#ourMoves.get(ev.key) === ev.to) {
+          this.#ourMoves.delete(ev.key);
+          return;
+        }
+        const who = ev.by.displayName || "someone";
+        if (issue.status === ev.to && issue.statusCategory === "done") {
+          store.setJiraState(`unwatched:${ev.key}`, "1");
+          await this.#d.slack.post(row.channel, row.threadTs, jiraLines.closedNow(ev.key, ev.to));
+          return;
+        }
+        const qa = isQaStatus(ev.to, config.qaStatuses) && !store.findByJira(ev.key, "test");
+        await this.#d.slack.post(row.channel, row.threadTs, qa ? jiraLines.movedToQa(ev.key, ev.to, who) : jiraLines.moved(ev.key, ev.to, who));
+        return;
+      }
+    }
+  }
+
+  /** The ticket's latest job, unless the owner stopped following it. */
+  #watched(key: string): RequestRow | undefined {
+    if (this.#d.store.jiraState(`unwatched:${key}`) === "1") return undefined;
+    return this.#d.store.findByJira(key);
+  }
+
+  async #requester(): Promise<Requester> {
+    const id = this.#d.ownerId();
+    return { id, name: await this.#d.slack.userName(id) };
+  }
+
+  async #dmOwner(text: string): Promise<void> {
+    const dm = await this.#d.slack.openDm(this.#d.ownerId());
+    if (dm) await this.#d.slack.post(dm, null, text);
+  }
+
+  // ---- Starting jobs -----------------------------------------------------------------------
+
+  /**
+   * Starts a job on a ticket: a thread in the owner's DM, the agent's first prompt, a receipt on
+   * the ticket, and the start move. `origin` is the Slack thread where `take` / `test` was typed.
+   */
+  async startJob(opts: { issue: JiraIssue; mode: JobMode; instruction: string; via: "Jira" | "Slack"; origin?: { channel: string; threadTs: string } }): Promise<RequestRow> {
+    const { issue, mode: m } = opts;
+    const { jira, config, store } = this.#d;
+    await this.#whoami();
+    const url = this.#url(issue.key);
+    const project = config.projects.get(issue.key.split("-")[0]!) ?? {};
+    const requester = await this.#requester();
+
+    const comments = (await jira.comments(issue.key, 30))
+      .filter((c) => !adfToText(c.body).includes(footerMark()))
+      .slice(-PROMPT_COMMENTS)
+      .map((c) => ({ who: c.author?.displayName ?? "someone", when: c.created.slice(0, 10), text: c.restricted ? "(restricted comment, not shown)" : this.#clean(adfToText(c.body)) }));
+    const dir = path.join(this.#d.workspace, "inbox", `jira-${issue.key}-${this.#d.now().toString(36)}`);
+    const attachments: string[] = [];
+    for (const a of issue.attachments.filter((a) => a.size <= MAX_ATTACHMENT).slice(0, 10)) {
+      mkdirSync(dir, { recursive: true });
+      const dest = path.join(dir, `${a.id}-${a.filename.replace(/[^\w.-]+/g, "_")}`);
+      if (await jira.download(a.id, dest)) attachments.push(dest);
+    }
+
+    const dm = await this.#d.slack.openDm(requester.id);
+    if (!dm) throw new Error("couldn't open a DM with the owner");
+    const summary = this.#clean(issue.summary);
+    const headerTs = await this.#d.slack.post(dm, null, jiraLines.header(issue.key, url, summary, m, opts.via));
+    if (!headerTs) throw new Error("couldn't post the job's Slack thread");
+    const permalink = await this.#d.slack.permalink(dm, headerTs);
+    const buildRow = m === "test" ? store.findByJira(issue.key, "build") : undefined;
+
+    const row = await this.#d.supervisor.submitNew({
+      channel: dm,
+      threadTs: headerTs,
+      requester,
+      channelKind: "dm",
+      permalink,
+      messages: [`${issue.key}: ${summary}`],
+      jiraKey: issue.key,
+      jiraMode: m,
+      prompt: (ctx) =>
+        buildTicketPrompt(
+          {
+            key: issue.key,
+            url,
+            summary,
+            issueType: issue.issueType,
+            status: issue.status,
+            reporter: issue.reporter?.displayName,
+            description: this.#clean(adfToText(issue.description)),
+            comments,
+            attachments,
+            mode: m,
+            instruction: this.#clean(opts.instruction),
+            via: opts.via,
+            repo: project.repo,
+            qaUrl: project.qaUrl,
+            prUrl: buildRow?.prUrl ?? undefined,
+          },
+          ctx,
+        ),
+    });
+    this.#d.log(`started a ${m} job for ${issue.key} (${row.id})`);
+
+    // The receipt and the start move tell people watching the ticket that it was picked up.
+    const extra: string[] = [];
+    try {
+      await this.#comment(issue.key, toAdf(jiraLines.receipt(m)), requester.name);
+      if (m === "build" && config.moves.start) extra.push(await this.#move(issue.key, config.moves.start));
+    } catch (err) {
+      extra.push(`couldn't comment on the ticket: ${errText(err)}`);
+    }
+    if (extra.length) await this.#d.slack.post(dm, headerTs, jiraLines.posted(issue.key, url, extra));
+    if (opts.origin) await this.#d.slack.post(opts.origin.channel, opts.origin.threadTs, jiraLines.startedElsewhere(issue.key, permalink));
+    return row;
+  }
+
+  /**
+   * `take BUG-123` / `test BUG-123` typed to the bot in Slack. True when it was one (handled,
+   * including when it couldn't start); false for anything else.
+   */
+  async startFromSlack(text: string, origin: { channel: string; threadTs: string }): Promise<boolean> {
+    const m = TAKE.exec(text.trim());
+    if (!m) return false;
+    const key = m[2]!.toUpperCase();
+    const want: JobMode = m[1]!.toLowerCase() === "test" ? "test" : "build";
+    const note = m[3]!.trim();
+    const { config, store } = this.#d;
+    if (!config.projects.has(key.split("-")[0]!)) {
+      await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.notWatched(key, [...config.projects.keys()]));
+      return true;
+    }
+    store.setJiraState(`unwatched:${key}`, "");
+    const existing = store.findByJira(key, want);
+    if (existing) {
+      const requester = await this.#requester();
+      await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined));
+      if (note) await this.#d.supervisor.submitFollowUp(existing, requester, [note]);
+      return true;
+    }
+    let issue: JiraIssue;
+    try {
+      issue = await this.#d.jira.issue(key);
+    } catch (err) {
+      await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.notFound(key, errText(err)));
+      return true;
+    }
+    await this.startJob({ issue, mode: want, instruction: note, via: "Slack", origin });
+    return true;
+  }
+
+  // ---- Slack replies in a job's thread -------------------------------------------------------
+
+  /** `approve`, `send back` or `test` in a job's thread. True when it was one of them. */
+  async slackCommand(row: RequestRow, text: string): Promise<boolean> {
+    if (!row.jiraKey) return false;
+    const t = text.trim();
+    if (APPROVE.test(t) || SEND_BACK.test(t)) {
+      await this.verdict(row.jiraMode === "test" ? row : (this.#d.store.findByJira(row.jiraKey, "test") ?? row), APPROVE.test(t));
+      return true;
+    }
+    if (TEST.test(t)) {
+      const existing = this.#d.store.findByJira(row.jiraKey, "test");
+      if (existing && existing.id !== row.id) {
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.alreadyRunning(row.jiraKey, "test", existing.permalink ?? undefined));
+        return true;
+      }
+      if (existing) return false; // "test" inside the test job's own thread: an ordinary message.
+      const issue = await this.#d.jira.issue(row.jiraKey);
+      await this.startJob({ issue, mode: "test", instruction: "", via: "Slack", origin: { channel: row.channel, threadTs: row.threadTs } });
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * The owner replied in a job's thread. While the agent is waiting on its questions, the reply is
+   * an answer: it's copied to the ticket, and the agent is told so. Returns the prompt to use, or
+   * undefined for an ordinary follow-up.
+   */
+  async fromSlack(row: RequestRow, requester: Requester, texts: string[]): Promise<((ctx: PromptContext) => string) | undefined> {
+    if (!row.jiraKey || row.status !== "needs_input") return undefined;
+    const text = texts.join("\n\n");
+    try {
+      await this.#comment(row.jiraKey, toAdf(jiraLines.slackAnswer(requester.name, this.#clean(text))), requester.name);
+    } catch (err) {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(row.jiraKey, errText(err)));
+      return undefined;
+    }
+    return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ who: requester.name, text }], ctx, { from: "Slack", answer: true });
+  }
+
+  /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
+  async verdict(row: RequestRow, pass: boolean): Promise<void> {
+    const key = row.jiraKey!;
+    if (row.jiraMode !== "test" || !row.jiraQa || row.jiraQa === "blocked") {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.nothingToSignOff);
+      return;
+    }
+    const requester = await this.#requester();
+    const extra: string[] = [];
+    await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass)), requester.name);
+    const target = pass ? this.#d.config.moves.pass : this.#d.config.moves.fail;
+    if (target) extra.push(await this.#move(key, target));
+    this.#d.store.update(row.id, { jiraSigned: 1 });
+    await this.#d.slack.post(row.channel, row.threadTs, jiraLines.signedOff(key, pass, extra));
+  }
+
+  // ---- After the agent replies, and PR events ------------------------------------------------
+
+  async #afterReply(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean }): Promise<void> {
+    const key = row.jiraKey;
+    const status = info.result?.status;
+    // Side answers and turns without a result stay in Slack.
+    if (!key || !info.result || status === "answered") return;
+    const { config, jira } = this.#d;
+    await this.#whoami();
+    const extra: string[] = [];
+    try {
+      let doc = toAdf(this.#clean(info.reply));
+      if (status === "needs_input") {
+        const reporter = (await jira.issue(key)).reporter;
+        if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };
+      }
+      await this.#comment(key, doc, row.requesterName, row.prUrl);
+      if (info.media.length) {
+        await jira.upload(key, info.media).catch((err) => extra.push(`couldn't attach the files: ${errText(err)}`));
+        if (!extra.length) extra.push(`${info.media.length} file${info.media.length === 1 ? "" : "s"} attached`);
+      }
+      if (mode(row) === "build" && info.prOpened && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
+    } catch (err) {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
+      return;
+    }
+    let tail = "";
+    if (mode(row) === "test" && info.result.qa) {
+      this.#d.store.update(row.id, { jiraQa: info.result.qa, jiraSigned: 0 });
+      if (info.result.qa !== "blocked") tail = `\n${jiraLines.signOff(config.moves.pass, config.moves.fail)}`;
+    }
+    await this.#d.slack.post(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), extra) + tail);
+  }
+
+  async #prChanged(row: RequestRow, state: "MERGED" | "CLOSED"): Promise<void> {
+    if (!row.jiraKey || mode(row) !== "build" || !row.prUrl) return;
+    const extra: string[] = [];
+    await this.#whoami();
+    await this.#comment(row.jiraKey, toAdf(jiraLines.prComment(state, row.prUrl)), row.requesterName);
+    if (state === "MERGED" && this.#d.config.moves.merge) extra.push(await this.#move(row.jiraKey, this.#d.config.moves.merge));
+    await this.#d.slack.post(row.channel, row.threadTs, jiraLines.prMerged(row.jiraKey, extra, state === "MERGED"));
+  }
+
+  // ---- Jira writes -------------------------------------------------------------------------
+
+  /** Posts a comment with the footer, and remembers it so it's never read back as an event. */
+  async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null): Promise<void> {
+    const id = await this.#d.jira.comment(key, withAdfFooter(doc, jiraLines.footer(owner, prUrl)));
+    this.#d.store.markJiraSeen(`comment:${id}`);
+  }
+
+  /** Makes a move by transition or status name. Returns a short line saying what happened. */
+  async #move(key: string, name: string): Promise<string> {
+    const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+    const options = await this.#d.jira.transitions(key);
+    const t = options.find((o) => norm(o.name) === norm(name)) ?? options.find((o) => norm(o.to) === norm(name));
+    if (!t) return jiraLines.moveUnavailable(name, options.map((o) => o.to));
+    this.#ourMoves.set(key, t.to);
+    await this.#d.jira.transition(key, t.id);
+    return jiraLines.movedTo(t.to);
+  }
+}
+
+function mode(row: RequestRow): JobMode {
+  return row.jiraMode === "test" ? "test" : "build";
+}
+
+function errText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 300);
+}

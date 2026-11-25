@@ -49,6 +49,24 @@ export interface NewRequestInput {
   transcript?: Array<{ who: string; text: string }>;
   /** Local paths of files attached to the message(s). */
   attachments?: string[];
+  /** A ready-made first prompt (Jira jobs), built once the request id and outputs folder exist. */
+  prompt?: (ctx: PromptContext) => string;
+  /** Jira jobs: the ticket and the kind of job. */
+  jiraKey?: string;
+  jiraMode?: string;
+}
+
+/**
+ * Optional extras run around each conversation (the Jira integration uses them; see docs/JIRA.md).
+ * A hook that throws is logged and never stops the Slack reply.
+ */
+export interface SupervisorHooks {
+  /** Standing lines added to every prompt of this conversation. */
+  notes?(row: RequestRow): string[] | undefined;
+  /** After a turn's reply was posted in Slack. `media` are the uploaded files. */
+  afterReply?(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean }): Promise<void>;
+  /** A conversation's PR was merged or closed. */
+  prChanged?(row: RequestRow, state: "MERGED" | "CLOSED"): Promise<void>;
 }
 
 /** Short answers to top-level messages in DMs go inline instead of into a thread. */
@@ -74,6 +92,7 @@ export interface SupervisorDeps {
   waitingSecret?: (threadId: string) => Promise<string | null>;
   /** True when the relay offers the private-value form (told in its hello). */
   secretForm?: () => boolean;
+  hooks?: SupervisorHooks;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -103,6 +122,7 @@ export class Supervisor {
       compacting: async () => false,
       waitingSecret: async () => null,
       secretForm: () => false,
+      hooks: {},
       now: Date.now,
       usage: latestTurnUsage,
       prState: async () => null,
@@ -128,8 +148,26 @@ export class Supervisor {
       messages,
       redacted: !!this.#d.config.relayUrl,
       secretForm: this.#d.secretForm(),
+      notes: this.#hookNotes(row),
       ...extra,
     };
+  }
+
+  #hookNotes(row: RequestRow): string[] | undefined {
+    try {
+      return this.#d.hooks.notes?.(row);
+    } catch (err) {
+      this.#d.log(`notes hook failed for ${row.id}`, err);
+      return undefined;
+    }
+  }
+
+  async #hook(name: string, row: RequestRow, run: () => Promise<void> | undefined): Promise<void> {
+    try {
+      await run();
+    } catch (err) {
+      this.#d.log(`${name} hook failed for ${row.id}`, err);
+    }
   }
 
   /**
@@ -150,11 +188,12 @@ export class Supervisor {
       permalink: input.permalink ?? null,
       topLevel: input.topLevel ? 1 : 0,
       solo: input.solo ? 1 : 0,
+      jiraKey: input.jiraKey ?? null,
+      jiraMode: input.jiraMode ?? null,
     });
     mkdirSync(this.outputsDir(id), { recursive: true });
-    const prompt = buildInitialPrompt(
-      this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, attachments: input.attachments }),
-    );
+    const ctx = this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, attachments: input.attachments });
+    const prompt = input.prompt ? input.prompt(ctx) : buildInitialPrompt(ctx);
     row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.messages.join("\n") });
     await this.#queueNotice(row);
     await this.pump();
@@ -172,21 +211,24 @@ export class Supervisor {
     messages: string[],
     attachments?: string[],
     since?: Array<{ who: string; text: string }>,
+    /** A ready-made prompt (Jira messages); also skips the status-question and btw shortcuts. */
+    custom?: (ctx: PromptContext) => string,
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
-    const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs }));
+    const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs });
+    const prompt = custom ? custom(ctx) : buildFollowUpPrompt(ctx);
 
     if (row.status === "running" && row.t3ThreadId) {
       // A pure check-in ("how's it going?") gets the progress line and goes no further.
-      if (!attachments?.length && isStatusQuestion(messages)) {
+      if (!custom && !attachments?.length && isStatusQuestion(messages)) {
         await slack.post(row.channel, anchorOf(row), await this.#progressLine(row));
         return;
       }
       // A question while the agent is busy gets a quick answer from a side agent ("btw"); anything
       // that changes the work, or comes with files, waits for the busy agent.
-      if (!attachments?.length && (await this.#btw(row, messages, since))) return;
+      if (!custom && !attachments?.length && (await this.#btw(row, messages, since))) return;
       const current = store.get(row.id)!;
-      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since);
+      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, custom);
       try {
         await t3.send(row.t3ThreadId, prompt);
         store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt });
@@ -542,7 +584,7 @@ export class Supervisor {
             : {}),
     });
 
-    await this.#uploadMedia(row, result);
+    const media = await this.#uploadMedia(row, result);
 
     // The agent needs a private value: the relay posts a button that opens a private form.
     if (result?.secret && this.#d.secretForm() && slack.askSecret) {
@@ -556,6 +598,9 @@ export class Supervisor {
     if (result?.prUrl && result.prUrl !== knownPr) {
       await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result.prUrl), { broadcast: row.channelKind !== "dm" });
     }
+
+    const prOpened = !!result?.prUrl && result.prUrl !== knownPr;
+    await this.#hook("afterReply", row, () => this.#d.hooks.afterReply?.(store.get(row.id)!, { reply: replyText, result, media, prOpened }));
 
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
@@ -665,6 +710,7 @@ export class Supervisor {
         await this.#d.slack.react?.(row.channel, row.threadTs, SIGNATURE_REACTION);
       }
       if (state === "CLOSED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
+      if (state === "MERGED" || state === "CLOSED") await this.#hook("prChanged", row, () => this.#d.hooks.prChanged?.(this.#d.store.get(row.id)!, state));
     }
   }
 
@@ -674,10 +720,10 @@ export class Supervisor {
   }
 
   /** Uploads agent-produced files, but only ones inside this request's outputs folder. */
-  async #uploadMedia(row: RequestRow, result: AgentResult | null): Promise<void> {
-    if (!result?.media?.length) return;
+  async #uploadMedia(row: RequestRow, result: AgentResult | null): Promise<string[]> {
+    if (!result?.media?.length) return [];
     const root = this.outputsDir(row.id);
-    if (!existsSync(root)) return;
+    if (!existsSync(root)) return [];
     const realRoot = realpathSync(root);
     const files: Array<{ path: string; title: string }> = [];
     for (const m of result.media.slice(0, MAX_MEDIA)) {
@@ -690,12 +736,13 @@ export class Supervisor {
       }
       files.push({ path: real, title: `${m.kind}: ${path.basename(real)}` });
     }
-    if (!files.length) return;
+    if (!files.length) return [];
     try {
       await this.#d.slack.upload(row.channel, anchorOf(row), files);
     } catch (err) {
       this.#d.log(`media upload failed for ${row.id}`, err);
     }
+    return files.map((f) => f.path);
   }
 
   /** This turn's progress steps (empty when the turn has none yet, or they're from an earlier turn). */
