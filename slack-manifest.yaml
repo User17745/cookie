@@ -1,10 +1,11 @@
 # Paste into https://api.slack.com/apps → Create New App → From a manifest.
-# One app for the whole team: the relay holds its tokens, and each person's own Slacko (worker)
-# works through the relay. Teammates tag it as @slacko. Upload assets/slacko-icon-1024.png as the
-# app icon under Basic Information → Display Information, and assets/slacko-emoji.gif as :slacko:.
+# One app for the whole team: the relay holds its tokens, and each person's own worker works
+# through the relay. Teammates tag it by bot_user.display_name below. Upload
+# assets/cookie-avatar.png as the app icon under Basic Information → Display Information. The
+# bot's reaction emoji defaults to Slack's built-in :cookie: (BOT_EMOJI changes it).
 display_information:
-  name: Slacko
-  description: Hands each teammate's requests to their own coding agent and comes back with PRs, screenshots and walkthroughs.
+  name: Cookie
+  description: Passes each teammate's requests to their own coding agent and posts back its answer, PRs, screenshots and walkthroughs.
   background_color: "#8b5a2b"
 features:
   app_home:
@@ -12,7 +13,7 @@ features:
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
   bot_user:
-    display_name: slacko
+    display_name: cook
     always_online: true
 oauth_config:
   scopes:

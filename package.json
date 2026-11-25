@@ -1,8 +1,8 @@
 {
-  "name": "slacko",
-  "version": "0.12.4",
+  "name": "cookie",
+  "version": "0.13.0",
   "private": true,
-  "description": "Slacko: one Slack app for the team; a relay routes each person's requests to their own coding agent (their Slacko) on their own machine.",
+  "description": "Cookie: hands a conversation to your own coding agent on your own machine and posts its answer back. Starts with Slack; one relay routes each person's requests to their own worker.",
   "type": "module",
   "engines": {
     "node": ">=24"

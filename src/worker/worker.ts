@@ -14,13 +14,14 @@ import { stripMention } from "../shared/router.ts";
 import { channelKindOf } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
 import { lines } from "../copy/lines.ts";
+import { brand } from "../brand.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 /** Private values are deleted from disk after a day. */
 const SECRET_FILE_TTL_MS = 24 * 3600_000;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
 const STOP = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
-/** Stands in for the request when someone only tagged Slacko. Written as the person, like the rest of the prompt. */
+/** Stands in for the request when someone only tagged the bot. Written as the person, like the rest of the prompt. */
 export const BARE_TAG = "(I only tagged you, with no message: my own message just before the tag, in the conversation above, is the request.)";
 
 export interface WorkerDeps {
@@ -29,7 +30,7 @@ export interface WorkerDeps {
   store: Store;
   workspace: string;
   botName: string;
-  /** The bot's Slack user ID (for stripping @slacko) and the owner's, once known. */
+  /** The bot's Slack user ID (for stripping its @mention) and the owner's, once known. */
   identity: () => { botUserId: string; ownerId: string };
   /** A new top-level DM within this long of the last one continues the same agent thread. 0: never. */
   dmSessionMs?: number;
@@ -49,7 +50,7 @@ export class Worker {
   readonly inFlight = new Set<Promise<void>>();
 
   constructor(deps: WorkerDeps) {
-    this.#d = { log: (msg, extra) => console.log(`[slacko] ${msg}`, extra ?? ""), dmSessionMs: 0, now: Date.now, ...deps };
+    this.#d = { log: (msg, extra) => console.log(`${brand.tag} ${msg}`, extra ?? ""), dmSessionMs: 0, now: Date.now, ...deps };
   }
 
   /** Picks up a request without blocking the caller; failures are reported in Slack. */
@@ -78,7 +79,7 @@ export class Worker {
 
     const expanded = await Promise.all(messages.map((m) => this.#expand(m, botUserId)));
     const texts = expanded.map((e) => e.text).filter(Boolean);
-    // Just a tag, no words or files (people often write the message, then tag Slacko on its own):
+    // Just a tag, no words or files (people often write the message, then tag the bot on its own):
     // the request is their message right before it, which the transcript below includes.
     if (!texts.length && !expanded.some((e) => e.files.length)) texts.push(BARE_TAG);
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
@@ -92,7 +93,7 @@ export class Worker {
       return;
     }
 
-    // "stop" in a Slacko thread, or at the top level of a channel or DM where their request is
+    // "stop" in a worker thread, or at the top level of a channel or DM where their request is
     // running (e.g. a DM conversation, whose replies come inline).
     if (texts.length === 1 && STOP.test(texts[0]!)) {
       const target = existing ?? (!inThread ? store.runningFor(ownerId, first.channel) : undefined);
@@ -108,9 +109,9 @@ export class Worker {
       if (existing.threadTs !== anchor) existing = store.update(existing.id, { threadTs: anchor, aliasTs: null, chatTs: null, topLevel: 0 });
       // Any reply in a thread is answered in that thread (no longer a top-level DM conversation).
       else if (existing.chatTs || existing.topLevel) existing = store.update(existing.id, { chatTs: null, topLevel: 0 });
-      // What others posted in the thread since Slacko's last reply (e.g. a teammate's feedback with
+      // What others posted in the thread since the bot's last reply (e.g. a teammate's feedback with
       // screenshots) only reaches the agent this way: fold it in, files included.
-      // Only this owner's Slacko counts as "my last reply"; another owner's Slacko in the same
+      // Only this owner's worker counts as "my last reply"; another owner's worker in the same
       // thread is context like anyone else.
       const convo = await slack.conversation(first.channel, first.ts, anchor, this.#d.botName);
       const mine = (c: { who: string; isBot: boolean }) => c.isBot && (c.who === this.#d.botName || c.who === `${this.#d.botName} (for ${requester.name})`);
@@ -171,7 +172,7 @@ export class Worker {
   }
 
   /**
-   * A private value the owner typed into Slacko's form. Opened with this run's key, saved to a file
+   * A private value the owner typed into the bot's form. Opened with this run's key, saved to a file
    * only this user can read, and the agent is told where it is (never what it is). Files are deleted
    * after a day. Returns false if it can't be opened or saved, so the owner is asked again.
    */
@@ -200,7 +201,7 @@ export class Worker {
       // Windows has no Unix modes; the file sits in the user's own profile folder.
     }
     const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
-    const note = `(Slacko) I entered "${msg.label}" in the private form. It's in this file: ${file}. Use it only inside commands, e.g. "$(cat '${file}')". Never print, log or post it. Carry on with the task.`;
+    const note = `I entered "${msg.label}" in the private form. It's in this file: ${file}. Use it only inside commands, e.g. "$(cat '${file}')". Never print, log or post it. Carry on with the task.`;
     await this.#d.supervisor.submitFollowUp(row, requester, [note]);
     return true;
   }
@@ -216,7 +217,7 @@ export class Worker {
     for (const link of parseMessageLinks(own).filter((l) => !unfurled.has(l.ts)).slice(0, 10)) {
       const linked = await this.#d.slack.linkedMessage(link);
       if (!linked) {
-        parts.push(`(A linked Slack message in <#${link.channel}> couldn't be read: you or Slacko may not be a member of that channel.)`);
+        parts.push(`(A linked Slack message in <#${link.channel}> couldn't be read: you or the bot may not be a member of that channel.)`);
         continue;
       }
       parts.push(formatLinked(linked.who, linked.text, linked.files.length));

@@ -1,24 +1,26 @@
 #!/usr/bin/env node
 /**
- * Slacko teammate installer (macOS, Linux, Windows). Node built-ins only.
+ * Teammate installer for the bot (macOS, Linux, Windows). Node built-ins only. Names and folders
+ * come from src/brand.ts.
  *
  * Usage:
  *   node <app>/scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills]
  *                                  [--relay <url>] [--home <dir>]
  *
- * <app> is the cloned Slacko repo (normally ~/.slacko/app). This script finds it from its own
+ * <app> is the cloned repo (normally <worker home>/app, see brand.ts). This script finds it from its own
  * location, so it works wherever the repo was cloned.
  *
  * Steps, in order:
  *   1. Checks: Node >= 24, gh signed in, T3 Code CLI present (and `t3 thread list` works),
- *      optional CLIs (jira, ntn, aws). Missing required tools stop the install.
+ *      optional CLIs (jira, ntn, aws). Missing required tools stop the install. An install under
+ *      the old name (~/.slacko) is moved over first: see migrateOldInstall.
  *   2. App dependencies: `npm install --omit=dev` in the app folder.
  *   3. Team skills (skip with --no-skills): download the latest skill-issue release with gh,
  *      extract it and run its install.mjs. A failure here only warns.
  *   4. Preferences: model and workspace folder (asked only on a terminal without --yes).
- *   5. Env file: write ~/.slacko/.env (backing up an existing one first). No secrets go in it;
- *      the worker creates ~/.slacko/key itself.
- *   6. Pairing: run `node <app>/src/index.ts --pair`, which prints "DM @slacko: pair XXXX-XXXX"
+ *   5. Env file: write <worker home>/.env (backing up an existing one first). No secrets go in
+ *      it; the worker creates <worker home>/key itself.
+ *   6. Pairing: run `node <app>/src/index.ts --pair`, which prints "DM @<bot>: pair XXXX-XXXX"
  *      and exits 0 once paired. A failure stops the install.
  *   7. Service (skip with --no-service): launchd on macOS, a systemd user unit on Linux, a
  *      Task Scheduler logon task on Windows.
@@ -36,18 +38,23 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
+import { OLD_SLUG, SLUG, brand } from "../src/brand.ts";
 
-/** Folder of the Slacko repo this script belongs to (the parent of scripts/). */
+/** Folder of the repo this script belongs to (the parent of scripts/). */
 export const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-export const DEFAULT_RELAY_URL = "https://slacko.abhishekaggarwal.com";
+export const DEFAULT_RELAY_URL = "https://cookie.abhishekaggarwal.com";
 export const DEFAULT_MODEL = "claude-opus-5-5";
-export const SERVICE_LABEL = "com.slacko.worker";
+export const SERVICE_LABEL = `com.${SLUG}.worker`;
+/** The service label before the rename, stopped and removed when an old install is moved over. */
+export const OLD_SERVICE_LABEL = `com.${OLD_SLUG}.worker`;
 export const MIN_NODE_MAJOR = 24;
+/** The Windows scheduled task. */
+export const TASK_NAME = SLUG;
 
 /** Optional CLIs the agents can use. We only detect them; we never install them. */
 export const OPTIONAL_CLIS = [
-  { name: "jira", what: "Jira", hint: "ask your Slacko admin for the team's jira CLI setup" },
+  { name: "jira", what: "Jira", hint: "ask your relay admin for the team's jira CLI setup" },
   { name: "ntn", what: "Notion", hint: "Notion CLI: https://developers.notion.com" },
   { name: "aws", what: "AWS", hint: "https://aws.amazon.com/cli/" },
 ];
@@ -109,7 +116,7 @@ export function parseArgs(argv) {
 export function checkNode(version) {
   const major = Number(String(version).replace(/^v/, "").split(".")[0]);
   if (Number.isInteger(major) && major >= MIN_NODE_MAJOR) return { ok: true, message: `Node ${version}` };
-  return { ok: false, message: `Node ${version} is too old; Slacko needs Node ${MIN_NODE_MAJOR} or newer` };
+  return { ok: false, message: `Node ${version} is too old; ${brand.name} needs Node ${MIN_NODE_MAJOR} or newer` };
 }
 
 /**
@@ -155,13 +162,13 @@ export function expandHome(p, home) {
 }
 
 /**
- * A shell command line that runs `cmd` with SLACKO_ENV_FILE set (PowerShell on Windows).
+ * A shell command line that runs `cmd` with WORKER_ENV_FILE set (PowerShell on Windows).
  * @param {string} platform
  * @param {string} envFile
  * @param {string} cmd
  */
 export function withEnvFile(platform, envFile, cmd) {
-  return platform === "win32" ? `$env:SLACKO_ENV_FILE="${envFile}"; ${cmd}` : `SLACKO_ENV_FILE="${envFile}" ${cmd}`;
+  return platform === "win32" ? `$env:WORKER_ENV_FILE="${envFile}"; ${cmd}` : `WORKER_ENV_FILE="${envFile}" ${cmd}`;
 }
 
 /**
@@ -174,7 +181,7 @@ function envValue(v) {
 }
 
 /**
- * Contents of ~/.slacko/.env. Never contains a key or token.
+ * Contents of the worker's .env. Never contains a key or token.
  * @param {{ relayUrl: string, model: string, workspace: string, t3Bin: string }} prefs
  */
 export function envFileContent(prefs) {
@@ -182,7 +189,7 @@ export function envFileContent(prefs) {
     "# Written by scripts/install.mjs. Re-run the installer to change these.",
     `RELAY_URL=${envValue(prefs.relayUrl)}`,
     `AGENT_MODEL=${envValue(prefs.model)}`,
-    `SLACKO_WORKSPACE=${envValue(prefs.workspace)}`,
+    `WORKER_WORKSPACE=${envValue(prefs.workspace)}`,
     `T3_BIN=${envValue(prefs.t3Bin)}`,
     "",
   ].join("\n");
@@ -219,7 +226,7 @@ export function servicePath(nodePath, home) {
  * @param {{ nodePath: string, appDir: string, home: string }} opts
  */
 export function launchdPlist({ nodePath, appDir, home }) {
-  const log = path.join(home, "Library", "Logs", "slacko.log");
+  const log = path.join(home, "Library", "Logs", `${SLUG}.log`);
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -235,8 +242,8 @@ export function launchdPlist({ nodePath, appDir, home }) {
   <string>${xml(appDir)}</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>SLACKO_ENV_FILE</key>
-    <string>${xml(path.join(home, ".slacko", ".env"))}</string>
+    <key>WORKER_ENV_FILE</key>
+    <string>${xml(path.join(home, `.${SLUG}`, ".env"))}</string>
     <key>PATH</key>
     <string>${xml(servicePath(nodePath, home))}</string>
   </dict>
@@ -251,7 +258,7 @@ export function launchdPlist({ nodePath, appDir, home }) {
   <integer>30</integer>
   <key>ExitTimeOut</key>
   <integer>90</integer>
-  <!-- Standard, not Background: macOS starves Background jobs of CPU and network when the Mac is busy, which drops Slacko off the relay. -->
+  <!-- Standard, not Background: macOS starves Background jobs of CPU and network when the Mac is busy, which drops the worker off the relay. -->
   <key>ProcessType</key>
   <string>Standard</string>
   <key>StandardOutPath</key>
@@ -271,14 +278,14 @@ export function systemdUnit({ nodePath, appDir, home }) {
   // WorkingDirectory is not unquoted by systemd, so only ExecStart and Environment are quoted.
   const q = (/** @type {string} */ s) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
   return `[Unit]
-Description=Slacko worker
+Description=${brand.name} worker
 After=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=${appDir}
 ExecStart=${q(nodePath)} ${q(path.join(appDir, "src", "index.ts"))}
-Environment=${q(`SLACKO_ENV_FILE=${path.join(home, ".slacko", ".env")}`)}
+Environment=${q(`WORKER_ENV_FILE=${path.join(home, `.${SLUG}`, ".env")}`)}
 Environment=${q(`PATH=${servicePath(nodePath, home)}`)}
 Restart=on-failure
 RestartSec=30
@@ -289,17 +296,17 @@ WantedBy=default.target
 }
 
 /**
- * Windows launcher script that Task Scheduler runs at logon. Logs go to ~/.slacko/worker.log.
+ * Windows launcher script that Task Scheduler runs at logon. Logs go to <worker home>/worker.log.
  * @param {{ nodePath: string, appDir: string, home: string }} opts
  */
 export function windowsCmd({ nodePath, appDir, home }) {
-  const slacko = path.join(home, ".slacko");
+  const dir = path.join(home, `.${SLUG}`);
   return [
     "@echo off",
-    "rem Written by scripts/install.mjs. Started by the \"Slacko\" scheduled task.",
-    `set "SLACKO_ENV_FILE=${path.join(slacko, ".env")}"`,
+    `rem Written by scripts/install.mjs. Started by the "${TASK_NAME}" scheduled task.`,
+    `set "WORKER_ENV_FILE=${path.join(dir, ".env")}"`,
     `cd /d "${appDir}"`,
-    `"${nodePath}" "${path.join(appDir, "src", "index.ts")}" >> "${path.join(slacko, "worker.log")}" 2>&1`,
+    `"${nodePath}" "${path.join(appDir, "src", "index.ts")}" >> "${path.join(dir, "worker.log")}" 2>&1`,
     "",
   ].join("\r\n");
 }
@@ -313,13 +320,13 @@ export function servicePaths(platform, home) {
   if (platform === "darwin") {
     return {
       file: path.join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`),
-      log: path.join(home, "Library", "Logs", "slacko.log"),
+      log: path.join(home, "Library", "Logs", `${SLUG}.log`),
     };
   }
   if (platform === "win32") {
-    return { file: path.join(home, ".slacko", "slacko-worker.cmd"), log: path.join(home, ".slacko", "worker.log") };
+    return { file: path.join(home, `.${SLUG}`, `${SLUG}-worker.cmd`), log: path.join(home, `.${SLUG}`, "worker.log") };
   }
-  return { file: path.join(home, ".config", "systemd", "user", "slacko.service"), log: "journalctl --user -u slacko -f" };
+  return { file: path.join(home, ".config", "systemd", "user", `${SLUG}.service`), log: `journalctl --user -u ${SLUG} -f` };
 }
 
 /**
@@ -329,14 +336,14 @@ export function servicePaths(platform, home) {
  */
 export function uninstallCommands(platform, home) {
   const { file } = servicePaths(platform, home);
-  const slacko = path.join(home, ".slacko");
+  const dir = path.join(home, `.${SLUG}`);
   if (platform === "darwin") {
-    return [`launchctl bootout gui/$(id -u)/${SERVICE_LABEL}`, `rm "${file}"`, `rm -rf "${slacko}"`];
+    return [`launchctl bootout gui/$(id -u)/${SERVICE_LABEL}`, `rm "${file}"`, `rm -rf "${dir}"`];
   }
   if (platform === "win32") {
-    return ["schtasks /End /TN Slacko", "schtasks /Delete /TN Slacko /F", `Remove-Item -Recurse -Force "${slacko}"`];
+    return [`schtasks /End /TN ${TASK_NAME}`, `schtasks /Delete /TN ${TASK_NAME} /F`, `Remove-Item -Recurse -Force "${dir}"`];
   }
-  return ["systemctl --user disable --now slacko.service", `rm "${file}"`, "systemctl --user daemon-reload", `rm -rf "${slacko}"`];
+  return [`systemctl --user disable --now ${SLUG}.service`, `rm "${file}"`, "systemctl --user daemon-reload", `rm -rf "${dir}"`];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -374,13 +381,13 @@ export async function install(opts) {
   if (typeof opts.run !== "function") throw new Error("install() needs a run function");
   const { platform, run, nodePath, nodeVersion } = opts;
   const log = opts.log ?? ((line) => console.log(line));
-  const appDir = opts.appDir ?? APP_DIR;
+  let appDir = opts.appDir ?? APP_DIR;
   const now = opts.now ?? (() => new Date());
   const args = parseArgs(opts.argv);
   const home = args.home ? path.resolve(args.home) : opts.home;
   const dry = args.dryRun;
-  const slackoDir = path.join(home, ".slacko");
-  const envFile = path.join(slackoDir, ".env");
+  const workerDir = path.join(home, `.${SLUG}`);
+  const envFile = path.join(workerDir, ".env");
   const npm = platform === "win32" ? "npm.cmd" : "npm";
 
   /** Runs a command through the runner (with .cmd handling on Windows). */
@@ -412,7 +419,7 @@ export async function install(opts) {
     return 0;
   }
 
-  log(`Slacko installer${dry ? " (dry run: nothing will be written)" : ""}`);
+  log(`${brand.name} installer${dry ? " (dry run: nothing will be written)" : ""}`);
   log(`  app:  ${appDir}`);
   log(`  home: ${home}`);
 
@@ -446,7 +453,7 @@ export async function install(opts) {
     problems.push(`T3 Code CLI not found at ${t3Bin}: ${T3_HINT}`);
   } else if ((await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" })).code !== 0) {
     rows.push({ name: "T3 Code CLI", status: "found", note: "`t3 thread list` failed: is T3 Code open and signed in?" });
-    warnings.push("`t3 thread list --json` failed. Open T3 Code and sign in to Claude, or Slacko can't start agents.");
+    warnings.push("`t3 thread list --json` failed. Open T3 Code and sign in to Claude, or the worker can't start agents.");
   } else {
     rows.push({ name: "T3 Code CLI", status: "found", note: t3Bin });
   }
@@ -469,8 +476,13 @@ export async function install(opts) {
     log("  [dry-run] a real run would stop here; showing the rest of the plan anyway.");
   }
 
+  // An install under the old name moves over before anything is written to the new home.
+  const moved = await migrateOldInstall({ home, platform, appDir, dry, act, exec, log, uid: opts.uid });
+  if (moved === null) return 1;
+  appDir = moved.appDir;
+
   // 2. App dependencies -------------------------------------------------------------------------
-  log("\n2. Installing Slacko's dependencies");
+  log(`\n2. Installing ${brand.name}'s dependencies`);
   const deps = await act(npm, ["install", "--omit=dev"], { cwd: appDir, stdio: "inherit" });
   if (deps.code !== 0) {
     log(`npm install failed (exit ${deps.code}). Fix the error above and run the installer again.`);
@@ -491,7 +503,10 @@ export async function install(opts) {
   const ask = !args.yes && (opts.interactive ?? false) && opts.prompt;
   const relayUrl = args.relay ?? DEFAULT_RELAY_URL;
   const model = (ask ? await ask("Model", DEFAULT_MODEL) : DEFAULT_MODEL).trim() || DEFAULT_MODEL;
-  const workspaceRaw = (ask ? await ask("Workspace folder", "~/.slacko/workspace") : "~/.slacko/workspace").trim() || "~/.slacko/workspace";
+  // Re-running keeps the workspace already set; a new install defaults to one in the worker home.
+  // (A dry run doesn't move an old install, so its settings are still in the old home.)
+  const defaultWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env")) ?? `~/.${SLUG}/workspace`;
+  const workspaceRaw = (ask ? await ask("Workspace folder", defaultWorkspace) : defaultWorkspace).trim() || defaultWorkspace;
   const workspace = expandHome(workspaceRaw, home);
   log(`  relay:     ${relayUrl}`);
   log(`  model:     ${model}`);
@@ -501,19 +516,19 @@ export async function install(opts) {
   log("\n5. Writing settings");
   const content = envFileContent({ relayUrl, model, workspace, t3Bin });
   if (dry) {
-    log(`  [dry-run] would create ${slackoDir} (mode 700) and ${workspace}`);
-    if (fs.existsSync(envFile)) log(`  [dry-run] would back up ${envFile} to ${path.join(slackoDir, backupName(now()))}`);
+    log(`  [dry-run] would create ${workerDir} (mode 700) and ${workspace}`);
+    if (fs.existsSync(envFile)) log(`  [dry-run] would back up ${envFile} to ${path.join(workerDir, backupName(now()))}`);
     log(`  [dry-run] would write ${envFile}:`);
     for (const line of content.trimEnd().split("\n")) log(`    ${line}`);
   } else {
-    fs.mkdirSync(slackoDir, { recursive: true, mode: 0o700 });
-    if (platform !== "win32") fs.chmodSync(slackoDir, 0o700);
+    fs.mkdirSync(workerDir, { recursive: true, mode: 0o700 });
+    if (platform !== "win32") fs.chmodSync(workerDir, 0o700);
     fs.mkdirSync(workspace, { recursive: true });
     if (fs.existsSync(envFile) && fs.readFileSync(envFile, "utf8") === content) {
       log(`  ${envFile} is already up to date`);
     } else {
       if (fs.existsSync(envFile)) {
-        const backup = writeBackup(envFile, slackoDir, now());
+        const backup = writeBackup(envFile, workerDir, now());
         log(`  backed up the old settings to ${backup}`);
       }
       write(envFile, content, 0o600);
@@ -525,7 +540,7 @@ export async function install(opts) {
   const pairCmd = `node "${path.join(appDir, "src", "index.ts")}" --pair`;
   const pair = await act(nodePath, [path.join(appDir, "src", "index.ts"), "--pair"], {
     cwd: appDir,
-    env: { SLACKO_ENV_FILE: envFile },
+    env: { WORKER_ENV_FILE: envFile },
     stdio: "inherit",
   });
   if (pair.code !== 0) {
@@ -554,17 +569,17 @@ export async function install(opts) {
       if (res.code !== 0) return failService(log, `launchctl bootstrap failed (exit ${res.code}). ${res.stderr}`.trim());
     } else if (platform === "win32") {
       write(svc.file, windowsCmd(svcOpts));
-      const created = await act("schtasks", ["/Create", "/SC", "ONLOGON", "/TN", "Slacko", "/TR", `"${svc.file}"`, "/F"]);
+      const created = await act("schtasks", ["/Create", "/SC", "ONLOGON", "/TN", TASK_NAME, "/TR", `"${svc.file}"`, "/F"]);
       if (created.code !== 0) return failService(log, `schtasks /Create failed (exit ${created.code}). ${created.stderr}`.trim());
-      const started = await act("schtasks", ["/Run", "/TN", "Slacko"]);
+      const started = await act("schtasks", ["/Run", "/TN", TASK_NAME]);
       if (started.code !== 0) return failService(log, `schtasks /Run failed (exit ${started.code}). ${started.stderr}`.trim());
     } else {
       write(svc.file, systemdUnit(svcOpts));
       const reload = await act("systemctl", ["--user", "daemon-reload"]);
       if (reload.code !== 0) return failService(log, `systemctl --user daemon-reload failed (exit ${reload.code}). ${reload.stderr}`.trim());
-      const enable = await act("systemctl", ["--user", "enable", "--now", "slacko.service"]);
+      const enable = await act("systemctl", ["--user", "enable", "--now", `${SLUG}.service`]);
       if (enable.code !== 0) return failService(log, `systemctl --user enable failed (exit ${enable.code}). ${enable.stderr}`.trim());
-      log("  To keep Slacko running when you're logged out, run once: loginctl enable-linger $USER");
+      log(`  To keep ${brand.name} running when you're logged out, run once: loginctl enable-linger $USER`);
     }
   }
 
@@ -575,7 +590,7 @@ export async function install(opts) {
     log(`  Service:  ${svc.file}`);
     log(`  Logs:     ${svc.log}`);
   } else {
-    log(`  Start Slacko yourself with: ${withEnvFile(platform, envFile, `node "${path.join(appDir, "src", "index.ts")}"`)}`);
+    log(`  Start ${brand.name} yourself with: ${withEnvFile(platform, envFile, `node "${path.join(appDir, "src", "index.ts")}"`)}`);
   }
   log(`  Re-pair:  ${withEnvFile(platform, envFile, pairCmd)}`);
   log("  Uninstall:");
@@ -583,10 +598,101 @@ export async function install(opts) {
   return 0;
 }
 
+/**
+ * The workspace an existing env file points at (new or old setting name), so re-running the
+ * installer keeps it instead of resetting it to the default.
+ * @param {string} envFile
+ * @returns {string | undefined}
+ */
+export function currentWorkspace(envFile) {
+  if (!fs.existsSync(envFile)) return undefined;
+  const m = fs.readFileSync(envFile, "utf8").match(/^(?:WORKER|SLACKO)_WORKSPACE=(.*)$/m);
+  return m?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2") || undefined;
+}
+
+/** Settings renamed with the product: old name → new name. */
+export const RENAMED_SETTINGS = {
+  SLACKO_ENV_FILE: "WORKER_ENV_FILE",
+  SLACKO_WORKSPACE: "WORKER_WORKSPACE",
+  SLACKO_KEY: "WORKER_KEY",
+  SLACKO_DB: "WORKER_DB",
+  SLACKO_DM_SESSION_MIN: "DM_SESSION_MIN",
+  SLACKO_EMOJI: "BOT_EMOJI",
+};
+
+/**
+ * Moves an install made under the old name to the new one: stops and removes the old service,
+ * renames the old home folder (env file, key, app, workspace) to the new one, renames settings
+ * in its env file, and renames the workspace database. The key moves with the folder, so the
+ * worker stays paired. Does nothing when there's no old install, or the new home already exists.
+ * Returns the app folder to use from here on (it moves if it was inside the old home), or null
+ * when the move failed.
+ * @param {{ home: string, platform: string, appDir: string, dry: boolean, log: (line: string) => void,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, uid?: number }} o
+ * @returns {Promise<{ appDir: string } | null>}
+ */
+export async function migrateOldInstall({ home, platform, appDir, dry, log, act, exec, uid }) {
+  const oldDir = path.join(home, `.${OLD_SLUG}`);
+  const newDir = path.join(home, `.${SLUG}`);
+  if (!fs.existsSync(oldDir) || fs.existsSync(newDir)) return { appDir };
+  log(`\nMoving the install from ${oldDir} to ${newDir}`);
+  const inside = (/** @type {string} */ p) => p === oldDir || p.startsWith(oldDir + path.sep);
+  const moved = (/** @type {string} */ p) => (inside(p) ? newDir + p.slice(oldDir.length) : p);
+
+  // Stop the old service first, so nothing is writing to the folder while it moves.
+  if (platform === "darwin") {
+    const id = uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+    const target = `gui/${id}/${OLD_SERVICE_LABEL}`;
+    if (dry || (await exec("launchctl", ["print", target], { stdio: "pipe" })).code === 0) await act("launchctl", ["bootout", target]);
+    const plist = path.join(home, "Library", "LaunchAgents", `${OLD_SERVICE_LABEL}.plist`);
+    if (fs.existsSync(plist)) dry ? log(`  [dry-run] would remove ${plist}`) : fs.rmSync(plist);
+  } else if (platform === "win32") {
+    await act("schtasks", ["/Delete", "/TN", "Slacko", "/F"]);
+  } else {
+    await act("systemctl", ["--user", "disable", "--now", `${OLD_SLUG}.service`]);
+    const unit = path.join(home, ".config", "systemd", "user", `${OLD_SLUG}.service`);
+    if (fs.existsSync(unit)) dry ? log(`  [dry-run] would remove ${unit}`) : fs.rmSync(unit);
+  }
+
+  const oldEnv = path.join(oldDir, ".env");
+  const workspace = currentWorkspace(oldEnv);
+  if (dry) {
+    log(`  [dry-run] would rename ${oldDir} to ${newDir}, rename its settings, and the workspace database`);
+    return { appDir: moved(appDir) };
+  }
+  try {
+    fs.renameSync(oldDir, newDir);
+  } catch (err) {
+    log(`  couldn't move ${oldDir}: ${/** @type {Error} */ (err).message}. Close anything using it and run the installer again.`);
+    return null;
+  }
+  log(`  moved ${oldDir} to ${newDir}`);
+
+  const envFile = path.join(newDir, ".env");
+  if (fs.existsSync(envFile)) {
+    let env = fs.readFileSync(envFile, "utf8");
+    for (const [from, to] of Object.entries(RENAMED_SETTINGS)) env = env.replace(new RegExp(`^${from}=`, "gm"), `${to}=`);
+    env = env.split(oldDir).join(newDir);
+    fs.writeFileSync(envFile, env, { mode: 0o600 });
+    log(`  renamed the settings in ${envFile}`);
+  }
+  // The database keeps every request's history; only its name changes (WAL files go with it).
+  const ws = workspace && moved(expandHome(workspace, home));
+  if (ws && fs.existsSync(path.join(ws, `${OLD_SLUG}.db`)) && !fs.existsSync(path.join(ws, `${SLUG}.db`))) {
+    for (const ext of ["", "-wal", "-shm"]) {
+      const from = path.join(ws, `${OLD_SLUG}.db${ext}`);
+      if (fs.existsSync(from)) fs.renameSync(from, path.join(ws, `${SLUG}.db${ext}`));
+    }
+    log(`  renamed ${path.join(ws, `${OLD_SLUG}.db`)} to ${SLUG}.db`);
+  }
+  return { appDir: moved(appDir) };
+}
+
 /** Prints a service failure and returns the failure exit code. */
 function failService(/** @type {(line: string) => void} */ log, /** @type {string} */ message) {
   log(`  ${message}`);
-  log("Slacko is paired but the background service isn't running. Fix the error and run the installer again.");
+  log(`${brand.name} is paired but the background service isn't running. Fix the error and run the installer again.`);
   return 1;
 }
 
@@ -611,13 +717,13 @@ function writeBackup(envFile, dir, date) {
  */
 async function installSkills({ dry, act, log, yes, nodePath }) {
   if (dry) {
-    const tmp = path.join(os.tmpdir(), "slacko-skills-XXXXXX");
+    const tmp = path.join(os.tmpdir(), `${SLUG}-skills-XXXXXX`);
     await act("gh", ["release", "download", "-R", "User17745/skill-issue", "--pattern", "*.tar.gz", "--clobber", "-D", tmp]);
     await act("tar", ["-xzf", path.join(tmp, "<release>.tar.gz"), "-C", tmp]);
     await act(nodePath, [path.join(tmp, "skill-issue-*", "install.mjs"), ...(yes ? ["--yes"] : [])]);
     return true;
   }
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slacko-skills-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `${SLUG}-skills-`));
   try {
     const dl = await act("gh", ["release", "download", "-R", "User17745/skill-issue", "--pattern", "*.tar.gz", "--clobber", "-D", tmp]);
     if (dl.code !== 0) return warn(log, `gh release download failed (exit ${dl.code}). ${dl.stderr}`);

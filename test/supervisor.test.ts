@@ -93,7 +93,7 @@ class FakeT3 implements T3Port {
   }
 }
 
-const result = (obj: object) => `\n\n\`\`\`json cookie-result\n${JSON.stringify(obj)}\n\`\`\``;
+const result = (obj: object) => `\n\n\`\`\`json reply-result\n${JSON.stringify(obj)}\n\`\`\``;
 const STATUS_DELAY = 20_000;
 
 describe("Supervisor", () => {
@@ -121,7 +121,7 @@ describe("Supervisor", () => {
   function make(maxConcurrentRuns = 5) {
     sup = new Supervisor({
       config: {
-        botName: "Slacko",
+        botName: "Cookie",
         workspace,
         maxConcurrentRuns,
         heartbeatMs: 180_000,
@@ -246,7 +246,7 @@ describe("Supervisor", () => {
     await sup.tick();
 
     const reply = slack.posts.find((p) => p.text.includes("All done, CTA is green."))!;
-    expect(reply.text).not.toContain("cookie-result");
+    expect(reply.text).not.toContain("reply-result");
     expect(reply.footer).toBe("claude-opus-5-5 · <https://app.t3.codes/t1|T3 thread>");
     expect(slack.removed).toEqual([statusTs]);
     expect(slack.uploads).toHaveLength(1);
@@ -302,7 +302,7 @@ describe("Supervisor", () => {
     t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
     const row = await sup.submitNew(input());
     expect(store.get(row.id)!).toMatchObject({ status: "failed", error: "connect ECONNREFUSED 127.0.0.1:3773" });
-    expect(slack.last()).toBe("<@U1> ⚠️ I couldn't reach T3 Code. Check that it's running, then reply `@slacko retry`.");
+    expect(slack.last()).toBe("<@U1> ⚠️ I couldn't reach T3 Code. Check that it's running, then reply `@cookie retry`.");
   });
 
   it("fails after repeated poll errors", async () => {
@@ -332,7 +332,7 @@ describe("Supervisor", () => {
     await sup.tick();
     const notices = () => slack.posts.filter((p) => /still on this after/.test(p.text));
     expect(notices()).toHaveLength(1);
-    expect(notices()[0]!.text).toBe("<@U1> still on this after 48 min. I'll keep going until it's done. If you'd like me to stop, reply `@slacko stop`.");
+    expect(notices()[0]!.text).toBe("<@U1> still on this after 48 min. I'll keep going until it's done. If you'd like me to stop, reply `@cookie stop`.");
     expect(notices()[0]!.threadTs).toBe("100.1");
 
     // Days later: still running, no second notice.
@@ -377,7 +377,7 @@ describe("Supervisor", () => {
     t3.finish("run:1", "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later. (reset after 1h53m19s)", "error");
     await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
-    expect(slack.last()).toBe("<@U1> ⚠️ Your Claude usage limit was reached, so I stopped. Reply `@slacko retry` once it resets.");
+    expect(slack.last()).toBe("<@U1> ⚠️ Your Claude usage limit was reached, so I stopped. Reply `@cookie retry` once it resets.");
   });
 
   it("keeps the generic note when a failed run's reply is the agent's own long write-up", async () => {
@@ -457,7 +457,7 @@ describe("Supervisor", () => {
 
     now += 2 * 60_000;
     await sup.tick();
-    expect(t3.sent.at(-1)!.prompt).toContain("ended without the cookie-result block");
+    expect(t3.sent.at(-1)!.prompt).toContain("ended without the reply-result block");
     expect(store.get(row.id)!.nudges).toBe(1);
 
     t3.finish("run:2", "PR is up, all checks passed." + result({ status: "done", prUrl: "https://github.com/o/r/pull/5" }));
@@ -478,7 +478,7 @@ describe("Supervisor", () => {
     now += 2 * 60_000;
     await sup.tick();
     expect(store.get(row.id)!.status).toBe("needs_input");
-    expect(slack.last()).toContain("Reply `@slacko continue`");
+    expect(slack.last()).toContain("Reply `@cookie continue`");
   });
 
   it("answers a status question itself while the agent works, without queueing it", async () => {
@@ -679,7 +679,7 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.pendingTurns).toBe(1);
     expect(slack.posts.at(-1)).toMatchObject({ text: "fetchFlow picks which MF Central flow the app uses; tests need the mock one.", footer: "claude-opus-5-5 · quick answer while I keep working" });
     const asked = t3.asked.at(-1)!;
-    expect(asked.title).toBe("Slacko btw: can you explain the fetchFlow bit?");
+    expect(asked.title).toBe("Cookie btw: can you explain the fetchFlow bit?");
     expect(asked.prompt).toContain("Agent: Decision for you: keep fetchFlow settable for test builds?");
     expect(asked.prompt).toContain("Prompt: Raise a PR");
     expect(asked.prompt).toContain("Bhanu: same question");
@@ -815,7 +815,7 @@ describe("Supervisor", () => {
     now += 5 * 60_000;
     await sup.tick();
     expect(slack.posts.at(-1)!.text).toContain("<@U1> your change was merged");
-    expect(slack.reactions).toEqual([{ ts: "100.1", name: "slacko-signature" }]);
+    expect(slack.reactions).toEqual([{ ts: "100.1", name: "bot-signature" }]);
     now += 5 * 60_000;
     await sup.tick(); // only once
     expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);

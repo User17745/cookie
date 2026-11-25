@@ -1,4 +1,4 @@
-// Messages between the relay and a worker ("their Slacko"): JSON over one WebSocket.
+// Messages between the relay and a worker (one person's bot): JSON over one WebSocket.
 // See docs/RELAY.md, "Protocol".
 import type { Sealed } from "./seal.ts";
 
@@ -37,8 +37,9 @@ export interface WorkerRequest {
 
 export type RelayToWorker =
   | { type: "pairCode"; code: string; expiresAt: number }
-  | { type: "hello"; botUserId: string; owner: { id: string; name: string }; features?: RelayFeatures }
-  /** A private value the owner typed into Slacko's Slack form, sealed to this worker's key. */
+  /** botHandle: the Slack app's bot username (what people type after @), so the worker's messages name it right. */
+  | { type: "hello"; botUserId: string; botHandle?: string; owner: { id: string; name: string }; features?: RelayFeatures }
+  /** A private value the owner typed into the bot's Slack form, sealed to this worker's key. */
   | { type: "secret"; id: string; requestId: string; label: string; sealed: Sealed }
   | ({ type: "request" } & WorkerRequest)
   | { type: "result"; id: string; ok: true; data: unknown }
@@ -56,7 +57,7 @@ export type WorkerToRelay =
 
 /** What this relay supports, sent in hello so a worker only tells its agent about what works. */
 export interface RelayFeatures {
-  /** The private-value form in Slack (the "slacko.askSecret" call). */
+  /** The private-value form in Slack (the "relay.askSecret" call). */
   secretForm?: boolean;
 }
 

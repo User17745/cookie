@@ -6,13 +6,14 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { Config } from "../config.ts";
 import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
-import { parseAgentReply, type AgentResult } from "../agent/result.ts";
+import { RESULT_TAG, parseAgentReply, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
 import { SIGNATURE_REACTION, addStep, clipStep, lines, renderTimeline } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 import { footerOf } from "../slack/blocks.ts";
+import { brand } from "../brand.ts";
 
 export interface SlackPort {
   /** Posts in a thread (or top-level when threadTs is null) and returns the new message's ts.
@@ -21,7 +22,7 @@ export interface SlackPort {
   update(channel: string, ts: string, text: string): Promise<void>;
   remove(channel: string, ts: string): Promise<void>;
   upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void>;
-  /** Adds an emoji reaction (SIGNATURE_REACTION for Slacko's own). */
+  /** Adds an emoji reaction (SIGNATURE_REACTION for the bot's own). */
   react?(channel: string, ts: string, name: string): Promise<void>;
   /** Asks the owner for a private value through the relay's Slack form (relay mode only). */
   askSecret?(channel: string, threadTs: string, label: string, requestId: string): Promise<void>;
@@ -85,9 +86,9 @@ const MAX_NUDGES = 2;
 /** A counted follow-up turn that never started after this long idle was folded into an earlier run. */
 const ABSORBED_AFTER_MS = 90_000;
 const NUDGE_PROMPT = [
-  "Your last turn ended without the cookie-result block, so the request isn't finished yet.",
+  `Your last turn ended without the ${RESULT_TAG} block, so the request isn't finished yet.`,
   "Check on anything still running (tests, builds, CI), wait for it in the foreground, finish the task,",
-  "and end your final message with the cookie-result block.",
+  `and end your final message with the ${RESULT_TAG} block.`,
 ].join(" ");
 const MAX_MEDIA = 10;
 
@@ -104,7 +105,7 @@ export class Supervisor {
       usage: latestTurnUsage,
       prState: async () => null,
       sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)),
-      log: (msg, extra) => console.log(`[slacko] ${msg}`, extra ?? ""),
+      log: (msg, extra) => console.log(`${brand.tag} ${msg}`, extra ?? ""),
       ...deps,
     };
   }
@@ -158,9 +159,9 @@ export class Supervisor {
   }
 
   /**
-   * More messages in an existing Slacko thread. While the agent works they get a progress line
+   * More messages in an existing request's thread. While the agent works they get a progress line
    * back and go to the agent as its next turn; before it starts they join the waiting prompt.
-   * `since` is what others posted in the thread since Slacko's last reply.
+   * `since` is what others posted in the thread since the bot's last reply.
    */
   async submitFollowUp(
     row: RequestRow,
@@ -252,7 +253,7 @@ export class Supervisor {
   }
 
   /**
-   * The owner asked to stop. Slacko stops following the request (frees its slot, posts nothing
+   * The owner asked to stop. The bot stops following the request (frees its slot, posts nothing
    * more) and marks it failed so `retry` can pick it up again. It can't interrupt the T3 run
    * itself, so the reply links to the thread where the owner can.
    */
@@ -640,7 +641,7 @@ export class Supervisor {
     }
   }
 
-  /** One follow-up on a draft that's been sitting unfinalized, then Slacko leaves it be. */
+  /** One follow-up on a draft that's been sitting unfinalized, then the bot leaves it be. */
   async #checkDrafts(): Promise<void> {
     for (const row of this.#d.store.draftsDue(this.#d.now() - this.#d.config.draftFollowUpMs)) {
       this.#d.store.update(row.id, { draftNudged: 1 });
@@ -657,14 +658,14 @@ export class Supervisor {
       this.#d.store.update(row.id, { prCheckedAt: now, ...(state ? { prState: state } : {}) });
       if (state === "MERGED") {
         await this.#d.slack.post(row.channel, anchorOf(row), lines.prMerged(`<@${row.requesterId}>`, row.prUrl!));
-        // A good moment: Slacko's own emoji on the message that started it all.
+        // A good moment: the bot's own emoji on the message that started it all.
         await this.#d.slack.react?.(row.channel, row.threadTs, SIGNATURE_REACTION);
       }
       if (state === "CLOSED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
     }
   }
 
-  /** Small grey line under each answer: the model and the T3 thread. (The relay adds whose Slacko it is.) */
+  /** Small grey line under each answer: the model and the T3 thread. (The relay adds whose worker it is.) */
   #footer(view: ThreadView): string {
     return footerOf(view.model ?? "unknown model", view.link ? `<${view.link}|T3 thread>` : undefined);
   }
@@ -746,7 +747,7 @@ export class Supervisor {
   /** After a restart: fails runs that never reached T3, keeps polling the rest, refills free slots. */
   async recover(): Promise<void> {
     for (const row of this.#d.store.listByStatus("running")) {
-      if (!row.t3ThreadId) await this.#fail(row, "restart", "Slacko restarted before the run reached T3.");
+      if (!row.t3ThreadId) await this.#fail(row, "restart", "The worker restarted before the run reached T3.");
     }
     await this.pump();
   }
@@ -801,7 +802,7 @@ function latestNote(view: ThreadView, baselineRunId: string | null): string | un
   if (!runId || runId === baselineRunId) return undefined;
   const text = view.messages.filter((m) => m.role === "assistant" && m.runId === runId).at(-1)?.text;
   const note = text
-    ?.replace(/```json cookie-result[\s\S]*```/g, "")
+    ?.replace(/```json (?:reply|cookie)-result[\s\S]*```/g, "")
     .replace(/\s+/g, " ")
     .trim()
     // Status lines already start with ⏳; don't double it when the agent's note does too.

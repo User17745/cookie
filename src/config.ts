@@ -1,9 +1,11 @@
-// Worker settings, from ~/.slacko/.env (written by the installer) and/or the repo's .env.
-// Two modes:
-// - relay mode (RELAY_URL set): the shared @slacko app; no Slack tokens here, the relay holds them.
+// Worker settings, from the worker's .env (written by the installer, see brand.ts) and/or the repo's
+// .env. Two modes:
+// - relay mode (RELAY_URL set): the shared Slack app; no Slack tokens here, the relay holds them.
 // - standalone (no RELAY_URL): the worker runs its own Slack app, for its owner only.
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { OLD_SLUG, SLUG, brand, workerHome } from "./brand.ts";
 
 export interface AgentModel {
   /** T3 provider instance, e.g. "claudeAgent". */
@@ -12,7 +14,7 @@ export interface AgentModel {
 }
 
 export interface Config {
-  /** Shown in T3 thread titles and as the author name in transcripts. */
+  /** Shown in T3 thread titles and as the author name in transcripts (brand.name). */
   botName: string;
   /** Set in relay mode: the relay's address (https://… or wss://…). */
   relayUrl?: string;
@@ -26,9 +28,9 @@ export interface Config {
   /** Standalone only: name and icon on messages (needs chat:write.customize). */
   displayName: string;
   iconUrl?: string;
-  /** Custom emoji (the animated :slacko:) used for Slacko's own reaction. */
+  /** Emoji used for the bot's own reaction (BOT_EMOJI). */
   signatureEmoji?: string;
-  /** Folder the agents work from. Must be inside a T3 project (Slacko adds it as one if not). */
+  /** Folder the agents work from. Must be inside a T3 project (it's added as one if not). */
   workspace: string;
   t3Bin: string;
   agent: AgentModel;
@@ -43,7 +45,7 @@ export interface Config {
   /** Follow up once on a draft change that hasn't been finalized after this long. */
   draftFollowUpMs: number;
   /**
-   * After a turn has run this long, Slacko says once that it's still going and how to stop it.
+   * After a turn has run this long, the bot says once that it's still going and how to stop it.
    * Runs are never stopped automatically.
    */
   longRunNoticeMs: number;
@@ -64,6 +66,14 @@ function intEnv(env: NodeJS.ProcessEnv, key: string, fallback: number, { allowZe
   return n;
 }
 
+/**
+ * A setting by its name, or by the name it had before the rename (SLACKO_*), so an install that
+ * hasn't been migrated yet still starts.
+ */
+function setting(env: NodeJS.ProcessEnv, key: string, oldKey: string): string | undefined {
+  return env[key]?.trim() || env[oldKey]?.trim() || undefined;
+}
+
 function required(env: NodeJS.ProcessEnv, key: string, why: string): string {
   const v = env[key]?.trim();
   if (!v) throw new Error(`Missing required setting ${key} (${why}; see .env.example)`);
@@ -75,36 +85,42 @@ export function defaultT3Bin(platform: NodeJS.Platform = process.platform): stri
   return path.join(os.homedir(), ".t3", "bin", platform === "win32" ? "t3.cmd" : "t3");
 }
 
+/** `current`, or where the same file was before the rename if only that one exists. */
+function orOld(current: string, old: string): string {
+  return !existsSync(current) && existsSync(old) ? old : current;
+}
+const oldHome = () => path.join(os.homedir(), `.${OLD_SLUG}`);
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const relayUrl = env.RELAY_URL?.trim() || undefined;
   const standalone = !relayUrl;
-  const workspace = path.resolve(expandHome(env.SLACKO_WORKSPACE?.trim() || "~/.slacko/workspace"));
+  const workspace = path.resolve(expandHome(setting(env, "WORKER_WORKSPACE", "SLACKO_WORKSPACE") || orOld(path.join(workerHome(), "workspace"), path.join(oldHome(), "workspace"))));
   const [provider, model] = (env.AGENT_MODEL?.includes("/") ? env.AGENT_MODEL : `${env.AGENT_PROVIDER?.trim() || "claudeAgent"}/${env.AGENT_MODEL?.trim() || "claude-opus-5-5"}`)
     .split("/")
     .map((s) => s.trim());
   if (!provider || !model) throw new Error(`AGENT_MODEL must be a model name or "provider/model", got "${env.AGENT_MODEL}"`);
 
   return {
-    botName: "Slacko",
+    botName: env.BOT_NAME?.trim() || brand.name,
     relayUrl,
-    keyFile: path.resolve(expandHome(env.SLACKO_KEY?.trim() || "~/.slacko/key")),
+    keyFile: path.resolve(expandHome(setting(env, "WORKER_KEY", "SLACKO_KEY") || orOld(path.join(workerHome(), "key"), path.join(oldHome(), "key")))),
     slackBotToken: standalone ? required(env, "SLACK_BOT_TOKEN", "standalone mode needs its own Slack app") : undefined,
     slackAppToken: standalone ? required(env, "SLACK_APP_TOKEN", "standalone mode needs its own Slack app") : undefined,
     ownerSlackId: standalone ? required(env, "OWNER_SLACK_ID", "standalone mode serves one owner") : undefined,
-    displayName: env.BOT_DISPLAY_NAME?.trim() || "Slacko",
+    displayName: env.BOT_DISPLAY_NAME?.trim() || env.BOT_NAME?.trim() || brand.name,
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
-    signatureEmoji: env.SLACKO_EMOJI?.trim().replace(/^:|:$/g, "") || "slacko",
+    signatureEmoji: setting(env, "BOT_EMOJI", "SLACKO_EMOJI")?.replace(/^:|:$/g, "") || "cookie",
     workspace,
     t3Bin: expandHome(env.T3_BIN?.trim() || defaultT3Bin()),
     agent: { provider, model },
     maxConcurrentRuns: intEnv(env, "MAX_CONCURRENT_RUNS", 3),
-    dmSessionMs: intEnv(env, "SLACKO_DM_SESSION_MIN", 30, { allowZero: true }) * 60_000,
+    dmSessionMs: intEnv(env, env.DM_SESSION_MIN?.trim() ? "DM_SESSION_MIN" : "SLACKO_DM_SESSION_MIN", 30, { allowZero: true }) * 60_000,
     burstQuietMs: intEnv(env, "BURST_QUIET_MS", 15_000),
     pollIntervalMs: intEnv(env, "POLL_INTERVAL_MS", 10_000),
     heartbeatMs: intEnv(env, "HEARTBEAT_MS", 180_000),
     statusDelayMs: intEnv(env, "STATUS_DELAY_MS", 20_000),
     draftFollowUpMs: intEnv(env, "DRAFT_FOLLOWUP_MS", 4 * 3600_000),
     longRunNoticeMs: intEnv(env, "LONG_RUN_NOTICE_MS", 45 * 60_000),
-    dbPath: path.resolve(expandHome(env.SLACKO_DB?.trim() || path.join(workspace, "slacko.db"))),
+    dbPath: path.resolve(expandHome(setting(env, "WORKER_DB", "SLACKO_DB") || orOld(path.join(workspace, `${SLUG}.db`), path.join(workspace, `${OLD_SLUG}.db`)))),
   };
 }

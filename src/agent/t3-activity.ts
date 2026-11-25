@@ -7,6 +7,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import os from "node:os";
 import path from "node:path";
 import { spawnRunner, type Runner } from "./t3.ts";
+import { SLUG, brand } from "../brand.ts";
 
 const TOKEN_TTL = "30d";
 /** Get a new token when the current one has less than this left. */
@@ -45,7 +46,7 @@ export class T3Activity {
       run: spawnRunner,
       fetch: globalThis.fetch,
       now: Date.now,
-      log: (m) => console.log(`[slacko] ${m}`),
+      log: (m) => console.log(`${brand.tag} ${m}`),
       ...opts,
     };
   }
@@ -104,7 +105,7 @@ export class T3Activity {
   }
 
   async #initialize(): Promise<void> {
-    await this.#rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "slacko", version: "1" } });
+    await this.#rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: SLUG, version: "1" } });
     await this.#rpc("notifications/initialized", {}, true);
   }
 
@@ -149,7 +150,7 @@ export class T3Activity {
       "--subject", "mcp-client",
       "--scope", "orchestration:read",
       "--ttl", TOKEN_TTL,
-      "--label", "Slacko (read-only)",
+      "--label", `${brand.name} (read-only)`,
       "--json",
     ]);
     if (code !== 0) throw new Error(`t3 auth session issue exited with ${code}: ${(stderr || stdout).trim().slice(0, 300)}`);

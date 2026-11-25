@@ -8,7 +8,7 @@ describe("parseAgentReply", () => {
     const text = [
       "Done! The CTA is now neon green.",
       "",
-      "```json cookie-result",
+      "```json reply-result",
       '{"status":"done","prUrl":"https://github.com/o/r/pull/1","tests":{"passed":12,"failed":0},',
       '"media":[{"kind":"after","path":"/tmp/a.png"}],"delivery":"thread","draft":true}',
       "```",
@@ -19,19 +19,25 @@ describe("parseAgentReply", () => {
     expect(result?.media).toEqual([{ kind: "after", path: "/tmp/a.png" }]);
   });
 
+  it("still reads the block under its old name (cookie-result), from agent threads that loaded the skill before the rename", () => {
+    const { reply, result } = parseAgentReply('Done.\n\n```json cookie-result\n{"status":"done"}\n```');
+    expect(reply).toBe("Done.");
+    expect(result?.status).toBe("done");
+  });
+
   it("uses the last block when there are several", () => {
-    const text = '```json cookie-result\n{"status":"failed"}\n```\nretrying\n```json cookie-result\n{"status":"done"}\n```';
+    const text = '```json reply-result\n{"status":"failed"}\n```\nretrying\n```json reply-result\n{"status":"done"}\n```';
     expect(parseAgentReply(text).result?.status).toBe("done");
   });
 
   it("returns the whole text and no result when the block is missing or broken", () => {
     expect(parseAgentReply("just an answer")).toEqual({ reply: "just an answer", result: null });
-    expect(parseAgentReply("hi\n```json cookie-result\n{oops\n```").result).toBeNull();
+    expect(parseAgentReply("hi\n```json reply-result\n{oops\n```").result).toBeNull();
   });
 
   it("defaults unknown statuses (including Cookie's old escalate) to answered", () => {
-    expect(parseAgentReply('```json cookie-result\n{"status":"weird"}\n```').result?.status).toBe("answered");
-    expect(parseAgentReply('```json cookie-result\n{"status":"escalate","escalateTo":"code"}\n```').result?.status).toBe("answered");
+    expect(parseAgentReply('```json reply-result\n{"status":"weird"}\n```').result?.status).toBe("answered");
+    expect(parseAgentReply('```json reply-result\n{"status":"escalate","escalateTo":"code"}\n```').result?.status).toBe("answered");
   });
 });
 
@@ -78,7 +84,7 @@ describe("prompts", () => {
     const p = buildInitialPrompt({ ...ctx, transcript: [...old, { who: "Priya (U1)", text: long }] });
     expect(p).toContain(long); // no length cap on the latest messages
     // The cut is spelled out, so it can't be mistaken for someone's own trailing "…".
-    expect(p).toContain("old 0 " + "x".repeat(494) + " [Slacko cut this older message here: 106 more characters not shown]");
+    expect(p).toContain("old 0 " + "x".repeat(494) + " [cut here: 106 more characters not shown]");
     expect(p).toContain("old 5 " + "x".repeat(600) + "\n");
     expect(p).not.toContain("…");
   });
@@ -118,8 +124,8 @@ describe("Slack blocks", () => {
   });
 
   it("reads a private-value ask", () => {
-    const { result } = parseAgentReply('Need a key.\n\n```json cookie-result\n{"status":"needs_input","secret":{"label":"Stripe test key"}}\n```');
+    const { result } = parseAgentReply('Need a key.\n\n```json reply-result\n{"status":"needs_input","secret":{"label":"Stripe test key"}}\n```');
     expect(result).toMatchObject({ status: "needs_input", secret: { label: "Stripe test key" } });
-    expect(parseAgentReply('x\n```json cookie-result\n{"status":"needs_input","secret":{"label":""}}\n```').result!.secret).toBeUndefined();
+    expect(parseAgentReply('x\n```json reply-result\n{"status":"needs_input","secret":{"label":""}}\n```').result!.secret).toBeUndefined();
   });
 });

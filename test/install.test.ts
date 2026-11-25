@@ -70,7 +70,7 @@ function fakeRunner(o: FakeOptions = {}) {
 
 const homes: string[] = [];
 function tempHome(withT3: string | null = "darwin"): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slacko-install-test-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cookiebot-install-test-"));
   homes.push(home);
   if (withT3) {
     const t3 = t3Path(withT3, home);
@@ -88,7 +88,7 @@ function listTree(dir: string): string[] {
   return (fs.readdirSync(dir, { recursive: true }) as string[]).map(String).sort();
 }
 
-const APP = "/opt/slacko-app";
+const APP = "/opt/cookiebot-app";
 const NODE = "/usr/local/bin/node";
 
 async function runInstall(platform: string, home: string, argv: string[], fake = fakeRunner()) {
@@ -171,7 +171,7 @@ describe("env file", () => {
     const c = envFileContent({ relayUrl: "https://r", model: "m", workspace: "/w s", t3Bin: "/t3" });
     expect(c).toContain("RELAY_URL=https://r\n");
     expect(c).toContain("AGENT_MODEL=m\n");
-    expect(c).toContain("SLACKO_WORKSPACE='/w s'\n");
+    expect(c).toContain("WORKER_WORKSPACE='/w s'\n");
     expect(c).toContain("T3_BIN=/t3\n");
     expect(c).not.toMatch(/KEY|TOKEN|SECRET/i);
   });
@@ -179,7 +179,7 @@ describe("env file", () => {
     const { parseEnv } = await import("node:util");
     const workspace = "C:\\Users\\John Smith\\notes";
     const parsed = parseEnv(envFileContent({ relayUrl: "https://r", model: "m", workspace, t3Bin: "/a b/t3" }));
-    expect(parsed.SLACKO_WORKSPACE).toBe(workspace);
+    expect(parsed.WORKER_WORKSPACE).toBe(workspace);
     expect(parsed.T3_BIN).toBe("/a b/t3");
   });
   it("names backups by local timestamp", () => {
@@ -187,25 +187,25 @@ describe("env file", () => {
   });
   it("backs up an existing .env before overwriting, and doesn't re-back-up when unchanged", async () => {
     const home = tempHome();
-    const envFile = path.join(home, ".slacko", ".env");
+    const envFile = path.join(home, ".cookiebot", ".env");
     fs.mkdirSync(path.dirname(envFile), { recursive: true });
     fs.writeFileSync(envFile, "RELAY_URL=old\n");
 
     const first = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
     expect(first.code).toBe(0);
-    const backup = path.join(home, ".slacko", ".env.20261121-014905");
+    const backup = path.join(home, ".cookiebot", ".env.20261121-014905");
     expect(fs.readFileSync(backup, "utf8")).toBe("RELAY_URL=old\n");
-    expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=https://slacko.abhishekaggarwal.com");
-    expect(fs.statSync(path.join(home, ".slacko")).mode & 0o777).toBe(0o700);
+    expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=https://cookie.abhishekaggarwal.com");
+    expect(fs.statSync(path.join(home, ".cookiebot")).mode & 0o777).toBe(0o700);
 
     // Second run: same content, so no new backup and nothing lost.
     const second = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
     expect(second.code).toBe(0);
-    expect(fs.readdirSync(path.join(home, ".slacko")).filter((f) => f.startsWith(".env."))).toEqual([".env.20261121-014905"]);
+    expect(fs.readdirSync(path.join(home, ".cookiebot")).filter((f) => f.startsWith(".env."))).toEqual([".env.20261121-014905"]);
   });
   it("never overwrites an older backup from the same second", async () => {
     const home = tempHome();
-    const dir = path.join(home, ".slacko");
+    const dir = path.join(home, ".cookiebot");
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, ".env"), "A=1\n");
     fs.writeFileSync(path.join(dir, ".env.20261121-014905"), "older\n");
@@ -219,23 +219,23 @@ describe("service files", () => {
   const opts = { nodePath: "/n/bin/node", appDir: "/app", home: "/h" };
   it("launchd plist", () => {
     const p = launchdPlist(opts);
-    expect(p).toContain("<string>com.slacko.worker</string>");
+    expect(p).toContain("<string>com.cookiebot.worker</string>");
     expect(p).toContain("<string>/n/bin/node</string>");
     expect(p).toContain(`<string>${path.join("/app", "src", "index.ts")}</string>`);
     expect(p).toContain("<key>WorkingDirectory</key>\n  <string>/app</string>");
-    expect(p).toContain(`<string>${path.join("/h", ".slacko", ".env")}</string>`);
+    expect(p).toContain(`<string>${path.join("/h", ".cookiebot", ".env")}</string>`);
     expect(p).toContain(`/n/bin:${path.join("/h", ".local", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`);
     expect(p).toMatch(/<key>SuccessfulExit<\/key>\s*<false\/>/);
     expect(p).toMatch(/<key>ThrottleInterval<\/key>\s*<integer>30<\/integer>/);
     expect(p).toMatch(/<key>ExitTimeOut<\/key>\s*<integer>90<\/integer>/);
     expect(p).toMatch(/<key>ProcessType<\/key>\s*<string>Standard<\/string>/);
-    expect(p).toContain(path.join("/h", "Library", "Logs", "slacko.log"));
+    expect(p).toContain(path.join("/h", "Library", "Logs", "cookiebot.log"));
   });
   it("systemd unit", () => {
     const u = systemdUnit(opts);
     expect(u).toContain(`ExecStart="/n/bin/node" "${path.join("/app", "src", "index.ts")}"`);
     expect(u).toContain("WorkingDirectory=/app\n");
-    expect(u).toContain(`Environment="SLACKO_ENV_FILE=${path.join("/h", ".slacko", ".env")}"`);
+    expect(u).toContain(`Environment="WORKER_ENV_FILE=${path.join("/h", ".cookiebot", ".env")}"`);
     expect(u).toContain('Environment="PATH=/n/bin:');
     expect(u).toContain("Restart=on-failure");
     expect(u).toContain("RestartSec=30");
@@ -243,9 +243,9 @@ describe("service files", () => {
   });
   it("windows launcher", () => {
     const w = windowsCmd(opts);
-    expect(w).toContain(`set "SLACKO_ENV_FILE=${path.join("/h", ".slacko", ".env")}"`);
+    expect(w).toContain(`set "WORKER_ENV_FILE=${path.join("/h", ".cookiebot", ".env")}"`);
     expect(w).toContain('cd /d "/app"');
-    expect(w).toContain(`"/n/bin/node" "${path.join("/app", "src", "index.ts")}" >> "${path.join("/h", ".slacko", "worker.log")}" 2>&1`);
+    expect(w).toContain(`"/n/bin/node" "${path.join("/app", "src", "index.ts")}" >> "${path.join("/h", ".cookiebot", "worker.log")}" 2>&1`);
     expect(w).toContain("\r\n");
   });
 });
@@ -291,12 +291,12 @@ describe("install() real run with a fake runner", () => {
     const { code, calls } = await runInstall("darwin", home, ["--yes"], fake);
     expect(code).toBe(0);
 
-    const env = fs.readFileSync(path.join(home, ".slacko", ".env"), "utf8");
-    expect(env).toContain(`SLACKO_WORKSPACE=${path.join(home, ".slacko", "workspace")}`);
+    const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
+    expect(env).toContain(`WORKER_WORKSPACE=${path.join(home, ".cookiebot", "workspace")}`);
     expect(env).toContain(`T3_BIN=${t3Path("darwin", home)}`);
-    expect(fs.existsSync(path.join(home, ".slacko", "workspace"))).toBe(true);
-    expect(fs.existsSync(path.join(home, ".slacko", "key"))).toBe(false);
-    const plist = path.join(home, "Library", "LaunchAgents", "com.slacko.worker.plist");
+    expect(fs.existsSync(path.join(home, ".cookiebot", "workspace"))).toBe(true);
+    expect(fs.existsSync(path.join(home, ".cookiebot", "key"))).toBe(false);
+    const plist = path.join(home, "Library", "LaunchAgents", "com.cookiebot.worker.plist");
     expect(fs.readFileSync(plist, "utf8")).toContain(APP);
 
     expect(short(mutating(calls))).toEqual([
@@ -305,12 +305,12 @@ describe("install() real run with a fake runner", () => {
       "tar -xzf " + calls.find((c) => c.cmd === "tar")!.args[1],
       "node " + calls.find((c) => c.args.some((a) => a.endsWith("install.mjs")))!.args[0] + " --yes",
       `node ${path.join(APP, "src", "index.ts")} --pair`,
-      "launchctl bootout gui/501/com.slacko.worker",
+      "launchctl bootout gui/501/com.cookiebot.worker",
       `launchctl bootstrap gui/501`,
     ]);
     const pair = calls.find((c) => c.args.includes("--pair"))!;
     expect(pair.cmd).toBe(NODE);
-    expect(pair.opts.env).toEqual({ SLACKO_ENV_FILE: path.join(home, ".slacko", ".env") });
+    expect(pair.opts.env).toEqual({ WORKER_ENV_FILE: path.join(home, ".cookiebot", ".env") });
     expect(pair.opts.stdio).toBe("inherit");
     expect(calls.find((c) => c.args[0] === "bootstrap")!.args).toEqual(["bootstrap", "gui/501", plist]);
   });
@@ -326,7 +326,7 @@ describe("install() real run with a fake runner", () => {
     const home = tempHome("linux");
     const { code, calls, output } = await runInstall("linux", home, ["--yes", "--no-skills"]);
     expect(code).toBe(0);
-    expect(fs.readFileSync(path.join(home, ".config", "systemd", "user", "slacko.service"), "utf8")).toContain("Restart=on-failure");
+    expect(fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot.service"), "utf8")).toContain("Restart=on-failure");
     expect(short(mutating(calls)).slice(-2)).toEqual(["systemctl --user daemon-reload", "systemctl --user enable"]);
     expect(output).toContain("loginctl enable-linger $USER");
     expect(calls.some((c) => c.cmd === "loginctl")).toBe(false);
@@ -336,11 +336,11 @@ describe("install() real run with a fake runner", () => {
     const home = tempHome("win32");
     const { code, calls } = await runInstall("win32", home, ["--yes", "--no-skills"]);
     expect(code).toBe(0);
-    const launcher = path.join(home, ".slacko", "slacko-worker.cmd");
+    const launcher = path.join(home, ".cookiebot", "cookiebot-worker.cmd");
     expect(fs.readFileSync(launcher, "utf8")).toContain("worker.log");
     const create = calls.find((c) => c.args[0] === "/Create")!;
-    expect(create.args).toEqual(["/Create", "/SC", "ONLOGON", "/TN", "Slacko", "/TR", `"${launcher}"`, "/F"]);
-    expect(calls.at(-1)!.args).toEqual(["/Run", "/TN", "Slacko"]);
+    expect(create.args).toEqual(["/Create", "/SC", "ONLOGON", "/TN", "cookiebot", "/TR", `"${launcher}"`, "/F"]);
+    expect(calls.at(-1)!.args).toEqual(["/Run", "/TN", "cookiebot"]);
     const npm = calls.find((c) => c.args.includes('"--omit=dev"'))!;
     expect(npm).toMatchObject({ cmd: '"npm.cmd"', opts: { shell: true } });
     const t3 = calls.find((c) => c.args.includes('"thread"'))!;
@@ -372,7 +372,7 @@ describe("install() real run with a fake runner", () => {
   it("--relay overrides the relay URL", async () => {
     const home = tempHome("darwin");
     await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--relay", "https://relay.example"]);
-    expect(fs.readFileSync(path.join(home, ".slacko", ".env"), "utf8")).toContain("RELAY_URL=https://relay.example\n");
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("RELAY_URL=https://relay.example\n");
   });
 
   it("asks for preferences only when interactive and not --yes", async () => {
@@ -393,16 +393,16 @@ describe("install() real run with a fake runner", () => {
     });
     expect(code).toBe(0);
     expect(asked).toEqual(["Model", "Workspace folder"]);
-    const env = fs.readFileSync(path.join(home, ".slacko", ".env"), "utf8");
+    const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env).toContain("AGENT_MODEL=claude-sonnet-x");
-    expect(env).toContain(`SLACKO_WORKSPACE=${path.join(home, "work")}`);
+    expect(env).toContain(`WORKER_WORKSPACE=${path.join(home, "work")}`);
   });
 
   it("running twice is safe", async () => {
     const home = tempHome("darwin");
     expect((await runInstall("darwin", home, ["--yes"])).code).toBe(0);
     expect((await runInstall("darwin", home, ["--yes"], fakeRunner({ loadedCode: 0 }))).code).toBe(0);
-    expect(fs.readdirSync(path.join(home, ".slacko")).filter((f) => f.startsWith(".env."))).toEqual([]);
+    expect(fs.readdirSync(path.join(home, ".cookiebot")).filter((f) => f.startsWith(".env."))).toEqual([]);
   });
 });
 
