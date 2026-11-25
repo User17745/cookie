@@ -60,11 +60,20 @@ export interface NewRequestInput {
  * Optional extras run around each conversation (the Jira integration uses them; see docs/JIRA.md).
  * A hook that throws is logged and never stops the Slack reply.
  */
+/** What afterReply gets. `auto` (set by the GitHub integration) marks a turn nobody typed. */
+export interface AfterReplyInfo {
+  reply: string;
+  result: AgentResult | null;
+  media: string[];
+  prOpened: boolean;
+  auto?: boolean;
+}
+
 export interface SupervisorHooks {
   /** Standing lines added to every prompt of this conversation. */
   notes?(row: RequestRow): string[] | undefined;
   /** After a turn's reply was posted in Slack. `media` are the uploaded files. */
-  afterReply?(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean }): Promise<void>;
+  afterReply?(row: RequestRow, info: AfterReplyInfo): Promise<void>;
   /** A conversation's PR was merged or closed. */
   prChanged?(row: RequestRow, state: "MERGED" | "CLOSED"): Promise<void>;
 }

@@ -6,8 +6,7 @@ import path from "node:path";
 import { mkdirSync } from "node:fs";
 import type { JiraConfig } from "../config.ts";
 import type { Store, RequestRow } from "../store/db.ts";
-import type { Requester, Supervisor, SupervisorHooks } from "../runs/supervisor.ts";
-import type { AgentResult } from "../agent/result.ts";
+import type { AfterReplyInfo, Requester, Supervisor, SupervisorHooks } from "../runs/supervisor.ts";
 import type { PromptContext } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
 import { brand } from "../brand.ts";
@@ -431,10 +430,11 @@ export class JiraBridge {
 
   // ---- After the agent replies, and PR events ------------------------------------------------
 
-  async #afterReply(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean }): Promise<void> {
+  async #afterReply(row: RequestRow, info: AfterReplyInfo): Promise<void> {
     const key = row.jiraKey;
     const status = info.result?.status;
-    if (!key || !info.result) return;
+    // Automatic turns (the GitHub integration's review and CI fixes) stay off the ticket.
+    if (!key || !info.result || info.auto) return;
     // What goes on the ticket: replies to turns Jira started (and the job's first turn), answers to
     // its questions, new questions, finished work, failures and test results. Ordinary Slack chat
     // in the thread ("answered", started in Slack) stays in Slack.

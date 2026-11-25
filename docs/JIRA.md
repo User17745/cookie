@@ -175,6 +175,11 @@ The two integrations are designed to meet without depending on each other:
   columns are added to `COLUMNS` in `src/store/db.ts`; whichever branch merges second rebases onto
   the other's columns (the store adds missing columns on start, so order doesn't matter).
 - **Triggers match:** `/cookie` works on both GitHub and Jira.
+- **Automatic turns stay off the ticket:** Jira's `afterReply` returns early when `auto` is set (the
+  GitHub integration's review and CI fix turns).
+- **At merge** (whichever lands second): keep one `SupervisorHooks` interface; in `src/index.ts`, pass
+  the Jira hooks to GitHub's `combineHooks(...)` instead of `Object.assign`, and have `combineHooks`
+  concatenate `notes` and call every `prChanged`.
 
 ## Settings (the worker's `.env`)
 
