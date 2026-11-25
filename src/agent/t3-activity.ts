@@ -66,8 +66,22 @@ export class T3Activity {
     }
   }
 
-  async #latestActivity(threadId: string): Promise<Array<{ type?: string; status?: string }>> {
-    const args = { threadId, view: "activity", limit: 15, maxCharsPerItem: 40 };
+  /**
+   * The label of a request_secret card the agent is waiting on, or null. T3 counts these as
+   * neither pending requests nor approvals; they only show in the activity log.
+   */
+  async waitingSecret(threadId: string): Promise<string | null> {
+    try {
+      const items = await this.#latestActivity(threadId);
+      const card = items.find((i) => i.type === "secret_request");
+      return card && card.status === "waiting" ? String((card as { title?: string }).title ?? "") || "a private detail" : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async #latestActivity(threadId: string): Promise<Array<{ type?: string; status?: string; title?: string }>> {
+    const args = { threadId, view: "activity", limit: 15, maxCharsPerItem: 120 };
     const result = await this.#callTool("t3_thread_read", args);
     const text = result?.content?.[0]?.text;
     const parsed = typeof text === "string" ? JSON.parse(text) : result?.structuredContent;

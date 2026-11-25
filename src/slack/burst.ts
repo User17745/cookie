@@ -42,6 +42,18 @@ export class BurstCollector<T> {
   flushAll(): void {
     for (const key of [...this.#open.keys()]) this.flush(key);
   }
+
+  /** Drops a key's items without flushing them. */
+  discard(key: string): void {
+    const entry = this.#open.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.#open.delete(key);
+  }
+
+  discardAll(): void {
+    for (const key of [...this.#open.keys()]) this.discard(key);
+  }
 }
 
 const GO = /^\W*(go|go ahead|that'?s it|that'?s all|done|ship it)\W*$/i;

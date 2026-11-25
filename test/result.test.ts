@@ -116,4 +116,10 @@ describe("Slack blocks", () => {
     expect(chunks.every((c) => c.length <= 2900)).toBe(true);
     expect(chunks.join("").replace(/\s/g, "").length).toBe(4500);
   });
+
+  it("reads a private-value ask", () => {
+    const { result } = parseAgentReply('Need a key.\n\n```json cookie-result\n{"status":"needs_input","secret":{"label":"Stripe test key"}}\n```');
+    expect(result).toMatchObject({ status: "needs_input", secret: { label: "Stripe test key" } });
+    expect(parseAgentReply('x\n```json cookie-result\n{"status":"needs_input","secret":{"label":""}}\n```').result!.secret).toBeUndefined();
+  });
 });

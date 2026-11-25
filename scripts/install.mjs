@@ -251,8 +251,9 @@ export function launchdPlist({ nodePath, appDir, home }) {
   <integer>30</integer>
   <key>ExitTimeOut</key>
   <integer>90</integer>
+  <!-- Standard, not Background: macOS starves Background jobs of CPU and network when the Mac is busy, which drops Slacko off the relay. -->
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
   <key>StandardOutPath</key>
   <string>${xml(log)}</string>
   <key>StandardErrorPath</key>

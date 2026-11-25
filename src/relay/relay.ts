@@ -7,7 +7,10 @@ import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { RelayDb, hashKey } from "./db.ts";
 import { PolicyError, vetCall } from "./policy.ts";
-import { Batcher, decide, isFromPerson, mentionAddedByEdit, stripMention } from "../shared/router.ts";
+import { redactDeep, redactText, slimUser } from "./redact.ts";
+import { seal, sealAad } from "../shared/seal.ts";
+import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, stripMention } from "../shared/router.ts";
+import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
 import { CLOSE, pickMessage, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
 import { footerOf, withFooter } from "../slack/blocks.ts";
 import { slackErrorCode } from "../slack/transport.ts";
@@ -36,12 +39,40 @@ export interface RelayOptions {
   signatureEmoji?: string;
   /** Pause before each reaction (default 1 to 2 s, so it doesn't feel instant). 0 reacts at once. */
   reactionDelayMs?: () => number;
+  /**
+   * Ask before acting on an untagged reply in a thread where the sender's Slacko just answered
+   * (see "Follow-ups without a tag" in docs/RELAY.md). On by default; the Slack app needs
+   * interactivity turned on for the buttons to work. To turn it off, change the default here.
+   */
+  followUpAsk?: boolean;
+  /**
+   * The private-value form: a worker can ask its owner for a value (a key, a password, a real
+   * customer detail) through a Slack form. On by default; needs interactivity on.
+   */
+  secretForm?: boolean;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
 
 /** A queued request waits this long for its worker to (re)connect. */
 export const QUEUE_TTL_MS = 2 * 60_000;
+/** An untagged reply this soon after the sender's Slacko last posted in the thread gets the follow-up ask. */
+export const FOLLOW_UP_WINDOW_MS = 5 * 60_000;
+/** An unanswered follow-up ask lapses after this long; no answer means no action. */
+export const FOLLOW_UP_TTL_MS = 10 * 60_000;
+/** Button action IDs for the follow-up ask (main.ts routes them to onFollowUpAnswer). */
+export const FOLLOW_UP_ACTIONS = { yes: "slacko_followup_yes", no: "slacko_followup_no" } as const;
+/** The "Enter it privately" button and the form it opens (main.ts routes them). */
+export const SECRET_ACTION = "slacko_secret_open";
+export const SECRET_VIEW = "slacko_secret_submit";
+/** An unanswered private-value ask lapses after this long. */
+export const SECRET_TTL_MS = 60 * 60_000;
+/** How long the relay waits for the worker to confirm it saved a value before asking again. */
+export const SECRET_ACK_MS = 15_000;
+/** Slack's limit for a text input. Longer values go through T3's own card instead. */
+export const SECRET_MAX_CHARS = 3000;
+/** Someone other than Slacko is addressed: a user, a user group, @here, @channel or @everyone. */
+const ADDRESSES_OTHERS = (botUserId: string) => new RegExp(`<@(?!${botUserId}>)[UW][A-Z0-9]+>|<!(here|channel|everyone)\\b|<!subteam\\^`);
 const MEMBERS_TTL_MS = 2 * 60_000;
 const SOLO_TTL_MS = 10 * 60_000;
 const PING_MS = 30_000;
@@ -65,11 +96,35 @@ interface Conn {
   alive: boolean;
   /** Requests sent on this connection but not yet acknowledged, by request id. */
   unacked: Map<string, Held>;
+  /** The worker's public key for sealed values; private values are refused until it has sent one. */
+  publicKey?: string;
+}
+
+/** A private value a worker asked its owner for. Holds no value: only where the ask is. */
+interface SecretAsk {
+  owner: string;
+  requestId: string;
+  label: string;
+  channel: string;
+  /** The ask message (with the button). */
+  ts: string;
+  expiresAt: number;
+  /** Set while a sealed value is on its way to the worker. */
+  sending?: NodeJS.Timeout;
 }
 
 interface Held {
   req: WorkerRequest;
   at: number;
+}
+
+/** A follow-up ask waiting for the sender's Yes or No. */
+interface PendingAsk {
+  owner: string;
+  /** The batch key (sender + thread) it covers; later untagged bursts there join it. */
+  key: string;
+  messages: SlackMessage[];
+  expiresAt: number;
 }
 
 export class Relay {
@@ -91,17 +146,32 @@ export class Relay {
   readonly #noticed = new Set<string>();
   readonly #pairAttempts = new Map<string, number[]>();
   readonly #batcher: Batcher;
+  /** When each owner's Slacko last posted in a thread: `${channel}:${thread_ts}:${owner}` → time. */
+  readonly #lastReply = new Map<string, number>();
+  /** The thread each worker post sits in (`${channel}:${ts}` → thread_ts), so an update counts as a reply there. */
+  readonly #postThread = new Map<string, string>();
+  /** Untagged follow-up messages collected until the sender pauses, then asked about. */
+  readonly #maybe: BurstCollector<SlackMessage>;
+  /** Open follow-up asks by their random id; `#askFor` finds one by batch key. */
+  readonly #asks = new Map<string, PendingAsk>();
+  readonly #askFor = new Map<string, string>();
+  /** Private-value asks by random id. */
+  readonly #secretAsks = new Map<string, SecretAsk>();
   #timers: NodeJS.Timeout[] = [];
   #persona: { username?: string; icon_url?: string } | null;
   /** Slacko's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
   #signatureEmoji: string | undefined;
 
   constructor(opts: RelayOptions) {
-    this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), ...opts };
+    this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), followUpAsk: true, secretForm: true, ...opts };
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
     this.#signatureEmoji = opts.signatureEmoji;
     this.#o.db.allow(opts.adminId);
     this.#batcher = new Batcher(opts.quietMs, (owner, trigger, messages) => void this.#deliver(owner, trigger, messages));
+    this.#maybe = new BurstCollector<SlackMessage>(
+      (m) => quietWindowFor(m.text ?? "", opts.quietMs),
+      (key, messages) => void this.#askAbout(key, messages),
+    );
   }
 
   // ---- HTTP and WebSocket plumbing -------------------------------------------------------------
@@ -118,6 +188,8 @@ export class Relay {
     for (const t of this.#timers) clearInterval(t);
     this.#timers = [];
     this.#batcher.flushAll();
+    // Untagged messages are only ever asked about, never sent; on shutdown they're dropped.
+    this.#maybe.discardAll();
     for (const c of this.#conns.values()) c.ws.close(1001);
     for (const ws of this.#pairing.values()) ws.close(1001);
     this.#wss.close();
@@ -191,7 +263,7 @@ export class Relay {
     // One live connection per key: a second one replaces the first.
     const old = this.#conns.get(owner);
     const conn: Conn = { ws, keyHash, owner, alive: true, unacked: new Map() };
-    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, owner: { id: owner, name } });
+    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm } });
     this.#conns.set(owner, conn);
     if (old) old.ws.close(CLOSE.replaced, "replaced by a newer connection");
     ws.on("pong", () => (conn.alive = true));
@@ -252,6 +324,11 @@ export class Relay {
       conn.unacked.delete(msg.id);
       return;
     }
+    if (msg.type === "publicKey") {
+      if (typeof msg.key === "string" && msg.key.length < 200) conn.publicKey = msg.key;
+      return;
+    }
+    if (msg.type === "secretAck") return void this.#onSecretAck(conn.owner, String(msg.id), msg.ok === true);
     if (msg.type !== "call" || typeof msg.id !== "string" || typeof msg.method !== "string") return;
     try {
       const data = await this.callFor(conn.owner, msg.method, msg.args);
@@ -266,6 +343,7 @@ export class Relay {
 
   /** Checks a worker's call against its owner, then makes it. Public for tests. */
   async callFor(owner: string, method: string, args: unknown): Promise<unknown> {
+    if (method === "slacko.askSecret") return this.#askSecret(owner, args);
     const name = await this.#name(owner);
     const vetted = await vetCall(method, args, {
       owner: { id: owner, name },
@@ -274,6 +352,8 @@ export class Relay {
     });
     if (vetted.method === "chat.postMessage" || vetted.method === "chat.update") {
       const { footer, ...rest } = vetted.args;
+      // Personal details are masked on the way out too, so an agent can't post them to Slack.
+      rest.text = redactText(String(rest.text));
       // The relay adds whose Slacko this is; the worker can't remove or change it. Not needed in the
       // owner's own DM with Slacko (vetCall checked it's theirs): only they can see it.
       const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
@@ -288,12 +368,15 @@ export class Relay {
         res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot, { tables: false }) });
       }
       if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
+      this.#noteReply(owner, String(rest.channel), vetted.method === "chat.postMessage" ? res?.ts : String(rest.ts), rest.thread_ts as string | undefined);
       if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
       return res;
     }
     const res = await this.#o.slack.call(vetted.method, vetted.args);
     if (vetted.method === "conversations.open" && res?.channel?.id) this.#o.db.recordDm(res.channel.id, owner);
-    return res;
+    // What a worker reads from Slack has personal details masked; profiles are cut to name and bot flag.
+    if (vetted.method === "users.info") return slimUser(res);
+    return redactDeep(res);
   }
 
   async #post(method: string, args: Record<string, unknown>) {
@@ -396,7 +479,10 @@ export class Relay {
       if (UNPAIR.test(text)) return this.#unpair(m);
     }
     const d = await decide(m, { botUserId: this.#o.botUserId, hasOpenBatch: (k) => this.#batcher.has(k), isSolo: (c) => this.#isSolo(c) });
-    if (d.kind === "ignore") return;
+    if (d.kind === "ignore") return this.#maybeFollowUp(m);
+    // A tag settles it: untagged messages waiting to be asked about, or an open ask, are dropped.
+    // The worker reads the whole thread anyway, so nothing the person wrote is lost.
+    if (d.kind === "collect") this.#cancelAsk(batchKey(m));
     const setUp = this.#o.db.hasKey(m.user!) && this.#o.db.isAllowed(m.user!);
     if (d.kind === "thanks") {
       if (setUp) await this.#react(m, SIGNATURE_REACTION);
@@ -404,6 +490,214 @@ export class Relay {
     }
     const count = this.#batcher.add(d.key, d.trigger, m);
     if (setUp) await this.#react(m, count === 1 ? pickOpening(stripMention(m.text ?? "", this.#o.botUserId)).reaction : "eyes");
+  }
+
+  // ---- Follow-ups without a tag ------------------------------------------------------------------
+  // An untagged reply in a thread, from the person whose Slacko posted there in the last 5 minutes,
+  // is collected until they pause and then asked about, privately: "were those for me?". Only a
+  // Yes from that same person sends it. See docs/RELAY.md, "Follow-ups without a tag".
+
+  /** Remembers that the owner's Slacko just posted (or updated a post) in a thread. */
+  #noteReply(owner: string, channel: string, ts: string | undefined, threadTs: string | undefined): void {
+    if (!this.#o.followUpAsk || !ts) return;
+    const thread = threadTs ?? this.#postThread.get(`${channel}:${ts}`);
+    if (!thread) return; // Top-level posts: only threads get follow-ups.
+    this.#postThread.set(`${channel}:${ts}`, thread);
+    this.#lastReply.set(`${channel}:${thread}:${owner}`, this.#o.now());
+  }
+
+  /** An ignored message: collect it for an ask if it's a follow-up to the sender's own Slacko. */
+  #maybeFollowUp(m: SlackMessage): void {
+    if (!this.#o.followUpAsk || m.channel_type === "im") return;
+    const inThread = !!m.thread_ts && m.thread_ts !== m.ts;
+    if (!inThread || !this.#o.db.isAllowed(m.user!) || !this.#o.db.hasKey(m.user!)) return;
+    const last = this.#lastReply.get(`${m.channel}:${m.thread_ts}:${m.user}`);
+    if (last === undefined || this.#o.now() - last > FOLLOW_UP_WINDOW_MS) return;
+    this.#maybe.add(batchKey(m), m);
+  }
+
+  /** The sender paused: ask once, unless the burst was for someone else or only a "thanks". */
+  async #askAbout(key: string, messages: SlackMessage[]): Promise<void> {
+    const others = ADDRESSES_OTHERS(this.#o.botUserId);
+    if (messages.some((m) => others.test(m.text ?? ""))) return;
+    const worthAsking = messages.some((m) => m.files?.length || m.attachments?.length || pickOpening(stripMention(m.text ?? "", this.#o.botUserId)).run);
+    if (!worthAsking) return;
+    const owner = messages[0]!.user!;
+    const now = this.#o.now();
+    // Still waiting on an earlier ask here: add to it instead of asking again.
+    const openId = this.#askFor.get(key);
+    const open = openId ? this.#asks.get(openId) : undefined;
+    if (open && open.expiresAt > now) {
+      open.messages.push(...messages);
+      open.expiresAt = now + FOLLOW_UP_TTL_MS;
+      return;
+    }
+    const id = randomUUID();
+    this.#asks.set(id, { owner, key, messages: [...messages], expiresAt: now + FOLLOW_UP_TTL_MS });
+    this.#askFor.set(key, id);
+    const where = messages.at(-1)!;
+    const text = relayLines.followUpAsk(messages.length);
+    await this.#o.slack
+      .call("chat.postEphemeral", {
+        channel: where.channel,
+        user: owner,
+        thread_ts: where.thread_ts,
+        text,
+        blocks: [
+          { type: "section", text: { type: "mrkdwn", text } },
+          {
+            type: "actions",
+            elements: [
+              { type: "button", action_id: FOLLOW_UP_ACTIONS.yes, style: "primary", text: { type: "plain_text", text: relayLines.followUpYes }, value: id },
+              { type: "button", action_id: FOLLOW_UP_ACTIONS.no, text: { type: "plain_text", text: relayLines.followUpNo }, value: id },
+            ],
+          },
+        ],
+      })
+      .catch((err) => this.#o.log("follow-up ask failed", slackErrorCode(err) ?? err));
+  }
+
+  #cancelAsk(key: string): void {
+    this.#maybe.discard(key);
+    const id = this.#askFor.get(key);
+    if (id) this.#asks.delete(id);
+    this.#askFor.delete(key);
+  }
+
+  /**
+   * A Yes or No on a follow-up ask. Returns the text that replaces the ask. Only the person it
+   * was asked of can answer; the button's value is just a lookup id, nothing in it is trusted.
+   */
+  async onFollowUpAnswer(answer: { actionId: string; value: string; userId: string }): Promise<string> {
+    const ask = this.#asks.get(answer.value);
+    if (ask && ask.owner !== answer.userId) return relayLines.followUpNotYours;
+    if (!ask || ask.expiresAt <= this.#o.now()) return relayLines.followUpExpired;
+    this.#asks.delete(answer.value);
+    if (this.#askFor.get(ask.key) === answer.value) this.#askFor.delete(ask.key);
+    if (answer.actionId !== FOLLOW_UP_ACTIONS.yes) return relayLines.followUpDropped;
+    // Same path as a tagged request: the allow-list and pairing are checked again there.
+    await this.#deliver(ask.owner, "mention", ask.messages);
+    await this.#react(ask.messages.at(-1)!, "eyes");
+    return relayLines.followUpSent;
+  }
+
+  // ---- Private values through a Slack form ------------------------------------------------------
+  // The agent asks for a value; the relay posts "Enter it privately" in the thread. Only the owner
+  // can open the form or submit it. The value is sealed to the owner's worker at once (only that
+  // machine can open it), never stored, logged or queued here, and the form is cleared on Slack's
+  // side by closing it. See docs/RELAY.md, "Private values".
+
+  async #askSecret(owner: string, raw: unknown): Promise<{ ok: true; ts: string }> {
+    if (!this.#o.secretForm) throw new PolicyError("secret_form_off");
+    const a = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const channel = typeof a.channel === "string" && CONVERSATION.test(a.channel) ? a.channel : "";
+    const thread = typeof a.thread_ts === "string" && TS.test(a.thread_ts) ? a.thread_ts : undefined;
+    const requestId = typeof a.requestId === "string" && /^[\w.:-]{1,100}$/.test(a.requestId) ? a.requestId : "";
+    const label = redactText(typeof a.label === "string" ? a.label.replace(/\s+/g, " ").trim().slice(0, 140) : "");
+    if (!channel || !requestId || !label) throw new PolicyError("invalid_arguments");
+    if (!(await this.isMember(owner, channel))) throw new PolicyError("not_in_channel");
+    const id = randomUUID();
+    const res = await this.#o.slack.call("chat.postMessage", {
+      channel,
+      ...(thread ? { thread_ts: thread } : {}),
+      text: relayLines.secretAsk(owner, label),
+      blocks: this.#secretBlocks(owner, label, id),
+      unfurl_links: false,
+      ...(this.#persona ?? {}),
+    });
+    if (!res?.ts) throw new PolicyError("post_failed");
+    this.#o.db.recordPost(channel, res.ts, owner);
+    this.#secretAsks.set(id, { owner, requestId, label, channel, ts: res.ts, expiresAt: this.#o.now() + SECRET_TTL_MS });
+    return { ok: true, ts: res.ts };
+  }
+
+  #secretBlocks(owner: string, label: string, id: string, note?: string): unknown[] {
+    return [
+      { type: "section", text: { type: "mrkdwn", text: note ? `${relayLines.secretAsk(owner, label)}\n_${note}_` : relayLines.secretAsk(owner, label) } },
+      { type: "actions", elements: [{ type: "button", action_id: SECRET_ACTION, style: "primary", value: id, text: { type: "plain_text", text: relayLines.secretButton } }] },
+    ];
+  }
+
+  #liveAsk(id: string, userId: string): SecretAsk | string {
+    const ask = this.#secretAsks.get(id);
+    if (!ask || ask.expiresAt <= this.#o.now()) return relayLines.secretExpired;
+    if (ask.owner !== userId) return relayLines.secretNotYours;
+    return ask;
+  }
+
+  /**
+   * "Enter it privately" was clicked. Opens the form for the owner; tells anyone else (privately)
+   * that it isn't theirs. `triggerId` expires 3 s after the click, so this runs straight away.
+   */
+  async onSecretOpen(click: { id: string; userId: string; triggerId: string; channel?: string; threadTs?: string }): Promise<void> {
+    const ask = this.#liveAsk(click.id, click.userId);
+    if (typeof ask === "string") {
+      if (click.channel) {
+        await this.#o.slack
+          .call("chat.postEphemeral", { channel: click.channel, user: click.userId, text: ask, ...(click.threadTs ? { thread_ts: click.threadTs } : {}) })
+          .catch(() => {});
+      }
+      return;
+    }
+    await this.#o.slack.call("views.open", {
+      trigger_id: click.triggerId,
+      view: {
+        type: "modal",
+        callback_id: SECRET_VIEW,
+        // Only the ask's id: never the value or anything about it.
+        private_metadata: click.id,
+        title: { type: "plain_text", text: "Private detail" },
+        submit: { type: "plain_text", text: "Send privately" },
+        close: { type: "plain_text", text: "Cancel" },
+        blocks: [
+          { type: "section", text: { type: "mrkdwn", text: `*${ask.label}*` } },
+          {
+            type: "input",
+            block_id: "secret",
+            label: { type: "plain_text", text: "Value" },
+            element: { type: "plain_text_input", action_id: "value", multiline: true, max_length: SECRET_MAX_CHARS, focus_on_load: true },
+          },
+          { type: "context", elements: [{ type: "mrkdwn", text: relayLines.secretFormNote }] },
+        ],
+      },
+    });
+  }
+
+  /**
+   * The form was submitted. Returns null to close it, or an error to show on the field. The value is
+   * sealed and sent at once, or refused; it is never kept here.
+   */
+  onSecretSubmit(submit: { id: string; userId: string; value: string }): string | null {
+    const ask = this.#liveAsk(submit.id, submit.userId);
+    if (typeof ask === "string") return ask;
+    if (!submit.value.trim()) return relayLines.secretEmpty;
+    if (ask.sending) return relayLines.secretBusy;
+    const conn = this.#conns.get(ask.owner);
+    if (!conn?.publicKey || !this.#stillValid(conn)) return relayLines.secretOffline;
+    const sealed = seal(conn.publicKey, submit.value, sealAad(ask.owner, ask.requestId));
+    if (!this.#send(conn.ws, { type: "secret", id: submit.id, requestId: ask.requestId, label: ask.label, sealed })) return relayLines.secretOffline;
+    ask.sending = setTimeout(() => void this.#onSecretAck(ask.owner, submit.id, false), SECRET_ACK_MS);
+    void this.#o.slack
+      .call("chat.update", { channel: ask.channel, ts: ask.ts, text: relayLines.secretSending(ask.label), blocks: [{ type: "section", text: { type: "mrkdwn", text: relayLines.secretSending(ask.label) } }] })
+      .catch(() => {});
+    return null;
+  }
+
+  async #onSecretAck(owner: string, id: string, ok: boolean): Promise<void> {
+    const ask = this.#secretAsks.get(id);
+    if (!ask || ask.owner !== owner || !ask.sending) return;
+    clearTimeout(ask.sending);
+    ask.sending = undefined;
+    if (ok) {
+      this.#secretAsks.delete(id);
+      const text = relayLines.secretSaved(ask.label);
+      await this.#o.slack.call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] }).catch(() => {});
+      return;
+    }
+    // Not saved: the button comes back so the owner can enter it again.
+    await this.#o.slack
+      .call("chat.update", { channel: ask.channel, ts: ask.ts, text: relayLines.secretAsk(ask.owner, ask.label), blocks: this.#secretBlocks(ask.owner, ask.label, id, relayLines.secretRetry) })
+      .catch(() => {});
   }
 
   /** Reacts after a short, human-feeling pause. Never blocks or fails the message's handling. */
@@ -434,7 +728,8 @@ export class Relay {
       await this.#noticeOnce(owner, "setup", last, relayLines.notSetUp(this.#o.guideUrl));
       return;
     }
-    const held: Held = { req: { id: randomUUID(), trigger, messages }, at: this.#o.now() };
+    // Personal details are masked before the messages leave the relay (see redact.ts).
+    const held: Held = { req: { id: randomUUID(), trigger, messages: redactDeep(messages) }, at: this.#o.now() };
     const conn = this.#conns.get(owner);
     if (conn && this.#stillValid(conn) && this.#sendRequest(conn, held)) return;
     this.#queue.set(owner, [...(this.#queue.get(owner) ?? []), held]);
@@ -462,6 +757,21 @@ export class Relay {
   /** Drops queued requests whose worker didn't come back in time, telling the person. */
   async sweep(): Promise<void> {
     const now = this.#o.now();
+    for (const [id, ask] of this.#asks) {
+      if (ask.expiresAt > now) continue;
+      this.#asks.delete(id);
+      if (this.#askFor.get(ask.key) === id) this.#askFor.delete(ask.key);
+    }
+    for (const [k, at] of this.#lastReply) if (now - at > FOLLOW_UP_WINDOW_MS) this.#lastReply.delete(k);
+    for (const [id, ask] of this.#secretAsks) {
+      if (ask.expiresAt > now || ask.sending) continue;
+      this.#secretAsks.delete(id);
+      const text = relayLines.secretLapsed(ask.label);
+      await this.#o.slack.call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] }).catch(() => {});
+    }
+    // Post → thread entries only matter while a run may still update its posts. A hard cap keeps
+    // the map small; losing an entry only means one status update doesn't extend the window.
+    if (this.#postThread.size > 10_000) this.#postThread.clear();
     for (const [owner, items] of this.#queue) {
       const keep = items.filter((h) => now - h.at <= QUEUE_TTL_MS);
       for (const h of items.filter((x) => !keep.includes(x))) await this.#notice(owner, h.req.messages.at(-1)!, relayLines.dropped);

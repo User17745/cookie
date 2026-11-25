@@ -20,6 +20,10 @@ export interface PromptContext {
   transcript?: Array<{ who: string; text: string }>;
   /** A follow-up that's a new top-level DM continuing the conversation, not a reply in a thread. */
   dmChat?: boolean;
+  /** Relay mode: personal details in Slack text arrive masked, and the agent is told how to get a real one. */
+  redacted?: boolean;
+  /** The relay offers the private-value form in Slack. */
+  secretForm?: boolean;
 }
 
 export function channelKindOf(channelType: string | undefined): ChannelKind {
@@ -78,6 +82,14 @@ export function requestMarker(requestId: string): string {
   return `Request: ${requestId} ·`;
 }
 
+/** Tells the agent that Slack text is masked, and how to ask for a real value through Slacko's private form. */
+export const PII_NOTE_FORM =
+  'Personal details in Slack text (email addresses, phone numbers, card, Aadhaar and PAN numbers) are masked, e.g. [email], before they reach you, and masked again in anything you post. If the task needs a real value or a credential, end your turn with status "needs_input" and "secret": {"label": "<what you need, in a few plain words>"} in the cookie-result block: I get a private form in Slack, and my answer comes back as your next message with the path of a file holding it. Use it only inside commands (e.g. "$(cat <file>)"); never print, log or post it. For values over 3000 characters, use the request_secret tool instead. Never ask for a value in a normal Slack message.';
+
+/** Tells the agent that Slack text is masked, and how to get a real value without Slack. */
+export const PII_NOTE =
+  "Personal details in Slack text (email addresses, phone numbers, card, Aadhaar and PAN numbers) are masked, e.g. [email], before they reach you, and masked again in anything you post. If the task truly needs a real value, ask me for it with the request_secret tool (a private card in T3 Code). Never ask for it in Slack, and never post it there.";
+
 function footerLines(ctx: PromptContext): string[] {
   return [
     `${requestMarker(ctx.requestId)} From: ${ctx.ownerName} (${ctx.ownerId}) in ${where(ctx)}`,
@@ -86,6 +98,7 @@ function footerLines(ctx: PromptContext): string[] {
     "Use the 'slack-reply' skill to come up with the final response.",
     // Repeated every turn: an agent thread that loaded the skill before a change keeps its old copy.
     "Tables: write a Markdown table (| a | b |). Slack shows it as a real table; spaced code blocks drift on phones.",
+    ...(ctx.redacted ? [ctx.secretForm ? PII_NOTE_FORM : PII_NOTE] : []),
   ];
 }
 

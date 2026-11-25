@@ -155,6 +155,29 @@ describe("Worker", () => {
     expect(off.calls.map((c) => c.kind)).toEqual(["new"]);
   });
 
+  it("saves a private value to a file only its owner can read, and tells the agent where (not what)", async () => {
+    const { generateSealKeys, seal, sealAad } = await import("../src/shared/seal.ts");
+    const { store, worker, calls } = setup();
+    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
+    const keys = generateSealKeys();
+    const sealed = seal(keys.publicKey, "sk_test_123", sealAad(OWNER, "q1"));
+    expect(await worker.receiveSecret({ id: "s1", requestId: "q1", label: "Stripe test key", sealed }, keys)).toBe(true);
+    const followUp = calls.find((c) => c.kind === "followUp")!.args as [unknown, unknown, string[]];
+    const note = followUp[2][0]!;
+    const file = /in this file: (\S+)\./.exec(note)![1]!;
+    expect(readFileSync(file, "utf8")).toBe("sk_test_123");
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(note).toContain("Stripe test key");
+    expect(note).not.toContain("sk_test_123");
+
+    // Sealed for another request, another key, or another person's request: refused.
+    const other = generateSealKeys();
+    expect(await worker.receiveSecret({ id: "s2", requestId: "q1", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q2")) }, keys)).toBe(false);
+    expect(await worker.receiveSecret({ id: "s3", requestId: "q1", label: "x", sealed: seal(other.publicKey, "v", sealAad(OWNER, "q1")) }, keys)).toBe(false);
+    store.create({ id: "q9", channel: "C0000001", threadTs: "1.1", requesterId: "U0000009", requesterName: "Bhanu", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
+    expect(await worker.receiveSecret({ id: "s4", requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
+  });
+
   it("says so in Slack when picking up a request fails", async () => {
     const { t } = setup();
     const broken = new Worker({

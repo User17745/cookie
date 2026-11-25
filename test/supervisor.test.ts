@@ -106,6 +106,7 @@ describe("Supervisor", () => {
   let usage: TurnUsage | null;
   let prState: string | null;
   let compacting: boolean;
+  let secret: string | null;
 
   const input = (over: Partial<NewRequestInput> = {}): NewRequestInput => ({
     channel: "C1",
@@ -135,6 +136,7 @@ describe("Supervisor", () => {
       usage: () => usage,
       prState: async () => prState,
       compacting: async () => compacting,
+      waitingSecret: async () => secret,
       sleep: async () => {},
       now: () => now,
       log: () => {},
@@ -146,6 +148,7 @@ describe("Supervisor", () => {
     usage = null;
     prState = null;
     compacting = false;
+    secret = null;
     slack = new FakeSlack();
     t3 = new FakeT3();
     store = new Store(":memory:", () => now);
@@ -181,6 +184,32 @@ describe("Supervisor", () => {
     await sup.tick();
     expect(slack.last()).toBe("⏳ _Back to the tests._");
     expect(slack.posts).toHaveLength(1); // the same status message, edited
+  });
+
+  it("tags the owner once, with a link, when the agent waits on a private detail in T3", async () => {
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, link: "https://app.t3.codes/t1" };
+    secret = "Customer email";
+    await sup.tick();
+    expect(slack.posts).toHaveLength(1);
+    expect(slack.last()).toBe("<@U1> 🔒 I need a private detail from you: *Customer email*. To keep it safe it doesn't go through Slack: <https://app.t3.codes/t1|enter it in T3 Code> on your computer or phone.");
+    await sup.tick();
+    expect(slack.posts).toHaveLength(1); // once per turn
+  });
+
+  it("tags the owner, with a link, when the agent waits on an answer in T3", async () => {
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, pendingRequestCount: 1, link: "https://app.t3.codes/t1" };
+    await sup.tick();
+    expect(slack.last()).toBe("<@U1> ✋ I need something from you before I can carry on. <https://app.t3.codes/t1|Open it in T3 Code> on your computer or phone to answer.");
+  });
+
+  it("doesn't ask the owner for anything while the thread only waits on its own background agents", async () => {
+    // T3 reports "waiting" when a turn has ended but awaited sub-agents are still running.
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, status: "waiting", pendingRequestCount: 0 };
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text.includes("I need something from you"))).toBe(false);
   });
 
   it("posts a status message for a slow run, then removes it when the answer arrives", async () => {
@@ -273,7 +302,7 @@ describe("Supervisor", () => {
     t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
     const row = await sup.submitNew(input());
     expect(store.get(row.id)!).toMatchObject({ status: "failed", error: "connect ECONNREFUSED 127.0.0.1:3773" });
-    expect(slack.last()).toBe("⚠️ I couldn't reach T3 Code. Check that it's running, then reply `@slacko retry`.");
+    expect(slack.last()).toBe("<@U1> ⚠️ I couldn't reach T3 Code. Check that it's running, then reply `@slacko retry`.");
   });
 
   it("fails after repeated poll errors", async () => {
@@ -281,6 +310,16 @@ describe("Supervisor", () => {
     t3.showError = new Error("socket hang up");
     for (let i = 0; i < 5; i++) await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
+  });
+
+  it("tells the owner about a failure in a new message that tags them, replacing the status line", async () => {
+    const row = await sup.submitNew(input());
+    store.update(row.id, { statusMsgTs: "status-1" });
+    t3.showError = new Error("socket hang up");
+    for (let i = 0; i < 5; i++) await sup.tick();
+    expect(slack.removed).toContain("status-1");
+    expect(slack.updates.some((u) => u.text.includes("⚠️"))).toBe(false);
+    expect(slack.last()).toMatch(/^<@U1> ⚠️ /);
   });
 
   it("never gives up on a long run: says once that it's still going and how to stop it", async () => {
@@ -331,6 +370,21 @@ describe("Supervisor", () => {
 
     await sup.retry(store.get(row.id)!);
     expect(["queued", "running"]).toContain(store.get(row.id)!.status);
+  });
+
+  it("says plainly when a T3 run stops on the Claude usage limit", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later. (reset after 1h53m19s)", "error");
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("failed");
+    expect(slack.last()).toBe("<@U1> ⚠️ Your Claude usage limit was reached, so I stopped. Reply `@slacko retry` once it resets.");
+  });
+
+  it("keeps the generic note when a failed run's reply is the agent's own long write-up", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", `${"I tried the network calls but they kept timing out. ".repeat(12)}`, "error");
+    await sup.tick();
+    expect(slack.last()).toContain("couldn't finish this");
   });
 
   it("retries a failed request in the same T3 thread", async () => {
@@ -527,7 +581,30 @@ describe("Supervisor", () => {
     t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: "⏳ Making new After screenshots." }] };
     now += 60_000;
     await sup.tick();
-    expect(slack.last()).toBe("✅ All checks green, running the code review.\n⏳ _Making new After screenshots._ (4 min)");
+    expect(slack.last()).toBe("⏳ _Making new After screenshots._ (4 min)\n_Done so far, latest first:_\n✅ All checks green, running the code review.");
+  });
+
+  it("shows a long progress note whole up to the limit, and marks a cut instead of stopping mid-word", async () => {
+    await sup.submitNew(input());
+    // The note from the real run that showed up as "…since throwing would bloc".
+    const real =
+      "I'm leaving Sol's migration finding alone: those two migrations already ran in production, and skipping with a warning when credentials are missing is the intended behaviour, since throwing would block the deploy.";
+    t3.view = { ...t3.view, status: "running", latestRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: real }] };
+    now += 181_000;
+    await sup.tick();
+    expect(slack.last()).toBe(`⏳ _${real}_ (3 min)`);
+
+    const long = `${real} ${"Then re-running the journeys and pushing. ".repeat(5)}`;
+    t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: long }] };
+    now += 60_000;
+    await sup.tick();
+    const live = slack.last().split("\n")[0]!.replace(/^⏳ _|_ \(4 min\)$/g, "");
+    expect(live.endsWith("…")).toBe(true);
+    expect(live.length).toBeLessThanOrEqual(300);
+    // What's before the "…" is the note's own text, ending on a whole word.
+    const kept = live.slice(0, -1);
+    expect(long.startsWith(kept)).toBe(true);
+    expect(long[kept.length]).toMatch(/[\s.,]/);
   });
 
   it("keeps every step in the timeline, even ones that changed between throttled edits", async () => {
@@ -549,7 +626,7 @@ describe("Supervisor", () => {
     now += 30_000;
     note("Opening the PR.");
     await sup.tick();
-    expect(slack.last()).toBe("✅ Reading the page.\n✅ Building it, then running the tests.\n⏳ _Opening the PR._ (4 min)");
+    expect(slack.last()).toBe("⏳ _Opening the PR._ (4 min)\n_Done so far, latest first:_\n✅ Building it, then running the tests.\n✅ Reading the page.");
 
     // A new turn starts a fresh timeline.
     t3.finish("run:1", "Done." + result({ status: "answered" }));

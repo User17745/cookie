@@ -37,7 +37,7 @@ Deterministic rules, checked by the relay:
 | --- | --- | --- |
 | DM with `@slacko` | Every message | The sender's worker |
 | Channel, private channel, group DM | Messages that **@mention `@slacko`** | The sender's worker |
-| Thread | Messages that @mention `@slacko` (for now; see back burner) | The sender's worker |
+| Thread | Messages that @mention `@slacko`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
 | Channel where the sender is the **only human member** | Every message, like a DM | The sender's worker |
 
 - A message only ever goes to **the sender's own worker**. Nobody else's worker sees it, and no
@@ -62,6 +62,25 @@ Deterministic rules, checked by the relay:
   same thread, A's request runs on A's machine and B's on B's, and each reply says whose it is.
   B's agent can't see A's local work (worktrees, drafts), only what's in Slack.
 - Everything else is ignored, including messages that say "Slacko" without the @.
+
+### Follow-ups without a tag
+
+Always on (the Slack app needs interactivity on, as in `slack-manifest.yaml`; to turn it off,
+change the default in `src/relay/relay.ts`). An untagged message never reaches a worker on its own; at most it gets
+a question.
+
+- **When it asks:** the sender writes in a thread, without a tag, within 5 minutes of their own
+  Slacko's last post or update there. Their messages are batched with the usual adaptive wait.
+- **Who sees it:** only the sender, as an ephemeral message in the thread with **Yes** and
+  **No** buttons. Only that person's click counts; the button carries a random id, nothing else.
+- **When it doesn't ask:** a burst that addresses anyone else (`@person`, a user group, `@here`,
+  `@channel`, `@everyone`), a burst that's only a "thanks", someone else's messages, or a DM or
+  solo channel (where every message already counts).
+- **Once:** while an ask is open, later untagged bursts join it rather than asking again.
+- **No answer, no action:** an ask lapses after 10 minutes. An @mention in the meantime cancels it,
+  so nothing is sent twice; the worker reads the whole thread anyway.
+- **Yes** sends the messages to the sender's worker like a tagged request (allow-list and pairing
+  checked again). Standalone workers don't have this yet.
 
 ## What the agent receives
 
@@ -117,6 +136,52 @@ to people who aren't the owner.
 
 The relay treats workers as **untrusted**: a worker is someone's machine running code they can
 change. The relay must never give a worker more than its owner could see or do in Slack.
+
+The relay host is trusted with what passes through it: every Slack message it routes, and, with the
+private-value form on, values people type into that form (in memory, briefly; see "Private values").
+
+## Personal details (PII)
+
+Always on in relay mode, with no switch (`src/relay/redact.ts`).
+
+- **What's masked:** email addresses, phone numbers, payment card numbers (Luhn-checked), Aadhaar
+  numbers (Verhoeff-checked) and PAN numbers become `[email]`, `[phone]`, `[card]`, `[aadhaar]`
+  and `[pan]`. Checksums keep ordinary numbers (order IDs, builds, timestamps) intact.
+- **Where:** in every request sent to a worker, in everything a worker reads through the relay
+  (`conversations.history`, `conversations.replies`, `conversations.info`, pasted links), and in
+  everything it posts (`chat.postMessage`, `chat.update`). `users.info` is cut to name and bot
+  flag, so profile emails and phone numbers never leave the relay.
+- **Not covered:** files (screenshots, PDFs) pass through as they are, and a standalone worker has
+  no relay, so no masking.
+- **When the agent needs a real value:** see "Private values" below.
+
+## Private values
+
+An agent sometimes needs a real value: an API key, a password, a customer's actual email. Two ways,
+picked by what the relay offers (it says so in `hello`):
+
+- **Slack form** (on by default, needs interactivity on). Experimental.
+  1. The agent ends its turn with `"secret": {"label": "…"}` in its result block.
+  2. The worker asks the relay (`slacko.askSecret`), which posts *"I need a private detail: Stripe
+     test key"* with an **Enter it privately** button in the thread. The label is masked like any
+     other text.
+  3. Only the requester can open the form or submit it; anyone else is told privately it isn't theirs.
+  4. On submit the relay **seals** the value to the requester's worker (X25519 + AES-256-GCM, a new
+     key pair each time the worker starts, bound to the owner and request) and sends it at once.
+     It is never stored, queued, logged or put in the form's metadata. If the worker isn't connected,
+     the form shows an error and nothing is kept.
+  5. The worker opens it, saves it to `~/.slacko/workspace/secrets/<id>.txt` (mode 600, deleted
+     after a day) and tells the agent the file path, never the value. The ask then shows
+     "received privately"; if the worker can't save it, the button comes back.
+  6. Limit: 3000 characters (Slack's). Longer values use T3's card.
+- **T3 card** (no form, standalone, or long values): the agent calls T3's `request_secret`. The value
+  goes from the owner to their own machine and never touches Slack or the relay. Slack tags the
+  owner with the card's label and a link to the T3 thread (which opens on the phone app too). T3
+  doesn't count these cards as pending requests, so the worker spots them in the activity log.
+
+**Who sees a value typed into the Slack form:** Slack (it's Slack's form), and the relay host's
+memory for a moment, in plain text. The tunnel (Cloudflare) and anything after the relay see only
+ciphertext. Prefer the T3 card for anything that must never leave the owner's own machine.
 
 ## Slack calls: the allow-list
 
@@ -313,8 +378,9 @@ change).
 
 ## Back burner
 
-- Thread replies without an @: useful, but a burst that ends with "@Bhanu this was for you" would
-  wrongly trigger on the earlier messages. Revisit with a better rule.
+- Acting on thread replies without an @ and without asking: kept out on purpose. Agents can do a
+  lot quickly, so an untagged message only gets the follow-up ask (above). Revisit once there's
+  more confidence.
 - Answering to "Slacko" without the @.
 
 ## Out of scope for v1

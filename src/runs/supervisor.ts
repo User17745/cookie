@@ -8,7 +8,7 @@ import type { Config } from "../config.ts";
 import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
 import { parseAgentReply, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
-import { SIGNATURE_REACTION, addStep, lines, renderTimeline } from "../copy/lines.ts";
+import { SIGNATURE_REACTION, addStep, clipStep, lines, renderTimeline } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
@@ -23,6 +23,8 @@ export interface SlackPort {
   upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void>;
   /** Adds an emoji reaction (SIGNATURE_REACTION for Slacko's own). */
   react?(channel: string, ts: string, name: string): Promise<void>;
+  /** Asks the owner for a private value through the relay's Slack form (relay mode only). */
+  askSecret?(channel: string, threadTs: string, label: string, requestId: string): Promise<void>;
 }
 
 export interface Requester {
@@ -52,7 +54,7 @@ const INLINE_MAX_CHARS = 700;
 export interface SupervisorDeps {
   config: Pick<
     Config,
-    "botName" | "workspace" | "agent" | "maxConcurrentRuns" | "heartbeatMs" | "longRunNoticeMs" | "statusDelayMs" | "draftFollowUpMs"
+    "botName" | "workspace" | "agent" | "maxConcurrentRuns" | "heartbeatMs" | "longRunNoticeMs" | "statusDelayMs" | "draftFollowUpMs" | "relayUrl"
   >;
   store: Store;
   t3: T3Port;
@@ -65,6 +67,10 @@ export interface SupervisorDeps {
   sleep?: (ms: number) => Promise<void>;
   /** True while the agent is compacting its context (see T3Activity). */
   compacting?: (threadId: string) => Promise<boolean>;
+  /** The label of a private-detail card (T3 request_secret) the agent is waiting on, or null. */
+  waitingSecret?: (threadId: string) => Promise<string | null>;
+  /** True when the relay offers the private-value form (told in its hello). */
+  secretForm?: () => boolean;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -92,6 +98,8 @@ export class Supervisor {
   constructor(deps: SupervisorDeps) {
     this.#d = {
       compacting: async () => false,
+      waitingSecret: async () => null,
+      secretForm: () => false,
       now: Date.now,
       usage: latestTurnUsage,
       prState: async () => null,
@@ -115,6 +123,8 @@ export class Supervisor {
       permalink: row.permalink ?? undefined,
       outputsDir: this.outputsDir(row.id),
       messages,
+      redacted: !!this.#d.config.relayUrl,
+      secretForm: this.#d.secretForm(),
       ...extra,
     };
   }
@@ -380,9 +390,20 @@ export class Supervisor {
       return;
     }
 
-    if ((view.pendingRequestCount > 0 || view.status === "waiting") && !row.waitingNotified) {
-      row = store.update(row.id, { waitingNotified: 1, pendingStatus: null });
-      await this.#setStatus(row, lines.waitingApproval);
+    if (!row.waitingNotified) {
+      // Only a pending approval or question (pendingRequestCount) or a private-detail card needs the
+      // person. A thread status of "waiting" doesn't: T3 reports it when a turn has ended but awaited
+      // background work (e.g. sub-agents) is still running (threadStatus in T3's
+      // OrchestratorMcpService.ts). A private-detail card isn't counted as a pending request by T3,
+      // so it's checked separately.
+      const secret = view.pendingRequestCount > 0 ? null : await this.#d.waitingSecret(row.t3ThreadId!);
+      if (view.pendingRequestCount > 0 || secret) {
+        row = store.update(row.id, { waitingNotified: 1, pendingStatus: null });
+        // A new message, not a status-line edit: edits don't notify, and the person has to act.
+        const who = `<@${row.requesterId}>`;
+        const text = secret ? lines.waitingSecret(secret, view.link) : lines.waitingApproval(view.link);
+        await this.#d.slack.post(row.channel, anchorOf(row), `${who} ${text}`).catch((err) => this.#d.log(`waiting notice failed for ${row.id}`, err));
+      }
     }
 
     // Runs are never stopped automatically: some take hours. Once per turn, after a while, a new
@@ -457,7 +478,7 @@ export class Supervisor {
     // A turn that ends without a result block isn't finished (e.g. the agent stopped to wait for
     // background tests). Show its note as progress and keep watching; #check nudges it.
     if (!result && !t3Failed) {
-      const note = parsed.reply.replace(/\s+/g, " ").slice(0, 300);
+      const note = clipStep(parsed.reply.replace(/\s+/g, " ").trim());
       store.update(row.id, { baselineRunId: view.latestRunId, interimAt: this.#d.now() });
       if (note) await this.#setStatus(store.get(row.id)!, renderTimeline(this.#recordStep(store.get(row.id)!, note)));
       this.#d.log(`turn for ${row.id} ended unfinished; watching`);
@@ -519,6 +540,14 @@ export class Supervisor {
 
     await this.#uploadMedia(row, result);
 
+    // The agent needs a private value: the relay posts a button that opens a private form.
+    if (result?.secret && this.#d.secretForm() && slack.askSecret) {
+      await slack.askSecret(row.channel, anchorOf(row), result.secret.label, row.id).catch(async (err) => {
+        this.#d.log(`private-value ask failed for ${row.id}`, err);
+        await slack.post(row.channel, anchorOf(row), lines.secretAskFailed);
+      });
+    }
+
     // Announce a PR once, when it's first opened. Later turns on the same PR just reply.
     if (result?.prUrl && result.prUrl !== knownPr) {
       await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result.prUrl), { broadcast: row.channelKind !== "dm" });
@@ -544,7 +573,8 @@ export class Supervisor {
       pendingTurns: 0,
       error: failed ? (result?.summary ?? `T3 run ${view.status}`) : null,
     });
-    if (failed) await slack.post(row.channel, anchorOf(row), failureMessage("agent"));
+    // Tags the owner: a failure needs them to act, and Slack only notifies on a mention.
+    if (failed) await slack.post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent")}`);
     await this.pump();
   }
 
@@ -702,8 +732,13 @@ export class Supervisor {
     const isKind = typeof errOrKind === "string" && kinds.includes(errOrKind);
     const raw = isKind ? (detail ?? String(errOrKind)) : errOrKind instanceof Error ? errOrKind.message : String(errOrKind);
     const kind: FailureKind = isKind ? (errOrKind as FailureKind) : classifyFailure(raw);
-    this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0 });
-    await this.#setStatus(row, failureMessage(kind));
+    this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0, statusMsgTs: null });
+    // A new message that tags the owner, not an edit of the status line: edits don't notify, and
+    // a failure needs them to act. The status line has done its job, so it goes.
+    if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
+    await this.#d.slack
+      .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`)
+      .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
     this.#d.log(`request ${row.id} failed (${kind})`, raw);
     await this.pump();
   }
@@ -770,7 +805,17 @@ function latestNote(view: ThreadView, baselineRunId: string | null): string | un
     .replace(/\s+/g, " ")
     .trim()
     // Status lines already start with ⏳; don't double it when the agent's note does too.
-    .replace(/^(?:[⏳⌛]\uFE0F?\s*)+/u, "")
-    .slice(0, 200);
-  return note || undefined;
+    .replace(/^(?:[⏳⌛]\uFE0F?\s*)+/u, "");
+  return note ? clipStep(note) : undefined;
+}
+
+/**
+ * Why a T3 run failed, from the error text T3 left as its reply (e.g. "API Error: … rate limit
+ * … 429"). Usage limits, sign-in and connection problems get their own plain note; anything else
+ * is the agent's own failure.
+ */
+function turnFailureKind(reply: string): FailureKind {
+  // A long reply is the agent's own write-up, not an error line; don't read keywords into it.
+  const kind = reply.length <= 500 ? classifyFailure(reply) : "unknown";
+  return kind === "unknown" ? "agent" : kind;
 }

@@ -60,6 +60,22 @@ export function reactionDelayMs(rand: Rand = Math.random): number {
 /** How many steps the status timeline shows: the latest done ones plus the current one. */
 const TIMELINE_SHOWN = 6;
 
+/** The longest a progress step may be before it's shortened. */
+export const STEP_CHARS = 300;
+
+/**
+ * Shortens a progress note for the timeline: at a word boundary and ending in "…", so a cut
+ * reads as a cut rather than a sentence that stops mid-word.
+ */
+export function clipStep(note: string, max = STEP_CHARS): string {
+  if (note.length <= max) return note;
+  const head = note.slice(0, max - 1);
+  const space = head.lastIndexOf(" ");
+  // Fall back to a hard cut when there's no space in the last stretch (e.g. one long URL).
+  const cut = space > max * 0.6 ? head.slice(0, space) : head;
+  return `${cut.replace(/[\s,;:.–—-]+$/u, "")}…`;
+}
+
 /** Adds a progress note to a timeline, merging it into the last step when it's the same note reworded or extended. */
 export function addStep(items: readonly string[], note: string): string[] {
   const key = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -73,20 +89,27 @@ export function addStep(items: readonly string[], note: string): string[] {
   return [...items, note];
 }
 
+/** Heads the finished steps, so it's clear the list runs newest first. */
+export const TIMELINE_DONE_LABEL = "_Done so far, latest first:_";
+
 /**
- * The status message as a timeline: earlier steps ticked off, the current one with an hourglass
- * and the elapsed time. Long runs show only the latest steps. `current` replaces the last step
- * as the live line (e.g. while compacting), leaving every step ticked.
+ * The status message as a timeline, newest first: the current step on top with an hourglass and
+ * the elapsed time, then the finished steps from latest to oldest. Slack folds long messages to
+ * their first lines, so this keeps what's happening now in view. Long runs show only the latest
+ * steps. `current` replaces the last step as the live line (e.g. while compacting), leaving every
+ * step ticked.
  */
 export function renderTimeline(items: readonly string[], minutes?: number, current?: string): string {
   const done = current ? items : items.slice(0, -1);
   const live = current ?? `⏳ _${items.at(-1)}_${minutes ? ` (${minutes} min)` : ""}`;
   const shown = done.slice(-(TIMELINE_SHOWN - 1));
   const hidden = done.length - shown.length;
+  if (!shown.length) return live;
   return [
-    ...(hidden ? [`_…${hidden} earlier ${hidden === 1 ? "step" : "steps"}_`] : []),
-    ...shown.map((s) => `✅ ${s}`),
     live,
+    TIMELINE_DONE_LABEL,
+    ...shown.reverse().map((s) => `✅ ${s}`),
+    ...(hidden ? [`_…${hidden} earlier ${hidden === 1 ? "step" : "steps"}_`] : []),
   ].join("\n");
 }
 
@@ -109,7 +132,12 @@ export const lines = {
   addedToQueue: "Noted, I'll include that when I start.",
   followUp: "⏳ Back on it with your notes.",
   retrying: "⏳ Trying again.",
-  waitingApproval: "✋ Waiting for you to approve a step in T3 Code.",
+  waitingApproval: (link?: string) =>
+    `✋ I need something from you before I can carry on. ${link ? `<${link}|Open it in T3 Code>` : "Open T3 Code"} on your computer or phone to answer.`,
+  secretAskFailed: "I couldn't open the private form in Slack. Reply here to carry on, or enter the value in T3 Code.",
+  /** The agent asked for a private value with T3's request_secret card. The value never goes through Slack. */
+  waitingSecret: (what: string, link?: string) =>
+    `🔒 I need a private detail from you: *${what}*. To keep it safe it doesn't go through Slack: ${link ? `<${link}|enter it in T3 Code>` : "enter it in T3 Code"} on your computer or phone.`,
   /** Posted once, when a request's PR is first opened (and sent to the channel). */
   prOpened: (who: string, prUrl: string) => `${who}, your PR is ready for review: <${prUrl}|pull request>`,
   pickupFailed: "Something went wrong while I was picking that up, so I haven't started on it. Please send it again.",
@@ -132,4 +160,24 @@ export const relayLines = {
   notAllowed: (admin: string) => `You're not on the Slacko list yet. Ask <@${admin}> to add you.`,
   unpaired: "Unpaired. Your Slacko is disconnected; run its setup again to pair a new machine.",
   nothingToUnpair: "There's no Slacko paired with your account.",
+  /** The follow-up ask: an untagged reply soon after Slacko answered in a thread. Only the sender sees it. */
+  followUpAsk: (n: number) => `Just checking: ${n === 1 ? "was that message" : `were those ${n} messages`} for me? I won't do anything unless you say so.`,
+  followUpYes: "Yes",
+  followUpNo: "No",
+  followUpSent: "Got it, passed to your Slacko.",
+  followUpDropped: "Okay, I'll leave those alone.",
+  followUpNotYours: "That question was for someone else.",
+  secretAsk: (owner: string, label: string) => `<@${owner}> 🔒 I need a private detail from you: *${label}*`,
+  secretButton: "Enter it privately",
+  secretFormNote: "Sent only to your own Slacko, encrypted on the way. It isn't posted in Slack or kept by the relay.",
+  secretSending: (label: string) => `🔒 *${label}*: sending it to your Slacko…`,
+  secretSaved: (label: string) => `🔒 *${label}*: received privately. Carrying on.`,
+  secretRetry: "That didn't reach your Slacko. Please enter it again.",
+  secretLapsed: (label: string) => `🔒 *${label}*: this request expired. Ask again if you still need it.`,
+  secretExpired: "That request has expired or was already answered.",
+  secretNotYours: "Only the person who asked for this can answer it.",
+  secretEmpty: "Please enter a value.",
+  secretBusy: "Still sending the last one. Please wait a moment.",
+  secretOffline: "Your Slacko isn't connected right now, so this wasn't sent. Try again once it's running.",
+  followUpExpired: "That question has expired or was already answered. Tag @slacko if you want me on it.",
 } as const;

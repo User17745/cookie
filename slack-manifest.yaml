@@ -39,8 +39,9 @@ settings:
       - message.groups
       - message.im
       - message.mpim
+  # Buttons on the follow-up ask ("were those for me?"). Socket Mode needs no request URL.
   interactivity:
-    is_enabled: false
+    is_enabled: true
   org_deploy_enabled: false
   socket_mode_enabled: true
   token_rotation_enabled: false
