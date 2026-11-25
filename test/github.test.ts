@@ -156,6 +156,23 @@ describe("the agent's findings report", () => {
   });
 });
 
+describe("GithubStore", () => {
+  it("adds new columns to a database made by an older version", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "gh-store-")), "w.db");
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE gh_origin (requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT);`);
+    old.exec(`CREATE TABLE gh_watch (requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, updatedAt INTEGER NOT NULL);`);
+    old.close();
+    const g = new GithubStore(file);
+    g.setOrigin({ requestId: "r", kind: "trigger", repo: "o/r", number: 1, commentId: null, commentKind: null });
+    g.joinOrigin("r");
+    expect(g.origin("r")!.joined).toBe(1);
+    g.addWatch("r", PR, false);
+    expect(g.updateWatch("r", { lastAuto: "ci" }).lastAuto).toBe("ci");
+  });
+});
+
 describe("combineHooks", () => {
   it("runs every integration's hooks", async () => {
     const seen: string[] = [];

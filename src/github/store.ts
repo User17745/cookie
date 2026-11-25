@@ -113,25 +113,34 @@ export class GithubStore {
     this.#db = new DatabaseSync(file);
     this.#now = now;
     this.#db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`);
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_watch (
-      requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
+    this.#table("gh_watch", `requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
       rounds INTEGER NOT NULL DEFAULT 0, polish INTEGER NOT NULL DEFAULT 0, ciFixes INTEGER NOT NULL DEFAULT 0,
       ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT,
-      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, updatedAt INTEGER NOT NULL);`);
+      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, updatedAt INTEGER NOT NULL DEFAULT 0`);
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_seen (key TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_origin (requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
-      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0);`);
+    this.#table("gh_seen", `key TEXT PRIMARY KEY, at INTEGER NOT NULL`);
+    this.#table("gh_origin", `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
+      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0`);
     // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_link (target TEXT PRIMARY KEY, requestId TEXT NOT NULL);`);
-    // Per repo: comments are read from here on.
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_cursor (repo TEXT PRIMARY KEY, since TEXT NOT NULL);`);
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, requestId TEXT NOT NULL,
+    this.#table("gh_link", `target TEXT PRIMARY KEY, requestId TEXT NOT NULL`);
+    // Per repo and kind of comment: comments are read from here on.
+    this.#table("gh_cursor", `repo TEXT PRIMARY KEY, since TEXT NOT NULL`);
+    this.#table("gh_outbox", `id INTEGER PRIMARY KEY AUTOINCREMENT, requestId TEXT NOT NULL,
       kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, url TEXT, outcome TEXT,
-      body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL);`);
+      body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL`);
     // What happened to each AI finding: kept for a later "which reviewer is worth it" count.
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_findings (url TEXT PRIMARY KEY, prUrl TEXT NOT NULL, bot TEXT NOT NULL,
-      outcome TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL);`);
+    this.#table("gh_findings", `url TEXT PRIMARY KEY, prUrl TEXT NOT NULL, bot TEXT NOT NULL,
+      outcome TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL`);
+  }
+
+  /** Creates a table, and adds columns introduced after an existing database was made. */
+  #table(name: string, columns: string): void {
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS ${name} (${columns});`);
+    const existing = new Set((this.#db.prepare(`PRAGMA table_info(${name})`).all() as Array<{ name: string }>).map((c) => c.name));
+    for (const def of columns.split(",").map((d) => d.trim())) {
+      const col = def.split(/\s+/)[0]!;
+      if (!existing.has(col)) this.#db.exec(`ALTER TABLE ${name} ADD COLUMN ${def};`);
+    }
   }
 
   watch(requestId: string): Watch | undefined {

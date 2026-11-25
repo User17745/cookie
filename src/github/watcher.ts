@@ -534,6 +534,8 @@ export class GithubWatcher implements SupervisorHooks {
       }
       if (row.status === "running" || row.status === "queued") return false;
       await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })]);
+      // Handled from here, whatever happens next: never queued twice.
+      gstore.markSeen(`comment:${c.kind}:${c.id}`);
       // Set after queueing (queueing clears a stale one): the answer goes back to GitHub for this turn only.
       gstore.setOrigin({ requestId: row.id, ...origin });
       this.#d.log(`/cook on ${c.url} continues ${row.id}`);
