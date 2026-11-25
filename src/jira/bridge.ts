@@ -48,7 +48,8 @@ const MAX_ATTACHMENT = 20 * 1024 * 1024;
 const PROMPT_COMMENTS = 10;
 const TAKE = /^(take|test)\s+([A-Z][A-Z0-9_]+-\d+)\b[\s:,.-]*([\s\S]*)$/i;
 const APPROVE = /^approve\W*$/i;
-const SEND_BACK = /^send\s+back\W*$/i;
+/** `send back`, optionally with a reason: `send back: the button is still hidden`. */
+const SEND_BACK = /^send\s+back\b(?:\s*[:,-]\s*|\s+(?:because\s+)?)?([\s\S]*)$/i;
 const TEST = /^(?:test|test it|qa)\W*$/i;
 
 export class JiraBridge {
@@ -218,7 +219,7 @@ export class JiraBridge {
       case "verdict": {
         const row = store.findByJira(ev.key, "test");
         if (!row) return;
-        await this.verdict(row, ev.pass);
+        await this.verdict(row, ev.pass, ev.reason);
         return;
       }
       case "comment": {
@@ -421,7 +422,8 @@ export class JiraBridge {
       return true;
     }
     if (APPROVE.test(t) || SEND_BACK.test(t)) {
-      await this.verdict(row.jiraMode === "test" ? row : (this.#d.store.findByJira(row.jiraKey, "test") ?? row), APPROVE.test(t));
+      const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
+      await this.verdict(row.jiraMode === "test" ? row : (this.#d.store.findByJira(row.jiraKey, "test") ?? row), APPROVE.test(t), reason);
       return true;
     }
     if (TEST.test(t)) {
@@ -466,7 +468,7 @@ export class JiraBridge {
   }
 
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
-  async verdict(row: RequestRow, pass: boolean): Promise<void> {
+  async verdict(row: RequestRow, pass: boolean, reason?: string): Promise<void> {
     const key = row.jiraKey!;
     if (row.jiraMode !== "test" || !row.jiraQa || row.jiraQa === "blocked") {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.nothingToSignOff);
@@ -479,7 +481,7 @@ export class JiraBridge {
     const requester = await this.#requester();
     const extra: string[] = [];
     try {
-      await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass)), requester.name);
+      await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass, reason && this.#clean(reason))), requester.name);
     } catch (err) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
       return;
@@ -499,7 +501,9 @@ export class JiraBridge {
     const report = this.#d.store.jiraState(`qaReport:${row.id}`);
     if (build && report) {
       this.#d.store.update(build.id, { jiraPost: 1 });
-      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, (ctx) => buildSentBack(key, requester.name, report, ctx));
+      // When its fix is done, the PR move is made again (the ticket was moved back).
+      this.#d.store.setJiraState(`sentBack:${build.id}`, "1");
+      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, (ctx) => buildSentBack(key, requester.name, report, ctx, reason));
       await this.#d.slack.post(build.channel, build.threadTs, jiraLines.sentBackToBuild(key, row.permalink ?? undefined));
       extra.push(jiraLines.reportPassed);
     }
@@ -538,7 +542,9 @@ export class JiraBridge {
         const started = await this.#startMove(row, false);
         if (started) extra.push(started);
       }
-      if (mode(row) === "build" && info.prOpened && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
+      const fixedAfterSendBack = status === "done" && !!row.prUrl && this.#d.store.jiraState(`sentBack:${row.id}`) === "1";
+      if (mode(row) === "build" && (info.prOpened || fixedAfterSendBack) && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
+      if (fixedAfterSendBack) this.#d.store.setJiraState(`sentBack:${row.id}`, "");
     } catch (err) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
       return;

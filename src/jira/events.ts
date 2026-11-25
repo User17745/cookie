@@ -11,7 +11,7 @@ export type JiraEvent =
   /** The owner took the label off: stop following the ticket. */
   | { kind: "untrigger"; key: string; id: string; at: number; by: JiraUser }
   /** The owner's verdict on a test job, from a comment ("cookie: approve" / "cookie: send back"). */
-  | { kind: "verdict"; key: string; id: string; at: number; by: JiraUser; pass: boolean }
+  | { kind: "verdict"; key: string; id: string; at: number; by: JiraUser; pass: boolean; reason?: string }
   /** Any other comment (by anyone, the owner included). */
   | { kind: "comment"; key: string; id: string; at: number; by: JiraUser; text: string; restricted?: boolean }
   /** Someone moved the ticket. */
@@ -30,10 +30,11 @@ export function afterTrigger(text: string, word: string | string[]): string | nu
 }
 
 /** What the words after the trigger mean: a mode switch, a verdict, or an instruction. */
-export function parseInstruction(rest: string): { mode?: JobMode; verdict?: boolean; text: string } {
+export function parseInstruction(rest: string): { mode?: JobMode; verdict?: boolean; reason?: string; text: string } {
   const first = rest.split(/\s+/)[0]?.toLowerCase().replace(/[^a-z]/g, "") ?? "";
   if (/^approve\W*$/i.test(rest)) return { verdict: true, text: rest };
-  if (/^send\s+back\W*$/i.test(rest)) return { verdict: false, text: rest };
+  const back = /^send\s+back\b(?:\s*[:,-]\s*|\s+(?:because\s+)?)?([\s\S]*)$/i.exec(rest);
+  if (back) return { verdict: false, text: rest, ...(back[1]!.trim() ? { reason: back[1]!.trim() } : {}) };
   const strip = () => rest.replace(/^\S+\s*[:,-]?\s*/, "").trim();
   if (/^(test|qa|verify)$/.test(first)) return { mode: "test", text: strip() };
   if (/^(build|fix|take|do|implement)$/.test(first)) return { mode: "build", text: strip() };
@@ -94,7 +95,7 @@ export function eventsFor(
       continue;
     }
     const parsed = parseInstruction(rest);
-    if (parsed.verdict !== undefined) out.push({ kind: "verdict", key: issue.key, id, at, by, pass: parsed.verdict });
+    if (parsed.verdict !== undefined) out.push({ kind: "verdict", key: issue.key, id, at, by, pass: parsed.verdict, ...(parsed.reason ? { reason: parsed.reason } : {}) });
     else out.push({ kind: "trigger", key: issue.key, id, at, by, via: "comment", text: parsed.text, raw: text, ...(parsed.mode ? { mode: parsed.mode } : {}) });
   }
   return out.sort((a, b) => a.at - b.at);

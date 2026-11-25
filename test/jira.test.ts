@@ -243,6 +243,8 @@ describe("events", () => {
     expect(parseInstruction("build: add a retry")).toEqual({ mode: "build", text: "add a retry" });
     expect(parseInstruction("approve")).toEqual({ verdict: true, text: "approve" });
     expect(parseInstruction("send back")).toEqual({ verdict: false, text: "send back" });
+    expect(parseInstruction("send back: button hidden on iPad")).toEqual({ verdict: false, reason: "button hidden on iPad", text: "send back: button hidden on iPad" });
+    expect(parseInstruction("send back because it crashes")).toMatchObject({ verdict: false, reason: "it crashes" });
     expect(parseInstruction("approve the design first")).toEqual({ text: "approve the design first" });
     expect(parseInstruction("lgtm")).toEqual({ text: "lgtm" });
   });
@@ -784,7 +786,9 @@ describe("JiraBridge", () => {
     await bridge.slackCommand(store.get(build.id)!, "test");
     const test = store.findByJira("BUG-1", "test")!;
     await agentSays("t2", "run:1", `- Login on iPad: fail, the button is hidden${result({ status: "done", qa: "fail" })}`);
-    await bridge.slackCommand(store.get(test.id)!, "send back");
+    await bridge.slackCommand(store.get(test.id)!, "send back: also check the iPad layout");
+    expect(jira.text()).toContain("Reason: also check the iPad layout");
+    expect(t3.sent.at(-1)!.prompt).toContain("Abhishek's reason: also check the iPad layout");
     // The build job got the report word for word, and the ticket was moved back.
     expect(t3.sent.at(-1)).toMatchObject({ threadId: "t1" });
     expect(t3.sent.at(-1)!.prompt).toContain("Login on iPad: fail, the button is hidden");
@@ -793,6 +797,8 @@ describe("JiraBridge", () => {
     expect(slack.inThread(build.threadTs).join("\n")).toContain("was sent back from");
     // The fix lands; `test` in the build thread re-tests in the same test job.
     await agentSays("t1", "run:2", `Fixed for iPad.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    // The fix is in: the ticket goes forward again.
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Development Done" });
     expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe(true);
     expect(t3.started).toHaveLength(2);
     expect(t3.sent.at(-1)).toMatchObject({ threadId: "t2" });

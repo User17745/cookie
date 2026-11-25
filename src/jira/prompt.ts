@@ -119,9 +119,12 @@ export function buildRetest(key: string, prUrl: string | undefined, ctx: PromptC
 }
 
 /** A test result sent back by the owner: the report, word for word, for the build job to fix. */
-export function buildSentBack(key: string, owner: string, report: string, ctx: PromptContext): string {
+export function buildSentBack(key: string, owner: string, report: string, ctx: PromptContext, reason?: string): string {
   return [
-    `${owner} sent ${key} back from testing. The test report, word for word:`,
+    `${owner} sent ${key} back from testing.`,
+    ...(reason ? [`${owner}'s reason: ${reason}`] : []),
+    "",
+    "The test report, word for word:",
     "",
     report.trim(),
     "",

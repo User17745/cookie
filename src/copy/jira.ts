@@ -52,7 +52,7 @@ export const jiraLines = {
   /** After a test result: the reply that matches the verdict first. */
   signOff: (verdict: "pass" | "fail", pass?: string, fail?: string) => {
     const approve = `\`approve\`${pass ? ` (moves it to *${pass}*)` : ""}`;
-    const back = `\`send back\`${fail ? ` (moves it to *${fail}*)` : ""}`;
+    const back = `\`send back\`${fail ? ` (moves it to *${fail}*)` : ""}, optionally with a reason (\`send back: …\`)`;
     return verdict === "pass" ? `Passed. Reply ${approve} to sign it off, or ${back}.` : `Failed. Reply ${back} to sign it off, or ${approve} to pass it anyway.`;
   },
   nothingToSignOff: "There's no test result here to sign off yet.",
@@ -69,7 +69,7 @@ export const jiraLines = {
   questionsIntro: "has a few questions before going ahead:",
   slackAnswer: (who: string, text: string) => `Answer from ${who} (in Slack):\n\n${text}`,
   prComment: (state: "MERGED" | "CLOSED", url: string) => (state === "MERGED" ? `PR merged: ${url}` : `PR closed without merging: ${url}`),
-  verdictComment: (who: string, pass: boolean) => (pass ? `QA approved by ${who}.` : `QA: sent back by ${who}.`),
+  verdictComment: (who: string, pass: boolean, reason?: string) => (pass ? `QA approved by ${who}.` : `QA: sent back by ${who}.${reason ? `\n\nReason: ${reason}` : ""}`),
   footer: (owner: string, prUrl?: string | null) => `Posted by ${owner}'s ${footerMark()}${prUrl ? ` · PR: ${prUrl}` : ""}`,
 };
 

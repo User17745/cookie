@@ -114,8 +114,10 @@ move that isn't available is reported in Slack with the moves that are:
 
 Unset means "don't move". A QA verdict decides whether work ships, so it waits for a person:
 `approve` / `send back` in the test job's Slack thread, or `@cookie approve` / `@cookie send back` on
-the ticket (exactly those words). **The QA loop:** `send back` passes the test report, word for word, to the ticket's build job as its
-next message (no AI in between), and says so in the build thread. When the fix is in, `test` in the
+the ticket (exactly those words). **The QA loop:** `send back` (optionally `send back: <reason>`) passes the test report and your reason,
+word for word, to the ticket's build job as its next message (no AI in between); the reason also goes
+on the ticket. When the build job's fix is done, the PR move (`JIRA_ON_PR`) is made again, since
+`send back` moved the ticket back. When the fix is in, `test` in the
 build thread has the same test job test again, against the PR's latest commits. Each new result can
 be signed off once.
 
