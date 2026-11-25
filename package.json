@@ -1,6 +1,6 @@
 {
   "name": "cookie",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "private": true,
   "description": "Cookie: hands a conversation to your own coding agent on your own machine and posts its answer back. Starts with Slack; one relay routes each person's requests to their own worker.",
   "type": "module",
