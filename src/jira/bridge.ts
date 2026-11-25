@@ -235,7 +235,11 @@ export class JiraBridge {
       }
       case "verdict": {
         const row = store.findByJira(ev.key, "test");
-        if (!row) return;
+        if (!row) {
+          const latest = this.#watched(ev.key);
+          if (latest) await this.#d.slack.post(latest.channel, latest.threadTs, jiraLines.signOffElsewhere(ev.key, undefined));
+          return;
+        }
         await this.verdict(row, ev.pass, ev.reason);
         return;
       }
@@ -413,9 +417,23 @@ export class JiraBridge {
     store.setJiraState(`unwatched:${key}`, "");
     const existing = store.findByJira(key, want);
     if (existing) {
-      const requester = await this.#requester();
-      await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined, !!note));
-      if (note) await this.#d.supervisor.submitFollowUp(existing, requester, [note]);
+      const say = (line: string) => this.#d.slack.post(origin.channel, origin.threadTs, line);
+      // `test BUG-123` again: the same re-test as everywhere else.
+      if (want === "test") {
+        if (existing.status === "running" || existing.status === "queued") await say(jiraLines.testRunning);
+        else {
+          await this.#retest(existing, note);
+          await say(jiraLines.retesting(key, existing.permalink ?? undefined));
+        }
+        return true;
+      }
+      await say(jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined, !!note));
+      if (note) {
+        store.update(existing.id, { jiraPost: 1 });
+        await this.#d.supervisor.submitFollowUp(existing, await this.#requester(), [note], undefined, undefined, (ctx) =>
+          buildJiraFollowUp(key, [{ who: ctx.ownerName, text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
+        );
+      }
       return true;
     }
     let issue: JiraIssue;
@@ -461,7 +479,12 @@ export class JiraBridge {
       const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
       return (await this.verdict(row, APPROVE.test(t), reason)) ? "done" : "refused";
     }
-    // test
+    // test: not while the build job is still working (its fix isn't in yet).
+    const buildJob = row.jiraMode === "test" ? this.#d.store.findByJira(key, "build") : row;
+    if (buildJob && (buildJob.status === "running" || buildJob.status === "queued")) {
+      await say(jiraLines.buildRunning(key));
+      return "refused";
+    }
     if (testJob) {
       if (testJob.status === "running" || testJob.status === "queued") {
         await say(jiraLines.testRunning);
@@ -552,7 +575,8 @@ export class JiraBridge {
       this.#d.store.update(build.id, { jiraPost: 1 });
       // When its fix is done, the PR move is made again (the ticket was moved back).
       this.#d.store.setJiraState(`sentBack:${build.id}`, "1");
-      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, (ctx) => buildSentBack(key, requester.name, report, ctx, reason));
+      const merged = build.prState === "MERGED";
+      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, (ctx) => buildSentBack(key, requester.name, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
       await this.#d.slack.post(build.channel, build.threadTs, jiraLines.sentBackToBuild(key, row.permalink ?? undefined));
       extra.push(jiraLines.reportPassed);
     }
@@ -592,7 +616,9 @@ export class JiraBridge {
         const started = await this.#startMove(row, false);
         if (started) extra.push(started);
       }
-      const fixedAfterSendBack = (status === "done" || status === "answered") && !!row.prUrl && this.#d.store.jiraState(`sentBack:${row.id}`) === "1";
+      // After a send-back, the fix counts once it's on a PR that can still merge: a new one, or the open one.
+      const fixedAfterSendBack =
+        (status === "done" || status === "answered") && this.#d.store.jiraState(`sentBack:${row.id}`) === "1" && (info.prOpened || (!!row.prUrl && row.prState === "OPEN"));
       if (mode(row) === "build" && (info.prOpened || fixedAfterSendBack) && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
       if (fixedAfterSendBack) this.#d.store.setJiraState(`sentBack:${row.id}`, "");
     } catch (err) {

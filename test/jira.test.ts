@@ -1016,6 +1016,58 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("Reply `test`");
   });
 
+  it("sent back after the PR merged: the agent is told to open a new PR, and only that one moves the ticket", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    prState = "MERGED";
+    now += 10 * 60_000;
+    await sup.tick();
+    expect(store.get(build.id)!.prState).toBe("MERGED");
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `- staging: fail${result({ status: "done", qa: "fail" })}`);
+    await bridge.slackCommand(store.get(test.id)!, "send back");
+    expect(t3.sent.at(-1)!.prompt).toContain("is already merged, so pushing to it ships nothing");
+    expect(t3.sent.at(-1)!.prompt).toContain('open a new PR titled "BUG-1: …"');
+    // A "fix" that names the old, merged PR doesn't move the ticket forward.
+    const moves = jira.moves.length;
+    await agentSays("t1", "run:2", `Pushed.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(jira.moves.length).toBe(moves);
+    // A new PR does, and its merge moves the ticket to QA.
+    await sup.submitFollowUp(store.get(build.id)!, owner, ["open the new PR"]);
+    store.setJiraState(`sentBack:${build.id}`, "1");
+    await agentSays("t1", "run:3", `New PR.${result({ status: "done", prUrl: "https://github.com/org/app/pull/9" })}`);
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Development Done" });
+    prState = "MERGED";
+    now += 10 * 60_000;
+    await sup.tick();
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Ready for QA" });
+  });
+
+  it("`test BUG-1` in Slack re-tests an idle test job with the note", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
+    await bridge.startFromSlack("test BUG-1 try the dark theme", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
+    expect(store.get(row.id)!.jiraQa).toBeNull();
+    expect(t3.sent.at(-1)!.prompt).toContain("Abhishek's note: try the dark theme");
+    expect(slack.last()).toContain("Testing BUG-1 again");
+  });
+
+  it("`@cookie approve` on Jira with no test job says so", async () => {
+    const row = await handOver();
+    now += 60_000;
+    jira.say("BUG-1", OWNER, "@cookie approve");
+    await bridge.poll();
+    expect(slack.inThread(row.threadTs).at(-1)).toContain("no test result yet");
+  });
+
+  it("`test` while the build job is still working is refused", async () => {
+    const build = await handOver();
+    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("refused");
+    expect(slack.last()).toContain("still working");
+  });
+
   it("`take` from Slack works on the ticket in the DM and points there", async () => {
     const origin = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
     expect(await bridge.startFromSlack("take BUG-1 start with the iOS app", origin)).toBe(true);

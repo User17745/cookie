@@ -120,7 +120,7 @@ export function buildRetest(key: string, prUrl: string | undefined, ctx: PromptC
 }
 
 /** A test result sent back by the owner: the report, word for word, for the build job to fix. */
-export function buildSentBack(key: string, owner: string, report: string, ctx: PromptContext, reason?: string): string {
+export function buildSentBack(key: string, owner: string, report: string, ctx: PromptContext, reason?: string, mergedPr?: string): string {
   return [
     `${owner} sent ${key} back from testing.`,
     ...(reason ? [`${owner}'s reason: ${reason}`] : []),
@@ -129,7 +129,9 @@ export function buildSentBack(key: string, owner: string, report: string, ctx: P
     "",
     report.trim(),
     "",
-    "Fix what failed, push to the same PR (or open one if there isn't one), and say what you changed.",
+    mergedPr
+      ? `Your earlier PR (${mergedPr}) is already merged, so pushing to it ships nothing. Fix what failed on a new branch from the latest main, open a new PR titled "${key}: …", and say what you changed.`
+      : "Fix what failed, push to the same PR (or open one if there isn't one), and say what you changed.",
     "",
     ...footerLines(ctx),
   ].join("\n");

@@ -43,6 +43,7 @@ export const jiraLines = {
   answerCopied: (key: string, url: string) => `↪️ Copied to ${link(url, key)} as your answer.`,
   answerHeld: (key: string, why: string) => `⚠️ I couldn't copy your answer to ${key} (${why}), so I haven't sent it to the agent either. Send it again to retry.`,
   testRunning: "A test is running; wait for its result.",
+  buildRunning: (key: string) => `The build job for ${key} is still working, so its fix isn't in yet. Reply \`test\` once it's done.`,
   signOffElsewhere: (key: string, permalink: string | undefined) =>
     permalink ? `Sign off ${key} in <${permalink}|its test thread>, where the result is.` : `${key} has no test result yet. Reply \`test\` here to have it tested.`,
   ticketUnreadable: (key: string, why: string) => `⚠️ I couldn't read ${key} 3 times in a row, so I'm skipping what happened on it: ${why}`,
