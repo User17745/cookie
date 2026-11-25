@@ -57,10 +57,11 @@ export interface NewRequestInput {
  */
 export interface SupervisorHooks {
   /**
-   * After a turn's reply was posted in Slack. `media` are the uploaded files. `quiet`: an automatic
-   * turn whose reply wasn't posted (it goes on the PR card instead).
+   * After a turn's reply was posted in Slack. `media` are the uploaded files. `auto`: a turn nobody
+   * typed (GitHub fixing review comments or CI). `quiet`: an automatic turn whose reply wasn't
+   * posted (it goes on the PR card instead); one that failed or needs the owner is posted.
    */
-  afterReply?(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean; quiet: boolean }): Promise<void>;
+  afterReply?(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean; quiet: boolean; auto: boolean }): Promise<void>;
   /**
    * True while an automatic turn runs (GitHub fixing AI review comments or CI): no status line, and
    * its reply isn't posted unless it failed or needs the owner.
@@ -618,7 +619,7 @@ export class Supervisor {
       await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result!.prUrl!), { broadcast: row.channelKind !== "dm" });
     }
 
-    await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet }));
+    await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: quietTurn }));
 
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.

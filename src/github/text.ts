@@ -250,6 +250,7 @@ export const ghLines = {
     `${who} ${reviewer} asked for changes on <${url}|the PR>. Tell me here what to do, or write \`/cook\` and your notes in a comment on the PR.`,
   secretBlocked: (who: string, url: string) =>
     `${who} I didn't post my answer on <${url}|GitHub>: it looked like it contained a token or key. It's here in Slack only.`,
+  startFailed: (who: string) => `${who} I couldn't start on this (see the worker log). Reply here to try again.`,
   postFailed: (url: string) => `I couldn't post my answer on <${url}|GitHub>. It's here in Slack only.`,
   paused: "⏸️ Paused: I won't fix review comments or CI on this PR until you reply `resume`.",
   resumed: (rounds: number) => `▶️ Back on: I'll handle AI review comments and CI on this PR again (${rounds} more rounds).`,

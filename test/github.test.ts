@@ -154,7 +154,7 @@ describe("combineHooks", () => {
       { afterReply: async () => void seen.push("a"), isQuiet: () => false, announcePr: async () => false },
       { afterReply: async () => void seen.push("b"), isQuiet: () => true, announcePr: async () => true },
     );
-    await h.afterReply!({} as RequestRow, { reply: "", result: null, media: [], prOpened: false, quiet: false });
+    await h.afterReply!({} as RequestRow, { reply: "", result: null, media: [], prOpened: false, quiet: false, auto: false });
     expect(seen).toEqual(["a", "b"]);
     expect(h.isQuiet!("x")).toBe(true);
     expect(await h.announcePr!({} as RequestRow, PR)).toBe(true);
@@ -963,11 +963,13 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(runs.news).toHaveLength(0);
       expect(slack.posts.filter((p) => p.text.includes("`/cook` on"))).toHaveLength(1);
+      expect(slack.posts.at(-1)!.text).toContain("couldn't start on this");
+      expect(gh.reactions).toEqual([]); // no 👀 for work that isn't queued
     });
 
     it("ignores a /cook added by editing the comment later", async () => {
       w = make(["acme/app"]);
-      gh.comments_ = [comment({ createdAt: now - 10 * 60_000, updatedAt: now })];
+      gh.comments_ = [comment({ createdAt: now - 60_000, updatedAt: now })];
       await w.poll();
       expect(runs.news).toHaveLength(0);
     });
@@ -978,6 +980,17 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(gstore.cursor("acme/app:review")).toBe(new Date(now + 5000).toISOString());
       expect(gstore.cursor("acme/app:issue")).toBe(new Date(now - 60_000).toISOString());
+    });
+
+    it("doesn't send a later Slack turn's reply to GitHub when a /cook turn never finished", async () => {
+      await w.announcePr(row, PR);
+      gh.comments_ = [comment({ number: 7, onPr: true })];
+      await w.poll();
+      expect(runs.followUps).toHaveLength(1);
+      // That turn failed (no afterReply); then the owner writes in Slack.
+      w.ownerJoined("r1");
+      await w.afterReply(store.get("r1")!, { reply: "private Slack answer", result: { status: "answered" } });
+      expect(gh.posted).toHaveLength(0);
     });
 
     it("doesn't post an answer that looks like it holds a secret", async () => {

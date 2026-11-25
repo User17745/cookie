@@ -96,8 +96,8 @@ Everything else is ignored, trigger or not. Also:
   triggers.
 - **Where the trigger counts.** `/cook` only counts at the start of a line, outside quotes (`>`) and
   code blocks.
-- **Edited comments.** A comment edited more than 2 minutes after it was written isn't a trigger.
-  Someone else with access to the repo could have made that edit.
+- **Edited comments.** An edited comment isn't a trigger: GitHub doesn't say who edited it, and
+  someone else with access to the repo could have. To change a request, write a new comment.
 - **What counts as a finding.** A finding is the first comment of a review thread. Replies inside a
   thread, including a bot's answers to Cookie, are never new findings.
 - **GitHub text is data.** Everything from GitHub reaches the agent fenced between `<<<` and `>>>`,
@@ -155,8 +155,10 @@ relay, and there's no public endpoint.
 - **Upgrade:** PRs already open when this ships start with everything on them marked as seen. That
   includes red CI, which is left alone until a new commit. They get no card until something new
   happens on them.
-- **A new `/cook` conversation starts at most once.** If starting it fails, the failure is logged
-  and the comment isn't picked up again.
+- **A new `/cook` conversation starts at most once.** 👀 goes on only once it's queued. If starting
+  fails, the DM thread says so, and the comment isn't picked up again.
+- **A GitHub answer belongs to one turn.** If a `/cook` turn never finishes and you then write in
+  Slack, that later reply stays in Slack.
 
 ### The agent's report
 
@@ -186,7 +188,7 @@ Jira hooks join that list.
 
 | Hook | From | What it's for |
 | --- | --- | --- |
-| `afterReply(row, { reply, result, media, prOpened, quiet })` | both | Jira copies replies to the ticket. GitHub posts `/cook` answers and finding replies. |
+| `afterReply(row, { reply, result, media, prOpened, quiet, auto })` | both | Jira copies replies to the ticket. GitHub posts `/cook` answers and finding replies. `auto` marks a turn nobody typed, even when it failed and was posted. |
 | `prChanged(row, "MERGED" \| "CLOSED")` | Jira | Fed by the supervisor's existing PR poll, the one source of merge events. The GitHub watcher only edits the card. |
 | `notes(row)` | Jira | Standing lines added to every prompt |
 | `isQuiet`, `ownerJoined`, `announcePr` | GitHub | Automatic turns, and the PR card that replaces the "PR opened" message (`prOpened` is still `true` in `afterReply`) |
@@ -198,8 +200,8 @@ Jira hooks join that list.
    `prChanged` (each one called) to `combineHooks`.
 3. In `src/index.ts`, pass Jira's hooks as a second argument to `combineHooks`, in place of
    `Object.assign(hooks, …)`, which would overwrite GitHub's `afterReply`.
-4. Jira's `afterReply` takes the `quiet` flag and returns early when it's set. Automatic review and
-   CI fixes stay off the ticket.
+4. Jira's `afterReply` returns early when `auto` is set. Automatic review and CI fixes, including
+   failed ones, stay off the ticket.
 
 - **Ticket key:** the Jira side owns `jiraKey` on the conversation row. The card shows it. When it's
   missing, the card falls back to a key found in the branch or PR title.

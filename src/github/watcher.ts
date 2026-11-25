@@ -67,8 +67,8 @@ const READY_NO_REVIEW_MS = 10 * 60_000;
 const RERUN_WAIT_MS = 3 * 60_000;
 /** A /cook older than this when first seen (e.g. written while the laptop slept for a day) is skipped. */
 const TRIGGER_MAX_AGE_MS = 6 * 3600_000;
-/** A comment edited later than this after it was written isn't a trigger: someone else may have edited it. */
-const EDIT_GRACE_MS = 2 * 60_000;
+/** A comment edited after it was written isn't a trigger (someone else may have edited it); this allows for clock skew. */
+const EDIT_GRACE_MS = 5_000;
 const COMMANDS = /^(pause|resume|rerun|ready)[.!]?$/i;
 
 export class GithubWatcher implements SupervisorHooks {
@@ -104,7 +104,10 @@ export class GithubWatcher implements SupervisorHooks {
    * Slack), and the replies on GitHub threads are still posted when it ends.
    */
   ownerJoined(requestId: string): void {
-    if (this.isQuiet(requestId)) this.#d.gstore.joinOrigin(requestId);
+    const o = this.#d.gstore.origin(requestId);
+    if (!o) return;
+    if (o.kind === "trigger") this.#d.gstore.clearOrigin(requestId); // a /cook whose turn never finished: the next turn is Slack's own
+    else this.#d.gstore.joinOrigin(requestId);
   }
 
   /** A turn ended: post the agent's answers on GitHub for turns GitHub started, and keep score. */
@@ -473,14 +476,17 @@ export class GithubWatcher implements SupervisorHooks {
         const target = `${c.repo}#${c.number}`.toLowerCase();
         const requestId = gstore.linked(target) ?? watched.get(target);
         if (!listed.has(repo) && !requestId) continue;
+        // Edited (possibly by someone else with access to the repo: GitHub doesn't say who): not a
+        // request; write a new comment instead.
+        if (c.updatedAt - c.createdAt > EDIT_GRACE_MS) {
+          gstore.markSeen(key);
+          continue;
+        }
         const acked = gstore.seen(`ack:${key}`);
-        if (!acked) {
-          // Too old (written while the worker was off for long), or edited well after it was
-          // written (possibly by someone else with access to the repo): not a request.
-          if (now - c.createdAt > TRIGGER_MAX_AGE_MS || c.updatedAt - c.createdAt > EDIT_GRACE_MS) {
-            gstore.markSeen(key);
-            continue;
-          }
+        // Too old when first seen (written while the worker was off for long): not a request.
+        if (!acked && now - c.createdAt > TRIGGER_MAX_AGE_MS) {
+          gstore.markSeen(key);
+          continue;
         }
         const done = await this.#trigger(c, text, requestId, acked).catch((err) => {
           this.#d.log(`picking up ${c.url} failed`, err);
@@ -512,8 +518,9 @@ export class GithubWatcher implements SupervisorHooks {
         gstore.markSeen(ackKey);
       }
       if (row.status === "running" || row.status === "queued") return false;
-      gstore.setOrigin({ requestId: row.id, ...origin });
       await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })]);
+      // Set after queueing (queueing clears a stale one): the answer goes back to GitHub for this turn only.
+      gstore.setOrigin({ requestId: row.id, ...origin });
       this.#d.log(`/cook on ${c.url} continues ${row.id}`);
       return true;
     }
@@ -521,19 +528,26 @@ export class GithubWatcher implements SupervisorHooks {
     const issue = await gh.issue(c.repo, c.number);
     const channel = await slack.openDm(ownerId);
     if (!channel) throw new Error("couldn't open the owner's DM");
-    // At most once from here: a failure below is logged, never a second conversation.
-    gstore.markSeen(`comment:${c.kind}:${c.id}`);
-    await gh.react(c.repo, c, "eyes").catch(() => {});
     const threadTs = await slack.post(channel, null, `🍪 \`/cook\` on <${issue.url}|${c.repo}#${c.number}> · ${issue.title}\n>${text.slice(0, 600).replace(/\n/g, "\n>")}`);
     if (!threadTs) throw new Error("couldn't post in the owner's DM");
-    const created = await runs.submitNew({
-      channel,
-      threadTs,
-      requester,
-      channelKind: "dm",
-      messages: [triggerMessage({ url: c.url, repo: c.repo, number: c.number, onPr: issue.isPr, title: issue.title, text })],
-      transcript: [],
-    });
+    // At most once from here (the DM thread exists): a failure is said there, never a second conversation.
+    gstore.markSeen(`comment:${c.kind}:${c.id}`);
+    let created: RequestRow;
+    try {
+      created = await runs.submitNew({
+        channel,
+        threadTs,
+        requester,
+        channelKind: "dm",
+        messages: [triggerMessage({ url: c.url, repo: c.repo, number: c.number, onPr: issue.isPr, title: issue.title, text })],
+        transcript: [],
+      });
+    } catch (err) {
+      await slack.post(channel, threadTs, ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
+      throw err;
+    }
+    // 👀 only once it's really queued.
+    await gh.react(c.repo, c, "eyes").catch(() => {});
     gstore.link(`${c.repo}#${c.number}`.toLowerCase(), created.id);
     gstore.setOrigin({ requestId: created.id, ...origin });
     this.#d.log(`/cook on ${c.url} started ${created.id}`);
