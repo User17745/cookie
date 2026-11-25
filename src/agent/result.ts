@@ -23,7 +23,7 @@ export interface AgentResult {
   /** A private value the agent needs; the bot asks the owner for it through a Slack form. */
   secret?: { label: string };
   /** Automatic GitHub review turns: what happened to each AI finding. */
-  findings?: Array<{ url: string; outcome: "fixed" | "pushed_back"; reason?: string }>;
+  findings?: Array<{ url: string; outcome: "fixed" | "pushed_back"; reason?: string; reply?: string }>;
 }
 
 const STATUSES = new Set<ResultStatus>(["done", "needs_input", "failed", "answered"]);
@@ -63,7 +63,12 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
     result.findings = r.findings
       .filter((f): f is Record<string, unknown> => !!f && typeof f === "object" && !!str((f as Record<string, unknown>).url))
       .filter((f) => f.outcome === "fixed" || f.outcome === "pushed_back")
-      .map((f) => ({ url: str(f.url)!, outcome: f.outcome as "fixed" | "pushed_back", ...(str(f.reason) ? { reason: str(f.reason)!.slice(0, 120) } : {}) }));
+      .map((f) => ({
+        url: str(f.url)!,
+        outcome: f.outcome as "fixed" | "pushed_back",
+        ...(str(f.reason) ? { reason: str(f.reason)!.slice(0, 120) } : {}),
+        ...(str(f.reply) ? { reply: str(f.reply)!.slice(0, 2000) } : {}),
+      }));
   }
   if (Array.isArray(r.questions)) result.questions = r.questions.filter((q): q is string => typeof q === "string");
   if (r.tests && typeof r.tests === "object") result.tests = r.tests as AgentResult["tests"];

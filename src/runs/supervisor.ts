@@ -52,21 +52,25 @@ export interface NewRequestInput {
 }
 
 /**
- * How GitHub support (src/github/watcher.ts) takes part in a conversation's turns. Automatic turns
- * (fixing AI review comments or CI) are "quiet": no status line, and their reply updates the PR
- * card instead of being posted in the thread.
+ * Optional extras run around each conversation (GitHub support uses them; see docs/GITHUB.md).
+ * A hook that throws is logged and never stops the Slack reply.
  */
-export interface TurnHooks {
-  isQuiet(requestId: string): boolean;
+export interface SupervisorHooks {
+  /**
+   * After a turn's reply was posted in Slack. `media` are the uploaded files. `quiet`: an automatic
+   * turn whose reply wasn't posted (it goes on the PR card instead).
+   */
+  afterReply?(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean; quiet: boolean }): Promise<void>;
+  /**
+   * True while an automatic turn runs (GitHub fixing AI review comments or CI): no status line, and
+   * its reply isn't posted unless it failed or needs the owner.
+   */
+  isQuiet?(requestId: string): boolean;
   /** The owner wrote in the thread: whatever runs next answers them, so it isn't quiet any more. */
-  ownerJoined(requestId: string): void;
-  /** A turn's reply is known (after it's posted in Slack, if it is). */
-  turnEnded(row: RequestRow, end: { reply: string; result: AgentResult | null; failed: boolean }): Promise<void>;
+  ownerJoined?(requestId: string): void;
   /** The agent opened a PR. True when the hook announced it (the PR card), so the plain message isn't needed. */
-  prOpened(row: RequestRow, prUrl: string): Promise<boolean>;
+  announcePr?(row: RequestRow, prUrl: string): Promise<boolean>;
 }
-
-const NO_HOOKS: TurnHooks = { isQuiet: () => false, ownerJoined: () => {}, turnEnded: async () => {}, prOpened: async () => false };
 
 /** Short answers to top-level messages in DMs go inline instead of into a thread. */
 const INLINE_MAX_CHARS = 700;
@@ -92,7 +96,7 @@ export interface SupervisorDeps {
   /** True when the relay offers the private-value form (told in its hello). */
   secretForm?: () => boolean;
   /** GitHub support's part in turns (none when it's off). */
-  hooks?: TurnHooks;
+  hooks?: SupervisorHooks;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -122,7 +126,7 @@ export class Supervisor {
       compacting: async () => false,
       waitingSecret: async () => null,
       secretForm: () => false,
-      hooks: NO_HOOKS,
+      hooks: {},
       now: Date.now,
       usage: latestTurnUsage,
       prState: async () => null,
@@ -194,7 +198,7 @@ export class Supervisor {
     since?: Array<{ who: string; text: string }>,
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
-    this.#d.hooks.ownerJoined(row.id);
+    this.#d.hooks.ownerJoined?.(row.id);
     const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs }));
 
     if (row.status === "running" && row.t3ThreadId) {
@@ -447,7 +451,7 @@ export class Supervisor {
     // Runs are never stopped automatically: some take hours. Once per turn, after a while, a new
     // message (so it notifies) says it's still going and how to stop it.
     const started = row.turnStartedAt;
-    if (started && !this.#d.hooks.isQuiet(row.id) && now - started >= config.longRunNoticeMs && (row.longNoticeAt ?? 0) < started) {
+    if (started && !this.#isQuiet(row.id) && now - started >= config.longRunNoticeMs && (row.longNoticeAt ?? 0) < started) {
       row = store.update(row.id, { longNoticeAt: now });
       const minutes = Math.round((now - started) / 60_000);
       await this.#d.slack.post(row.channel, anchorOf(row), lines.longRunning(`<@${row.requesterId}>`, minutes));
@@ -463,7 +467,7 @@ export class Supervisor {
    */
   async #progressStatus(row: RequestRow, view: ThreadView, now: number): Promise<void> {
     const { config, store } = this.#d;
-    if (!row.turnStartedAt || this.#d.hooks.isQuiet(row.id)) return;
+    if (!row.turnStartedAt || this.#isQuiet(row.id)) return;
     const elapsed = now - row.turnStartedAt;
     // Every new note becomes a step, even when the edit below is throttled, so none are missed.
     const note = latestNote(view, row.baselineRunId);
@@ -493,7 +497,7 @@ export class Supervisor {
   async #finishTurn(row: RequestRow, view: ThreadView): Promise<void> {
     const { store, slack, hooks } = this.#d;
     const knownPr = row.prUrl;
-    const quiet = hooks.isQuiet(row.id);
+    const quietTurn = this.#isQuiet(row.id);
     const runTexts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
     // The reply is the run's last assistant message; the result block is usually there too,
     // but fall back to searching the whole run in case the agent wrote it earlier.
@@ -519,17 +523,20 @@ export class Supervisor {
     if (!result && !t3Failed) {
       const note = clipStep(parsed.reply.replace(/\s+/g, " ").trim());
       store.update(row.id, { baselineRunId: view.latestRunId, interimAt: this.#d.now() });
-      if (note && !quiet) await this.#setStatus(store.get(row.id)!, renderTimeline(this.#recordStep(store.get(row.id)!, note)));
+      if (note && !quietTurn) await this.#setStatus(store.get(row.id)!, renderTimeline(this.#recordStep(store.get(row.id)!, note)));
       this.#d.log(`turn for ${row.id} ended unfinished; watching`);
       return;
     }
     if (row.interimAt) store.update(row.id, { interimAt: null, nudges: 0 });
+    // An automatic turn stays quiet unless it failed or needs the owner: then its reply is posted, tagging them.
+    const needsOwner = t3Failed || result?.status === "failed" || result?.status === "needs_input";
+    const quiet = quietTurn && !needsOwner;
     this.#d.log(`turn for ${row.id} finished: ${result?.status ?? `T3 run ${view.status}`}${result?.delivery ? ` · ${result.delivery}` : ""}`);
 
     // In DMs the agent picks "inline" (chat-like, maybe a few short bubbles) or "thread" (one fuller
     // reply). Without a choice, short answers to top-level messages go inline. Anything with a PR or
     // files always goes in the thread, as do channels with other people in them.
-    const replyText = parsed.reply || "_(The agent finished without a reply.)_";
+    const replyText = `${quietTurn && needsOwner ? `<@${row.requesterId}> ` : ""}${parsed.reply || "_(The agent finished without a reply.)_"}`;
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm" || !!row.solo;
     // Only earlier runs that answered (they have a result block). A run without one ended
     // unfinished, e.g. to wait for background tests: its text was a progress note, not a reply.
@@ -577,9 +584,7 @@ export class Supervisor {
             : {}),
     });
 
-    if (!quiet) await this.#uploadMedia(row, result);
-    const failed = t3Failed || result?.status === "failed";
-    await hooks.turnEnded(row, { reply: parsed.reply, result, failed }).catch((err) => this.#d.log(`turn-end hook failed for ${row.id}`, err));
+    const media = quiet ? [] : await this.#uploadMedia(row, result);
 
     // The agent needs a private value: the relay posts a button that opens a private form.
     if (result?.secret && this.#d.secretForm() && slack.askSecret) {
@@ -590,9 +595,12 @@ export class Supervisor {
     }
 
     // Announce a PR once, when it's first opened. Later turns on the same PR just reply.
-    if (result?.prUrl && result.prUrl !== knownPr && !(await hooks.prOpened(row, result.prUrl).catch(() => false))) {
-      await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result.prUrl), { broadcast: row.channelKind !== "dm" });
+    const prOpened = !!result?.prUrl && result.prUrl !== knownPr;
+    if (prOpened && !(await hooks.announcePr?.(store.get(row.id)!, result!.prUrl!).catch(() => false))) {
+      await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result!.prUrl!), { broadcast: row.channelKind !== "dm" });
     }
+
+    await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet }));
 
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
@@ -607,6 +615,7 @@ export class Supervisor {
       return;
     }
 
+    const failed = t3Failed || result?.status === "failed";
     store.update(row.id, {
       status: failed ? "failed" : result?.status === "needs_input" ? "needs_input" : "done",
       baselineRunId: view.latestRunId,
@@ -710,10 +719,10 @@ export class Supervisor {
   }
 
   /** Uploads agent-produced files, but only ones inside this request's outputs folder. */
-  async #uploadMedia(row: RequestRow, result: AgentResult | null): Promise<void> {
-    if (!result?.media?.length) return;
+  async #uploadMedia(row: RequestRow, result: AgentResult | null): Promise<string[]> {
+    if (!result?.media?.length) return [];
     const root = this.outputsDir(row.id);
-    if (!existsSync(root)) return;
+    if (!existsSync(root)) return [];
     const realRoot = realpathSync(root);
     const files: Array<{ path: string; title: string }> = [];
     for (const m of result.media.slice(0, MAX_MEDIA)) {
@@ -726,11 +735,28 @@ export class Supervisor {
       }
       files.push({ path: real, title: `${m.kind}: ${path.basename(real)}` });
     }
-    if (!files.length) return;
+    if (!files.length) return [];
     try {
       await this.#d.slack.upload(row.channel, anchorOf(row), files);
     } catch (err) {
       this.#d.log(`media upload failed for ${row.id}`, err);
+    }
+    return files.map((f) => f.path);
+  }
+
+  #isQuiet(requestId: string): boolean {
+    try {
+      return this.#d.hooks.isQuiet?.(requestId) ?? false;
+    } catch {
+      return false;
+    }
+  }
+
+  async #hook(name: string, row: RequestRow, run: () => Promise<void> | undefined): Promise<void> {
+    try {
+      await run();
+    } catch (err) {
+      this.#d.log(`${name} hook failed for ${row.id}`, err);
     }
   }
 

@@ -179,18 +179,33 @@ describe("GhCli", () => {
     const gh = new GhCli("gh", async () => ({ stdout: "", stderr: "HTTP 404", code: 1 }));
     await expect(gh.viewer()).rejects.toThrow(/404/);
   });
-  it("reads issue and inline comments, oldest first", async () => {
+  it("reads every page of a kind of comment, oldest change first, keeping the repo's own spelling", async () => {
+    const calls: string[][] = [];
     const gh = new GhCli("gh", async (_b, args) => {
-      const issue = [{ id: 2, user: { login: "me", type: "User" }, body: "/cook hi", html_url: "https://github.com/o/r/pull/3#issuecomment-2", issue_url: "https://api.github.com/repos/o/r/issues/3", created_at: "2026-11-26T01:00:02Z" }];
-      const review = [{ id: 1, user: { login: "me", type: "User" }, body: "/cook x", html_url: "https://github.com/o/r/pull/3#discussion_r1", pull_request_url: "https://api.github.com/repos/o/r/pulls/3", created_at: "2026-11-26T01:00:01Z" }];
-      return { stdout: JSON.stringify(args[1]!.includes("issues/comments") ? issue : review), stderr: "", code: 0 };
+      calls.push(args);
+      const c = (id: number, at: string, n = 3) => ({ id, user: { login: "me", type: "User" }, body: "/cook hi", html_url: `https://github.com/Org/Repo/pull/${n}#issuecomment-${id}`, issue_url: `https://api.github.com/repos/Org/Repo/issues/${n}`, created_at: at, updated_at: at });
+      return { stdout: JSON.stringify([[c(2, "2026-11-26T01:00:02Z")], [c(1, "2026-11-26T01:00:01Z"), c(9, "2026-11-26T01:00:03Z", 4)]]), stderr: "", code: 0 };
     });
-    const list = await gh.comments("o/r", "2026-11-26T00:00:00Z");
-    expect(list.map((c) => [c.kind, c.id, c.number, c.onPr])).toEqual([
-      ["review", 1, 3, true],
-      ["issue", 2, 3, true],
+    const list = await gh.comments("org/repo", "issue", "2026-11-26T00:00:00Z");
+    expect(calls[0]!.slice(0, 3)).toEqual(["api", "--paginate", "--slurp"]);
+    expect(calls[0]![3]).toContain("repos/org/repo/issues/comments?since=");
+    expect(list.map((c) => [c.id, c.number, c.repo, c.onPr])).toEqual([
+      [1, 3, "Org/Repo", true],
+      [2, 3, "Org/Repo", true],
+      [9, 4, "Org/Repo", true],
     ]);
-    await expect(gh.comments("o/r; rm", "x")).rejects.toThrow(/bad repo/);
+    await expect(gh.comments("o/r; rm", "issue", "x")).rejects.toThrow(/bad repo/);
+  });
+
+  it("resolves a review thread through GraphQL", async () => {
+    const calls: string[][] = [];
+    const gh = new GhCli("gh", async (_b, args) => {
+      calls.push(args);
+      return { stdout: "{}", stderr: "", code: 0 };
+    });
+    await gh.resolveThread("PRRT_1");
+    expect(calls[0]).toContain("id=PRRT_1");
+    expect(calls[0]!.join(" ")).toContain("resolveReviewThread");
   });
 });
 
@@ -240,8 +255,12 @@ class FakeGh implements GhPort {
   async pr() {
     return structuredClone(this.snap);
   }
-  async comments(repo: string) {
-    return this.comments_.filter((c) => c.repo === repo);
+  async comments(repo: string, kind: string) {
+    return this.comments_.filter((c) => c.repo.toLowerCase() === repo && c.kind === kind);
+  }
+  resolved: string[] = [];
+  async resolveThread(id: string) {
+    this.resolved.push(id);
   }
   async issue(repo: string, number: number): Promise<GhIssue> {
     return { title: "Login breaks", isPr: false, url: `https://github.com/${repo}/issues/${number}` };
@@ -267,7 +286,7 @@ class FakeSlack implements GithubSlack {
   posts: Array<{ channel: string; threadTs: string | null; text: string; ts: string }> = [];
   updates: Array<{ ts: string; text: string }> = [];
   #n = 0;
-  async post(channel: string, threadTs: string | null, text: string) {
+  async post(channel: string, threadTs: string | null, text: string): Promise<string | undefined> {
     const ts = `s${++this.#n}`;
     this.posts.push({ channel, threadTs, text, ts });
     return ts;
@@ -318,7 +337,6 @@ describe("GithubWatcher", () => {
   let slack: FakeSlack;
   let runs: FakeRuns;
   let w: GithubWatcher;
-  let events: string[];
   let row: RequestRow;
 
   const make = (repos: string[] = []) =>
@@ -330,7 +348,6 @@ describe("GithubWatcher", () => {
       slack,
       settings: { bots: BOTS, repos, maxRounds: 2, maxCiFixes: 2 },
       ownerId: () => "U1",
-      onPrEvent: (_r, e) => events.push(e),
       now: () => now,
       log: () => {},
     });
@@ -344,7 +361,6 @@ describe("GithubWatcher", () => {
     gh = new FakeGh();
     slack = new FakeSlack();
     runs = new FakeRuns(store);
-    events = [];
     row = store.create({ id: "r1", channel: "C1", threadTs: "100.1", requesterId: "U1", requesterName: "Owner", channelKind: "dm", channelName: null, permalink: null });
     row = store.update("r1", { status: "done", prUrl: PR, prState: "OPEN" });
     w = make();
@@ -352,10 +368,9 @@ describe("GithubWatcher", () => {
 
   it("posts one PR card when the agent opens a PR, instead of the plain message", async () => {
     store.update("r1", { status: "running" });
-    expect(await w.prOpened(store.get("r1")!, PR)).toBe(true);
+    expect(await w.announcePr(store.get("r1")!, PR)).toBe(true);
     expect(slack.posts).toHaveLength(1);
     expect(slack.posts[0]!.text).toContain("<@U1> 🍪 <https://github.com/acme/app/pull/7|PR #7> · Add retry · BUG-42");
-    expect(events).toEqual(["opened"]);
     // Nothing changed: no edit.
     idle();
     await w.poll();
@@ -363,7 +378,7 @@ describe("GithubWatcher", () => {
   });
 
   it("starts a quiet review turn for new AI findings, once", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.findings = [finding(), finding({ bot: "greptile-apps" })];
     await w.poll();
     expect(runs.autos).toHaveLength(1);
@@ -393,7 +408,7 @@ describe("GithubWatcher", () => {
   });
 
   it("waits while the conversation is busy, then picks the findings up", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     store.update("r1", { status: "running" });
     gh.snap.findings = [finding()];
     await w.poll();
@@ -404,7 +419,7 @@ describe("GithubWatcher", () => {
   });
 
   it("only fixes the owner's own PR, opened in this conversation", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.author = "someone-else";
     gh.snap.findings = [finding()];
     await w.poll();
@@ -426,7 +441,7 @@ describe("GithubWatcher", () => {
   });
 
   it("stops after the review-round budget and says so once", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     for (let i = 0; i < 2; i++) {
       gh.snap.findings.push(finding());
       await w.poll();
@@ -447,7 +462,7 @@ describe("GithubWatcher", () => {
   });
 
   it("handles minor findings without using up review rounds", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.findings = [finding({ severity: "minor" })];
     await w.poll();
     expect(runs.autos).toHaveLength(1);
@@ -464,7 +479,7 @@ describe("GithubWatcher", () => {
   });
 
   it("starts a review turn for a review body with findings outside the diff", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.botReviews = [{ id: 55, bot: "coderabbitai", state: "COMMENTED", body: "⚠️ Outside diff range comments (1)", commit: "h1" }];
     await w.poll();
     expect(runs.autos).toHaveLength(1);
@@ -472,7 +487,7 @@ describe("GithubWatcher", () => {
   });
 
   it("reruns failed CI once before asking the agent to fix it", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.ci = "FAILURE";
     gh.snap.checks = [{ name: "test", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/9/job/1" }];
     await w.poll();
@@ -493,7 +508,7 @@ describe("GithubWatcher", () => {
   });
 
   it("stops fixing CI after the budget", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.ci = "FAILURE";
     gh.snap.checks = [{ name: "test", state: "FAILURE", url: null }];
     for (const sha of ["h2", "h3", "h4"]) {
@@ -508,7 +523,7 @@ describe("GithubWatcher", () => {
   });
 
   it("leaves CI alone when the same checks fail on the base branch", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.ci = "FAILURE";
     gh.snap.checks = [{ name: "lint", state: "FAILURE", url: null }];
     gh.snap.baseFailing = ["lint"];
@@ -520,7 +535,7 @@ describe("GithubWatcher", () => {
   });
 
   it("doesn't spend fixes on cancelled or timed-out jobs", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.ci = "FAILURE";
     gh.snap.checks = [{ name: "e2e", state: "TIMED_OUT", url: null }];
     await w.poll();
@@ -530,7 +545,7 @@ describe("GithubWatcher", () => {
   });
 
   it("says the PR is ready once per commit, after the reviewers had their look", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.ci = "SUCCESS";
     gh.snap.botReviews = [{ id: 1, bot: "coderabbitai", state: "COMMENTED", body: "", commit: "h1" }];
     await w.poll();
@@ -541,11 +556,10 @@ describe("GithubWatcher", () => {
     const ready = slack.posts.filter((p) => p.text.includes("ready for you"));
     expect(ready).toHaveLength(1);
     expect(ready[0]!.text).toContain("<@U1>");
-    expect(events).toContain("ready");
   });
 
   it("waits for a reviewer that hasn't looked at the new commit", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.ci = "SUCCESS";
     gh.snap.headSha = "h2";
     gh.snap.botReviews = [{ id: 1, bot: "greptile-apps", state: "COMMENTED", body: "", commit: "h1" }];
@@ -559,19 +573,22 @@ describe("GithubWatcher", () => {
   });
 
   it("lists pushed-back findings when it's ready, and shows them on the card", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     const f = finding();
     gh.snap.findings = [f];
     await w.poll();
-    await w.turnEnded(store.get("r1")!, {
+    await w.afterReply(store.get("r1")!, {
       reply: "done",
       result: { status: "done", findings: [{ url: f.url, outcome: "pushed_back", reason: "false positive" }] },
-      failed: false,
     });
     idle();
     gh.snap.ci = "SUCCESS";
     minutes(25);
     await w.poll();
+    // The worker posted the agent's reply on the thread (marked), and left the thread open.
+    expect(gh.replies).toEqual([{ commentId: f.commentId, body: expect.stringContaining("Not changed: false positive") }]);
+    expect(gh.replies[0]!.body).toContain(MARKER);
+    expect(gh.resolved).toEqual([]);
     const ready = slack.posts.find((p) => p.text.includes("ready for you"))!;
     expect(ready.text).toContain("Still open, for you to decide");
     expect(ready.text).toContain("false positive");
@@ -580,7 +597,7 @@ describe("GithubWatcher", () => {
   });
 
   it("pings once when a person asks for changes", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.changesRequested = [{ id: 9, author: "maria", url: `${PR}#pullrequestreview-9` }];
     await w.poll();
     await w.poll();
@@ -588,18 +605,15 @@ describe("GithubWatcher", () => {
     expect(pings).toHaveLength(1);
   });
 
-  it("updates the card when the PR is merged, and tells other parts", async () => {
-    await w.prOpened(row, PR);
+  it("updates the card when the PR is merged", async () => {
+    await w.announcePr(row, PR);
     gh.snap.state = "MERGED";
     await w.poll();
     expect(slack.updates.at(-1)!.text).toContain("merged 🎉");
-    expect(events).toEqual(["opened", "merged"]);
-    await w.poll();
-    expect(events).toEqual(["opened", "merged"]);
   });
 
   it("pause stops automatic turns; stop pauses too", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     expect(await w.command(row, "pause")).toContain("Paused");
     gh.snap.findings = [finding()];
     await w.poll();
@@ -612,7 +626,7 @@ describe("GithubWatcher", () => {
   });
 
   it("rerun and ready commands act on GitHub; other words aren't commands", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.checks = [{ name: "t", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/4/job/2" }];
     expect(await w.command(row, "rerun")).toContain("Rerunning 1");
     expect(gh.reruns).toEqual([[4]]);
@@ -626,12 +640,129 @@ describe("GithubWatcher", () => {
   });
 
   it("the owner writing in the thread makes a quiet turn's reply theirs", async () => {
-    await w.prOpened(row, PR);
+    await w.announcePr(row, PR);
     gh.snap.findings = [finding()];
     await w.poll();
     expect(w.isQuiet("r1")).toBe(true);
     w.ownerJoined("r1");
     expect(w.isQuiet("r1")).toBe(false);
+  });
+
+  it("posts the agent's replies itself, masked and marked, and resolves only fixed threads", async () => {
+    await w.announcePr(row, PR);
+    const fixed = finding();
+    const kept = finding();
+    gh.snap.findings = [fixed, kept];
+    await w.poll();
+    expect(runs.autos[0]!.prompt).toContain("Don't comment, reply or resolve anything on GitHub yourself");
+    await w.afterReply(store.get("r1")!, {
+      reply: "done",
+      result: {
+        status: "done",
+        findings: [
+          { url: fixed.url, outcome: "fixed", reply: "Fixed in abc123; mailed ops@example.com" },
+          { url: kept.url, outcome: "pushed_back", reason: "style only", reply: `Leaving it: ghp_${"z".repeat(36)}` },
+          { url: `${PR}#pullrequestreview-5`, outcome: "fixed", reply: "Moved the import." },
+        ],
+      },
+    });
+    expect(gh.replies).toHaveLength(1); // the one with a token in it isn't posted
+    expect(gh.replies[0]).toEqual({ commentId: fixed.commentId, body: expect.stringContaining("[email]") });
+    expect(gh.resolved).toEqual([fixed.threadId]);
+    // Findings outside the diff (not a thread) get one PR comment.
+    expect(gh.posted).toEqual([{ repo: "acme/app", number: 7, body: expect.stringContaining("Moved the import.") }]);
+    expect(gstore.scorecard(0)).toEqual([
+      { bot: "coderabbitai", fixed: 1, pushedBack: 1 },
+      { bot: "unknown", fixed: 1, pushedBack: 0 },
+    ]);
+  });
+
+  it("tries a ping again when Slack didn't take it", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.changesRequested = [{ id: 9, author: "maria", url: null }];
+    const post = slack.post.bind(slack);
+    slack.post = async () => undefined;
+    await w.poll();
+    slack.post = post;
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("maria asked for changes"))).toHaveLength(1);
+  });
+
+  it("says once when a CI fix turn changed nothing", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: null }];
+    await w.poll();
+    minutes(4);
+    await w.poll();
+    expect(runs.autos).toHaveLength(1);
+    await w.afterReply(store.get("r1")!, { reply: "Flaky: the date test depends on the timezone.", result: { status: "done", summary: "Flaky date test, not this change." } });
+    idle();
+    await w.poll();
+    await w.poll();
+    const said = slack.posts.filter((p) => p.text.includes("I didn't change anything"));
+    expect(said).toHaveLength(1);
+    expect(said[0]!.text).toContain("Flaky date test");
+  });
+
+  it("says once when CI only has cancelled or timed-out jobs after a rerun", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "e2e", state: "TIMED_OUT", url: "https://github.com/acme/app/actions/runs/3/job/1" }];
+    await w.poll();
+    minutes(4);
+    await w.poll();
+    await w.poll();
+    expect(runs.autos).toHaveLength(0);
+    expect(slack.posts.filter((p) => p.text.includes("didn't finish"))).toHaveLength(1);
+  });
+
+  it("goes straight to another fix (no rerun) when the agent's own fix is still red", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/9/job/1" }];
+    await w.poll();
+    minutes(4);
+    await w.poll();
+    expect(runs.autos).toHaveLength(1);
+    idle();
+    gh.snap.headSha = "h2"; // the agent's fix, still red
+    await w.poll();
+    expect(gh.reruns).toEqual([[9]]); // only the first rerun
+    expect(runs.autos).toHaveLength(2);
+  });
+
+  it("doesn't say ready while a review body is unhandled, and says it again only after something new", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "SUCCESS";
+    gh.snap.botReviews = [{ id: 1, bot: "coderabbitai", state: "COMMENTED", body: "", commit: "h1" }];
+    minutes(4);
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(1);
+    // A new commit with nothing new: no second ping.
+    gh.snap.headSha = "h2";
+    gh.snap.botReviews.push({ id: 2, bot: "coderabbitai", state: "COMMENTED", body: "", commit: "h2" });
+    minutes(4);
+    await w.poll();
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(1);
+    // New findings, fixed: ready again.
+    gh.snap.findings = [finding()];
+    await w.poll();
+    idle();
+    gh.snap.findings[0]!.resolved = true;
+    minutes(4);
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(2);
+  });
+
+  it("tells a draft PR's owner how to mark it ready", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "SUCCESS";
+    gh.snap.isDraft = true;
+    minutes(11);
+    await w.poll();
+    expect(slack.posts.find((p) => p.text.includes("ready for you"))!.text).toContain("still a draft");
   });
 
   describe("/cook comments", () => {
@@ -665,7 +796,7 @@ describe("GithubWatcher", () => {
       expect(runs.news).toHaveLength(1);
       // The answer goes back on GitHub, marked, formatted for GitHub.
       const created = store.get("new1")!;
-      await w.turnEnded(created, { reply: "*Cause:* the cookie is `SameSite=None`.", result: { status: "answered" }, failed: false });
+      await w.afterReply(created, { reply: "*Cause:* the cookie is `SameSite=None`.", result: { status: "answered" } });
       expect(gh.posted).toHaveLength(1);
       expect(gh.posted[0]!.body).toContain("**Cause:**");
       expect(gh.posted[0]!.body).toContain(MARKER);
@@ -682,7 +813,7 @@ describe("GithubWatcher", () => {
       w = make(["acme/app"]);
       gh.comments_ = [comment({ kind: "review", onPr: true, number: 8, id: 77 })];
       await w.poll();
-      await w.turnEnded(store.get("new1")!, { reply: "Fixed in abc123.", result: { status: "done" }, failed: false });
+      await w.afterReply(store.get("new1")!, { reply: "Fixed in abc123.", result: { status: "done" } });
       expect(gh.replies).toEqual([{ commentId: 77, body: expect.stringContaining("Fixed in abc123.") }]);
     });
 
@@ -702,7 +833,7 @@ describe("GithubWatcher", () => {
     });
 
     it("works on a PR it watches even when the repo isn't listed", async () => {
-      await w.prOpened(row, PR);
+      await w.announcePr(row, PR);
       gh.comments_ = [comment({ number: 7, onPr: true, url: `${PR}#issuecomment-9`, body: "/cookie address the reviews" })];
       await w.poll();
       expect(runs.followUps).toEqual([{ id: "r1", messages: [expect.stringContaining("address the reviews")] }]);
@@ -710,7 +841,7 @@ describe("GithubWatcher", () => {
     });
 
     it("comes back to a /cook whose conversation was busy", async () => {
-      await w.prOpened(row, PR);
+      await w.announcePr(row, PR);
       store.update("r1", { status: "running" });
       gh.comments_ = [comment({ number: 7, onPr: true })];
       await w.poll();
@@ -720,17 +851,59 @@ describe("GithubWatcher", () => {
       expect(runs.followUps).toHaveLength(1);
     });
 
+    it("acknowledges a /cook on a busy conversation at once, and runs it when it's free", async () => {
+      await w.announcePr(row, PR);
+      store.update("r1", { status: "running" });
+      gh.comments_ = [comment({ number: 7, onPr: true })];
+      await w.poll();
+      expect(gh.reactions).toEqual([501]);
+      expect(slack.posts.at(-1)!.text).toContain("next after what I'm on now");
+      expect(runs.followUps).toHaveLength(0);
+      minutes(7 * 60); // still waiting hours later: not dropped
+      await w.poll();
+      expect(gh.reactions).toEqual([501]);
+      idle();
+      await w.poll();
+      expect(runs.followUps).toHaveLength(1);
+    });
+
+    it("copies only a link into a channel conversation", async () => {
+      store.update("r1", { channelKind: "channel" });
+      row = store.get("r1")!;
+      await w.announcePr(row, PR);
+      gh.comments_ = [comment({ number: 7, onPr: true, body: "/cook private repo detail" })];
+      await w.poll();
+      const note = slack.posts.find((p) => p.text.startsWith("↪️"))!;
+      expect(note.text).not.toContain("private repo detail");
+      expect(runs.followUps[0]!.messages[0]).toContain("quote nothing from Slack");
+    });
+
+    it("ignores a /cook added by editing the comment later", async () => {
+      w = make(["acme/app"]);
+      gh.comments_ = [comment({ createdAt: now - 10 * 60_000, updatedAt: now })];
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+    });
+
+    it("reads issue and inline comments with their own cursors", async () => {
+      w = make(["acme/app"]);
+      gh.comments_ = [comment({ id: 1, kind: "review", onPr: true, number: 8, updatedAt: now + 5000, createdAt: now + 5000 })];
+      await w.poll();
+      expect(gstore.cursor("acme/app:review")).toBe(new Date(now + 5000).toISOString());
+      expect(gstore.cursor("acme/app:issue")).toBe(new Date(now - 60_000).toISOString());
+    });
+
     it("doesn't post an answer that looks like it holds a secret", async () => {
       w = make(["acme/app"]);
       gh.comments_ = [comment()];
       await w.poll();
-      await w.turnEnded(store.get("new1")!, { reply: `use ghp_${"b".repeat(36)}`, result: { status: "answered" }, failed: false });
+      await w.afterReply(store.get("new1")!, { reply: `use ghp_${"b".repeat(36)}`, result: { status: "answered" } });
       expect(gh.posted).toHaveLength(0);
       expect(slack.posts.at(-1)!.text).toContain("looked like it contained a token");
     });
 
     it("doesn't answer on GitHub for turns Slack started", async () => {
-      await w.turnEnded(row, { reply: "private Slack stuff", result: { status: "answered" }, failed: false });
+      await w.afterReply(row, { reply: "private Slack stuff", result: { status: "answered" } });
       expect(gh.posted).toHaveLength(0);
     });
   });
@@ -794,8 +967,8 @@ describe("Supervisor with GitHub support", () => {
       hooks: {
         isQuiet: (id) => watcher.isQuiet(id),
         ownerJoined: (id) => watcher.ownerJoined(id),
-        turnEnded: (r, e) => watcher.turnEnded(r, e),
-        prOpened: (r, u) => watcher.prOpened(r, u),
+        afterReply: (r, e) => watcher.afterReply(r, e),
+        announcePr: (r, u) => watcher.announcePr(r, u),
       },
     });
     const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
@@ -824,5 +997,15 @@ describe("Supervisor with GitHub support", () => {
     expect(slack.posts.slice(before).map((p) => p.text)).toEqual([]);
     expect(store.get(store.listByStatus("done")[0]!.id)!.status).toBe("done");
     expect(gstore.findings(PR)).toEqual([{ url: f.url, prUrl: PR, bot: "coderabbitai", outcome: "fixed", reason: null }]);
+    expect(gh.resolved).toEqual([f.threadId]);
+
+    // A quiet turn that needs the owner isn't quiet: its reply is posted, tagging them.
+    const g = finding();
+    gh.snap.findings.push(g);
+    await watcher.poll();
+    expect(t3.sent).toHaveLength(2);
+    t3.finish("run:3", `I need to know which API version to target.\n\`\`\`json reply-result\n${JSON.stringify({ status: "needs_input" })}\n\`\`\``);
+    await sup.tick();
+    expect(slack.posts.at(-1)!.text).toBe("<@U1> I need to know which API version to target.");
   });
 });

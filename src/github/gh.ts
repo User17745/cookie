@@ -33,13 +33,15 @@ export interface GhPort {
   /** The logged-in user's login. */
   viewer(): Promise<string>;
   pr(url: string, bots: ReadonlySet<string>): Promise<PrSnapshot>;
-  /** Comments in a repo created or edited since `since` (ISO time), oldest first. */
-  comments(repo: string, since: string): Promise<GhComment[]>;
+  /** One kind of comment in a repo, created or edited since `since` (ISO time), all pages, oldest first. */
+  comments(repo: string, kind: GhComment["kind"], since: string): Promise<GhComment[]>;
   issue(repo: string, number: number): Promise<GhIssue>;
   /** A new conversation comment on an issue or PR. */
   comment(repo: string, number: number, body: string): Promise<void>;
   /** A reply in an inline review comment's thread. */
   replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<void>;
+  /** Marks a review thread resolved. */
+  resolveThread(threadId: string): Promise<void>;
   /** 👀 on a comment, to say it was picked up. */
   react(repo: string, comment: Pick<GhComment, "id" | "kind">, content: string): Promise<void>;
   /** Reruns the failed jobs of these Actions runs. */
@@ -102,26 +104,18 @@ export class GhCli implements GhPort {
     return parseSnapshot(raw, bots);
   }
 
-  async comments(repo: string, since: string): Promise<GhComment[]> {
+  async comments(repo: string, kind: GhComment["kind"], since: string): Promise<GhComment[]> {
     if (!REPO.test(repo)) throw new Error(`bad repo: ${repo}`);
     const q = `since=${encodeURIComponent(since)}&per_page=100&sort=updated&direction=asc`;
-    const [issue, review] = await Promise.all([
-      this.#json(["api", `repos/${repo}/issues/comments?${q}`]),
-      this.#json(["api", `repos/${repo}/pulls/comments?${q}`]),
-    ]);
+    const path = kind === "issue" ? "issues/comments" : "pulls/comments";
+    const pages = (await this.#json(["api", "--paginate", "--slurp", `repos/${repo}/${path}?${q}`])) as Array<Array<Record<string, any>>>;
     const out: GhComment[] = [];
-    for (const c of issue as Array<Record<string, any>>) {
-      const n = /\/issues\/(\d+)$/.exec(String(c.issue_url ?? ""));
+    for (const c of pages.flat()) {
+      const n = kind === "issue" ? /\/issues\/(\d+)$/.exec(String(c.issue_url ?? "")) : /\/pulls\/(\d+)$/.exec(String(c.pull_request_url ?? ""));
       if (!n) continue;
-      out.push(toComment(c, "issue", repo, Number(n[1]), /\/pull\/\d+/.test(String(c.html_url))));
+      out.push(toComment(c, kind, Number(n[1]), kind === "review" || /\/pull\/\d+/.test(String(c.html_url))));
     }
-    for (const c of review as Array<Record<string, any>>) {
-      const n = /\/pulls\/(\d+)$/.exec(String(c.pull_request_url ?? ""));
-      if (!n) continue;
-      // A reply inside a review thread isn't a new thread; it's still a comment the owner may write /cook in.
-      out.push(toComment(c, "review", repo, Number(n[1]), true));
-    }
-    return out.sort((a, b) => a.createdAt - b.createdAt);
+    return out.sort((a, b) => a.updatedAt - b.updatedAt);
   }
 
   async issue(repo: string, number: number): Promise<GhIssue> {
@@ -135,6 +129,10 @@ export class GhCli implements GhPort {
 
   async replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<void> {
     await this.#gh(["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-"], JSON.stringify({ body }));
+  }
+
+  async resolveThread(threadId: string): Promise<void> {
+    await this.#gh(["api", "graphql", "-f", `id=${threadId}`, "-f", "query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"]);
   }
 
   async react(repo: string, comment: Pick<GhComment, "id" | "kind">, content: string): Promise<void> {
@@ -151,7 +149,9 @@ export class GhCli implements GhPort {
   }
 }
 
-function toComment(c: Record<string, any>, kind: GhComment["kind"], repo: string, number: number, onPr: boolean): GhComment {
+function toComment(c: Record<string, any>, kind: GhComment["kind"], number: number, onPr: boolean): GhComment {
+  // The repo as GitHub writes it (settings are lower-cased).
+  const repo = /github\.com\/([\w.-]+\/[\w.-]+)\//.exec(String(c.html_url ?? ""))?.[1] ?? "";
   return {
     id: Number(c.id),
     kind,

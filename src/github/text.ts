@@ -4,7 +4,9 @@ import { requestMarker } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
 import { brand } from "../brand.ts";
 import type { Finding, PrSnapshot } from "./snapshot.ts";
-import { isFailing } from "./snapshot.ts";
+import { isFailing, isInfraFailure, parsePrUrl } from "./snapshot.ts";
+
+const parseRepo = (url: string) => parsePrUrl(url)?.repo ?? "<owner>/<repo>";
 import type { FindingOutcome, Watch } from "./store.ts";
 
 /** Hidden in everything the worker posts on GitHub, so its own comments are never read as triggers. */
@@ -108,15 +110,14 @@ export function reviewPrompt(p: PromptBase & { snap: PrSnapshot; findings: Findi
     "For each finding:",
     "- Check it against the actual code. Decide whether it's right and worth changing.",
     "- If it's valid, fix it. If it isn't (wrong, already handled, or not worth the change), don't change the code.",
-    "- Reply in the finding's thread with one or two sentences: what you changed (with the commit), or why you didn't. Use `gh api` (the pulls comments replies endpoint).",
-    "- Resolve the thread only when you fixed it (GraphQL resolveReviewThread with the thread id). Leave threads you pushed back on open, so a person can decide.",
     ...(p.reviewIds.length
-      ? [`- Also read the body of review(s) ${p.reviewIds.join(", ")} (gh api repos/<owner>/<repo>/pulls/${p.snap.number}/reviews/<id>): it lists findings outside the diff. Handle those the same way, replying in one PR comment.`]
+      ? [`- Also read the body of review(s) ${p.reviewIds.join(", ")} (gh api repos/${parseRepo(p.snap.url)}/pulls/${p.snap.number}/reviews/<id>): it lists findings outside the diff. Handle those the same way; use the review's link as their url.`]
       : []),
     GIT_RULES,
     "- Push all fixes in as few commits as makes sense.",
+    "- Don't comment, reply or resolve anything on GitHub yourself: I post your replies on the threads and resolve the ones you fixed.",
     "",
-    'In the reply-result block, add "findings": [{"url": "<comment link>", "outcome": "fixed" | "pushed_back", "reason": "<a few words>"}], one per finding.',
+    'In the reply-result block, add "findings": [{"url": "<comment link>", "outcome": "fixed" | "pushed_back", "reason": "<a few words>", "reply": "<one or two sentences for the thread: what you changed, with the commit, or why you didn\'t>"}], one per finding.',
     "",
     "The findings:",
     ...items,
@@ -126,7 +127,8 @@ export function reviewPrompt(p: PromptBase & { snap: PrSnapshot; findings: Findi
 
 /** An automatic turn: CI is failing on the PR's head commit. */
 export function ciPrompt(p: PromptBase & { snap: PrSnapshot }): string {
-  const failing = p.snap.checks.filter((c) => isFailing(c.state));
+  // Cancelled or timed-out jobs aren't the code's fault: only real failures are listed.
+  const failing = p.snap.checks.filter((c) => isFailing(c.state) && !isInfraFailure(c.state));
   return [
     `CI is failing on the pull request ${p.snap.url} (branch ${p.snap.branch}, commit ${p.snap.headSha.slice(0, 7)}). Fix it, without asking me.`,
     "",
@@ -134,7 +136,8 @@ export function ciPrompt(p: PromptBase & { snap: PrSnapshot }): string {
     ...failing.map((c) => `- ${c.name}: ${c.state}${c.url ? ` (${c.url})` : ""}`),
     "",
     "- Read the failure (for GitHub Actions: `gh run view <run id> --log-failed`).",
-    "- If it's caused by this PR's change, fix it. If it's flaky or unrelated to this change, don't change code: say so.",
+    "- If it's caused by this PR's change, fix it. If it's flaky or unrelated to this change, don't change code: say why in your summary.",
+    "- Don't comment on GitHub yourself.",
     GIT_RULES,
     ...footer(p),
   ].join("\n");
@@ -148,7 +151,7 @@ export function triggerMessage(c: { url: string; repo: string; number: number; o
     ...(c.onPr
       ? []
       : ["If the issue asks for a code change, make it on a new branch and open a draft PR whose description says `Closes #" + c.number + "`."]),
-    "Your reply is posted as a GitHub comment there as well as in Slack, so keep anything private out of it.",
+    "Your reply is posted for you as a GitHub comment there, as well as in Slack: don't comment on GitHub yourself, and keep anything private out of it.",
     "",
     "What I wrote:",
     quoted(c.text),
@@ -158,16 +161,18 @@ export function triggerMessage(c: { url: string; repo: string; number: number; o
 /** A /cook comment that continues a conversation already running. */
 export function triggerFollowUp(c: { url: string; text: string }): string {
   return [
-    `Follow-up from GitHub (${c.url}); your reply is posted there as a comment as well as in Slack, so keep anything private out of it.`,
+    `Follow-up from GitHub (${c.url}). Your reply is posted for you as a comment there, as well as in Slack, and people on GitHub may not see this Slack conversation: answer from what's on GitHub and in the code, quote nothing from Slack, and don't comment on GitHub yourself.`,
     "",
     quoted(c.text),
   ].join("\n");
 }
 
 /** Copy of a /cook comment in the Slack thread, so both places show the whole conversation. */
-export function triggerNote(c: { url: string; repo: string; number: number; text: string }): string {
+export function triggerNote(c: { url: string; repo: string; number: number; text: string; busy?: boolean; linkOnly?: boolean }): string {
   const text = c.text.length > 600 ? `${c.text.slice(0, 600)}…` : c.text;
-  return `↪️ From GitHub (<${c.url}|${c.repo}#${c.number}>):\n>${text.replace(/\n/g, "\n>")}`;
+  const head = `↪️ From GitHub (<${c.url}|${c.repo}#${c.number}>)${c.busy ? ", next after what I'm on now" : ""}`;
+  // In a channel, people there may not see the repo: a link only.
+  return c.linkOnly ? `${head}.` : `${head}:\n>${text.replace(/\n/g, "\n>")}`;
 }
 
 export interface CardInput {
@@ -189,7 +194,8 @@ export function renderCard(c: CardInput): string {
   const out = [`🍪 <${snap.url}|PR #${snap.number}> · ${snap.title}${c.ticket ? ` · ${c.ticket}` : ""}${state}`];
   if (snap.state !== "OPEN") return out.join("\n");
 
-  const failing = snap.checks.filter((ch) => isFailing(ch.state)).map((ch) => ch.name);
+  // The same check can run twice (on push and on pull_request): name it once.
+  const failing = [...new Set(snap.checks.filter((ch) => isFailing(ch.state)).map((ch) => ch.name))];
   const ci =
     snap.ci === "SUCCESS" ? "CI ✅" : isFailing(snap.ci) ? `CI ❌ ${failing.slice(0, 3).join(", ")}${failing.length > 3 ? "…" : ""}` : snap.ci ? "CI ⏳" : "CI —";
   const perBot = new Map<string, { total: number; open: number }>();
@@ -228,12 +234,16 @@ export function openList(snap: PrSnapshot, outcomes: FindingOutcome[]): string {
 }
 
 export const ghLines = {
-  ready: (who: string, url: string, open: string) =>
-    `${who} <${url}|your PR> is ready for you: CI is green and the AI reviews are handled.${open ? `\nStill open, for you to decide:\n${open}` : ""}`,
+  ready: (who: string, url: string, open: string, draft: boolean) =>
+    `${who} <${url}|your PR> is ready for you: CI is green and the AI reviews are handled.${draft ? " It's still a draft: reply `ready` to mark it ready for review." : ""}${open ? `\nStill open, for you to decide:\n${open}` : ""}`,
   stuckRounds: (who: string, url: string, n: number) =>
     `${who} I've done ${n} rounds of AI review fixes on <${url}|the PR> and the reviewers keep finding things, so I've stopped. Have a look, then reply \`resume\` for ${n} more rounds.`,
   stuckCi: (who: string, url: string, n: number) =>
     `${who} CI on <${url}|the PR> is still failing after ${n} fixes, so I've stopped. Have a look, or reply \`resume\` to let me try again.`,
+  infraRed: (who: string, url: string, checks: string[]) =>
+    `${who} CI on <${url}|the PR> didn't finish (${checks.slice(0, 3).join(", ")} cancelled or timed out), even after a rerun. Reply \`rerun\` to try once more.`,
+  ciNotFixed: (who: string, url: string, note: string | null) =>
+    `${who} CI on <${url}|the PR> is still failing and I didn't change anything${note ? `: ${note}` : "."} Have a look, or reply \`rerun\`.`,
   baseRed: (who: string, url: string, checks: string[]) =>
     `${who} CI on <${url}|the PR> fails on ${checks.slice(0, 3).join(", ")}, which also fails on the base branch. That's not this PR's doing, so I've left it alone.`,
   changesRequested: (who: string, url: string, reviewer: string) =>

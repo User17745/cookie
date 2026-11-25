@@ -22,7 +22,7 @@ import { Worker } from "./worker/worker.ts";
 import { GithubWatcher } from "./github/watcher.ts";
 import { GhCli } from "./github/gh.ts";
 import { GithubStore } from "./github/store.ts";
-import type { TurnHooks } from "./runs/supervisor.ts";
+import type { SupervisorHooks } from "./runs/supervisor.ts";
 import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
 import { Batcher, decide, mentionAddedByEdit } from "./shared/router.ts";
 import { pickMessage } from "./shared/protocol.ts";
@@ -76,11 +76,11 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
   // GitHub support (docs/GITHUB.md): its own tables in the same database, polled on its own timer.
   let github: GithubWatcher | null = null;
-  const hooks: TurnHooks = {
+  const hooks: SupervisorHooks = {
     isQuiet: (id) => github?.isQuiet(id) ?? false,
     ownerJoined: (id) => github?.ownerJoined(id),
-    turnEnded: async (row, end) => github?.turnEnded(row, end),
-    prOpened: async (row, url) => (github ? github.prOpened(row, url) : false),
+    afterReply: async (row, info) => github?.afterReply(row, info),
+    announcePr: async (row, url) => (github ? github.announcePr(row, url) : false),
   };
   const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, hooks });
   if (cfg.github.enabled) {

@@ -1,18 +1,19 @@
 // Watches GitHub for the worker's owner, by polling with their own `gh` login:
-// - each conversation's PR: AI review findings and red CI start automatic turns (validate, fix,
-//   reply), within a budget; a PR card in the Slack thread is edited as things change; the owner
-//   is pinged only when they're needed (ready, stuck, a person asked for changes).
+// - each conversation's PR: AI review findings and red CI start automatic turns (validate, fix),
+//   within a budget; the worker posts the agent's replies on the threads; a PR card in the Slack
+//   thread is edited as things change; the owner is pinged only when needed (ready, stuck, a person
+//   asked for changes).
 // - repos in GITHUB_REPOS (and the PRs it watches): the owner's own `/cook` comments start or
 //   continue a conversation, answered on GitHub as well as in Slack.
 // See docs/GITHUB.md.
 import type { AgentResult } from "../agent/result.ts";
 import type { Store, RequestRow } from "../store/db.ts";
-import type { NewRequestInput, Requester } from "../runs/supervisor.ts";
+import type { NewRequestInput, Requester, SupervisorHooks } from "../runs/supervisor.ts";
 import { anchorOf } from "../runs/supervisor.ts";
 import type { GhComment, GhPort } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, reviewHasBodyFindings, ticketKey, type PrSnapshot } from "./snapshot.ts";
-import type { GithubStore, Watch } from "./store.ts";
+import type { GithubStore, Origin, Watch } from "./store.ts";
 import { ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerMessage, triggerNote } from "./text.ts";
 import { brand } from "../brand.ts";
 
@@ -27,7 +28,7 @@ export interface GithubSettings {
 
 /** What the watcher needs from Slack (the SlackAdapter has all of it). */
 export interface GithubSlack {
-  post(channel: string, threadTs: string | null, text: string): Promise<string | undefined>;
+  post(channel: string, threadTs: string | null, text: string, opts?: { broadcast?: boolean }): Promise<string | undefined>;
   update(channel: string, ts: string, text: string): Promise<void>;
   openDm(userId: string): Promise<string | undefined>;
   userName(userId: string): Promise<string>;
@@ -41,8 +42,6 @@ export interface GithubRuns {
   outputsDir(requestId: string): string;
 }
 
-export type PrEvent = "opened" | "ready" | "merged" | "closed";
-
 export interface WatcherDeps {
   gh: GhPort;
   gstore: GithubStore;
@@ -52,8 +51,6 @@ export interface WatcherDeps {
   settings: GithubSettings;
   /** The owner's Slack user ID. */
   ownerId: () => string;
-  /** Other parts (the Jira work) hear about PR events here, once each. */
-  onPrEvent?: (row: RequestRow, event: PrEvent, snap: PrSnapshot | null) => void;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -64,18 +61,20 @@ const MAX_POLISH = 2;
 const READY_MIN_MS = 3 * 60_000;
 /** …and at most this long for reviewers that don't review again when there's nothing new to say. */
 const READY_MAX_WAIT_MS = 20 * 60_000;
+/** …and this long when no AI reviewer has reviewed the PR at all yet. */
+const READY_NO_REVIEW_MS = 10 * 60_000;
 /** After rerunning failed jobs, wait this long before reading CI again. */
 const RERUN_WAIT_MS = 3 * 60_000;
-/** A /cook older than this (e.g. written while the laptop slept for a day) is skipped. */
+/** A /cook older than this when first seen (e.g. written while the laptop slept for a day) is skipped. */
 const TRIGGER_MAX_AGE_MS = 6 * 3600_000;
+/** A comment edited later than this after it was written isn't a trigger: someone else may have edited it. */
+const EDIT_GRACE_MS = 2 * 60_000;
 const COMMANDS = /^(pause|resume|rerun|ready)[.!]?$/i;
 
-export class GithubWatcher {
-  readonly #d: Required<Omit<WatcherDeps, "onPrEvent">> & Pick<WatcherDeps, "onPrEvent">;
+export class GithubWatcher implements SupervisorHooks {
+  readonly #d: Required<WatcherDeps>;
   #viewer: string | null = null;
   #polling = false;
-  /** Latest snapshot per PR, for the turn-end bookkeeping. */
-  readonly #snaps = new Map<string, PrSnapshot>();
 
   constructor(deps: WatcherDeps) {
     this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), ...deps };
@@ -92,7 +91,7 @@ export class GithubWatcher {
     return this.#viewer;
   }
 
-  // ---- Hooks the supervisor calls ------------------------------------------------------------
+  // ---- Supervisor hooks -----------------------------------------------------------------------
 
   /** True while an automatic turn runs: no status line, and the reply goes to the card, not the thread. */
   isQuiet(requestId: string): boolean {
@@ -105,48 +104,31 @@ export class GithubWatcher {
     if (this.isQuiet(requestId)) this.#d.gstore.clearOrigin(requestId);
   }
 
-  /** A turn ended: record its findings, and answer on GitHub if GitHub started it. */
-  async turnEnded(row: RequestRow, end: { reply: string; result: AgentResult | null; failed: boolean }): Promise<void> {
-    const { gstore, gh, slack } = this.#d;
+  /** A turn ended: post the agent's answers on GitHub for turns GitHub started, and keep score. */
+  async afterReply(row: RequestRow, info: { reply: string; result: AgentResult | null }): Promise<void> {
+    const { gstore } = this.#d;
     const origin = gstore.origin(row.id);
     if (!origin) return;
     gstore.clearOrigin(row.id);
-    if (origin.kind === "review" && row.prUrl) {
-      const snap = this.#snaps.get(row.prUrl);
-      for (const f of end.result?.findings ?? []) {
-        const bot = snap?.findings.find((x) => x.url === f.url)?.bot ?? "unknown";
-        gstore.recordFinding({ url: f.url, prUrl: row.prUrl, bot, outcome: f.outcome, reason: f.reason ?? null });
-      }
-    }
-    if (origin.kind !== "trigger" || end.failed || !end.reply.trim()) return;
-    const where = `https://github.com/${origin.repo}/issues/${origin.number}`;
-    const body = githubBody(end.reply);
-    if (!body) {
-      await slack.post(row.channel, anchorOf(row), ghLines.secretBlocked(`<@${row.requesterId}>`, where)).catch(() => {});
-      return;
-    }
-    try {
-      if (origin.commentKind === "review" && origin.commentId) await gh.replyToReview(origin.repo, origin.number, origin.commentId, body);
-      else await gh.comment(origin.repo, origin.number, body);
-    } catch (err) {
-      this.#d.log(`posting the answer on ${origin.repo}#${origin.number} failed`, err);
-      await slack.post(row.channel, anchorOf(row), ghLines.postFailed(where)).catch(() => {});
-    }
+    const note = (info.result?.summary ?? info.reply).replace(/\s+/g, " ").trim().slice(0, 200) || null;
+    if (gstore.watch(row.id)) gstore.updateWatch(row.id, { note });
+    if (origin.kind === "review") await this.#postFindingReplies(row, origin, info.result);
+    if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) await this.#postAnswer(row, origin, info.reply);
   }
 
   /**
    * The agent opened a PR in this conversation: watch it from the start (nothing on it is old).
-   * Returns true: the card stands in for the plain "PR opened" message.
+   * True when the PR card was posted, standing in for the plain "PR opened" message.
    */
-  async prOpened(row: RequestRow, prUrl: string): Promise<boolean> {
+  async announcePr(row: RequestRow, prUrl: string): Promise<boolean> {
     if (!parsePrUrl(prUrl)) return false;
     this.#d.gstore.addWatch(row.id, prUrl, false);
-    this.#d.onPrEvent?.(row, "opened", null);
-    const watch = this.#d.gstore.watch(row.id)!;
-    await this.#checkPr(row, watch).catch((err) => this.#d.log(`first look at ${prUrl} failed`, err));
-    // No card could be made (GitHub unreachable): fall back to the plain message.
+    await this.#checkPr(row, this.#d.gstore.watch(row.id)!).catch((err) => this.#d.log(`first look at ${prUrl} failed`, err));
+    // No card could be made (GitHub unreachable): the plain message goes instead.
     return !!this.#d.gstore.watch(row.id)?.cardTs;
   }
+
+  // ---- Slack commands -------------------------------------------------------------------------
 
   /** `stop` in the thread also pauses automatic fixes on its PR. */
   pause(requestId: string): void {
@@ -217,11 +199,10 @@ export class GithubWatcher {
   }
 
   async #checkPr(row: RequestRow, w: Watch): Promise<void> {
-    const { gh, gstore, settings, now: clock } = this.#d;
+    const { gh, gstore, settings } = this.#d;
     const viewer = await this.viewer();
     const snap = await gh.pr(w.prUrl, settings.bots);
-    this.#snaps.set(w.prUrl, snap);
-    const now = clock();
+    const now = this.#d.now();
     const head = snap.headSha;
     const patch: Partial<Watch> = { state: snap.state };
     if (head !== w.headSha) Object.assign(patch, { headSha: head, headSeenAt: now });
@@ -239,37 +220,36 @@ export class GithubWatcher {
       Object.assign(patch, { baseline: 0, readySha: head, ...(isFailing(snap.ci) ? { ciSha: head, ciRerun: 2 } : {}) });
     }
 
+    // Auto-fix only on the owner's own PR, opened during this conversation (the agent's result
+    // names the PR, so it could name anyone's).
+    const mine = !!viewer && snap.author?.toLowerCase() === viewer.toLowerCase() && (snap.createdAt ?? 0) >= row.createdAt - 60_000;
+
     if (snap.state !== "OPEN") {
-      if (w.state !== snap.state) this.#d.onPrEvent?.(row, snap.state === "MERGED" ? "merged" : "closed", snap);
-      await this.#card(row, { ...w, ...patch }, snap, !!viewer && snap.author === viewer, false, firstLook);
+      await this.#card(row, { ...w, ...patch }, snap, mine, false, firstLook);
       gstore.updateWatch(row.id, patch);
       return;
     }
 
-    // Auto-fix only on the owner's own PR, opened during this conversation (the agent's result
-    // names the PR, so it could name anyone's).
-    const mine = !!viewer && snap.author?.toLowerCase() === viewer.toLowerCase() && (snap.createdAt ?? 0) >= row.createdAt - 60_000;
     const idle = row.status !== "running" && row.status !== "queued";
-    const paused = !!(patch.paused ?? w.paused);
-
     for (const cr of snap.changesRequested) {
       if (gstore.seen(`human:${cr.id}`)) continue;
-      gstore.markSeen(`human:${cr.id}`);
-      await this.#ping(row, ghLines.changesRequested(who, cr.url ?? snap.url, cr.author));
+      patch.readySha = null;
+      if (!mine || (await this.#ping(row, ghLines.changesRequested(who, cr.url ?? snap.url, cr.author)))) gstore.markSeen(`human:${cr.id}`);
     }
     // Reviews with nothing outside the diff need nothing; only their threads do.
     gstore.markSeen(...snap.botReviews.filter((r) => !reviewHasBodyFindings(r.body)).map((r) => `review:${r.id}`));
 
     const fresh = snap.findings.filter((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`));
     const bodyReviews = snap.botReviews.filter((r) => !gstore.seen(`review:${r.id}`));
+    // Something new to look at, or CI went red: the next "ready" is worth saying again.
+    if (fresh.length || bodyReviews.length || isFailing(snap.ci)) patch.readySha = null;
     let started = false;
 
-    if (mine && !paused && idle && !firstLook) {
+    if (mine && !w.paused && idle && !firstLook) {
       if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.length > 0 || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
-          if (w.stuck !== "rounds") await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds));
-          patch.stuck = "rounds";
+          if (w.stuck === "rounds" || (await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds)))) patch.stuck = "rounds";
         } else if (!major && w.polish >= MAX_POLISH) {
           // Minor findings after the polish turns are used up: left for the owner (listed when ready).
           gstore.markSeen(...fresh.map((f) => `finding:${f.commentId}`));
@@ -285,14 +265,15 @@ export class GithubWatcher {
       if (!started && isFailing(snap.ci)) started = await this.#handleCi(row, w, snap, patch, now);
     }
 
-    // Ready: green CI, every AI finding handled, the reviewers had their look at this commit.
+    // Ready: green CI, every AI finding handled, the reviewers had their look at this commit. Said
+    // once, and again only after something new (red CI, new findings, a person asking for changes).
     const waited = now - headSeenAt;
-    const caughtUp = botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
-    const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`));
-    if (mine && idle && !started && snap.ci === "SUCCESS" && !unhandled && caughtUp && (patch.readySha ?? w.readySha) !== head && !snap.changesRequested.length) {
-      await this.#ping(row, ghLines.ready(who, snap.url, openList(snap, gstore.findings(snap.url))));
-      patch.readySha = head;
-      this.#d.onPrEvent?.(row, "ready", snap);
+    // No AI review yet at all: give the reviewers longer to start.
+    const caughtUp = !snap.botReviews.length ? waited >= READY_NO_REVIEW_MS : botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
+    const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
+    const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
+    if (mine && idle && !started && snap.ci === "SUCCESS" && !unhandled && caughtUp && !readySaid && !snap.changesRequested.length) {
+      if (await this.#ping(row, ghLines.ready(who, snap.url, openList(snap, gstore.findings(snap.url)), snap.isDraft))) patch.readySha = head;
     }
 
     await this.#card(row, { ...w, ...patch }, snap, mine, started, firstLook);
@@ -304,28 +285,40 @@ export class GithubWatcher {
     const { gh, settings } = this.#d;
     const who = `<@${row.requesterId}>`;
     const failing = snap.checks.filter((c) => isFailing(c.state));
-    let stage = w.ciSha === snap.headSha ? w.ciRerun : 0;
-    if (w.ciSha !== snap.headSha) Object.assign(patch, { ciSha: snap.headSha, ciRerun: 0, ciAt: now });
+    let stage = w.ciRerun;
+    if (w.ciSha !== snap.headSha) {
+      // A commit the agent pushed as a CI fix goes straight to fixing again: no second rerun.
+      stage = w.ciRerun === 2 && w.ciFixes > 0 ? 1 : 0;
+      Object.assign(patch, { ciSha: snap.headSha, ciRerun: stage, ciAt: stage === 1 ? 0 : now });
+    }
+    const ciAt = patch.ciAt !== undefined ? patch.ciAt : w.ciAt;
 
     // Also failing on the base branch: not this PR's fault.
     if (failing.length && failing.every((c) => snap.baseFailing.includes(c.name))) {
-      if (w.stuck !== `base:${snap.headSha}`) await this.#ping(row, ghLines.baseRed(who, snap.url, failing.map((c) => c.name)));
-      patch.stuck = `base:${snap.headSha}`;
+      if (w.stuck === `base:${snap.headSha}` || (await this.#ping(row, ghLines.baseRed(who, snap.url, failing.map((c) => c.name))))) patch.stuck = `base:${snap.headSha}`;
       return false;
     }
     if (stage === 0) {
       const ids = runIdsOf(failing.map((c) => c.url));
-      if (ids.length) await gh.rerunFailed(parsePrUrl(snap.url)!.repo, ids).catch((err) => this.#d.log(`rerun on ${snap.url} failed`, err));
-      Object.assign(patch, { ciRerun: 1, ciAt: now });
-      // With nothing to rerun (CI outside Actions), go straight to a fix next time.
+      let rerun = false;
+      if (ids.length) {
+        rerun = await gh
+          .rerunFailed(parsePrUrl(snap.url)!.repo, ids)
+          .then(() => true)
+          .catch((err) => (this.#d.log(`rerun on ${snap.url} failed`, err), false));
+      }
+      // Nothing was rerun (CI outside Actions, or the rerun was refused): a fix comes next time.
+      Object.assign(patch, { ciRerun: 1, ciAt: rerun ? now : 0 });
       return false;
     }
     if (stage === 1) {
-      if (now - (w.ciAt ?? 0) < RERUN_WAIT_MS) return false;
-      if (failing.every((c) => isInfraFailure(c.state))) return false;
+      if (now - (ciAt ?? 0) < RERUN_WAIT_MS) return false;
+      if (failing.every((c) => isInfraFailure(c.state))) {
+        if (w.stuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name))))) patch.stuck = `infra:${snap.headSha}`;
+        return false;
+      }
       if (w.ciFixes >= settings.maxCiFixes) {
-        if (w.stuck !== "ci") await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes));
-        patch.stuck = "ci";
+        if (w.stuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes)))) patch.stuck = "ci";
         return false;
       }
       const prompt = ciPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap });
@@ -333,7 +326,8 @@ export class GithubWatcher {
       Object.assign(patch, { ciRerun: 2, ciFixes: w.ciFixes + 1 });
       return true;
     }
-    // stage 2: a fix was tried on this commit; wait for a new one.
+    // Stage 2: a fix turn ran on this commit and pushed nothing (no new commit): say why, once.
+    if (w.stuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note)))) patch.stuck = `nofix:${snap.headSha}`;
     return false;
   }
 
@@ -350,31 +344,91 @@ export class GithubWatcher {
     return ok;
   }
 
+  /** The agent's reply on each finding, posted by the worker (masked, marked); fixed threads are resolved. */
+  async #postFindingReplies(row: RequestRow, origin: Origin, result: AgentResult | null): Promise<void> {
+    const { gh, gstore, settings } = this.#d;
+    const prUrl = gstore.watch(row.id)?.prUrl;
+    if (!prUrl || !result?.findings?.length) return;
+    let snap: PrSnapshot;
+    try {
+      snap = await gh.pr(prUrl, settings.bots);
+    } catch (err) {
+      this.#d.log(`reading ${prUrl} to post replies failed`, err);
+      return;
+    }
+    const outsideDiff: string[] = [];
+    for (const f of result.findings) {
+      const thread = snap.findings.find((t) => t.url === f.url);
+      gstore.recordFinding({ url: f.url, prUrl, bot: thread?.bot ?? "unknown", outcome: f.outcome, reason: f.reason ?? null });
+      const text = f.reply ?? (f.outcome === "fixed" ? "Fixed." : `Not changed: ${f.reason ?? "see the PR"}.`);
+      if (!thread) {
+        outsideDiff.push(`- ${f.url}: ${text}`);
+        continue;
+      }
+      const body = githubBody(text);
+      if (!body) continue;
+      try {
+        await gh.replyToReview(origin.repo, origin.number, thread.commentId, body);
+        if (f.outcome === "fixed" && !thread.resolved) await gh.resolveThread(thread.threadId);
+      } catch (err) {
+        this.#d.log(`replying on ${f.url} failed`, err);
+      }
+    }
+    const body = outsideDiff.length ? githubBody(`About the review notes outside the diff:\n${outsideDiff.join("\n")}`) : null;
+    if (body) await gh.comment(origin.repo, origin.number, body).catch((err) => this.#d.log(`posting on ${prUrl} failed`, err));
+  }
+
+  /** A /cook answer, back where it was asked. */
+  async #postAnswer(row: RequestRow, origin: Origin, reply: string): Promise<void> {
+    const { gh, slack } = this.#d;
+    const where = `https://github.com/${origin.repo}/issues/${origin.number}`;
+    const body = githubBody(reply);
+    if (!body) {
+      await slack.post(row.channel, anchorOf(row), ghLines.secretBlocked(`<@${row.requesterId}>`, where)).catch(() => {});
+      return;
+    }
+    try {
+      if (origin.commentKind === "review" && origin.commentId) await gh.replyToReview(origin.repo, origin.number, origin.commentId, body);
+      else await gh.comment(origin.repo, origin.number, body);
+    } catch (err) {
+      this.#d.log(`posting the answer on ${origin.repo}#${origin.number} failed`, err);
+      await slack.post(row.channel, anchorOf(row), ghLines.postFailed(where)).catch(() => {});
+    }
+  }
+
   /** Edits the PR card, or posts it the first time there's something to show. */
-  async #card(row: RequestRow, w: Watch, snap: PrSnapshot, mine: boolean, starting = false, firstLook = false): Promise<void> {
+  async #card(row: RequestRow, w: Watch, snap: PrSnapshot, mine: boolean, starting: boolean, firstLook: boolean): Promise<void> {
     const { gstore, slack, settings } = this.#d;
     const origin = gstore.origin(row.id);
     const working = origin && origin.kind !== "trigger" && (starting || row.status === "running" || row.status === "queued") ? origin.kind : null;
+    // The Jira work puts the ticket on the conversation (jiraKey); without it, a key in the branch or title.
     const ticket = (row as RequestRow & { jiraKey?: string | null }).jiraKey ?? ticketKey(snap);
     const text = `<@${row.requesterId}> ${renderCard({ snap, watch: w, outcomes: gstore.findings(snap.url), working, maxRounds: settings.maxRounds, ticket, mine })}`;
     if (text === w.cardText) return;
-    w.cardText = text;
     // A PR that was open before GitHub support: no card until something changes on it.
     if (!w.cardTs && firstLook) {
       gstore.updateWatch(row.id, { cardText: text });
       return;
     }
     try {
-      if (w.cardTs) await slack.update(row.channel, w.cardTs, text);
-      else w.cardTs = (await slack.post(row.channel, anchorOf(row), text)) ?? null;
-      gstore.updateWatch(row.id, { cardText: text, cardTs: w.cardTs });
+      let cardTs = w.cardTs;
+      if (cardTs) await slack.update(row.channel, cardTs, text);
+      // The card announces the PR: in a channel it's also sent to the channel, as that message was.
+      else cardTs = (await slack.post(row.channel, anchorOf(row), text, { broadcast: row.channelKind !== "dm" })) ?? null;
+      gstore.updateWatch(row.id, { cardText: text, cardTs });
     } catch (err) {
       this.#d.log(`card update failed for ${row.id}`, err);
     }
   }
 
-  async #ping(row: RequestRow, text: string): Promise<void> {
-    await this.#d.slack.post(row.channel, anchorOf(row), text).catch((err) => this.#d.log(`ping failed for ${row.id}`, err));
+  /** A message that tags the owner. False when Slack didn't take it (then it's tried again next poll). */
+  async #ping(row: RequestRow, text: string): Promise<boolean> {
+    try {
+      return !!(await this.#d.slack.post(row.channel, anchorOf(row), text));
+    } catch (err) {
+      this.#d.log(`ping failed for ${row.id}`, err);
+      return false;
+    }
   }
 
   // ---- /cook on GitHub ------------------------------------------------------------------------
@@ -389,14 +443,16 @@ export class GithubWatcher {
     }
     const repos = new Set([...listed, ...[...watched.keys()].map((k) => k.split("#")[0]!)]);
     const now = this.#d.now();
-    for (const repo of repos) {
+    // Issue/PR comments and inline review comments are read separately, each from its own point.
+    for (const [repo, kind] of [...repos].flatMap((r) => [[r, "issue"], [r, "review"]] as const)) {
+      const cursorKey = `${repo}:${kind}`;
       // First time: from now on, no backlog.
-      const since = gstore.cursor(repo) ?? new Date(now - 60_000).toISOString();
+      const since = gstore.cursor(cursorKey) ?? new Date(now - 60_000).toISOString();
       let comments: GhComment[];
       try {
-        comments = await gh.comments(repo, since);
+        comments = await gh.comments(repo, kind, since);
       } catch (err) {
-        this.#d.log(`reading comments in ${repo} failed`, err);
+        this.#d.log(`reading ${kind} comments in ${repo} failed`, err);
         continue;
       }
       let next = Date.parse(since);
@@ -410,11 +466,16 @@ export class GithubWatcher {
         const target = `${c.repo}#${c.number}`.toLowerCase();
         const requestId = gstore.linked(target) ?? watched.get(target);
         if (!listed.has(repo) && !requestId) continue;
-        if (now - c.createdAt > TRIGGER_MAX_AGE_MS) {
-          gstore.markSeen(key);
-          continue;
+        const acked = gstore.seen(`ack:${key}`);
+        if (!acked) {
+          // Too old (written while the worker was off for long), or edited well after it was
+          // written (possibly by someone else with access to the repo): not a request.
+          if (now - c.createdAt > TRIGGER_MAX_AGE_MS || c.updatedAt - c.createdAt > EDIT_GRACE_MS) {
+            gstore.markSeen(key);
+            continue;
+          }
         }
-        const done = await this.#trigger(c, text, requestId).catch((err) => {
+        const done = await this.#trigger(c, text, requestId, acked).catch((err) => {
           this.#d.log(`picking up ${c.url} failed`, err);
           return false;
         });
@@ -422,22 +483,28 @@ export class GithubWatcher {
         else deferredAt = Math.min(deferredAt ?? c.updatedAt, c.updatedAt);
       }
       // A comment that couldn't be picked up yet (its conversation is busy) is read again next time.
-      gstore.setCursor(repo, new Date(deferredAt !== null ? deferredAt - 1000 : next).toISOString());
+      gstore.setCursor(cursorKey, new Date(deferredAt !== null ? deferredAt - 1000 : next).toISOString());
     }
   }
 
   /** Starts or continues a conversation for a /cook comment. False: try again later. */
-  async #trigger(c: GhComment, text: string, requestId: string | undefined): Promise<boolean> {
+  async #trigger(c: GhComment, text: string, requestId: string | undefined, acked: boolean): Promise<boolean> {
     const { gh, gstore, store, runs, slack } = this.#d;
     const ownerId = this.#d.ownerId();
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
     const row = requestId ? store.get(requestId) : undefined;
     const origin = { kind: "trigger" as const, repo: c.repo, number: c.number, commentId: c.id, commentKind: c.kind };
+    const ackKey = `ack:comment:${c.kind}:${c.id}`;
 
     if (row) {
+      // Seen straight away (👀, and the comment copied into the Slack thread), even while busy.
+      if (!acked) {
+        await gh.react(c.repo, c, "eyes").catch(() => {});
+        const busy = row.status === "running" || row.status === "queued";
+        await slack.post(row.channel, anchorOf(row), triggerNote({ url: c.url, repo: c.repo, number: c.number, text, busy, linkOnly: row.channelKind !== "dm" }));
+        gstore.markSeen(ackKey);
+      }
       if (row.status === "running" || row.status === "queued") return false;
-      await gh.react(c.repo, c, "eyes").catch(() => {});
-      await slack.post(row.channel, anchorOf(row), triggerNote({ url: c.url, repo: c.repo, number: c.number, text }));
       gstore.setOrigin({ requestId: row.id, ...origin });
       await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })]);
       this.#d.log(`/cook on ${c.url} continues ${row.id}`);
