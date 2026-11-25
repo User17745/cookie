@@ -60,7 +60,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    or PR in a repo you list, or on a PR Cookie opened for you. Within a minute your worker puts 👀 on
    your comment, even if the agent is busy.
    - **Your own PR that Cookie didn't open:** a `/cook` on it also turns on everything above for that
-     PR: the card, AI findings and red CI. What's already on it counts as seen; to have existing
+     PR: the card, AI findings, red CI, and the merged/closed message (Jira hears it too). What's already on it counts as seen; to have existing
      reviews handled, say so in the `/cook`.
    - **An issue or PR that already has a conversation:** the `/cook` continues that conversation,
      in the same Slack thread and the same agent thread.
@@ -143,7 +143,10 @@ relay, and there's no public endpoint.
   `updatedAt`, which DM continuation and the queue rely on.
 - **Starting work:**
   - An automatic turn runs in the conversation's existing agent thread, and only when that
-    conversation is idle. If it's busy, the next poll tries again.
+    conversation is idle. It doesn't run while the agent is waiting on an answer from you, because
+    it would replace that question. If it's busy, the next poll tries again.
+  - An automatic turn that can't reach the agent at all (T3 refused it) is handled like a failed
+    one. Nothing is used up and nothing is marked handled.
   - Automatic turns are quiet: no status line, and their reply updates the card instead of being
     posted.
   - If you write in the thread while one runs, the reply is for you and is posted as usual. Its

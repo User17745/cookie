@@ -218,9 +218,11 @@ export class Supervisor {
     messages: string[],
     attachments?: string[],
     since?: Array<{ who: string; text: string }>,
+    /** "github": a /cook comment, not the owner writing in Slack. */
+    source: "slack" | "github" = "slack",
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
-    this.#d.hooks.ownerJoined?.(row.id);
+    if (source === "slack") this.#d.hooks.ownerJoined?.(row.id);
     const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs }));
 
     if (row.status === "running" && row.t3ThreadId) {
@@ -233,7 +235,7 @@ export class Supervisor {
       // that changes the work, or comes with files, waits for the busy agent.
       if (!attachments?.length && (await this.#btw(row, messages, since))) return;
       const current = store.get(row.id)!;
-      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since);
+      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source);
       try {
         await t3.send(row.t3ThreadId, prompt);
         store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt });
@@ -294,7 +296,8 @@ export class Supervisor {
    */
   async submitAuto(row: RequestRow, prompt: string): Promise<boolean> {
     const current = this.#d.store.get(row.id);
-    if (!current || current.status === "running" || current.status === "queued") return false;
+    // Not while the agent waits on the owner: an automatic turn would replace that question.
+    if (!current || current.status === "running" || current.status === "queued" || current.status === "needs_input") return false;
     this.#d.store.update(row.id, { status: "queued", pendingPrompt: prompt, lastPrompt: prompt, statusMsgTs: null, pendingStatus: null, error: null, interimAt: null, nudges: 0 });
     await this.pump();
     return true;

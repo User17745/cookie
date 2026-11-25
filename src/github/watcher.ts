@@ -38,7 +38,7 @@ export interface GithubSlack {
 export interface GithubRuns {
   submitAuto(row: RequestRow, prompt: string): Promise<boolean>;
   submitNew(input: NewRequestInput): Promise<RequestRow>;
-  submitFollowUp(row: RequestRow, requester: Requester, messages: string[]): Promise<void>;
+  submitFollowUp(row: RequestRow, requester: Requester, messages: string[], attachments?: string[], since?: Array<{ who: string; text: string }>, source?: "slack" | "github"): Promise<void>;
   outputsDir(requestId: string): string;
 }
 
@@ -76,8 +76,6 @@ export class GithubWatcher implements SupervisorHooks {
   #viewer: string | null = null;
   #polling = false;
   #flushing = false;
-  /** Conversations this watcher is handing a /cook to right now (their origin is already set). */
-  readonly #starting = new Set<string>();
   /** Latest snapshot per PR (to know which reviewer wrote a finding when the agent reports on it). */
   readonly #snaps = new Map<string, PrSnapshot>();
 
@@ -109,7 +107,6 @@ export class GithubWatcher implements SupervisorHooks {
    * Slack), and the replies on GitHub threads are still posted when it ends.
    */
   ownerJoined(requestId: string): void {
-    if (this.#starting.has(requestId)) return; // the /cook itself, not the owner writing in Slack
     const o = this.#d.gstore.origin(requestId);
     if (!o) return;
     if (o.kind === "trigger") {
@@ -295,7 +292,8 @@ export class GithubWatcher implements SupervisorHooks {
       return;
     }
 
-    const idle = row.status !== "running" && row.status !== "queued";
+    // Free for an automatic turn: not busy, and not waiting on the owner's answer.
+    const idle = row.status !== "running" && row.status !== "queued" && row.status !== "needs_input";
     for (const cr of snap.changesRequested) {
       if (gstore.seen(`human:${cr.id}`)) continue;
       patch.readySha = null;
@@ -322,10 +320,16 @@ export class GithubWatcher implements SupervisorHooks {
         } else {
           const prompt = reviewPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap, findings: fresh, reviewIds: bodyReviews.map((r) => r.id) });
           const items = [...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`)];
-          if (await this.#auto(row, "review", snap, prompt, items, major)) {
+          const how = await this.#auto(row, "review", snap, prompt, items, major);
+          if (how === "started") {
             started = true;
             gstore.markSeen(...items);
             Object.assign(patch, major ? { rounds: w.rounds + 1 } : { polish: w.polish + 1 });
+          } else if (how === "failed") {
+            // It never reached the agent (the owner was tagged with why): the same as a failed turn,
+            // with nothing used up and nothing marked handled.
+            if (w.stuck !== "failed") await this.#ping(row, ghLines.reviewFailed(who, snap.url));
+            patch.stuck = "failed";
           }
         }
       }
@@ -390,7 +394,10 @@ export class GithubWatcher implements SupervisorHooks {
         return false;
       }
       const prompt = ciPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap });
-      if (!(await this.#auto(row, "ci", snap, prompt))) return false;
+      const how = await this.#auto(row, "ci", snap, prompt);
+      // Never reached the agent: the owner was tagged with why; don't try again on this commit.
+      if (how === "failed") patch.stuck = `nofix:${snap.headSha}`;
+      if (how !== "started") return false;
       Object.assign(patch, { ciRerun: 2, ciFixes: w.ciFixes + 1 });
       return true;
     }
@@ -399,18 +406,30 @@ export class GithubWatcher implements SupervisorHooks {
     return false;
   }
 
-  async #auto(row: RequestRow, kind: "review" | "ci", snap: PrSnapshot, prompt: string, items: string[] = [], major = false): Promise<boolean> {
-    const { gstore, runs } = this.#d;
+  /**
+   * Starts an automatic turn. "busy": the conversation wasn't free (try next poll). "failed": it was
+   * queued but couldn't reach the agent (the supervisor tagged the owner with why); its origin is
+   * kept so `retry` runs it quietly.
+   */
+  async #auto(row: RequestRow, kind: "review" | "ci", snap: PrSnapshot, prompt: string, items: string[] = [], major = false): Promise<"started" | "busy" | "failed"> {
+    const { gstore, runs, store } = this.#d;
     const pr = parsePrUrl(snap.url)!;
     gstore.setOrigin({ requestId: row.id, kind, repo: pr.repo, number: pr.number, commentId: null, commentKind: null, items: JSON.stringify(items), major: major ? 1 : 0 });
     const ok = await runs.submitAuto(row, prompt).catch((err) => {
       this.#d.log(`starting a ${kind} turn for ${row.id} failed`, err);
       return false;
     });
-    if (!ok) gstore.clearOrigin(row.id);
-    else gstore.updateWatch(row.id, { lastAuto: kind });
-    if (ok) this.#d.log(`${kind} turn started for ${snap.url}`);
-    return ok;
+    if (!ok) {
+      gstore.clearOrigin(row.id);
+      return "busy";
+    }
+    gstore.updateWatch(row.id, { lastAuto: kind });
+    if (store.get(row.id)?.status === "failed") {
+      this.#d.log(`${kind} turn for ${snap.url} couldn't start`);
+      return "failed";
+    }
+    this.#d.log(`${kind} turn started for ${snap.url}`);
+    return "started";
   }
 
   /** The agent's reply on each finding, queued for GitHub (masked, marked); fixed threads get resolved. */
@@ -617,8 +636,12 @@ export class GithubWatcher implements SupervisorHooks {
   async #enroll(requestId: string, c: GhComment, viewer: string, author?: string): Promise<void> {
     const prAuthor = author ?? (await this.#d.gh.issue(c.repo, c.number).then((i) => i.author).catch(() => ""));
     if (prAuthor.toLowerCase() !== viewer.toLowerCase()) return;
-    this.#d.gstore.addWatch(requestId, `https://github.com/${c.repo}/pull/${c.number}`, true);
+    const prUrl = `https://github.com/${c.repo}/pull/${c.number}`;
+    this.#d.gstore.addWatch(requestId, prUrl, true);
     this.#d.gstore.updateWatch(requestId, { enrolled: 1 });
+    // On the conversation too, so its merge or close is reported (and Jira hears it) like any other PR.
+    const row = this.#d.store.get(requestId);
+    if (row && !row.prUrl) this.#d.store.update(requestId, { prUrl, prState: "OPEN", prCheckedAt: this.#d.now() });
     this.#d.log(`watching ${c.repo}#${c.number} for ${requestId} (the owner's /cook)`);
   }
 
@@ -643,12 +666,7 @@ export class GithubWatcher implements SupervisorHooks {
       // The origin is set before the turn is queued, so a Slack message that arrives while it starts
       // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
       gstore.setOrigin({ requestId: row.id, ...origin });
-      this.#starting.add(row.id);
-      try {
-        await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })]);
-      } finally {
-        this.#starting.delete(row.id);
-      }
+      await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })], undefined, undefined, "github");
       // Handled from here, whatever happens next: never queued twice.
       gstore.markSeen(`comment:${c.kind}:${c.id}`);
       if (c.onPr && !gstore.watch(row.id)) await this.#enroll(row.id, c, viewer);

@@ -372,9 +372,9 @@ class FakeRuns implements GithubRuns {
   }
   async submitAuto(row: RequestRow, prompt: string) {
     const cur = this.store.get(row.id)!;
-    if (cur.status === "running" || cur.status === "queued") return false;
+    if (cur.status === "running" || cur.status === "queued" || cur.status === "needs_input") return false;
     this.autos.push({ id: row.id, prompt });
-    this.store.update(row.id, { status: "running" });
+    this.store.update(row.id, { status: this.failStart ? "failed" : "running" });
     return true;
   }
   async submitNew(input: NewRequestInput) {
@@ -383,9 +383,12 @@ class FakeRuns implements GithubRuns {
     input.onCreated?.(row);
     return row;
   }
-  async submitFollowUp(row: RequestRow, _r: Requester, messages: string[]) {
+  sources: string[] = [];
+  async submitFollowUp(row: RequestRow, _r: Requester, messages: string[], _a?: string[], _s?: unknown, source = "slack") {
     this.followUps.push({ id: row.id, messages });
+    this.sources.push(source);
   }
+  failStart = false;
   outputsDir(id: string) {
     return `/tmp/out/${id}`;
   }
@@ -1113,6 +1116,31 @@ describe("GithubWatcher", () => {
     expect(runs.autos).toHaveLength(2);
   });
 
+  it("doesn't start automatic turns while the agent waits on the owner", async () => {
+    await w.announcePr(row, PR);
+    store.update("r1", { status: "needs_input" });
+    gh.snap.findings = [finding()];
+    await w.poll();
+    expect(runs.autos).toHaveLength(0);
+    store.update("r1", { status: "done" });
+    await w.poll();
+    expect(runs.autos).toHaveLength(1);
+  });
+
+  it("a review turn that can't reach the agent is handled like a failed one, nothing used or lost", async () => {
+    await w.announcePr(row, PR);
+    runs.failStart = true;
+    gh.snap.findings = [finding()];
+    await w.poll();
+    expect(gstore.watch("r1")).toMatchObject({ rounds: 0, stuck: "failed" });
+    expect(slack.posts.filter((p) => p.text.includes("review fix on"))).toHaveLength(1);
+    runs.failStart = false;
+    idle();
+    expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
+    await w.poll();
+    expect(runs.autos).toHaveLength(2); // the same finding, handed out again
+  });
+
   describe("/cook comments", () => {
     const comment = (over: Partial<GhComment> = {}): GhComment => ({
       id: 501,
@@ -1179,6 +1207,21 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(runs.news).toHaveLength(0);
       expect(runs.followUps).toHaveLength(0);
+    });
+
+    it("marks its own follow-up as from GitHub, so it doesn't count as the owner writing in Slack", async () => {
+      await w.announcePr(row, PR);
+      gh.comments_ = [comment({ number: 7, onPr: true })];
+      await w.poll();
+      expect(runs.sources).toEqual(["github"]);
+    });
+
+    it("an enrolled PR is recorded on the conversation, so its merge is reported", async () => {
+      w = make(["acme/app"]);
+      gh.issueOver = { isPr: true, author: "owner-gh" };
+      gh.comments_ = [comment({ number: 22, onPr: true })];
+      await w.poll();
+      expect(store.get("new1")).toMatchObject({ prUrl: "https://github.com/acme/app/pull/22", prState: "OPEN" });
     });
 
     it("works on a PR it watches even when the repo isn't listed", async () => {
