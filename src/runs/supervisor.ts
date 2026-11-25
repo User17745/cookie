@@ -833,6 +833,13 @@ export class Supervisor {
       .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`)
       .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
     this.#d.log(`request ${row.id} failed (${kind})`, raw);
+    // An automatic turn that failed before it produced a reply (it couldn't start, or the worker
+    // restarted): GitHub support still needs to hear it ended, to undo what it booked.
+    if (this.#isQuiet(row.id)) {
+      await this.#hook("afterReply", row, () =>
+        this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, { reply: raw, result: null, media: [], prOpened: false, quiet: false, auto: true }),
+      );
+    }
     await this.pump();
   }
 

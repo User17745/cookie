@@ -122,8 +122,12 @@ export class GithubWatcher implements SupervisorHooks {
     // A review or CI turn: while it runs, the owner's message joins it. Kept after a failed review turn
     // (for `retry`) but the conversation is idle: the owner's message is a turn of its own.
     const row = this.#d.store.get(requestId);
-    if (row && row.status !== "running" && row.status !== "queued") this.#d.gstore.clearOrigin(requestId);
-    else this.#d.gstore.joinOrigin(requestId);
+    if (row && row.status !== "running" && row.status !== "queued") {
+      // After a failed review turn the owner moved on in Slack: their findings (already counted as not
+      // handled) go to a fresh automatic turn next time, rather than staying stopped for good.
+      this.#d.gstore.clearOrigin(requestId);
+      if (this.#d.gstore.watch(requestId)?.stuck === "failed") this.#d.gstore.updateWatch(requestId, { stuck: null });
+    } else this.#d.gstore.joinOrigin(requestId);
   }
 
   /** A turn ended: post the agent's answers on GitHub for turns GitHub started, and keep score. */
@@ -140,7 +144,8 @@ export class GithubWatcher implements SupervisorHooks {
     if (origin.kind === "review") {
       const items = JSON.parse(origin.items ?? "[]") as string[];
       if (!info.result || info.result.status === "failed") {
-        // A review turn that failed or crashed (the owner was tagged with the failure). It isn't run
+        // A review turn that failed, crashed, or never started (the owner was tagged with why; the card
+        // says what to reply). It isn't run
         // again by itself: a failing agent would ping every minute. Its findings count as not handled
         // again (so nothing is lost, and Ready waits), the budget it used is given back, and automatic
         // review fixes on this PR wait for `retry` (this turn again, still quiet) or `resume` (a
@@ -152,7 +157,6 @@ export class GithubWatcher implements SupervisorHooks {
             stuck: "failed",
             ...(origin.major ? { rounds: Math.max(0, watch.rounds - 1) } : { polish: Math.max(0, watch.polish - 1) }),
           });
-          if (watch.stuck !== "failed") await this.#ping(row, ghLines.reviewFailed(`<@${row.requesterId}>`, watch.prUrl));
         }
         return;
       }
@@ -320,16 +324,17 @@ export class GithubWatcher implements SupervisorHooks {
         } else {
           const prompt = reviewPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap, findings: fresh, reviewIds: bodyReviews.map((r) => r.id) });
           const items = [...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`)];
+          // Booked before the turn is queued (handled, and its budget used). However the turn ends
+          // without a reply (it never starts, fails later in the queue, or the worker restarts),
+          // afterReply undoes this.
+          const budget = major ? { rounds: w.rounds + 1 } : { polish: w.polish + 1 };
+          gstore.markSeen(...items);
+          gstore.updateWatch(row.id, budget);
           const how = await this.#auto(row, "review", snap, prompt, items, major);
-          if (how === "started") {
-            started = true;
-            gstore.markSeen(...items);
-            Object.assign(patch, major ? { rounds: w.rounds + 1 } : { polish: w.polish + 1 });
-          } else if (how === "failed") {
-            // It never reached the agent (the owner was tagged with why): the same as a failed turn,
-            // with nothing used up and nothing marked handled.
-            if (w.stuck !== "failed") await this.#ping(row, ghLines.reviewFailed(who, snap.url));
-            patch.stuck = "failed";
+          if (how === "started") started = true;
+          else if (how === "busy") {
+            gstore.unsee(...items);
+            gstore.updateWatch(row.id, major ? { rounds: w.rounds } : { polish: w.polish });
           }
         }
       }
@@ -385,6 +390,8 @@ export class GithubWatcher implements SupervisorHooks {
     }
     if (stage === 1) {
       if (now - (ciAt ?? 0) < RERUN_WAIT_MS) return false;
+      // A fix turn on this commit couldn't start (the owner was told): not again every minute.
+      if (w.stuck === `nofix:${snap.headSha}`) return false;
       if (failing.every((c) => isInfraFailure(c.state))) {
         if (w.stuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name))))) patch.stuck = `infra:${snap.headSha}`;
         return false;

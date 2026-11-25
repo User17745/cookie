@@ -154,13 +154,17 @@ relay, and there's no public endpoint.
   - If an automatic turn fails or needs something from you, its reply is posted, tagging you.
   - **A failed review turn** isn't run again by itself, because a failing agent would ping you every
     minute.
-    - You get one ping saying so, and the card shows ⚠️.
+    - The failure itself is posted, tagging you (one message). The card shows ⚠️ and says what to
+      reply.
+    - This applies however it failed: the agent failed, the turn couldn't start (even after
+      waiting in the queue), or the worker restarted.
     - Its findings count as not handled again, so Ready waits and nothing is lost. The budget it used
       (a round, or a polish turn) is given back.
     - Automatic review fixes on that PR wait. CI fixes carry on.
     - `retry` runs that same turn again. It's still quiet: no status line, and its replies are still
       posted.
-    - `resume` hands its findings to a fresh turn.
+    - `resume` hands its findings to a fresh turn. So does writing anything else in the thread.
+      Your message is answered first, and the next poll starts a fresh review turn.
   - The flaky-job rerun is skipped only for the exact commit a CI fix turn left behind. A push by
     you or a review fix gets the rerun first.
 - **Budgets:**

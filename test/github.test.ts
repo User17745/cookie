@@ -1081,14 +1081,14 @@ describe("GithubWatcher", () => {
     expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(1);
   });
 
-  it("after a failed review turn: one ping, a card line, CI fixes carry on, and the budget given back to match", async () => {
+  it("after a failed review turn: no extra ping, a card line, CI fixes carry on, and the budget given back to match", async () => {
     await w.announcePr(row, PR);
     gh.snap.findings = [finding({ severity: "minor" })];
     await w.poll();
     expect(gstore.watch("r1")).toMatchObject({ polish: 1, rounds: 0 });
     await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
     expect(gstore.watch("r1")).toMatchObject({ polish: 0, rounds: 0, stuck: "failed" });
-    expect(slack.posts.filter((p) => p.text.includes("review fix on"))).toHaveLength(1);
+    expect(slack.posts.filter((p) => p.text.includes("review fix"))).toHaveLength(0); // the supervisor posts the failure itself
     idle();
     gh.snap.ci = "FAILURE";
     gh.snap.checks = [{ name: "test", state: "FAILURE", url: null }];
@@ -1101,17 +1101,16 @@ describe("GithubWatcher", () => {
     gh.snap.ci = "SUCCESS";
     await w.poll();
     expect(slack.updates.at(-1)!.text).toContain("last review fix failed");
-    expect(slack.posts.filter((p) => p.text.includes("review fix on"))).toHaveLength(1);
   });
 
-  it("findings of a failed review turn aren't lost when a /cook takes over the conversation", async () => {
+  it("after a failed review turn, the owner writing in Slack lets a fresh turn take its findings", async () => {
     await w.announcePr(row, PR);
     gh.snap.findings = [finding()];
     await w.poll();
     await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
     idle();
     w.ownerJoined("r1"); // the owner asks "what happened?"
-    expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
+    expect(gstore.watch("r1")!.stuck).toBeNull();
     await w.poll();
     expect(runs.autos).toHaveLength(2);
   });
@@ -1132,8 +1131,9 @@ describe("GithubWatcher", () => {
     runs.failStart = true;
     gh.snap.findings = [finding()];
     await w.poll();
+    // The supervisor's failure path tells the watcher (as Supervisor.#fail does for a quiet turn).
+    await w.afterReply(store.get("r1")!, { reply: "T3 refused", result: null });
     expect(gstore.watch("r1")).toMatchObject({ rounds: 0, stuck: "failed" });
-    expect(slack.posts.filter((p) => p.text.includes("review fix on"))).toHaveLength(1);
     runs.failStart = false;
     idle();
     expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
@@ -1518,5 +1518,71 @@ describe("Supervisor with GitHub support", () => {
     now += 60_000;
     await sup.tick();
     expect(slack.posts.slice(posted).map((p) => p.text)).toEqual([]);
+  });
+
+  it("a queued automatic turn that fails to start (or is lost to a restart) undoes what it booked: no false Ready", async () => {
+    let now = 5_000_000;
+    const workspace = mkdtempSync(path.join(os.tmpdir(), "gh-sup2-"));
+    const store = new Store(":memory:", () => now);
+    const gstore = new GithubStore(":memory:", () => now);
+    const gh = new FakeGh();
+    gh.snap.createdAt = now;
+    const slack = new SupSlack();
+    const t3 = new SupT3();
+    let watcher: GithubWatcher;
+    const sup = new Supervisor({
+      config: { botName: "Cookie", workspace, agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 1, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      store,
+      t3,
+      slack,
+      usage: () => null,
+      now: () => now,
+      log: () => {},
+      hooks: { isQuiet: (id) => watcher.isQuiet(id), ownerJoined: (id) => watcher.ownerJoined(id), afterReply: (r, e) => watcher.afterReply(r, e), announcePr: (r, u) => watcher.announcePr(r, u) },
+    });
+    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, repos: [], maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+
+    await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["add retry"] });
+    t3.finish("run:1", `Opened it.\n\`\`\`json reply-result\n${JSON.stringify({ status: "done", prUrl: PR })}\n\`\`\``);
+    now += 1000;
+    await sup.tick();
+    const id = store.listByStatus("done")[0]!.id;
+
+    // The only slot is busy with another conversation, so the review turn waits in the queue.
+    await sup.submitNew({ channel: "D1", threadTs: "2.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["other work"] });
+    gh.snap.findings = [finding()];
+    await watcher.poll();
+    expect(store.get(id)!.status).toBe("queued");
+    expect(gstore.watch(id)!.rounds).toBe(1);
+    // The other work ends; the queued review turn's send then fails.
+    t3.send = async () => {
+      throw new Error("T3 isn't running");
+    };
+    const other = store.listByStatus("running")[0]!;
+    store.update(other.id, { status: "done" });
+    await sup.pump();
+    expect(store.get(id)!.status).toBe("failed");
+    expect(gstore.watch(id)).toMatchObject({ rounds: 0, stuck: "failed" });
+    gh.snap.ci = "SUCCESS";
+    now += 30 * 60_000;
+    await watcher.poll();
+    expect(slack.posts.some((p) => p.text.includes("ready for you"))).toBe(false);
+
+    // recover() after a restart fails a quiet turn that never reached T3: the same undo.
+    store.update(id, { status: "done" });
+    gstore.updateWatch(id, { stuck: null });
+    gh.snap.findings.push(finding());
+    await watcher.poll(); // queued (slot free now) and its send fails again
+    expect(gstore.watch(id)).toMatchObject({ rounds: 0, stuck: "failed" });
+
+    // A real restart: a quiet turn left "running" with no T3 thread is failed by recover().
+    gstore.updateWatch(id, { stuck: null, rounds: 1 });
+    gstore.setOrigin({ requestId: id, kind: "review", repo: "acme/app", number: 7, commentId: null, commentKind: null, items: JSON.stringify([`finding:${gh.snap.findings[1]!.commentId}`]), major: 1 });
+    gstore.markSeen(`finding:${gh.snap.findings[1]!.commentId}`);
+    store.update(id, { status: "running", t3ThreadId: null });
+    await sup.recover();
+    expect(gstore.watch(id)).toMatchObject({ rounds: 0, stuck: "failed" });
+    expect(gstore.seen(`finding:${gh.snap.findings[1]!.commentId}`)).toBe(false);
   });
 });
