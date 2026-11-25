@@ -504,7 +504,8 @@ export async function install(opts) {
   const relayUrl = args.relay ?? DEFAULT_RELAY_URL;
   const model = (ask ? await ask("Model", DEFAULT_MODEL) : DEFAULT_MODEL).trim() || DEFAULT_MODEL;
   // Re-running keeps the workspace already set; a new install defaults to one in the worker home.
-  const defaultWorkspace = currentWorkspace(envFile) ?? `~/.${SLUG}/workspace`;
+  // (A dry run doesn't move an old install, so its settings are still in the old home.)
+  const defaultWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env")) ?? `~/.${SLUG}/workspace`;
   const workspaceRaw = (ask ? await ask("Workspace folder", defaultWorkspace) : defaultWorkspace).trim() || defaultWorkspace;
   const workspace = expandHome(workspaceRaw, home);
   log(`  relay:     ${relayUrl}`);

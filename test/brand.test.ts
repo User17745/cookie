@@ -8,7 +8,7 @@ import { buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type PromptCon
 import { failureMessage } from "../src/copy/failures.ts";
 import { lines, relayLines } from "../src/copy/lines.ts";
 // @ts-ignore TS7016: implicit any for a .mjs module is fine in this test.
-import { OLD_SERVICE_LABEL, migrateOldInstall } from "../scripts/install.mjs";
+import { OLD_SERVICE_LABEL, install, migrateOldInstall } from "../scripts/install.mjs";
 
 // Restored key by key: replacing process.env with a plain object cuts it off from the real environment.
 const KEYS = ["BOT_NAME", "BOT_HANDLE", "HOME"] as const;
@@ -149,6 +149,15 @@ describe("migrateOldInstall", () => {
     expect(await migrateOldInstall({ home, platform: "darwin", appDir: "/app", dry: false, log: () => {}, act: r.act, exec: r.exec })).toEqual({ appDir: "/app" });
     expect(fs.existsSync(old)).toBe(true);
     expect(r.calls).toEqual([]);
+  });
+
+  it("keeps the old install's workspace, even in a dry run that hasn't moved it yet", async () => {
+    const home = temp();
+    const { old } = oldInstall(home);
+    const logs: string[] = [];
+    const ok = { code: 0, stdout: "", stderr: "" };
+    await install({ home, platform: "darwin", argv: ["--yes", "--dry-run", "--no-skills"], run: async () => ok, log: (l: string) => void logs.push(l), nodePath: "/n", nodeVersion: "v24.1.0", appDir: path.join(old, "app"), uid: 501 });
+    expect(logs).toContain(`  workspace: ${path.join(old, "workspace")}`);
   });
 
   it("changes nothing on a dry run", async () => {
