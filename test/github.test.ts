@@ -302,8 +302,17 @@ class FakeGh implements GhPort {
     return this.comments_.filter((c) => c.repo.toLowerCase() === repo && c.kind === kind);
   }
   resolved: string[] = [];
+  failResolves = 0;
   async resolveThread(id: string) {
+    if (this.failResolves > 0) {
+      this.failResolves--;
+      throw new Error("HTTP 502");
+    }
     this.resolved.push(id);
+  }
+  editors = new Map<string, string | null>();
+  async editedBy(nodeId: string) {
+    return this.editors.get(nodeId) ?? null;
   }
   async issue(repo: string, number: number): Promise<GhIssue> {
     return { title: "Login breaks", isPr: false, url: `https://github.com/${repo}/issues/${number}` };
@@ -923,14 +932,17 @@ describe("GithubWatcher", () => {
     expect(runs.autos).toHaveLength(2);
   });
 
-  it("keeps a GitHub post that failed and sends it on a later poll; gives up after 5 tries and says so", async () => {
+  it("keeps a GitHub post that failed and sends it later; gives up after 6 hours and tags the owner", async () => {
     w = make(["acme/app"]);
-    const c = { id: 501, kind: "issue" as const, author: "owner-gh", authorType: "User", body: "/cook hi", url: "https://github.com/acme/app/issues/3#issuecomment-501", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now };
+    const c = { id: 501, kind: "issue" as const, author: "owner-gh", authorType: "User", body: "/cook hi", url: "https://github.com/acme/app/issues/3#issuecomment-501", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "IC_501" };
     gh.comments_ = [c];
     await w.poll();
     gh.failPosts = 1;
     await w.afterReply(store.get("new1")!, { reply: "Answer one", result: { status: "answered" } });
     expect(gh.posted).toHaveLength(0);
+    await w.poll(); // backing off: not yet
+    expect(gh.posted).toHaveLength(0);
+    minutes(2);
     await w.poll();
     expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Answer one")]);
 
@@ -939,8 +951,16 @@ describe("GithubWatcher", () => {
     gh.comments_.push({ ...c, id: 502, body: "/cook again" });
     await w.poll();
     await w.afterReply(store.get("new1")!, { reply: "Answer two", result: { status: "answered" } });
-    for (let i = 0; i < 5; i++) await w.poll();
-    expect(slack.posts.filter((x) => x.text.includes("couldn't post my answer"))).toHaveLength(1);
+    for (let i = 0; i < 5; i++) {
+      minutes(61);
+      await w.poll();
+    }
+    expect(slack.posts.filter((x) => x.text.includes("couldn't post my answer"))).toHaveLength(0); // still trying
+    minutes(120);
+    await w.poll();
+    const told = slack.posts.filter((x) => x.text.includes("couldn't post my answer"));
+    expect(told).toHaveLength(1);
+    expect(told[0]!.text).toContain("<@U1>");
   });
 
   it("finishes the polish budget without blocking ready on a nitpick review body", async () => {
@@ -952,6 +972,21 @@ describe("GithubWatcher", () => {
     await w.poll();
     expect(runs.autos).toHaveLength(0);
     expect(slack.posts.filter((x) => x.text.includes("ready for you"))).toHaveLength(1);
+  });
+
+  it("posts a finding's reply once even when resolving its thread fails", async () => {
+    await w.announcePr(row, PR);
+    const f = finding();
+    gh.snap.findings = [f];
+    await w.poll();
+    gh.failResolves = 1;
+    await w.afterReply(store.get("r1")!, { reply: "done", result: { status: "done", findings: [{ url: f.url, outcome: "fixed", reply: "Fixed." }] } });
+    expect(gh.replies).toHaveLength(1);
+    expect(gh.resolved).toEqual([]);
+    minutes(2);
+    await w.poll();
+    expect(gh.replies).toHaveLength(1);
+    expect(gh.resolved).toEqual([f.threadId]);
   });
 
   describe("/cook comments", () => {
@@ -967,6 +1002,7 @@ describe("GithubWatcher", () => {
       onPr: false,
       createdAt: now,
       updatedAt: now,
+      nodeId: "IC_501",
       ...over,
     });
 
@@ -1085,6 +1121,7 @@ describe("GithubWatcher", () => {
 
     it("ignores a /cook added by editing the comment later", async () => {
       w = make(["acme/app"]);
+      gh.editors.set("IC_501", "someone-else");
       gh.comments_ = [comment({ createdAt: now - 60_000, updatedAt: now })];
       await w.poll();
       expect(runs.news).toHaveLength(0);
@@ -1109,21 +1146,30 @@ describe("GithubWatcher", () => {
       expect(gh.posted).toHaveLength(0);
     });
 
-    it("a check-in during a /cook run doesn't change where the answer goes", async () => {
+    it("ignores a comment someone else edited, but not one from a submitted review or edited by the owner", async () => {
+      w = make(["acme/app"]);
+      gh.editors.set("N1", "intruder");
+      gh.editors.set("N2", "");
+      gh.editors.set("N4", "owner-gh");
+      gh.comments_ = [
+        comment({ id: 1, number: 11, updatedAt: now + 1000, nodeId: "N1" }), // edited by someone else
+        comment({ id: 2, number: 12, updatedAt: now + 1000, nodeId: "N2" }), // edited, GitHub won't say who
+        comment({ id: 3, number: 13, updatedAt: now + 27_000, nodeId: "N3" }), // in a review submitted later: never edited
+        comment({ id: 4, number: 14, updatedAt: now + 1000, nodeId: "N4" }), // edited by the owner
+      ];
+      await w.poll();
+      expect(runs.news.map((n) => n.messages[0]!.match(/acme\/app#(\d+)/)![1])).toEqual(["13", "14"]);
+    });
+
+    it("keeps Slack text off GitHub when the owner writes in Slack during a /cook run", async () => {
       await w.announcePr(row, PR);
       gh.comments_ = [comment({ number: 7, onPr: true })];
       await w.poll();
       store.update("r1", { status: "running" });
-      w.ownerJoined("r1"); // "how's it going?" in Slack
-      await w.afterReply(store.get("r1")!, { reply: "The answer", result: { status: "answered" } });
-      expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("The answer")]);
-    });
-
-    it("ignores any edited comment", async () => {
-      w = make(["acme/app"]);
-      gh.comments_ = [comment({ updatedAt: now + 1000 })];
-      await w.poll();
-      expect(runs.news).toHaveLength(0);
+      w.ownerJoined("r1"); // the owner adds something in Slack; it joins the running turn
+      await w.afterReply(store.get("r1")!, { reply: "Answer using what you said in Slack", result: { status: "answered" } });
+      expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Answered in Slack")]);
+      expect(gh.posted[0]!.body).not.toContain("what you said");
     });
 
     it("doesn't post an answer that looks like it holds a secret", async () => {

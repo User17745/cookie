@@ -21,6 +21,8 @@ export interface GhComment {
   onPr: boolean;
   createdAt: number;
   updatedAt: number;
+  /** GraphQL id, to ask who last edited it. */
+  nodeId: string;
 }
 
 export interface GhIssue {
@@ -40,6 +42,11 @@ export interface GhPort {
   comment(repo: string, number: number, body: string): Promise<void>;
   /** A reply in an inline review comment's thread. */
   replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<void>;
+  /**
+   * Who last edited a comment: null when it was never edited, "" when GitHub doesn't say who.
+   * (REST's updated_at can't tell: a comment in a submitted review is "updated" at submit time.)
+   */
+  editedBy(nodeId: string): Promise<string | null>;
   /** Marks a review thread resolved. */
   resolveThread(threadId: string): Promise<void>;
   /** 👀 on a comment, to say it was picked up. */
@@ -131,6 +138,14 @@ export class GhCli implements GhPort {
     await this.#gh(["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-"], JSON.stringify({ body }));
   }
 
+  async editedBy(nodeId: string): Promise<string | null> {
+    const q = "query($id:ID!){node(id:$id){... on IssueComment{lastEditedAt editor{login}} ... on PullRequestReviewComment{lastEditedAt editor{login}}}}";
+    const r = (await this.#json(["api", "graphql", "-f", `id=${nodeId}`, "-f", `query=${q}`])) as { data?: { node?: { lastEditedAt?: string | null; editor?: { login?: string } | null } } };
+    const node = r.data?.node;
+    if (!node?.lastEditedAt) return null;
+    return node.editor?.login ?? "";
+  }
+
   async resolveThread(threadId: string): Promise<void> {
     await this.#gh(["api", "graphql", "-f", `id=${threadId}`, "-f", "query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"]);
   }
@@ -164,6 +179,7 @@ function toComment(c: Record<string, any>, kind: GhComment["kind"], number: numb
     onPr,
     createdAt: Date.parse(String(c.created_at ?? "")) || 0,
     updatedAt: Date.parse(String(c.updated_at ?? c.created_at ?? "")) || 0,
+    nodeId: String(c.node_id ?? ""),
   };
 }
 

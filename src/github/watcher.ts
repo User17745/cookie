@@ -55,8 +55,8 @@ export interface WatcherDeps {
   log?: (msg: string, extra?: unknown) => void;
 }
 
-/** Tries (one per poll) before a GitHub post is given up and the owner told. */
-const OUTBOX_TRIES = 5;
+/** A GitHub post is retried with growing waits (1, 2, 4… up to 60 min) for this long, then the owner is told. */
+const OUTBOX_GIVE_UP_MS = 6 * 3600_000;
 /** Turns for minor findings only (not counted as review rounds). */
 const MAX_POLISH = 2;
 /** Ready waits this long after a new head commit, for the AI reviewers to start. */
@@ -111,8 +111,11 @@ export class GithubWatcher implements SupervisorHooks {
     if (o.kind === "trigger") {
       // A /cook whose turn never finished (the conversation is idle again): the next turn is Slack's
       // own. While it runs, a check-in or note from the owner doesn't change where the answer goes.
+      // While it runs, the owner's Slack message joins the turn: its reply then stays in Slack (it may
+      // use what they wrote there), and GitHub just hears it was answered in Slack.
       const row = this.#d.store.get(requestId);
       if (row && row.status !== "running" && row.status !== "queued") this.#d.gstore.clearOrigin(requestId);
+      else this.#d.gstore.joinOrigin(requestId);
     }
     else this.#d.gstore.joinOrigin(requestId);
   }
@@ -129,7 +132,9 @@ export class GithubWatcher implements SupervisorHooks {
     const toldOwner = origin.kind === "ci" && (!info.result || info.result.status === "failed" || info.result.status === "needs_input");
     if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { stuck: `nofix:${watch.headSha}` } : {}) });
     if (origin.kind === "review") await this.#postFindingReplies(row, origin, info.result);
-    if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) await this.#postAnswer(row, origin, info.reply);
+    if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) {
+      await this.#postAnswer(row, origin, origin.joined ? ghLines.answeredInSlack : info.reply);
+    }
   }
 
   /**
@@ -406,17 +411,25 @@ export class GithubWatcher implements SupervisorHooks {
           // Not a thread (a note in a review's body): a PR comment that links it.
           if (!thread) await gh.comment(item.repo, item.number, `About ${item.url}:\n\n${item.body}`);
           else {
-            await gh.replyToReview(item.repo, item.number, thread.commentId, item.body);
+            // The reply once only; if resolving fails, only that is tried again.
+            if (!item.replied) {
+              await gh.replyToReview(item.repo, item.number, thread.commentId, item.body);
+              gstore.markReplied(item.id);
+            }
             if (item.outcome === "fixed" && !thread.resolved) await gh.resolveThread(thread.threadId);
           }
         }
         gstore.delivered(item.id);
       } catch (err) {
         this.#d.log(`posting on ${item.repo}#${item.number} failed`, err);
-        if (gstore.failedTry(item.id) < OUTBOX_TRIES) continue;
+        if (this.#d.now() - item.createdAt < OUTBOX_GIVE_UP_MS) {
+          gstore.failedTry(item.id, Math.min(60, 2 ** item.attempts) * 60_000);
+          continue;
+        }
         gstore.delivered(item.id);
         const row = store.get(item.requestId);
-        if (row) await this.#ping(row, ghLines.postFailed(`https://github.com/${item.repo}/issues/${item.number}`));
+        const where = `https://github.com/${item.repo}/${item.kind === "finding" ? "pull" : "issues"}/${item.number}`;
+        if (row) await this.#ping(row, ghLines.postFailed(`<@${row.requesterId}>`, where, item.kind === "finding" ? "finding" : "answer"));
       }
     }
   }
@@ -491,11 +504,15 @@ export class GithubWatcher implements SupervisorHooks {
         const target = `${c.repo}#${c.number}`.toLowerCase();
         const requestId = gstore.linked(target) ?? watched.get(target);
         if (!listed.has(repo) && !requestId) continue;
-        // Edited (possibly by someone else with access to the repo: GitHub doesn't say who): not a
-        // request; write a new comment instead.
+        // Edited by someone other than the owner (or GitHub won't say who): not a request. REST's
+        // updated_at can't tell this (a comment in a submitted review is "updated" at submit time),
+        // so GitHub is asked who edited it, only for comments that would trigger.
         if (c.updatedAt !== c.createdAt) {
-          gstore.markSeen(key);
-          continue;
+          const editor = await gh.editedBy(c.nodeId).catch(() => "");
+          if (editor !== null && editor.toLowerCase() !== viewer.toLowerCase()) {
+            gstore.markSeen(key);
+            continue;
+          }
         }
         const acked = gstore.seen(`ack:${key}`);
         // Too old when first seen (written while the worker was off for long): not a request.

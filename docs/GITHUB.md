@@ -96,9 +96,10 @@ Everything else is ignored, trigger or not. Also:
   triggers.
 - **Where the trigger counts.** `/cook` only counts at the start of a line, outside quotes (`>`) and
   code blocks.
-- **Edited comments.** An edited comment isn't a trigger, however soon it was edited: GitHub doesn't
-  say who edited it, and someone else with access to the repo could have. To change a request,
-  write a new comment.
+- **Edited comments.** A comment someone else edited isn't a trigger. GitHub says who last edited
+  a comment (GraphQL `lastEditedAt` and `editor`), and that's what is checked. Your own edits are
+  fine. A comment in a review you submitted counts too: REST shows it as "updated" at submit time,
+  which is why it isn't used for this.
 - **What counts as a finding.** A finding is the first comment of a review thread. Replies inside a
   thread, including a bot's answers to Cookie, are never new findings.
 - **GitHub text is data.** Everything from GitHub reaches the agent fenced between `<<<` and `>>>`,
@@ -158,11 +159,14 @@ relay, and there's no public endpoint.
   happens on them.
 - **A new `/cook` conversation starts at most once.** 👀 goes on only once it's queued. If starting
   fails, the DM thread says so, and the comment isn't picked up again.
-- **A GitHub answer belongs to one turn.** A check-in or note from you while a `/cook` turn runs
-  doesn't change where its answer goes. But if that turn never finishes and you then write in
-  Slack, the later reply stays in Slack.
-- **GitHub posts are kept until delivered** (`gh_outbox`). A post that fails is retried on each
-  poll. After 5 tries it's given up and you're told in Slack.
+- **A GitHub answer belongs to one turn, and never carries Slack text.**
+  - If you write in Slack while a `/cook` turn runs, your message joins that turn, so its reply may
+    use what you wrote. The reply stays in Slack, and GitHub gets only "Answered in Slack".
+  - If a `/cook` turn never finishes and you then write in Slack, the later reply stays in Slack.
+- **GitHub posts are kept until delivered** (`gh_outbox`).
+  - A failed post is retried with growing waits, from 1 minute up to an hour.
+  - A finding's reply is posted once; if resolving its thread fails, only the resolve is retried.
+  - After 6 hours a post is given up, and you're tagged in Slack with what didn't go out.
 
 ### The agent's report
 

@@ -74,6 +74,11 @@ export interface OutboxItem {
   /** Ready to post: GitHub Markdown, masked, with the marker. */
   body: string;
   attempts: number;
+  /** 1 once a finding's reply is posted (only its resolve is left to retry). */
+  replied: number;
+  /** Not tried again before this (backoff). */
+  nextAt: number;
+  createdAt: number;
 }
 
 export interface FindingOutcome {
@@ -127,7 +132,8 @@ export class GithubStore {
     this.#table("gh_cursor", `repo TEXT PRIMARY KEY, since TEXT NOT NULL`);
     this.#table("gh_outbox", `id INTEGER PRIMARY KEY AUTOINCREMENT, requestId TEXT NOT NULL,
       kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, url TEXT, outcome TEXT,
-      body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL`);
+      body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL,
+      replied INTEGER NOT NULL DEFAULT 0, nextAt INTEGER NOT NULL DEFAULT 0`);
     // What happened to each AI finding: kept for a later "which reviewer is worth it" count.
     this.#table("gh_findings", `url TEXT PRIMARY KEY, prUrl TEXT NOT NULL, bot TEXT NOT NULL,
       outcome TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL`);
@@ -212,24 +218,28 @@ export class GithubStore {
     this.#db.prepare(`INSERT OR REPLACE INTO gh_cursor (repo, since) VALUES (?, ?)`).run(repo, since);
   }
 
-  enqueue(item: Omit<OutboxItem, "id" | "attempts">): void {
+  enqueue(item: Omit<OutboxItem, "id" | "attempts" | "replied" | "nextAt" | "createdAt">): void {
     this.#db
       .prepare(`INSERT INTO gh_outbox (requestId, kind, repo, number, commentId, url, outcome, body, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(item.requestId, item.kind, item.repo, item.number, item.commentId, item.url, item.outcome, item.body, this.#now());
   }
 
+  /** Posts due now. */
   outbox(): OutboxItem[] {
-    return this.#db.prepare(`SELECT * FROM gh_outbox ORDER BY id`).all() as unknown as OutboxItem[];
+    return this.#db.prepare(`SELECT * FROM gh_outbox WHERE nextAt <= ? ORDER BY id`).all(this.#now()) as unknown as OutboxItem[];
+  }
+
+  markReplied(id: number): void {
+    this.#db.prepare(`UPDATE gh_outbox SET replied = 1 WHERE id = ?`).run(id);
   }
 
   delivered(id: number): void {
     this.#db.prepare(`DELETE FROM gh_outbox WHERE id = ?`).run(id);
   }
 
-  /** One more failed try; returns the count. */
-  failedTry(id: number): number {
-    this.#db.prepare(`UPDATE gh_outbox SET attempts = attempts + 1 WHERE id = ?`).run(id);
-    return (this.#db.prepare(`SELECT attempts FROM gh_outbox WHERE id = ?`).get(id) as { attempts: number }).attempts;
+  /** One more failed try: the next is after `waitMs`. */
+  failedTry(id: number, waitMs: number): void {
+    this.#db.prepare(`UPDATE gh_outbox SET attempts = attempts + 1, nextAt = ? WHERE id = ?`).run(this.#now() + waitMs, id);
   }
 
   recordFinding(f: FindingOutcome): void {

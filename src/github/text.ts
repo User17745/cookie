@@ -256,7 +256,11 @@ export const ghLines = {
   secretBlocked: (who: string, url: string) =>
     `${who} I didn't post my answer on <${url}|GitHub>: it looked like it contained a token or key. It's here in Slack only.`,
   startFailed: (who: string) => `${who} I couldn't start on this (see the worker log). Reply here to try again.`,
-  postFailed: (url: string) => `I couldn't post my answer on <${url}|GitHub>. It's here in Slack only.`,
+  postFailed: (who: string, url: string, kind: "answer" | "finding") =>
+    kind === "answer"
+      ? `${who} I couldn't post my answer on <${url}|GitHub> (GitHub kept refusing for hours). It's here in Slack only.`
+      : `${who} a reply on a review comment wasn't posted on <${url}|the PR> (GitHub kept refusing for hours). The fix itself was pushed; the thread just has no answer.`,
+  answeredInSlack: "Answered in Slack, where the conversation continued.",
   paused: "⏸️ Paused: I won't fix review comments or CI on this PR until you reply `resume`.",
   resumed: (rounds: number) => `▶️ Back on: I'll handle AI review comments and CI on this PR again (${rounds} more rounds).`,
   rerun: (n: number) => (n ? `🔁 Rerunning ${n} failed CI ${n === 1 ? "run" : "runs"}.` : "Nothing to rerun: no failed GitHub Actions runs on the latest commit."),
