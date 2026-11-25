@@ -119,7 +119,7 @@ export class GithubWatcher implements SupervisorHooks {
     const note = (info.result?.summary ?? info.reply).replace(/\s+/g, " ").trim().slice(0, 200) || null;
     const watch = gstore.watch(row.id);
     // A CI turn that failed or asked the owner something already tagged them: no second "not fixed" ping.
-    const toldOwner = origin.kind === "ci" && (info.result?.status === "failed" || info.result?.status === "needs_input");
+    const toldOwner = origin.kind === "ci" && (!info.result || info.result.status === "failed" || info.result.status === "needs_input");
     if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { stuck: `nofix:${watch.headSha}` } : {}) });
     if (origin.kind === "review") await this.#postFindingReplies(row, origin, info.result);
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) await this.#postAnswer(row, origin, info.reply);
@@ -282,7 +282,7 @@ export class GithubWatcher implements SupervisorHooks {
     const caughtUp = !snap.botReviews.length ? waited >= READY_NO_REVIEW_MS : botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
     const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
     const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
-    if (mine && idle && !started && snap.ci === "SUCCESS" && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
+    if (mine && idle && !started && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
       if (await this.#ping(row, ghLines.ready(who, snap.url, openList(snap, gstore.findings(snap.url)), snap.isDraft))) patch.readySha = head;
     }
 
@@ -298,7 +298,7 @@ export class GithubWatcher implements SupervisorHooks {
     let stage = w.ciRerun;
     if (w.ciSha !== snap.headSha) {
       // A commit the agent pushed as a CI fix goes straight to fixing again: no second rerun.
-      stage = w.ciRerun === 2 && w.ciFixes > 0 ? 1 : 0;
+      stage = w.ciRerun === 2 && w.lastAuto === "ci" ? 1 : 0;
       Object.assign(patch, { ciSha: snap.headSha, ciRerun: stage, ciAt: stage === 1 ? 0 : now });
     }
     const ciAt = patch.ciAt !== undefined ? patch.ciAt : w.ciAt;
@@ -350,7 +350,8 @@ export class GithubWatcher implements SupervisorHooks {
       return false;
     });
     if (!ok) gstore.clearOrigin(row.id);
-    else this.#d.log(`${kind} turn started for ${snap.url}`);
+    else gstore.updateWatch(row.id, { lastAuto: kind });
+    if (ok) this.#d.log(`${kind} turn started for ${snap.url}`);
     return ok;
   }
 

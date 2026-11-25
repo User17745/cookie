@@ -51,6 +51,15 @@ describe("parseSnapshot on real reviewer payloads", () => {
     expect(isReviewBot({ login: "greptile-apps", __typename: "Bot" }, BOTS)).toBe(true);
   });
 
+  it("collects people's open review threads", () => {
+    const raw = fixture("coderabbit");
+    const first = raw.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes[0];
+    first.author = { login: "maria", __typename: "User" };
+    const s = parseSnapshot(raw, BOTS);
+    expect(s.findings).toHaveLength(0);
+    expect(s.humanThreads).toEqual([{ url: first.url, author: "maria", path: "catalog/catalog-patch.yaml" }]);
+  });
+
   it("throws when the PR isn't there", () => {
     expect(() => parseSnapshot({ data: { repository: { pullRequest: null } } }, BOTS)).toThrow();
   });
@@ -252,6 +261,7 @@ function snapOf(over: Partial<PrSnapshot> = {}): PrSnapshot {
     changesRequested: [],
     changesPending: false,
     humanComments: 0,
+    humanThreads: [],
     ...over,
   };
 }
@@ -836,6 +846,59 @@ describe("GithubWatcher", () => {
     await w.poll();
     expect(runs.autos).toHaveLength(1);
     expect(gstore.watch("r1")).toMatchObject({ rounds: 0, polish: 1 });
+  });
+
+  it("says ready on a repo with no CI", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = null;
+    minutes(11);
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(1);
+  });
+
+  it("doesn't ping twice when a CI turn crashed without a result", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: null }];
+    await w.poll();
+    minutes(4);
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "API Error: overloaded", result: null });
+    idle();
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("didn't change anything"))).toHaveLength(0);
+  });
+
+  it("lists people's open threads in the ready ping, and says when the list is cut", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "SUCCESS";
+    gh.snap.humanThreads = Array.from({ length: 6 }, (_, i) => ({ url: `${PR}#discussion_r9${i}`, author: "maria", path: "a.ts" }));
+    minutes(11);
+    await w.poll();
+    const ready = slack.posts.find((p) => p.text.includes("ready for you"))!.text;
+    expect(ready).toContain("maria on a.ts> (a person)");
+    expect(ready).toContain("…and 1 more");
+  });
+
+  it("reruns a flaky failure after a review-fix push, even after an earlier CI fix", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/9/job/1" }];
+    await w.poll();
+    minutes(4);
+    await w.poll(); // CI fix turn
+    idle();
+    gh.snap.ci = "SUCCESS";
+    gh.snap.headSha = "h2";
+    gh.snap.findings = [finding()];
+    await w.poll(); // review turn, which pushes h3
+    idle();
+    gh.snap.headSha = "h3";
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/12/job/1" }];
+    await w.poll();
+    expect(gh.reruns).toEqual([[9], [12]]);
+    expect(runs.autos).toHaveLength(2);
   });
 
   describe("/cook comments", () => {

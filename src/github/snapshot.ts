@@ -64,6 +64,8 @@ export interface PrSnapshot {
   changesPending: boolean;
   /** Conversation comments and reviews by people other than the PR's author. */
   humanComments: number;
+  /** Unresolved review threads started by people other than the PR's author. */
+  humanThreads: Array<{ url: string; author: string; path: string | null }>;
 }
 
 type Author = { login?: string; __typename?: string } | null | undefined;
@@ -118,9 +120,17 @@ export function parseSnapshot(raw: unknown, bots: ReadonlySet<string>): PrSnapsh
     .map((c: Check) => c.name);
 
   const findings: Finding[] = [];
+  const humanThreads: PrSnapshot["humanThreads"] = [];
   for (const t of pr.reviewThreads?.nodes ?? []) {
     const first = t.comments?.nodes?.[0];
-    if (!first || !isReviewBot(first.author, bots)) continue;
+    if (!first) continue;
+    if (!isReviewBot(first.author, bots)) {
+      const a = first.author as Author;
+      if (!t.isResolved && !t.isOutdated && a?.login && a.__typename !== "Bot" && a.login !== pr.author?.login) {
+        humanThreads.push({ url: first.url, author: a.login, path: t.path ?? null });
+      }
+      continue;
+    }
     const body = String(first.body ?? "");
     findings.push({
       threadId: t.id,
@@ -170,6 +180,7 @@ export function parseSnapshot(raw: unknown, bots: ReadonlySet<string>): PrSnapsh
     changesRequested,
     changesPending: pr.reviewDecision === "CHANGES_REQUESTED",
     humanComments,
+    humanThreads,
   };
 }
 

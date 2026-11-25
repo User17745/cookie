@@ -36,13 +36,13 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
 
 4. **Pings you only when you're needed.** A ping is a new message that tags you, sent once each:
    - **Ready**, when all of these hold:
-     - CI is green.
+     - CI is green, or the repo has no CI.
      - Every AI finding has been handled.
      - Every AI reviewer that reviewed the PR has reviewed the latest commit, or 20 minutes have passed.
      - No person has asked for changes.
 
      The ping lists what's still open for you to decide: findings it pushed back on, and minor ones
-     it left. On a draft PR it tells you to reply `ready`.
+     it left, plus open review threads from people. On a draft PR it tells you to reply `ready`.
 
      It's said once per PR. It's said again only after something new: red CI, new findings, or a
      person asking for changes. A ping that Slack didn't accept is retried on the next poll.
@@ -188,7 +188,7 @@ Jira hooks join that list.
 
 | Hook | From | What it's for |
 | --- | --- | --- |
-| `afterReply(row, { reply, result, media, prOpened, quiet, auto })` | both | Jira copies replies to the ticket. GitHub posts `/cook` answers and finding replies. `auto` marks a turn nobody typed, even when it failed and was posted. |
+| `afterReply(row, { reply, result, media, prOpened, quiet, auto })` | both | Jira copies replies to the ticket. GitHub posts `/cook` answers and finding replies. `auto` marks a turn nobody typed, even when it failed and was posted. Once the owner writes in the thread during one, `auto` is false: the reply is theirs, so Jira copies it. |
 | `prChanged(row, "MERGED" \| "CLOSED")` | Jira | Fed by the supervisor's existing PR poll, the one source of merge events. The GitHub watcher only edits the card. |
 | `notes(row)` | Jira | Standing lines added to every prompt |
 | `isQuiet`, `ownerJoined`, `announcePr` | GitHub | Automatic turns, and the PR card that replaces the "PR opened" message (`prOpened` is still `true` in `afterReply`) |

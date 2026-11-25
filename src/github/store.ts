@@ -36,6 +36,8 @@ export interface Watch {
   state: string | null;
   /** The last automatic turn's summary (said when CI stays red after it). */
   note: string | null;
+  /** The kind of the last automatic turn ("review" or "ci"): only a CI fix's own commit skips the rerun. */
+  lastAuto: string | null;
   updatedAt: number;
 }
 
@@ -78,6 +80,7 @@ const WATCH_DEFAULTS: Omit<Watch, "requestId" | "prUrl" | "updatedAt"> = {
   stuck: null,
   state: null,
   note: null,
+  lastAuto: null,
 };
 
 export class GithubStore {
@@ -93,7 +96,7 @@ export class GithubStore {
       requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
       rounds INTEGER NOT NULL DEFAULT 0, polish INTEGER NOT NULL DEFAULT 0, ciFixes INTEGER NOT NULL DEFAULT 0,
       ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT,
-      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, updatedAt INTEGER NOT NULL);`);
+      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, updatedAt INTEGER NOT NULL);`);
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_seen (key TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_origin (requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
