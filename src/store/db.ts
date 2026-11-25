@@ -256,11 +256,14 @@ export class Store {
       .get(channel, threadTs, threadTs, threadTs, threadTs) as RequestRow | undefined;
   }
 
-  /** The owner's latest 1:1 DM request active since `sinceMs` (not failed), to continue as a conversation. */
+  /**
+   * The owner's latest request in a 1:1 DM, or a channel where they were the only person, active
+   * since `sinceMs` (not failed), to continue as a conversation.
+   */
   recentDm(requesterId: string, channel: string, sinceMs: number): RequestRow | undefined {
     return this.#db
       .prepare(
-        `SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND channelKind = 'dm' AND status != 'failed'
+        `SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND (channelKind = 'dm' OR solo = 1) AND status != 'failed'
          AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
       )
       .get(requesterId, channel, sinceMs) as RequestRow | undefined;

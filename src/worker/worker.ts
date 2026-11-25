@@ -137,10 +137,10 @@ export class Worker {
       }
     }
 
-    // In a 1:1 DM, a new top-level message soon after the last one is the same conversation: it
-    // continues that agent thread (with its memory) and is answered like a new message. After a
-    // longer gap, a new thread starts.
-    if (!inThread && first.channel_type === "im" && this.#d.dmSessionMs > 0) {
+    // In a 1:1 DM, or a channel where the owner is the only person, a new top-level message soon
+    // after the last one is the same conversation: it continues that agent thread (with its memory)
+    // and is answered like a new message. After a longer gap, a new thread starts.
+    if (!inThread && (first.channel_type === "im" || req.solo) && this.#d.dmSessionMs > 0) {
       const recent = store.recentDm(ownerId, first.channel, this.#d.now() - this.#d.dmSessionMs);
       if (recent) {
         const row = store.update(recent.id, { chatTs: threadTs, topLevel: 1 });
