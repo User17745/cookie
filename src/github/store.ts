@@ -1,0 +1,193 @@
+// GitHub state, in its own tables of the worker's database. Kept out of the `requests` table on
+// purpose: every write there bumps `updatedAt`, which DM continuation and queue order rely on.
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+/** What the worker tracks for one conversation's pull request. */
+export interface Watch {
+  requestId: string;
+  prUrl: string;
+  /** 1 until the first snapshot: everything already on the PR then counts as seen (no backlog burst). */
+  baseline: number;
+  /** Review rounds used (turns with at least one major finding). */
+  rounds: number;
+  /** Turns for minor findings only. */
+  polish: number;
+  /** CI fix turns used. */
+  ciFixes: number;
+  /** Head commit a CI fix or rerun was last tried on, so the same failure isn't handled twice. */
+  ciSha: string | null;
+  /** On ciSha: 0 nothing tried, 1 failed jobs rerun (a rerun comes before a fix), 2 a fix turn ran. */
+  ciRerun: number;
+  /** When ciRerun last changed. */
+  ciAt: number | null;
+  paused: number;
+  cardTs: string | null;
+  cardText: string | null;
+  /** Head commit the owner was told is ready, so it's said once per commit. */
+  readySha: string | null;
+  /** The head commit, and when the worker first saw it (Ready waits from then, not the commit date). */
+  headSha: string | null;
+  headSeenAt: number | null;
+  /** What's been said about being stuck, so it's said once: "rounds", "ci", "base". */
+  stuck: string | null;
+  /** Last known PR state, to notice changes. */
+  state: string | null;
+  updatedAt: number;
+}
+
+/** Why a turn started from GitHub, read when it ends. */
+export interface Origin {
+  requestId: string;
+  /** review / ci: automatic, reported on the card. trigger: a /cook comment, answered on GitHub too. */
+  kind: "review" | "ci" | "trigger";
+  repo: string;
+  number: number;
+  /** The /cook comment (to reply in its review thread). */
+  commentId: number | null;
+  commentKind: "issue" | "review" | null;
+}
+
+export interface FindingOutcome {
+  url: string;
+  prUrl: string;
+  bot: string;
+  outcome: "fixed" | "pushed_back";
+  reason: string | null;
+}
+
+const WATCH_DEFAULTS: Omit<Watch, "requestId" | "prUrl" | "updatedAt"> = {
+  baseline: 0,
+  rounds: 0,
+  polish: 0,
+  ciFixes: 0,
+  ciSha: null,
+  ciRerun: 0,
+  ciAt: null,
+  paused: 0,
+  cardTs: null,
+  cardText: null,
+  readySha: null,
+  headSha: null,
+  headSeenAt: null,
+  stuck: null,
+  state: null,
+};
+
+export class GithubStore {
+  readonly #db: DatabaseSync;
+  readonly #now: () => number;
+
+  constructor(file: string, now: () => number = Date.now) {
+    if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
+    this.#db = new DatabaseSync(file);
+    this.#now = now;
+    this.#db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`);
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_watch (
+      requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
+      rounds INTEGER NOT NULL DEFAULT 0, polish INTEGER NOT NULL DEFAULT 0, ciFixes INTEGER NOT NULL DEFAULT 0,
+      ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT,
+      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, updatedAt INTEGER NOT NULL);`);
+    // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_seen (key TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_origin (requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
+      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT);`);
+    // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_link (target TEXT PRIMARY KEY, requestId TEXT NOT NULL);`);
+    // Per repo: comments are read from here on.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_cursor (repo TEXT PRIMARY KEY, since TEXT NOT NULL);`);
+    // What happened to each AI finding: kept for a later "which reviewer is worth it" count.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_findings (url TEXT PRIMARY KEY, prUrl TEXT NOT NULL, bot TEXT NOT NULL,
+      outcome TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL);`);
+  }
+
+  watch(requestId: string): Watch | undefined {
+    return this.#db.prepare(`SELECT * FROM gh_watch WHERE requestId = ?`).get(requestId) as Watch | undefined;
+  }
+
+  watches(): Watch[] {
+    return this.#db.prepare(`SELECT * FROM gh_watch ORDER BY updatedAt`).all() as unknown as Watch[];
+  }
+
+  /** Starts watching a conversation's PR (or switches it to a new PR, starting over). */
+  addWatch(requestId: string, prUrl: string, baseline: boolean): Watch {
+    const row: Watch = { ...WATCH_DEFAULTS, requestId, prUrl, baseline: baseline ? 1 : 0, updatedAt: this.#now() };
+    const cols = Object.keys(row) as Array<keyof Watch>;
+    this.#db
+      .prepare(`INSERT OR REPLACE INTO gh_watch (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
+      .run(...cols.map((c) => row[c] as string | number | null));
+    return row;
+  }
+
+  updateWatch(requestId: string, patch: Partial<Omit<Watch, "requestId">>): Watch {
+    const entries = Object.entries({ ...patch, updatedAt: this.#now() });
+    this.#db
+      .prepare(`UPDATE gh_watch SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE requestId = ?`)
+      .run(...entries.map(([, v]) => (v ?? null) as string | number | null), requestId);
+    return this.watch(requestId)!;
+  }
+
+  seen(key: string): boolean {
+    return !!this.#db.prepare(`SELECT 1 FROM gh_seen WHERE key = ?`).get(key);
+  }
+
+  markSeen(...keys: string[]): void {
+    const stmt = this.#db.prepare(`INSERT OR IGNORE INTO gh_seen (key, at) VALUES (?, ?)`);
+    for (const k of keys) stmt.run(k, this.#now());
+  }
+
+  setOrigin(o: Origin): void {
+    this.#db
+      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind);
+  }
+
+  origin(requestId: string): Origin | undefined {
+    return this.#db.prepare(`SELECT * FROM gh_origin WHERE requestId = ?`).get(requestId) as Origin | undefined;
+  }
+
+  clearOrigin(requestId: string): void {
+    this.#db.prepare(`DELETE FROM gh_origin WHERE requestId = ?`).run(requestId);
+  }
+
+  link(target: string, requestId: string): void {
+    this.#db.prepare(`INSERT OR REPLACE INTO gh_link (target, requestId) VALUES (?, ?)`).run(target, requestId);
+  }
+
+  linked(target: string): string | undefined {
+    return (this.#db.prepare(`SELECT requestId FROM gh_link WHERE target = ?`).get(target) as { requestId: string } | undefined)?.requestId;
+  }
+
+  cursor(repo: string): string | undefined {
+    return (this.#db.prepare(`SELECT since FROM gh_cursor WHERE repo = ?`).get(repo) as { since: string } | undefined)?.since;
+  }
+
+  setCursor(repo: string, since: string): void {
+    this.#db.prepare(`INSERT OR REPLACE INTO gh_cursor (repo, since) VALUES (?, ?)`).run(repo, since);
+  }
+
+  recordFinding(f: FindingOutcome): void {
+    this.#db
+      .prepare(`INSERT OR REPLACE INTO gh_findings (url, prUrl, bot, outcome, reason, at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(f.url, f.prUrl, f.bot, f.outcome, f.reason, this.#now());
+  }
+
+  findings(prUrl: string): FindingOutcome[] {
+    return this.#db.prepare(`SELECT url, prUrl, bot, outcome, reason FROM gh_findings WHERE prUrl = ? ORDER BY at`).all(prUrl) as unknown as FindingOutcome[];
+  }
+
+  /** Per reviewer: findings fixed and pushed back on, since `sinceMs`. */
+  scorecard(sinceMs: number): Array<{ bot: string; fixed: number; pushedBack: number }> {
+    return this.#db
+      .prepare(
+        `SELECT bot, SUM(outcome = 'fixed') AS fixed, SUM(outcome = 'pushed_back') AS pushedBack
+         FROM gh_findings WHERE at >= ? GROUP BY bot ORDER BY bot`,
+      )
+      .all(sinceMs) as unknown as Array<{ bot: string; fixed: number; pushedBack: number }>;
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+}

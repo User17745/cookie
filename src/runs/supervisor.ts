@@ -51,6 +51,23 @@ export interface NewRequestInput {
   attachments?: string[];
 }
 
+/**
+ * How GitHub support (src/github/watcher.ts) takes part in a conversation's turns. Automatic turns
+ * (fixing AI review comments or CI) are "quiet": no status line, and their reply updates the PR
+ * card instead of being posted in the thread.
+ */
+export interface TurnHooks {
+  isQuiet(requestId: string): boolean;
+  /** The owner wrote in the thread: whatever runs next answers them, so it isn't quiet any more. */
+  ownerJoined(requestId: string): void;
+  /** A turn's reply is known (after it's posted in Slack, if it is). */
+  turnEnded(row: RequestRow, end: { reply: string; result: AgentResult | null; failed: boolean }): Promise<void>;
+  /** The agent opened a PR. True when the hook announced it (the PR card), so the plain message isn't needed. */
+  prOpened(row: RequestRow, prUrl: string): Promise<boolean>;
+}
+
+const NO_HOOKS: TurnHooks = { isQuiet: () => false, ownerJoined: () => {}, turnEnded: async () => {}, prOpened: async () => false };
+
 /** Short answers to top-level messages in DMs go inline instead of into a thread. */
 const INLINE_MAX_CHARS = 700;
 
@@ -74,6 +91,8 @@ export interface SupervisorDeps {
   waitingSecret?: (threadId: string) => Promise<string | null>;
   /** True when the relay offers the private-value form (told in its hello). */
   secretForm?: () => boolean;
+  /** GitHub support's part in turns (none when it's off). */
+  hooks?: TurnHooks;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -103,6 +122,7 @@ export class Supervisor {
       compacting: async () => false,
       waitingSecret: async () => null,
       secretForm: () => false,
+      hooks: NO_HOOKS,
       now: Date.now,
       usage: latestTurnUsage,
       prState: async () => null,
@@ -174,6 +194,7 @@ export class Supervisor {
     since?: Array<{ who: string; text: string }>,
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
+    this.#d.hooks.ownerJoined(row.id);
     const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs }));
 
     if (row.status === "running" && row.t3ThreadId) {
@@ -238,6 +259,19 @@ export class Supervisor {
       this.#d.log(`btw failed for ${row.id}; queueing it instead`, err);
       return false;
     }
+  }
+
+  /**
+   * A turn nobody typed: GitHub support asks the agent to handle review comments or red CI. Only
+   * when the conversation is idle (false otherwise; the caller tries again later). No queue notice
+   * or status line: the PR card shows it.
+   */
+  async submitAuto(row: RequestRow, prompt: string): Promise<boolean> {
+    const current = this.#d.store.get(row.id);
+    if (!current || current.status === "running" || current.status === "queued") return false;
+    this.#d.store.update(row.id, { status: "queued", pendingPrompt: prompt, lastPrompt: prompt, statusMsgTs: null, pendingStatus: null, error: null, interimAt: null, nudges: 0 });
+    await this.pump();
+    return true;
   }
 
   /** `retry` in a failed thread. */
@@ -413,7 +447,7 @@ export class Supervisor {
     // Runs are never stopped automatically: some take hours. Once per turn, after a while, a new
     // message (so it notifies) says it's still going and how to stop it.
     const started = row.turnStartedAt;
-    if (started && now - started >= config.longRunNoticeMs && (row.longNoticeAt ?? 0) < started) {
+    if (started && !this.#d.hooks.isQuiet(row.id) && now - started >= config.longRunNoticeMs && (row.longNoticeAt ?? 0) < started) {
       row = store.update(row.id, { longNoticeAt: now });
       const minutes = Math.round((now - started) / 60_000);
       await this.#d.slack.post(row.channel, anchorOf(row), lines.longRunning(`<@${row.requesterId}>`, minutes));
@@ -429,7 +463,7 @@ export class Supervisor {
    */
   async #progressStatus(row: RequestRow, view: ThreadView, now: number): Promise<void> {
     const { config, store } = this.#d;
-    if (!row.turnStartedAt) return;
+    if (!row.turnStartedAt || this.#d.hooks.isQuiet(row.id)) return;
     const elapsed = now - row.turnStartedAt;
     // Every new note becomes a step, even when the edit below is throttled, so none are missed.
     const note = latestNote(view, row.baselineRunId);
@@ -457,8 +491,9 @@ export class Supervisor {
   }
 
   async #finishTurn(row: RequestRow, view: ThreadView): Promise<void> {
-    const { store, slack } = this.#d;
+    const { store, slack, hooks } = this.#d;
     const knownPr = row.prUrl;
+    const quiet = hooks.isQuiet(row.id);
     const runTexts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
     // The reply is the run's last assistant message; the result block is usually there too,
     // but fall back to searching the whole run in case the agent wrote it earlier.
@@ -484,7 +519,7 @@ export class Supervisor {
     if (!result && !t3Failed) {
       const note = clipStep(parsed.reply.replace(/\s+/g, " ").trim());
       store.update(row.id, { baselineRunId: view.latestRunId, interimAt: this.#d.now() });
-      if (note) await this.#setStatus(store.get(row.id)!, renderTimeline(this.#recordStep(store.get(row.id)!, note)));
+      if (note && !quiet) await this.#setStatus(store.get(row.id)!, renderTimeline(this.#recordStep(store.get(row.id)!, note)));
       this.#d.log(`turn for ${row.id} ended unfinished; watching`);
       return;
     }
@@ -498,7 +533,7 @@ export class Supervisor {
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm" || !!row.solo;
     // Only earlier runs that answered (they have a result block). A run without one ended
     // unfinished, e.g. to wait for background tests: its text was a progress note, not a reply.
-    for (const e of earlier) if (e.reply && e.result) await slack.post(row.channel, anchorOf(row), e.reply);
+    if (!quiet) for (const e of earlier) if (e.reply && e.result) await slack.post(row.channel, anchorOf(row), e.reply);
     // A DM conversation answers each top-level message like a new one; otherwise only the first turn
     // of a top-level request can go inline (later turns are thread replies).
     const firstOrChat = row.chatTs ? true : row.turns === 0 && remaining === 0 && !earlier.length;
@@ -507,7 +542,7 @@ export class Supervisor {
 
     // Post the answer as new message(s) (Slack doesn't notify on edits), then remove the status
     // message, which has done its job. If it can't be deleted, shrink it to a short "done" line.
-    const bubbles = inline ? splitBubbles(replyText) : [replyText];
+    const bubbles = quiet ? [] : inline ? splitBubbles(replyText) : [replyText];
     let replyTs: string | undefined;
     for (const [i, text] of bubbles.entries()) {
       if (i > 0) await this.#d.sleep(Math.min(2500, 600 + text.length * 15));
@@ -542,7 +577,9 @@ export class Supervisor {
             : {}),
     });
 
-    await this.#uploadMedia(row, result);
+    if (!quiet) await this.#uploadMedia(row, result);
+    const failed = t3Failed || result?.status === "failed";
+    await hooks.turnEnded(row, { reply: parsed.reply, result, failed }).catch((err) => this.#d.log(`turn-end hook failed for ${row.id}`, err));
 
     // The agent needs a private value: the relay posts a button that opens a private form.
     if (result?.secret && this.#d.secretForm() && slack.askSecret) {
@@ -553,7 +590,7 @@ export class Supervisor {
     }
 
     // Announce a PR once, when it's first opened. Later turns on the same PR just reply.
-    if (result?.prUrl && result.prUrl !== knownPr) {
+    if (result?.prUrl && result.prUrl !== knownPr && !(await hooks.prOpened(row, result.prUrl).catch(() => false))) {
       await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result.prUrl), { broadcast: row.channelKind !== "dm" });
     }
 
@@ -570,7 +607,6 @@ export class Supervisor {
       return;
     }
 
-    const failed = t3Failed || result?.status === "failed";
     store.update(row.id, {
       status: failed ? "failed" : result?.status === "needs_input" ? "needs_input" : "done",
       baselineRunId: view.latestRunId,

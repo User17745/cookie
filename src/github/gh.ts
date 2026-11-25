@@ -1,0 +1,178 @@
+// The only module that talks to GitHub: the `gh` CLI, logged in as the worker's owner. Everything
+// the worker reads or writes on GitHub goes through GhPort, so tests swap in a fake.
+import { spawnRunner, type Runner } from "../agent/t3.ts";
+import { parseSnapshot, type PrSnapshot } from "./snapshot.ts";
+
+/** A comment on an issue or PR: a conversation comment, or an inline review comment. */
+export interface GhComment {
+  id: number;
+  kind: "issue" | "review";
+  author: string;
+  /** "Bot" for GitHub Apps, "User" for people. */
+  authorType: string;
+  body: string;
+  /** Link to the comment itself. */
+  url: string;
+  /** owner/repo */
+  repo: string;
+  /** Issue or PR number. */
+  number: number;
+  /** True when the comment is on a pull request. */
+  onPr: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GhIssue {
+  title: string;
+  isPr: boolean;
+  url: string;
+}
+
+export interface GhPort {
+  /** The logged-in user's login. */
+  viewer(): Promise<string>;
+  pr(url: string, bots: ReadonlySet<string>): Promise<PrSnapshot>;
+  /** Comments in a repo created or edited since `since` (ISO time), oldest first. */
+  comments(repo: string, since: string): Promise<GhComment[]>;
+  issue(repo: string, number: number): Promise<GhIssue>;
+  /** A new conversation comment on an issue or PR. */
+  comment(repo: string, number: number, body: string): Promise<void>;
+  /** A reply in an inline review comment's thread. */
+  replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<void>;
+  /** 👀 on a comment, to say it was picked up. */
+  react(repo: string, comment: Pick<GhComment, "id" | "kind">, content: string): Promise<void>;
+  /** Reruns the failed jobs of these Actions runs. */
+  rerunFailed(repo: string, runIds: number[]): Promise<void>;
+  /** Marks a draft PR ready for review. */
+  ready(url: string): Promise<void>;
+}
+
+/** One GraphQL call per PR: everything the watcher and the card need. */
+export const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){
+  repository(owner:$owner,name:$name){
+    pullRequest(number:$number){
+      number title state isDraft headRefName headRefOid url createdAt
+      author{login __typename}
+      reviews(last:100){ nodes{ databaseId url state author{login __typename} commit{oid} body } }
+      reviewThreads(last:100){ nodes{ id isResolved isOutdated path line
+        comments(first:1){ nodes{ databaseId author{login __typename} body url } } } }
+      comments(last:100){ nodes{ author{login __typename} } }
+      commits(last:1){ nodes{ commit{ oid committedDate statusCheckRollup{ state contexts(first:100){ nodes{
+        __typename
+        ... on CheckRun{ name conclusion status detailsUrl }
+        ... on StatusContext{ context state targetUrl } } } } } } }
+      baseRef{ target{ ... on Commit{ statusCheckRollup{ contexts(first:100){ nodes{
+        __typename
+        ... on CheckRun{ name conclusion status }
+        ... on StatusContext{ context state } } } } } } }
+    }
+  }
+}`;
+
+const REPO = /^[\w.-]+\/[\w.-]+$/;
+
+export class GhCli implements GhPort {
+  readonly #bin: string;
+  readonly #run: Runner;
+
+  constructor(bin = "gh", run: Runner = spawnRunner) {
+    this.#bin = bin;
+    this.#run = run;
+  }
+
+  async #gh(args: string[], stdin?: string): Promise<string> {
+    const { stdout, stderr, code } = await this.#run(this.#bin, args, stdin);
+    if (code !== 0) throw new Error(`gh ${args.slice(0, 2).join(" ")} failed (${code}): ${stderr.trim().slice(0, 300)}`);
+    return stdout;
+  }
+
+  async #json(args: string[], stdin?: string): Promise<unknown> {
+    return JSON.parse(await this.#gh(args, stdin));
+  }
+
+  async viewer(): Promise<string> {
+    return (await this.#gh(["api", "user", "--jq", ".login"])).trim();
+  }
+
+  async pr(url: string, bots: ReadonlySet<string>): Promise<PrSnapshot> {
+    const m = /github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/.exec(url);
+    if (!m) throw new Error(`not a pull request link: ${url}`);
+    const raw = await this.#json(["api", "graphql", "-F", `owner=${m[1]}`, "-F", `name=${m[2]}`, "-F", `number=${m[3]}`, "-f", `query=${PR_QUERY}`]);
+    return parseSnapshot(raw, bots);
+  }
+
+  async comments(repo: string, since: string): Promise<GhComment[]> {
+    if (!REPO.test(repo)) throw new Error(`bad repo: ${repo}`);
+    const q = `since=${encodeURIComponent(since)}&per_page=100&sort=updated&direction=asc`;
+    const [issue, review] = await Promise.all([
+      this.#json(["api", `repos/${repo}/issues/comments?${q}`]),
+      this.#json(["api", `repos/${repo}/pulls/comments?${q}`]),
+    ]);
+    const out: GhComment[] = [];
+    for (const c of issue as Array<Record<string, any>>) {
+      const n = /\/issues\/(\d+)$/.exec(String(c.issue_url ?? ""));
+      if (!n) continue;
+      out.push(toComment(c, "issue", repo, Number(n[1]), /\/pull\/\d+/.test(String(c.html_url))));
+    }
+    for (const c of review as Array<Record<string, any>>) {
+      const n = /\/pulls\/(\d+)$/.exec(String(c.pull_request_url ?? ""));
+      if (!n) continue;
+      // A reply inside a review thread isn't a new thread; it's still a comment the owner may write /cook in.
+      out.push(toComment(c, "review", repo, Number(n[1]), true));
+    }
+    return out.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  async issue(repo: string, number: number): Promise<GhIssue> {
+    const r = (await this.#json(["api", `repos/${repo}/issues/${number}`])) as Record<string, any>;
+    return { title: String(r.title ?? ""), isPr: !!r.pull_request, url: String(r.html_url ?? "") };
+  }
+
+  async comment(repo: string, number: number, body: string): Promise<void> {
+    await this.#gh(["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "--input", "-"], JSON.stringify({ body }));
+  }
+
+  async replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<void> {
+    await this.#gh(["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-"], JSON.stringify({ body }));
+  }
+
+  async react(repo: string, comment: Pick<GhComment, "id" | "kind">, content: string): Promise<void> {
+    const path = comment.kind === "issue" ? "issues/comments" : "pulls/comments";
+    await this.#gh(["api", "-X", "POST", `repos/${repo}/${path}/${comment.id}/reactions`, "-f", `content=${content}`]);
+  }
+
+  async rerunFailed(repo: string, runIds: number[]): Promise<void> {
+    for (const id of runIds) await this.#gh(["run", "rerun", String(id), "--failed", "-R", repo]);
+  }
+
+  async ready(url: string): Promise<void> {
+    await this.#gh(["pr", "ready", url]);
+  }
+}
+
+function toComment(c: Record<string, any>, kind: GhComment["kind"], repo: string, number: number, onPr: boolean): GhComment {
+  return {
+    id: Number(c.id),
+    kind,
+    author: String(c.user?.login ?? ""),
+    authorType: String(c.user?.type ?? ""),
+    body: String(c.body ?? ""),
+    url: String(c.html_url ?? ""),
+    repo,
+    number,
+    onPr,
+    createdAt: Date.parse(String(c.created_at ?? "")) || 0,
+    updatedAt: Date.parse(String(c.updated_at ?? c.created_at ?? "")) || 0,
+  };
+}
+
+/** Actions run ids in check links (…/actions/runs/123/job/456), for rerunning. */
+export function runIdsOf(urls: Array<string | null>): number[] {
+  const ids = new Set<number>();
+  for (const u of urls) {
+    const m = /\/actions\/runs\/(\d+)/.exec(u ?? "");
+    if (m) ids.add(Number(m[1]));
+  }
+  return [...ids];
+}
