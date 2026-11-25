@@ -55,6 +55,27 @@ export interface Origin {
   joined?: number;
 }
 
+/**
+ * A post waiting to go to GitHub (kept until it's delivered, so a GitHub hiccup doesn't lose it):
+ * - finding: the agent's reply on an AI finding (`url`); its thread is looked up when sending, and
+ *   resolved too when `outcome` is "fixed".
+ * - reply: in the review thread of comment `commentId`.
+ * - comment: on the issue or PR.
+ */
+export interface OutboxItem {
+  id: number;
+  requestId: string;
+  kind: "finding" | "reply" | "comment";
+  repo: string;
+  number: number;
+  commentId: number | null;
+  url: string | null;
+  outcome: string | null;
+  /** Ready to post: GitHub Markdown, masked, with the marker. */
+  body: string;
+  attempts: number;
+}
+
 export interface FindingOutcome {
   url: string;
   prUrl: string;
@@ -105,6 +126,9 @@ export class GithubStore {
     this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_link (target TEXT PRIMARY KEY, requestId TEXT NOT NULL);`);
     // Per repo: comments are read from here on.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_cursor (repo TEXT PRIMARY KEY, since TEXT NOT NULL);`);
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, requestId TEXT NOT NULL,
+      kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, url TEXT, outcome TEXT,
+      body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL);`);
     // What happened to each AI finding: kept for a later "which reviewer is worth it" count.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_findings (url TEXT PRIMARY KEY, prUrl TEXT NOT NULL, bot TEXT NOT NULL,
       outcome TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL);`);
@@ -177,6 +201,26 @@ export class GithubStore {
 
   setCursor(repo: string, since: string): void {
     this.#db.prepare(`INSERT OR REPLACE INTO gh_cursor (repo, since) VALUES (?, ?)`).run(repo, since);
+  }
+
+  enqueue(item: Omit<OutboxItem, "id" | "attempts">): void {
+    this.#db
+      .prepare(`INSERT INTO gh_outbox (requestId, kind, repo, number, commentId, url, outcome, body, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(item.requestId, item.kind, item.repo, item.number, item.commentId, item.url, item.outcome, item.body, this.#now());
+  }
+
+  outbox(): OutboxItem[] {
+    return this.#db.prepare(`SELECT * FROM gh_outbox ORDER BY id`).all() as unknown as OutboxItem[];
+  }
+
+  delivered(id: number): void {
+    this.#db.prepare(`DELETE FROM gh_outbox WHERE id = ?`).run(id);
+  }
+
+  /** One more failed try; returns the count. */
+  failedTry(id: number): number {
+    this.#db.prepare(`UPDATE gh_outbox SET attempts = attempts + 1 WHERE id = ?`).run(id);
+    return (this.#db.prepare(`SELECT attempts FROM gh_outbox WHERE id = ?`).get(id) as { attempts: number }).attempts;
   }
 
   recordFinding(f: FindingOutcome): void {
