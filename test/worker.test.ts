@@ -1,4 +1,4 @@
-import { mkdtempSync, statSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, statSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -137,6 +137,23 @@ describe("Worker", () => {
     expect(calls.at(-1)!.kind).toBe("new");
   });
 
+  it("continues a conversation in a channel where the owner is the only person, like a DM", async () => {
+    let now = 1_000_000;
+    const { worker, store, calls } = setup({ dmSessionMs: 30 * 60_000, now: () => now });
+    const msg = (text: string, ts: string, solo: boolean) => ({ id: ts, trigger: "mention" as const, ...(solo ? { solo } : {}), messages: [{ channel: "C0000002", channel_type: "group", user: OWNER, text, ts }] });
+    store.create({ id: "q1", channel: "C0000002", threadTs: "1.1", requesterId: OWNER, requesterName: "Priya", channelKind: "private_channel", channelName: null, permalink: null, status: "done", topLevel: 1, solo: 1 });
+
+    now += 10 * 60_000;
+    await worker.handle(msg("<@U0BOT001> and the footer?", "2.1", true));
+    expect(calls.at(-1)!.kind).toBe("followUp");
+    expect(store.get("q1")).toMatchObject({ chatTs: "2.1" });
+
+    // Someone else joined (no longer solo): a new request, answered in a thread as usual.
+    await worker.handle(msg("<@U0BOT001> and the header?", "3.1", false));
+    expect(calls.at(-1)!.kind).toBe("new");
+    expect(calls.at(-1)!.args[0]).toMatchObject({ solo: false });
+  });
+
   it("doesn't continue DM conversations in channels, group DMs, or when turned off", async () => {
     const now = 1_000_000;
     const make = (dmSessionMs: number) => {
@@ -221,7 +238,9 @@ describe("config", () => {
     expect(c.relayUrl).toBe("https://relay");
     expect(c.slackBotToken).toBeUndefined();
     expect(c.agent).toEqual({ provider: "claudeAgent", model: "claude-opus-5-5" });
-    expect(c.workspace).toBe(path.join(os.homedir(), ".slacko", "workspace"));
+    // The old ~/.slacko workspace is used only while it exists and the new one doesn't (before migrating).
+    const [now, old] = [path.join(os.homedir(), ".cookiebot", "workspace"), path.join(os.homedir(), ".slacko", "workspace")];
+    expect(c.workspace).toBe(!existsSync(now) && existsSync(old) ? old : now);
   });
 
   it("standalone needs its own Slack app and owner", () => {

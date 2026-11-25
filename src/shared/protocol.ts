@@ -33,6 +33,8 @@ export interface WorkerRequest {
   id: string;
   trigger: Trigger;
   messages: SlackMessage[];
+  /** The sender is the only person in this channel besides bots, so replies follow the DM rules. */
+  solo?: boolean;
 }
 
 export type RelayToWorker =

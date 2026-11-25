@@ -41,6 +41,8 @@ export interface RequestRow {
   replySummary: string | null;
   /** 1 when the request was a top-level message (so a short answer may be posted inline). */
   topLevel: number;
+  /** 1 when the requester was the only person in the channel (bots aside): replies follow the DM rules. */
+  solo: number;
   /** Finished turns so far. */
   turns: number;
   /** ts of an inline answer; thread replies under it belong to this request too. */
@@ -113,6 +115,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["draftLabel", "TEXT"],
   ["draftNudged", "INTEGER NOT NULL DEFAULT 0"],
   ["error", "TEXT"],
+  ["solo", "INTEGER NOT NULL DEFAULT 0"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
 ];
@@ -215,6 +218,7 @@ export class Store {
       requestText: null,
       replySummary: null,
       topLevel: 0,
+      solo: 0,
       turns: 0,
       aliasTs: null,
       chatTs: null,
@@ -252,11 +256,14 @@ export class Store {
       .get(channel, threadTs, threadTs, threadTs, threadTs) as RequestRow | undefined;
   }
 
-  /** The owner's latest 1:1 DM request active since `sinceMs` (not failed), to continue as a conversation. */
+  /**
+   * The owner's latest request in a 1:1 DM, or a channel where they were the only person, active
+   * since `sinceMs` (not failed), to continue as a conversation.
+   */
   recentDm(requesterId: string, channel: string, sinceMs: number): RequestRow | undefined {
     return this.#db
       .prepare(
-        `SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND channelKind = 'dm' AND status != 'failed'
+        `SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND (channelKind = 'dm' OR solo = 1) AND status != 'failed'
          AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
       )
       .get(requesterId, channel, sinceMs) as RequestRow | undefined;

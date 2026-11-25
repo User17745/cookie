@@ -730,7 +730,9 @@ export class Relay {
       return;
     }
     // Personal details are masked before the messages leave the relay (see redact.ts).
-    const held: Held = { req: { id: randomUUID(), trigger, messages: redactDeep(messages) }, at: this.#o.now() };
+    // Tagged or not, a channel with no other people gets DM-style replies (short answers inline).
+    const solo = trigger === "solo" || (last.channel_type !== "im" && last.channel_type !== "mpim" && (await this.#isSolo(last.channel)));
+    const held: Held = { req: { id: randomUUID(), trigger, messages: redactDeep(messages), ...(solo ? { solo } : {}) }, at: this.#o.now() };
     const conn = this.#conns.get(owner);
     if (conn && this.#stillValid(conn) && this.#sendRequest(conn, held)) return;
     this.#queue.set(owner, [...(this.#queue.get(owner) ?? []), held]);

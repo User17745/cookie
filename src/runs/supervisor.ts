@@ -43,6 +43,8 @@ export interface NewRequestInput {
   messages: string[];
   /** True when the request came as top-level messages rather than in a thread. */
   topLevel?: boolean;
+  /** The requester was the only person in the channel (bots aside): replies follow the DM rules. */
+  solo?: boolean;
   /** The conversation before the request, oldest first. */
   transcript?: Array<{ who: string; text: string }>;
   /** Local paths of files attached to the message(s). */
@@ -147,6 +149,7 @@ export class Supervisor {
       channelName: input.channelName ?? null,
       permalink: input.permalink ?? null,
       topLevel: input.topLevel ? 1 : 0,
+      solo: input.solo ? 1 : 0,
     });
     mkdirSync(this.outputsDir(id), { recursive: true });
     const prompt = buildInitialPrompt(
@@ -490,9 +493,9 @@ export class Supervisor {
 
     // In DMs the agent picks "inline" (chat-like, maybe a few short bubbles) or "thread" (one fuller
     // reply). Without a choice, short answers to top-level messages go inline. Anything with a PR or
-    // files always goes in the thread, as do channels.
+    // files always goes in the thread, as do channels with other people in them.
     const replyText = parsed.reply || "_(The agent finished without a reply.)_";
-    const inDm = row.channelKind === "dm" || row.channelKind === "group_dm";
+    const inDm = row.channelKind === "dm" || row.channelKind === "group_dm" || !!row.solo;
     // Only earlier runs that answered (they have a result block). A run without one ended
     // unfinished, e.g. to wait for background tests: its text was a progress note, not a reply.
     for (const e of earlier) if (e.reply && e.result) await slack.post(row.channel, anchorOf(row), e.reply);
