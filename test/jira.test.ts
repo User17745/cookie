@@ -1116,9 +1116,12 @@ describe("JiraBridge", () => {
     expect(t3.started[0]!.prompt).toContain("start with the iOS app");
     expect(slack.posts.at(-1)).toMatchObject({ channel: "C0TEAM01" });
     expect(slack.last()).toContain("your DM with me");
-    expect(await bridge.startFromSlack("take XYZ-1", origin)).toBe(true);
-    expect(slack.last()).toContain("isn't in a project I watch");
+    // Ordinary requests that start with take/test go to the agent.
+    expect(await bridge.startFromSlack("take XYZ-1", origin)).toBe(false);
+    expect(await bridge.startFromSlack("test utf-8 handling", origin)).toBe(false);
+    expect(await bridge.startFromSlack("take SHA-256 out of the hasher", origin)).toBe(false);
     expect(await bridge.startFromSlack("take a look at this", origin)).toBe(false);
+    expect(await bridge.startFromSlack("Take BUG-1", origin)).toBe(true);
   });
 
   it("Jira jobs never join a DM conversation", async () => {

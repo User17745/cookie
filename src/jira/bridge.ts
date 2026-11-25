@@ -46,7 +46,9 @@ const OVERLAP_MS = 10 * 60_000;
 const MAX_ATTEMPTS = 3;
 const MAX_ATTACHMENT = 20 * 1024 * 1024;
 const PROMPT_COMMENTS = 10;
-const TAKE = /^(take|test)\s+([A-Z][A-Z0-9_]+-\d+)\b[\s:,.-]*([\s\S]*)$/i;
+/** `take BUG-123 …` / `test BUG-123 …`: the key in capitals, so "test utf-8 handling" isn't one. */
+const TAKE = /^(take|test)\s+([A-Z][A-Z0-9_]+-\d+)\b[\s:,.-]*([\s\S]*)$/;
+const TAKE_WORD = /^(?:take|test)\s/i;
 const APPROVE = /^approve\W*$/i;
 /** `send back`, optionally with a reason: `send back: the button is still hidden`. */
 const SEND_BACK = /^send\s+back\b(?:\s*[:,-]\s*|\s+(?:because\s+)?)?([\s\S]*)$/i;
@@ -405,16 +407,16 @@ export class JiraBridge {
    * including when it couldn't start); false for anything else.
    */
   async startFromSlack(text: string, origin: { channel: string; threadTs: string }): Promise<boolean> {
-    const m = TAKE.exec(text.trim());
+    const t = text.trim();
+    // The command word may be capitalised ("Take BUG-1"); the key must be as Jira writes it.
+    const m = TAKE_WORD.test(t) ? TAKE.exec(t.replace(/^\S+/, (w) => w.toLowerCase())) : null;
     if (!m) return false;
-    const key = m[2]!.toUpperCase();
-    const want: JobMode = m[1]!.toLowerCase() === "test" ? "test" : "build";
+    const key = m[2]!;
+    const want: JobMode = m[1] === "test" ? "test" : "build";
     const note = m[3]!.trim();
     const { config, store } = this.#d;
-    if (!config.projects.has(key.split("-")[0]!)) {
-      await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.notWatched(key, [...config.projects.keys()]));
-      return true;
-    }
+    // Not a watched project: an ordinary request ("take SHA-256 out of the hasher"), for the agent.
+    if (!config.projects.has(key.split("-")[0]!)) return false;
     store.setJiraState(`unwatched:${key}`, "");
     const existing = store.findByJira(key, want);
     if (existing) {

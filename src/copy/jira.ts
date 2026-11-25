@@ -17,8 +17,6 @@ export const jiraLines = {
     `On it: ${key} is being worked on in ${permalink ? `<${permalink}|your DM with me>` : "your DM with me"}, where the ticket's comments are copied.`,
   alreadyRunning: (key: string, m: string, permalink: string | undefined, noted = false) =>
     `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}.${noted ? " I've passed your note to it." : ""}`,
-  notWatched: (key: string, projects: string[]) =>
-    `${key} isn't in a project I watch (${projects.join(", ")}). Add it to JIRA_PROJECTS in your worker's settings.`,
   notFound: (key: string, why: string) => `I couldn't open ${key} in Jira: ${why}`,
   closed: (key: string, url: string, status: string) =>
     `${link(url, key)} is closed ("${status}"), so I didn't start. To work on it anyway, comment \`@${brand.handle} build\` or \`@${brand.handle} test\` on it, or say \`take ${key}\` / \`test ${key}\` here.`,
