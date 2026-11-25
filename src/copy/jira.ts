@@ -52,8 +52,9 @@ export const jiraLines = {
   /** After a test result: the reply that matches the verdict first. */
   signOff: (verdict: "pass" | "fail", pass?: string, fail?: string) => {
     const approve = `\`approve\`${pass ? ` (moves it to *${pass}*)` : ""}`;
-    const back = `\`send back\`${fail ? ` (moves it to *${fail}*)` : ""}, optionally with a reason (\`send back: …\`)`;
-    return verdict === "pass" ? `Passed. Reply ${approve} to sign it off, or ${back}.` : `Failed. Reply ${back} to sign it off, or ${approve} to pass it anyway.`;
+    const back = `\`send back\`${fail ? ` (moves it to *${fail}*)` : ""}`;
+    const tip = "To send it back with a reason, write `send back: …`.";
+    return verdict === "pass" ? `Passed. Reply ${approve} to sign it off, or ${back}. ${tip}` : `Failed. Reply ${back} to sign it off, or ${approve} to pass it anyway. ${tip}`;
   },
   nothingToSignOff: "There's no test result here to sign off yet.",
   signedOff: (key: string, pass: boolean, extra: string[]) => `${pass ? "✅ Approved" : "↩️ Sent back"}: ${key}${extra.length ? ` · ${extra.join(" · ")}` : ""}.`,
