@@ -61,8 +61,8 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 | Comment `@cookie …`, `/cookie …`, `/cook …` (as on GitHub) or `cookie: …` (Jira) | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
 | `@cookie build …` / `@cookie test …` (Jira) | Starts that kind of job, whatever the status |
 | `@cookie take BUG-123 …` / `@cookie test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked |
-| `test` in a build job's thread (Slack) | Starts a test job for the same ticket |
-| Remove the `cookie` label | Stops the running job and stops following the ticket |
+| `test` in a build job's thread (Slack) | Starts a test job for the same ticket, or, if it has one, has that job test again against the current PR |
+| Remove the `cookie` label | Stops every job on the ticket and stops following it. Putting the label back follows it again (no new turn unless you add a note) |
 
 - **Only the owner's own actions count.** A label added or a trigger comment written by anyone
   else is ignored by your worker. A bare "cookie" in a sentence ("Cookie banner broken") never counts.
@@ -114,7 +114,12 @@ move that isn't available is reported in Slack with the moves that are:
 
 Unset means "don't move". A QA verdict decides whether work ships, so it waits for a person:
 `approve` / `send back` in the test job's Slack thread, or `@cookie approve` / `@cookie send back` on
-the ticket (exactly those words). A `blocked` result can't be signed off, and a result is signed off once (a new test run gives a
+the ticket (exactly those words). **The QA loop:** `send back` passes the test report, word for word, to the ticket's build job as its
+next message (no AI in between), and says so in the build thread. When the fix is in, `test` in the
+build thread has the same test job test again, against the PR's latest commits. Each new result can
+be signed off once.
+
+A `blocked` result can't be signed off, and a result is signed off once (a new test run gives a
 new one). A test job never owns a PR: a PR link in its result is the one it tested, so it isn't
 announced or watched again.
 
@@ -131,7 +136,7 @@ announced or watched again.
 | PR merged / closed | As today, plus "Reply `test` once it's deployed" | Comment; the merge move |
 | Someone comments on the ticket | "💬 Jira · Name: > text" (restricted comments: a link only) | — |
 | Someone moves the ticket | "🔀 BUG-123 was moved to X by Name" (+ "reply `test`" for a QA status) | — |
-| Ticket closed by someone, or label removed | One line; a running job stops, and nothing more is posted on the ticket | — |
+| Ticket closed (by anyone, including the worker's own sign-off move), or label removed | One line; running jobs stop, and nothing more is posted on the ticket. `approve` / `send back` / `test` in its threads then say so instead of writing | — |
 
 `retry`, `stop`, "how's it going?" and ordinary Slack chat in the thread aren't copied to Jira.
 

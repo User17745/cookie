@@ -108,6 +108,29 @@ export function buildJiraFollowUp(
   ].join("\n");
 }
 
+/** A re-test in an existing test job, against the build job's current PR. */
+export function buildRetest(key: string, prUrl: string | undefined, ctx: PromptContext): string {
+  return [
+    `${ctx.ownerName} asked for ${key} to be tested again${prUrl ? `, against the current state of ${prUrl} (pull its latest commits)` : ""}.`,
+    "Test every acceptance criterion again from the start, not only the ones that failed, and report each as pass or fail with what you saw and what you tested.",
+    "",
+    ...footerLines(ctx),
+  ].join("\n");
+}
+
+/** A test result sent back by the owner: the report, word for word, for the build job to fix. */
+export function buildSentBack(key: string, owner: string, report: string, ctx: PromptContext): string {
+  return [
+    `${owner} sent ${key} back from testing. The test report, word for word:`,
+    "",
+    report.trim(),
+    "",
+    "Fix what failed, push to the same PR (or open one if there isn't one), and say what you changed.",
+    "",
+    ...footerLines(ctx),
+  ].join("\n");
+}
+
 function clip(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n)} [cut here: ${s.length - n} more characters not shown]` : s;
 }

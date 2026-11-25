@@ -14,7 +14,7 @@ import { footerMark, jiraLines } from "../copy/jira.ts";
 import { adfToText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, type JiraEvent, type JobMode } from "./events.ts";
-import { buildJiraFollowUp, buildTicketPrompt, jiraRules } from "./prompt.ts";
+import { buildJiraFollowUp, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
 
 /** The Slack calls the bridge makes (SlackAdapter has them all). */
 export interface JiraSlack {
@@ -80,6 +80,10 @@ export class JiraBridge {
     return `${this.#me?.site ?? ""}/browse/${key}`;
   }
 
+  #commentUrl(key: string, eventId: string): string {
+    return `${this.#url(key)}?focusedCommentId=${eventId.replace(/^comment:/, "")}`;
+  }
+
   #clean(text: string): string {
     return this.#d.redact ? redactText(text) : text;
   }
@@ -115,8 +119,18 @@ export class JiraBridge {
         label: config.trigger,
         keys,
       });
+      let failed = false;
       for (const issue of issues) {
-        const comments = await jira.comments(issue.key);
+        let comments;
+        try {
+          comments = await jira.comments(issue.key);
+        } catch (err) {
+          // One unreadable ticket doesn't hold up the others. The cursor stays put, so it's read again
+          // next time (events already handled are skipped by id).
+          this.#d.log(`couldn't read ${issue.key}'s comments; trying again next poll`, err);
+          failed = true;
+          continue;
+        }
         const events = eventsFor(issue, comments, {
           ownerId: me.accountId,
           trigger: triggerWords(config.trigger),
@@ -126,7 +140,7 @@ export class JiraBridge {
         });
         for (const ev of events) await this.#handleOnce(issue, ev);
       }
-      store.setJiraState("lastPoll", String(now));
+      if (!failed) store.setJiraState("lastPoll", String(now));
       if (this.#down) {
         this.#down = false;
         await this.#dmOwner(jiraLines.jiraBack);
@@ -176,9 +190,14 @@ export class JiraBridge {
           return;
         }
         if (existing) {
+          // The label put back with nothing to do: follow the ticket again, without a turn.
+          if (ev.via === "label" && !ev.text) {
+            await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.followingAgain(ev.key));
+            return;
+          }
           const requester = await this.#requester();
           const note = ev.text || "(handed over again, with no note)";
-          await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(requester.name, ev.raw ?? note, this.#url(ev.key)));
+          await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, ev.raw ?? note, this.#commentUrl(ev.key, ev.id)));
           store.update(existing.id, { jiraPost: 1 });
           await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, (ctx) =>
             buildJiraFollowUp(ev.key, [{ who: requester.name, text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
@@ -207,7 +226,7 @@ export class JiraBridge {
         const waiting = this.#unwatched(ev.key) ? undefined : store.jiraJobs(ev.key).find((r) => r.status === "needs_input");
         const row = waiting ?? this.#watched(ev.key);
         if (!row) return;
-        const url = `${this.#url(ev.key)}?focusedCommentId=${ev.id.replace(/^comment:/, "")}`;
+        const url = this.#commentUrl(ev.key, ev.id);
         const who = ev.by.displayName || "someone";
         if (ev.restricted) {
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.restrictedComment(who, url));
@@ -238,17 +257,17 @@ export class JiraBridge {
         if (!row) return;
         // Each move the worker made is remembered by ticket and status (it can make two in a row).
         const ours = `ourMove:${ev.key}:${ev.to.toLowerCase()}`;
-        if (store.jiraState(ours) === "1" && ev.by.accountId === (await this.#whoami()).accountId) {
-          store.setJiraState(ours, "");
-          return;
-        }
+        const own = store.jiraState(ours) === "1" && ev.by.accountId === (await this.#whoami()).accountId;
+        if (own) store.setJiraState(ours, "");
         const who = ev.by.displayName || "someone";
+        // Closed (by anyone, the worker's own sign-off move included): stop following it.
         if (issue.status === ev.to && issue.statusCategory === "done") {
           store.setJiraState(`unwatched:${ev.key}`, "1");
           await this.#stopAll(ev.key);
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.closedNow(ev.key, ev.to));
           return;
         }
+        if (own) return;
         const qa = isQaStatus(ev.to, config.qaStatuses) && !store.findByJira(ev.key, "test");
         await this.#d.slack.post(row.channel, row.threadTs, qa ? jiraLines.movedToQa(ev.key, ev.to, who) : jiraLines.moved(ev.key, ev.to, who));
         return;
@@ -396,6 +415,11 @@ export class JiraBridge {
   async slackCommand(row: RequestRow, text: string): Promise<boolean> {
     if (!row.jiraKey) return false;
     const t = text.trim();
+    const command = APPROVE.test(t) || SEND_BACK.test(t) || (TEST.test(t) && row.jiraMode !== "test");
+    if (command && this.#unwatched(row.jiraKey)) {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unfollowed(row.jiraKey));
+      return true;
+    }
     if (APPROVE.test(t) || SEND_BACK.test(t)) {
       await this.verdict(row.jiraMode === "test" ? row : (this.#d.store.findByJira(row.jiraKey, "test") ?? row), APPROVE.test(t));
       return true;
@@ -403,7 +427,14 @@ export class JiraBridge {
     if (TEST.test(t)) {
       const existing = this.#d.store.findByJira(row.jiraKey, "test");
       if (existing && existing.id !== row.id) {
-        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.alreadyRunning(row.jiraKey, "test", existing.permalink ?? undefined));
+        // A re-test (e.g. after a fix): the same test job tests again, against the current PR.
+        const requester = await this.#requester();
+        const prUrl = row.prUrl ?? undefined;
+        this.#d.store.update(existing.id, { jiraPost: 1 });
+        await this.#d.supervisor.submitFollowUp(existing, requester, ["Test it again"], undefined, undefined, (ctx) =>
+          buildRetest(row.jiraKey!, prUrl, ctx),
+        );
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.retesting(row.jiraKey, existing.permalink ?? undefined));
         return true;
       }
       if (existing) return false; // "test" inside the test job's own thread: an ordinary message.
@@ -447,10 +478,31 @@ export class JiraBridge {
     }
     const requester = await this.#requester();
     const extra: string[] = [];
-    await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass)), requester.name);
-    const target = pass ? this.#d.config.moves.pass : this.#d.config.moves.fail;
-    if (target) extra.push(await this.#move(key, target));
+    try {
+      await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass)), requester.name);
+    } catch (err) {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
+      return;
+    }
+    // Signed off once the comment is on the ticket, so trying again never posts it twice.
     this.#d.store.update(row.id, { jiraSigned: 1 });
+    const target = pass ? this.#d.config.moves.pass : this.#d.config.moves.fail;
+    if (target) {
+      try {
+        extra.push(await this.#move(key, target));
+      } catch (err) {
+        extra.push(jiraLines.moveFailed(target, errText(err)));
+      }
+    }
+    // Sent back: the test report goes, word for word, to the build job as its next message.
+    const build = pass ? undefined : this.#d.store.findByJira(key, "build");
+    const report = this.#d.store.jiraState(`qaReport:${row.id}`);
+    if (build && report) {
+      this.#d.store.update(build.id, { jiraPost: 1 });
+      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, (ctx) => buildSentBack(key, requester.name, report, ctx));
+      await this.#d.slack.post(build.channel, build.threadTs, jiraLines.sentBackToBuild(key, row.permalink ?? undefined));
+      extra.push(jiraLines.reportPassed);
+    }
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.signedOff(key, pass, extra));
   }
 
@@ -494,6 +546,7 @@ export class JiraBridge {
     let tail = "";
     if (mode(row) === "test" && info.result.qa) {
       this.#d.store.update(row.id, { jiraQa: info.result.qa, jiraSigned: 0 });
+      this.#d.store.setJiraState(`qaReport:${row.id}`, this.#clean(info.reply));
       if (info.result.qa !== "blocked") tail = `\n${jiraLines.signOff(info.result.qa, config.moves.pass, config.moves.fail)}`;
     }
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), extra) + tail);
@@ -548,14 +601,21 @@ export class JiraBridge {
     this.#d.store.markJiraSeen(`comment:${id}`);
   }
 
-  /** Makes a move by transition or status name. Returns a short line saying what happened. */
+  /** Makes a move by transition or status name. Returns a short line saying what happened (never throws for a refused move). */
   async #move(key: string, name: string): Promise<string> {
     const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
     const options = await this.#d.jira.transitions(key);
     const t = options.find((o) => norm(o.name) === norm(name)) ?? options.find((o) => norm(o.to) === norm(name));
     if (!t) return jiraLines.moveUnavailable(name, options.map((o) => o.to));
-    this.#d.store.setJiraState(`ourMove:${key}:${t.to.toLowerCase()}`, "1");
-    await this.#d.jira.transition(key, t.id);
+    const ours = `ourMove:${key}:${t.to.toLowerCase()}`;
+    this.#d.store.setJiraState(ours, "1");
+    try {
+      await this.#d.jira.transition(key, t.id);
+    } catch (err) {
+      // Not moved: a later move to this status by someone else must still be announced.
+      this.#d.store.setJiraState(ours, "");
+      return jiraLines.moveFailed(name, errText(err));
+    }
     return jiraLines.movedTo(t.to);
   }
 }

@@ -27,7 +27,7 @@ export const jiraLines = {
   restrictedComment: (who: string, url: string) => `💬 *Jira* · ${who} left a restricted comment. <${url}|Open it in Jira>.`,
   sentAsAnswer: "↪️ Sent to the agent as an answer.",
   notAnAnswer: (who: string) =>
-    `Not sent to the agent: from Jira, only the reporter, the assignee or you can answer its questions. Reply here to pass on what ${who} said.`,
+    `Not sent to the agent: from Jira, only the reporter or you can answer its questions. Reply here to pass on what ${who} said.`,
   moved: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}.`,
   movedToQa: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}. Reply \`test\` here to have it tested.`,
   closedNow: (key: string, to: string) => `🔀 ${key} is now *${to}* (closed). I've stopped following it.`,
@@ -41,6 +41,13 @@ export const jiraLines = {
   answerCopied: (key: string, url: string) => `↪️ Copied to ${link(url, key)} and sent to the agent as an answer.`,
   alreadySigned: "This test result is already signed off. A new test run gives a new result to sign off.",
   moveFailed: (name: string, why: string) => `couldn't move it to "${name}": ${why}`,
+  followingAgain: (key: string) => `🏷️ Following ${key} again. Reply here, or comment \`@${brand.handle} …\` on the ticket, to give it more to do.`,
+  unfollowed: (key: string) =>
+    `You stopped following ${key} (the label came off, or it was closed), so nothing more goes on the ticket. Put the label back, or say \`take ${key}\` / \`test ${key}\`, to follow it again.`,
+  retesting: (key: string, permalink: string | undefined) => `🧪 Testing ${key} again in ${permalink ? `<${permalink}|its test thread>` : "its test thread"}.`,
+  sentBackToBuild: (key: string, permalink: string | undefined) =>
+    `↩️ ${key} was sent back from ${permalink ? `<${permalink}|testing>` : "testing"}. The test report went to the agent, word for word, to fix. Reply \`test\` here once the fix is in to test it again.`,
+  reportPassed: "the report went to the build job to fix",
   postFailed: (key: string, why: string) => `⚠️ I couldn't post this on ${key}: ${why}`,
   /** After a test result: the reply that matches the verdict first. */
   signOff: (verdict: "pass" | "fail", pass?: string, fail?: string) => {

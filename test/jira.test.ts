@@ -37,6 +37,8 @@ class FakeJira implements JiraPort {
     { id: "11", name: "To Do-Bugs and Development", to: "To Do-Bugs and Development" },
   ];
   down: Error | null = null;
+  failComments = new Set<string>();
+  failTransition = false;
   #n = 1000;
   now: () => number;
   constructor(now: () => number) {
@@ -94,12 +96,14 @@ class FakeJira implements JiraPort {
     return structuredClone(i);
   }
   async comments(key: string) {
+    if (this.failComments.has(key)) throw new Error("500 from Jira");
     return structuredClone(this.commentsBy.get(key) ?? []);
   }
   async transitions() {
     return this.transitionsList;
   }
   async transition(key: string, id: string) {
+    if (this.failTransition) throw new Error("transition refused");
     const t = this.transitionsList.find((x) => x.id === id)!;
     this.moves.push({ key, to: t.to });
     this.move(key, t.to, OWNER);
@@ -489,7 +493,7 @@ describe("JiraBridge", () => {
     expect(t3.sent.at(-1)!.prompt).toContain("Priya: Version 4.2 on Android");
   });
 
-  it("from Jira, only the reporter, assignee or owner can answer; others are only copied", async () => {
+  it("from Jira, only the reporter or owner can answer; others are only copied", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     now += 60_000;
@@ -772,6 +776,107 @@ describe("JiraBridge", () => {
     jira.label("BUG-1", OWNER);
     await bridge.poll();
     expect(slack.last()).toContain("is closed");
+  });
+
+  it("send back passes the test report to the build job; `test` re-tests in the same test job", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `- Login on iPad: fail, the button is hidden${result({ status: "done", qa: "fail" })}`);
+    await bridge.slackCommand(store.get(test.id)!, "send back");
+    // The build job got the report word for word, and the ticket was moved back.
+    expect(t3.sent.at(-1)).toMatchObject({ threadId: "t1" });
+    expect(t3.sent.at(-1)!.prompt).toContain("Login on iPad: fail, the button is hidden");
+    expect(t3.sent.at(-1)!.prompt).toContain("sent BUG-1 back from testing");
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "To Do-Bugs and Development" });
+    expect(slack.inThread(build.threadTs).join("\n")).toContain("was sent back from");
+    // The fix lands; `test` in the build thread re-tests in the same test job.
+    await agentSays("t1", "run:2", `Fixed for iPad.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe(true);
+    expect(t3.started).toHaveLength(2);
+    expect(t3.sent.at(-1)).toMatchObject({ threadId: "t2" });
+    expect(t3.sent.at(-1)!.prompt).toContain("tested again, against the current state of https://github.com/org/app/pull/7");
+    // A new result can be signed off again.
+    await agentSays("t2", "run:2", `- Login on iPad: pass${result({ status: "done", qa: "pass" })}`);
+    await bridge.slackCommand(store.get(test.id)!, "approve");
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Tested and Closed" });
+  });
+
+  it("commands after unfollowing say so and write nothing", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `ok${result({ status: "done", qa: "pass" })}`);
+    now += 60_000;
+    jira.label("BUG-1", OWNER, false);
+    await bridge.poll();
+    const posted = jira.posted.length;
+    await bridge.slackCommand(store.get(row.id)!, "approve");
+    expect(jira.posted.length).toBe(posted);
+    expect(slack.last()).toContain("You stopped following BUG-1");
+  });
+
+  it("putting the label back with no note follows again without a turn", async () => {
+    const row = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done" })}`);
+    now += 60_000;
+    jira.label("BUG-1", OWNER, false);
+    await bridge.poll();
+    now += 60_000;
+    jira.label("BUG-1", OWNER);
+    await bridge.poll();
+    expect(t3.sent).toEqual([]);
+    expect(slack.inThread(row.threadTs).at(-1)).toContain("Following BUG-1 again");
+    now += 60_000;
+    jira.say("BUG-1", OTHER, "looks good");
+    await bridge.poll();
+    expect(slack.inThread(row.threadTs).at(-1)).toContain("looks good");
+  });
+
+  it("one unreadable ticket doesn't hold up the others, and is read again later", async () => {
+    jira.add("BUG-2");
+    jira.failComments.add("BUG-1");
+    jira.label("BUG-1", OWNER);
+    jira.label("BUG-2", OWNER);
+    await bridge.poll();
+    expect(store.findByJira("BUG-2")).toBeDefined();
+    expect(store.findByJira("BUG-1")).toBeUndefined();
+    jira.failComments.clear();
+    now += 60_000;
+    await bridge.poll();
+    expect(store.findByJira("BUG-1")).toBeDefined();
+  });
+
+  it("a failed move is reported, and someone's later move to that status is still announced", async () => {
+    const row = await handOver();
+    jira.failTransition = true;
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(slack.last()).toContain("couldn't move it to");
+    jira.failTransition = false;
+    now += 60_000;
+    jira.move("BUG-1", "In Progress", OWNER);
+    await bridge.poll();
+    expect(slack.inThread(row.threadTs).at(-1)).toContain("was moved to *In Progress*");
+  });
+
+  it("the worker's own closing move stops following the ticket", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `ok${result({ status: "done", qa: "pass" })}`);
+    jira.transitionsList = jira.transitionsList.map((t) => t);
+    const origTransition = jira.transition.bind(jira);
+    jira.transition = async (key: string, id: string) => {
+      await origTransition(key, id);
+      if (id === "31") jira.issues.get(key)!.statusCategory = "done";
+    };
+    await bridge.slackCommand(store.get(row.id)!, "approve");
+    now += 60_000;
+    await bridge.poll();
+    expect(slack.inThread(row.threadTs).at(-1)).toContain("closed");
+    now += 60_000;
+    jira.say("BUG-1", OTHER, "after close");
+    await bridge.poll();
+    expect(slack.posts.some((p) => p.text.includes("after close"))).toBe(false);
   });
 
   it("`take` from Slack works on the ticket in the DM and points there", async () => {
