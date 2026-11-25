@@ -1081,7 +1081,7 @@ describe("GithubWatcher", () => {
     expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(1);
   });
 
-  it("after a failed review turn: no extra ping, a card line, CI fixes carry on, and the budget given back to match", async () => {
+  it("after a failed review turn: no extra ping, a card line, every automatic fix waits, and the budget given back to match", async () => {
     await w.announcePr(row, PR);
     gh.snap.findings = [finding({ severity: "minor" })];
     await w.poll();
@@ -1095,12 +1095,9 @@ describe("GithubWatcher", () => {
     await w.poll();
     minutes(4);
     await w.poll();
-    expect(runs.autos.map((a) => a.prompt.split(" ")[0])).toEqual(["AI", "CI"]); // the CI fix still ran
-    expect(slack.updates.at(-1)!.text).toContain("Fixing CI"); // working state while it runs
-    idle();
-    gh.snap.ci = "SUCCESS";
-    await w.poll();
+    expect(runs.autos.map((a) => a.prompt.split(" ")[0])).toEqual(["AI"]); // CI waits too
     expect(slack.updates.at(-1)!.text).toContain("last review fix failed");
+    expect(gh.reruns).toEqual([]);
   });
 
   it("after a failed review turn, the owner writing in Slack lets a fresh turn take its findings", async () => {
@@ -1139,6 +1136,20 @@ describe("GithubWatcher", () => {
     expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
     await w.poll();
     expect(runs.autos).toHaveLength(2); // the same finding, handed out again
+  });
+
+  it("a review turn that asks the owner something stays attached: the answer's turn posts the outcomes", async () => {
+    await w.announcePr(row, PR);
+    const f = finding();
+    gh.snap.findings = [f];
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "Should the retry be 3 or 5?", result: { status: "needs_input" } });
+    store.update("r1", { status: "needs_input" });
+    w.ownerJoined("r1"); // the owner answers in Slack
+    expect(w.isQuiet("r1")).toBe(false); // their answer's reply is posted for them
+    store.update("r1", { status: "running" });
+    await w.afterReply(store.get("r1")!, { reply: "Used 3.", result: { status: "done", findings: [{ url: f.url, outcome: "fixed", reply: "Now 3 retries." }] } });
+    expect(gh.replies).toEqual([{ commentId: f.commentId, body: expect.stringContaining("Now 3 retries.") }]);
   });
 
   describe("/cook comments", () => {
@@ -1390,6 +1401,20 @@ describe("GithubWatcher", () => {
       expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Answered in Slack")]);
     });
 
+    it("in a channel conversation, a /cook answer goes to GitHub and the thread gets a link", async () => {
+      store.update("r1", { channelKind: "channel" });
+      row = store.get("r1")!;
+      await w.announcePr(row, PR);
+      gh.comments_ = [comment({ number: 7, onPr: true })];
+      await w.poll();
+      expect(w.isQuiet("r1")).toBe(true);
+      await w.afterReply(store.get("r1")!, { reply: "Private detail about the repo", result: { status: "answered" }, quiet: true });
+      expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Private detail")]);
+      const last = slack.posts.at(-1)!.text;
+      expect(last).toContain("Answered on GitHub");
+      expect(last).not.toContain("Private detail");
+    });
+
     it("doesn't post an answer that looks like it holds a secret", async () => {
       w = make(["acme/app"]);
       gh.comments_ = [comment()];
@@ -1443,6 +1468,26 @@ class SupT3 implements T3Port {
 }
 
 describe("Supervisor with GitHub support", () => {
+  it("a check-in while a turn runs doesn't count as the owner joining it", async () => {
+    const joined: string[] = [];
+    const t3 = new SupT3();
+    const store = new Store(":memory:");
+    const sup = new Supervisor({
+      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup3-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      store,
+      t3,
+      slack: new SupSlack(),
+      usage: () => null,
+      log: () => {},
+      hooks: { ownerJoined: (id) => void joined.push(id) },
+    });
+    const row = await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["go"] });
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Owner" }, ["how's it going?"]);
+    expect(joined).toEqual([]);
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Owner" }, ["also handle the empty case"]);
+    expect(joined).toEqual([row.id]);
+  });
+
   it("opens a PR with a card, then fixes AI findings without posting in the thread", async () => {
     let now = 5_000_000;
     const workspace = mkdtempSync(path.join(os.tmpdir(), "gh-sup-"));

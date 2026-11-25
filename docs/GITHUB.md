@@ -64,8 +64,9 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      reviews handled, say so in the `/cook`.
    - **An issue or PR that already has a conversation:** the `/cook` continues that conversation,
      in the same Slack thread and the same agent thread.
-     - Your comment is copied into the thread when it's a DM. In a channel, only a link is posted,
-       because people there may not have access to the repo.
+     - When the conversation is a DM, your comment is copied into the thread and so is the answer.
+     - In a channel, only links are posted (to your comment, then to the answer on GitHub), because
+       people there may not have access to the repo.
      - If the agent is busy, the turn runs as soon as it's free.
    - Anywhere else, a new conversation starts in your DM with Cookie. If the issue asks for a change,
      the agent opens a draft PR that says `Closes #N`, and that PR gets the card and review handling.
@@ -150,7 +151,10 @@ relay, and there's no public endpoint.
   - Automatic turns are quiet: no status line, and their reply updates the card instead of being
     posted.
   - If you write in the thread while one runs, the reply is for you and is posted as usual. Its
-    replies on the GitHub threads are still posted.
+    replies on the GitHub threads are still posted. A check-in ("how's it going?") or a side
+    question doesn't count.
+  - If a review turn asks you something, your answer's turn finishes that review. Its replies on
+    the GitHub threads are posted when it ends.
   - If an automatic turn fails or needs something from you, its reply is posted, tagging you.
   - **A failed review turn** isn't run again by itself, because a failing agent would ping you every
     minute.
@@ -160,7 +164,8 @@ relay, and there's no public endpoint.
       waiting in the queue), or the worker restarted.
     - Its findings count as not handled again, so Ready waits and nothing is lost. The budget it used
       (a round, or a polish turn) is given back.
-    - Automatic review fixes on that PR wait. CI fixes carry on.
+    - Every automatic fix on that PR waits, CI included, so nothing replaces the turn `retry` would
+      run.
     - `retry` runs that same turn again. It's still quiet: no status line, and its replies are still
       posted.
     - `resume` hands its findings to a fresh turn. So does writing anything else in the thread.

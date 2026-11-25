@@ -222,7 +222,11 @@ export class Supervisor {
     source: "slack" | "github" = "slack",
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
-    if (source === "slack") this.#d.hooks.ownerJoined?.(row.id);
+    // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
+    // or a side question answered on its own).
+    const joined = () => {
+      if (source === "slack") this.#d.hooks.ownerJoined?.(row.id);
+    };
     const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs }));
 
     if (row.status === "running" && row.t3ThreadId) {
@@ -236,6 +240,7 @@ export class Supervisor {
       if (!attachments?.length && (await this.#btw(row, messages, since))) return;
       const current = store.get(row.id)!;
       if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source);
+      joined();
       try {
         await t3.send(row.t3ThreadId, prompt);
         store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt });
@@ -247,6 +252,7 @@ export class Supervisor {
       return;
     }
 
+    joined();
     if (row.status === "queued") {
       // Not started yet: fold the follow-up into the waiting prompt.
       const merged = `${row.pendingPrompt ?? ""}\n\n${prompt}`;

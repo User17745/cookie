@@ -99,7 +99,11 @@ export class GithubWatcher implements SupervisorHooks {
   /** True while an automatic turn runs: no status line, and the reply goes to the card, not the thread. */
   isQuiet(requestId: string): boolean {
     const o = this.#d.gstore.origin(requestId);
-    return !!o && !o.joined && (o.kind === "review" || o.kind === "ci");
+    if (!o || o.joined) return false;
+    if (o.kind === "review" || o.kind === "ci") return true;
+    // A /cook answered in a channel conversation: people there may not see the repo, so the answer
+    // goes to GitHub and the thread gets a link (see afterReply).
+    return this.#d.store.get(requestId)?.channelKind !== "dm";
   }
 
   /**
@@ -122,6 +126,11 @@ export class GithubWatcher implements SupervisorHooks {
     // A review or CI turn: while it runs, the owner's message joins it. Kept after a failed review turn
     // (for `retry`) but the conversation is idle: the owner's message is a turn of its own.
     const row = this.#d.store.get(requestId);
+    // The owner answering a review turn's question: that answer's turn finishes the review.
+    if (row?.status === "needs_input" && o.kind === "review") {
+      this.#d.gstore.joinOrigin(requestId);
+      return;
+    }
     if (row && row.status !== "running" && row.status !== "queued") {
       // After a failed review turn the owner moved on in Slack: their findings (already counted as not
       // handled) go to a fresh automatic turn next time, rather than staying stopped for good.
@@ -131,7 +140,7 @@ export class GithubWatcher implements SupervisorHooks {
   }
 
   /** A turn ended: post the agent's answers on GitHub for turns GitHub started, and keep score. */
-  async afterReply(row: RequestRow, info: { reply: string; result: AgentResult | null }): Promise<void> {
+  async afterReply(row: RequestRow, info: { reply: string; result: AgentResult | null; quiet?: boolean }): Promise<void> {
     const { gstore } = this.#d;
     const origin = gstore.origin(row.id);
     if (!origin) return;
@@ -162,6 +171,8 @@ export class GithubWatcher implements SupervisorHooks {
       }
       // A turn that worked (a `retry` of a failed one, too): its findings are handled.
       gstore.markSeen(...items);
+      // It asked the owner something: still attached, so the turn that answers it posts the outcomes.
+      if (info.result.status === "needs_input") gstore.setOrigin({ ...origin, joined: 1 });
       if (watch?.stuck === "failed") gstore.updateWatch(row.id, { stuck: null });
       await this.#postFindingReplies(row, origin, info.result);
     }
@@ -172,6 +183,10 @@ export class GithubWatcher implements SupervisorHooks {
     }
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) {
       await this.#postAnswer(row, origin, origin.joined ? ghLines.answeredInSlack : info.reply);
+      if (info.quiet) {
+        const where = origin.commentKind === "review" ? `https://github.com/${origin.repo}/pull/${origin.number}` : `https://github.com/${origin.repo}/issues/${origin.number}`;
+        await this.#d.slack.post(row.channel, anchorOf(row), ghLines.answeredOnGithub(where, `${origin.repo}#${origin.number}`)).catch(() => {});
+      }
     }
   }
 
@@ -312,9 +327,10 @@ export class GithubWatcher implements SupervisorHooks {
     if (fresh.length || bodyReviews.length || isFailing(snap.ci)) patch.readySha = null;
     let started = false;
 
-    if (mine && !w.paused && idle && !firstLook) {
-      // A failed review turn waits for `retry` or `resume`; CI fixes don't.
-      if ((fresh.length || bodyReviews.length) && w.stuck !== "failed") {
+    // A failed review turn holds every automatic fix on the PR until `retry` or `resume`, so nothing
+    // replaces the turn `retry` would run.
+    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed") {
+      if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
           if (w.stuck === "rounds" || (await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds)))) patch.stuck = "rounds";
