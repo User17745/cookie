@@ -109,9 +109,10 @@ export function buildJiraFollowUp(
 }
 
 /** A re-test in an existing test job, against the build job's current PR. */
-export function buildRetest(key: string, prUrl: string | undefined, ctx: PromptContext): string {
+export function buildRetest(key: string, prUrl: string | undefined, ctx: PromptContext, note?: string): string {
   return [
     `${ctx.ownerName} asked for ${key} to be tested again${prUrl ? `, against the current state of ${prUrl} (pull its latest commits)` : ""}.`,
+    ...(note ? [`${ctx.ownerName}'s note: ${note}`] : []),
     "Test every acceptance criterion again from the start, not only the ones that failed, and report each as pass or fail with what you saw and what you tested.",
     "",
     ...footerLines(ctx),

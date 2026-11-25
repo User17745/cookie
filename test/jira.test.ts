@@ -586,7 +586,7 @@ describe("JiraBridge", () => {
   it("test jobs run in their own thread and wait for sign-off before moving", async () => {
     const build = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
-    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe(true);
+    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
     const test = store.findByJira("BUG-1", "test")!;
     expect(test.id).not.toBe(build.id);
     expect(t3.started).toHaveLength(2);
@@ -748,7 +748,7 @@ describe("JiraBridge", () => {
   it("an answer on the ticket goes to the job that asked, not the latest one", async () => {
     const build = await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
-    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe(true); // a newer test job
+    expect(await bridge.startFromSlack("test BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" })).toBe(true); // a newer test job
     now += 60_000;
     jira.say("BUG-1", REPORTER, "4.2");
     await bridge.poll();
@@ -799,7 +799,7 @@ describe("JiraBridge", () => {
     await agentSays("t1", "run:2", `Fixed for iPad.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
     // The fix is in: the ticket goes forward again.
     expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Development Done" });
-    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe(true);
+    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
     expect(t3.started).toHaveLength(2);
     expect(t3.sent.at(-1)).toMatchObject({ threadId: "t2" });
     expect(t3.sent.at(-1)!.prompt).toContain("tested again, against the current state of https://github.com/org/app/pull/7");
@@ -946,6 +946,74 @@ describe("JiraBridge", () => {
     expect(await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"])).toBe("held");
     expect(slack.last()).toContain("haven't sent it to the agent");
     expect(store.get(row.id)!.status).toBe("needs_input");
+  });
+
+  it("while a job waits on questions, 'approve' is an answer, not a command", async () => {
+    const row = await handOver();
+    await agentSays("t1", "run:1", `Go with option A?${result({ status: "needs_input" })}`);
+    expect(await bridge.slackCommand(store.get(row.id)!, "approve")).toBe(false);
+    expect(await bridge.slackCommand(store.get(row.id)!, "send back the user to /login")).toBe(false);
+  });
+
+  it("sign-off in a build thread points to the test thread, without a ✅", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(await bridge.slackCommand(store.get(build.id)!, "approve")).toBe("refused");
+    expect(slack.last()).toContain("Reply `test` here");
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `pass${result({ status: "done", qa: "pass" })}`);
+    expect(await bridge.slackCommand(store.get(build.id)!, "approve")).toBe("refused");
+    expect(slack.posts.at(-1)).toMatchObject({ threadTs: build.threadTs });
+    expect(slack.last()).toContain("its test thread");
+    expect(await bridge.slackCommand(store.get(test.id)!, "approve")).toBe("done");
+  });
+
+  it("`test` in an idle test thread re-tests; while it runs it says so", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    expect(await bridge.slackCommand(store.get(row.id)!, "test")).toBe("refused");
+    expect(slack.last()).toContain("A test is running");
+    await agentSays("t1", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
+    expect(await bridge.slackCommand(store.get(row.id)!, "test")).toBe("done");
+    expect(t3.sent.at(-1)!.prompt).toContain("asked for BUG-1 to be tested again");
+    expect(store.get(row.id)!.jiraQa).toBeNull();
+  });
+
+  it("`@cookie test` on Jira re-tests the same way, with the note", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    await agentSays("t2", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
+    now += 60_000;
+    jira.say("BUG-1", OWNER, "@cookie test check the iPad too");
+    await bridge.poll();
+    const test = store.findByJira("BUG-1", "test")!;
+    expect(test.jiraQa).toBeNull();
+    expect(t3.sent.at(-1)).toMatchObject({ threadId: "t2" });
+    expect(t3.sent.at(-1)!.prompt).toContain("against the current state of https://github.com/org/app/pull/7");
+    expect(t3.sent.at(-1)!.prompt).toContain("Abhishek's note: check the iPad too");
+  });
+
+  it("a ticket that can't be read 3 times is skipped, once, with a DM", async () => {
+    jira.failComments.add("BUG-1");
+    jira.label("BUG-1", OWNER);
+    for (let i = 0; i < 4; i++) {
+      await bridge.poll();
+      now += 60_000;
+    }
+    expect(slack.posts.filter((p) => p.text.includes("couldn't read BUG-1 3 times"))).toHaveLength(1);
+  });
+
+  it("back in QA after a fix, the thread offers a re-test", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    await agentSays("t2", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
+    now += 60_000;
+    jira.move("BUG-1", "Ready for QA", OTHER);
+    await bridge.poll();
+    expect(slack.last()).toContain("Reply `test`");
   });
 
   it("`take` from Slack works on the ticket in the DM and points there", async () => {

@@ -58,6 +58,8 @@ export class JiraBridge {
   #polling = false;
   #down = false;
   readonly #attempts = new Map<string, number>();
+  /** Polls in a row a ticket's comments couldn't be read. */
+  readonly #ticketFailures = new Map<string, number>();
 
   constructor(deps: JiraBridgeDeps) {
     this.#d = { now: Date.now, log: (m, e) => console.log(`${brand.tag} jira: ${m}`, e ?? ""), ...deps };
@@ -127,11 +129,15 @@ export class JiraBridge {
           comments = await jira.comments(issue.key);
         } catch (err) {
           // One unreadable ticket doesn't hold up the others. The cursor stays put, so it's read again
-          // next time (events already handled are skipped by id).
-          this.#d.log(`couldn't read ${issue.key}'s comments; trying again next poll`, err);
-          failed = true;
+          // next time (events already handled are skipped by id); after 3 tries it's skipped, and said.
+          const n = (this.#ticketFailures.get(issue.key) ?? 0) + 1;
+          this.#ticketFailures.set(issue.key, n);
+          this.#d.log(`couldn't read ${issue.key}'s comments (try ${n})`, err);
+          if (n < MAX_ATTEMPTS) failed = true;
+          else if (n === MAX_ATTEMPTS) await this.#dmOwner(jiraLines.ticketUnreadable(issue.key, errText(err))).catch(() => {});
           continue;
         }
+        this.#ticketFailures.delete(issue.key);
         const events = eventsFor(issue, comments, {
           ownerId: me.accountId,
           trigger: triggerWords(config.trigger),
@@ -195,6 +201,16 @@ export class JiraBridge {
           // The label put back with nothing to do: follow the ticket again, without a turn.
           if (ev.via === "label" && !ev.text) {
             await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.followingAgain(ev.key));
+            return;
+          }
+          // Handed to a test job again: a re-test, the same as `test` in Slack.
+          if (mode(existing) === "test") {
+            await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || "someone", this.#clean(ev.raw ?? ev.text), this.#commentUrl(ev.key, ev.id)));
+            if (existing.status === "running" || existing.status === "queued") {
+              await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.testRunning);
+              return;
+            }
+            await this.#retest(existing, ev.text);
             return;
           }
           const requester = await this.#requester();
@@ -271,7 +287,8 @@ export class JiraBridge {
           return;
         }
         if (own) return;
-        const qa = isQaStatus(ev.to, config.qaStatuses) && !store.findByJira(ev.key, "test");
+        const testJob = store.findByJira(ev.key, "test");
+        const qa = isQaStatus(ev.to, config.qaStatuses) && !(testJob && (testJob.status === "running" || testJob.status === "queued"));
         await this.#d.slack.post(row.channel, row.threadTs, qa ? jiraLines.movedToQa(ev.key, ev.to, who) : jiraLines.moved(ev.key, ev.to, who));
         return;
       }
@@ -414,40 +431,58 @@ export class JiraBridge {
 
   // ---- Slack replies in a job's thread -------------------------------------------------------
 
-  /** `approve`, `send back` or `test` in a job's thread. True when it was one of them. */
-  async slackCommand(row: RequestRow, text: string): Promise<boolean> {
-    if (!row.jiraKey) return false;
+  /**
+   * `approve`, `send back` or `test` in a job's thread. "done" when it worked (the worker reacts ✅),
+   * "refused" when it was a command that couldn't run (the reason is posted in this thread), false
+   * when it isn't a command here and goes to the agent as an ordinary message.
+   *
+   * - While a job waits on its questions, every reply is an answer, even "approve".
+   * - Sign-off (`approve`, `send back`) only in a test job's thread; in a build thread it points there.
+   * - `test` in a build thread starts the test job, or re-tests in it; in an idle test thread it re-tests.
+   */
+  async slackCommand(row: RequestRow, text: string): Promise<"done" | "refused" | false> {
+    if (!row.jiraKey || row.status === "needs_input") return false;
+    const key = row.jiraKey;
     const t = text.trim();
-    const command = APPROVE.test(t) || SEND_BACK.test(t) || (TEST.test(t) && row.jiraMode !== "test");
-    if (command && this.#unwatched(row.jiraKey)) {
-      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unfollowed(row.jiraKey));
-      return true;
+    const signOff = APPROVE.test(t) || SEND_BACK.test(t);
+    const test = TEST.test(t);
+    if (!signOff && !test) return false;
+    const say = (line: string) => this.#d.slack.post(row.channel, row.threadTs, line);
+    if (this.#unwatched(key)) {
+      await say(jiraLines.unfollowed(key));
+      return "refused";
     }
-    if (APPROVE.test(t) || SEND_BACK.test(t)) {
-      const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
-      await this.verdict(row.jiraMode === "test" ? row : (this.#d.store.findByJira(row.jiraKey, "test") ?? row), APPROVE.test(t), reason);
-      return true;
-    }
-    if (TEST.test(t)) {
-      const existing = this.#d.store.findByJira(row.jiraKey, "test");
-      if (existing && existing.id !== row.id) {
-        // A re-test (e.g. after a fix): the same test job tests again, against the current PR.
-        const requester = await this.#requester();
-        const prUrl = row.prUrl ?? undefined;
-        // The old result is void once a re-test starts.
-        this.#d.store.update(existing.id, { jiraPost: 1, jiraQa: null, jiraSigned: 0 });
-        await this.#d.supervisor.submitFollowUp(existing, requester, ["Test it again"], undefined, undefined, (ctx) =>
-          buildRetest(row.jiraKey!, prUrl, ctx),
-        );
-        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.retesting(row.jiraKey, existing.permalink ?? undefined));
-        return true;
+    const testJob = row.jiraMode === "test" ? row : this.#d.store.findByJira(key, "test");
+    if (signOff) {
+      if (row.jiraMode !== "test") {
+        await say(jiraLines.signOffElsewhere(key, testJob?.permalink ?? undefined));
+        return "refused";
       }
-      if (existing) return false; // "test" inside the test job's own thread: an ordinary message.
-      const issue = await this.#d.jira.issue(row.jiraKey);
-      await this.startJob({ issue, mode: "test", instruction: "", via: "Slack", origin: { channel: row.channel, threadTs: row.threadTs } });
-      return true;
+      const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
+      return (await this.verdict(row, APPROVE.test(t), reason)) ? "done" : "refused";
     }
-    return false;
+    // test
+    if (testJob) {
+      if (testJob.status === "running" || testJob.status === "queued") {
+        await say(jiraLines.testRunning);
+        return "refused";
+      }
+      await this.#retest(testJob, "");
+      if (testJob.id !== row.id) await say(jiraLines.retesting(key, testJob.permalink ?? undefined));
+      return "done";
+    }
+    const issue = await this.#d.jira.issue(key);
+    await this.startJob({ issue, mode: "test", instruction: "", via: "Slack", origin: { channel: row.channel, threadTs: row.threadTs } });
+    return "done";
+  }
+
+  /** The test job tests again, against the build job's current PR. The old result is void. */
+  async #retest(testJob: RequestRow, note: string): Promise<void> {
+    const key = testJob.jiraKey!;
+    const requester = await this.#requester();
+    const prUrl = this.#d.store.findByJira(key, "build")?.prUrl ?? undefined;
+    this.#d.store.update(testJob.id, { jiraPost: 1, jiraQa: null, jiraSigned: 0 });
+    await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, (ctx) => buildRetest(key, prUrl, ctx, note && this.#clean(note)));
   }
 
   /**
@@ -472,24 +507,25 @@ export class JiraBridge {
   }
 
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
-  async verdict(row: RequestRow, pass: boolean, reason?: string): Promise<void> {
+  /** True when it was signed off; false when it couldn't be (the reason is posted). */
+  async verdict(row: RequestRow, pass: boolean, reason?: string): Promise<boolean> {
     const key = row.jiraKey!;
     if (this.#unwatched(key)) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unfollowed(key));
-      return;
+      return false;
     }
     // Only the latest finished result counts: not while a test runs (its old result is void).
     if (row.status === "running" || row.status === "queued") {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.testRunning);
-      return;
+      return false;
     }
     if (row.jiraMode !== "test" || !row.jiraQa || row.jiraQa === "blocked") {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.nothingToSignOff);
-      return;
+      return false;
     }
     if (row.jiraSigned) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.alreadySigned);
-      return;
+      return false;
     }
     const requester = await this.#requester();
     const extra: string[] = [];
@@ -497,7 +533,7 @@ export class JiraBridge {
       await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass, reason && this.#clean(reason))), requester.name);
     } catch (err) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
-      return;
+      return false;
     }
     // Signed off once the comment is on the ticket, so trying again never posts it twice.
     this.#d.store.update(row.id, { jiraSigned: 1 });
@@ -521,6 +557,7 @@ export class JiraBridge {
       extra.push(jiraLines.reportPassed);
     }
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.signedOff(key, pass, extra));
+    return true;
   }
 
   // ---- After the agent replies, and PR events ------------------------------------------------
@@ -555,7 +592,7 @@ export class JiraBridge {
         const started = await this.#startMove(row, false);
         if (started) extra.push(started);
       }
-      const fixedAfterSendBack = status === "done" && !!row.prUrl && this.#d.store.jiraState(`sentBack:${row.id}`) === "1";
+      const fixedAfterSendBack = (status === "done" || status === "answered") && !!row.prUrl && this.#d.store.jiraState(`sentBack:${row.id}`) === "1";
       if (mode(row) === "build" && (info.prOpened || fixedAfterSendBack) && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
       if (fixedAfterSendBack) this.#d.store.setJiraState(`sentBack:${row.id}`, "");
     } catch (err) {

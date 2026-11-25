@@ -182,7 +182,7 @@ export class Store {
       outputTokens INTEGER, reasoningTokens INTEGER, usageSource TEXT,
       durationMs INTEGER, prUrl TEXT, createdAt INTEGER NOT NULL);`);
     // Jira: events already handled (changelog entries, comments, and the worker's own comments), and
-    // small bits of state (where polling got to, the last morning summary).
+    // small bits of state (where polling got to, moves it made, unfollowed tickets).
     this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
   }

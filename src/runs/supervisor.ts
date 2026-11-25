@@ -56,10 +56,6 @@ export interface NewRequestInput {
   jiraMode?: string;
 }
 
-/**
- * Optional extras run around each conversation (the Jira integration uses them; see docs/JIRA.md).
- * A hook that throws is logged and never stops the Slack reply.
- */
 /** What afterReply gets. `auto` (set by the GitHub integration) marks a turn nobody typed. */
 export interface AfterReplyInfo {
   reply: string;
@@ -69,6 +65,10 @@ export interface AfterReplyInfo {
   auto?: boolean;
 }
 
+/**
+ * Optional extras run around each conversation (the Jira integration uses them; see docs/JIRA.md).
+ * A hook that throws is logged and never stops the Slack reply.
+ */
 export interface SupervisorHooks {
   /** Standing lines added to every prompt of this conversation. */
   notes?(row: RequestRow): string[] | undefined;

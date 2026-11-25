@@ -108,9 +108,10 @@ export class Worker {
     }
 
     // `approve`, `send back` or `test` in a Jira job's thread.
-    if (existing?.jiraKey && this.#d.jira && texts.length === 1 && (await this.#d.jira.slackCommand(existing, texts[0]!))) {
-      await slack.react(last.channel, last.ts, "white_check_mark");
-      return;
+    if (existing?.jiraKey && this.#d.jira && texts.length === 1) {
+      const done = await this.#d.jira.slackCommand(existing, texts[0]!);
+      if (done === "done") await slack.react(last.channel, last.ts, "white_check_mark");
+      if (done) return;
     }
 
     if (existing) {

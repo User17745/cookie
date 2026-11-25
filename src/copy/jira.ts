@@ -40,7 +40,10 @@ export const jiraLines = {
   receiptPosted: "noted on the ticket",
   answerCopied: (key: string, url: string) => `↪️ Copied to ${link(url, key)} as your answer.`,
   answerHeld: (key: string, why: string) => `⚠️ I couldn't copy your answer to ${key} (${why}), so I haven't sent it to the agent either. Send it again to retry.`,
-  testRunning: "A test is running; sign off once its result is in.",
+  testRunning: "A test is running; wait for its result.",
+  signOffElsewhere: (key: string, permalink: string | undefined) =>
+    permalink ? `Sign off ${key} in <${permalink}|its test thread>, where the result is.` : `${key} has no test result yet. Reply \`test\` here to have it tested.`,
+  ticketUnreadable: (key: string, why: string) => `⚠️ I couldn't read ${key} 3 times in a row, so I'm skipping what happened on it: ${why}`,
   alreadySigned: "This test result is already signed off. A new test run gives a new result to sign off.",
   moveFailed: (name: string, why: string) => `couldn't move it to "${name}": ${why}`,
   followingAgain: (key: string) => `🏷️ Following ${key} again. Reply here, or comment \`@${brand.handle} …\` on the ticket, to give it more to do.`,
