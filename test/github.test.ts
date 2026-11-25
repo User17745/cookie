@@ -379,7 +379,9 @@ class FakeRuns implements GithubRuns {
   }
   async submitNew(input: NewRequestInput) {
     this.news.push(input);
-    return this.store.create({ id: `new${this.news.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: input.requester.id, requesterName: input.requester.name, channelKind: input.channelKind, channelName: null, permalink: null });
+    const row = this.store.create({ id: `new${this.news.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: input.requester.id, requesterName: input.requester.name, channelKind: input.channelKind, channelName: null, permalink: null });
+    input.onCreated?.(row);
+    return row;
   }
   async submitFollowUp(row: RequestRow, _r: Requester, messages: string[]) {
     this.followUps.push({ id: row.id, messages });
@@ -729,12 +731,9 @@ describe("GithubWatcher", () => {
     expect(gh.replies).toHaveLength(1); // the one with a token in it isn't posted
     expect(gh.replies[0]).toEqual({ commentId: fixed.commentId, body: expect.stringContaining("[email]") });
     expect(gh.resolved).toEqual([fixed.threadId]);
-    // Findings outside the diff (not a thread) get one PR comment.
-    expect(gh.posted).toEqual([{ repo: "acme/app", number: 7, body: expect.stringContaining("Moved the import.") }]);
-    expect(gstore.scorecard(0)).toEqual([
-      { bot: "coderabbitai", fixed: 1, pushedBack: 1 },
-      { bot: "unknown", fixed: 1, pushedBack: 0 },
-    ]);
+    // A link this turn wasn't given (review 5) is ignored: nothing posted, nothing counted.
+    expect(gh.posted).toEqual([]);
+    expect(gstore.scorecard(0)).toEqual([{ bot: "coderabbitai", fixed: 1, pushedBack: 1 }]);
   });
 
   it("tries a ping again when Slack didn't take it", async () => {
@@ -1055,6 +1054,30 @@ describe("GithubWatcher", () => {
     expect(gh.resolved).toEqual([f.threadId]);
   });
 
+  it("answers review-body findings it was given with a PR comment", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.botReviews = [{ id: 55, bot: "coderabbitai", state: "COMMENTED", body: "⚠️ Outside diff range comments (1)", commit: "h1" }];
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "done", result: { status: "done", findings: [{ url: `${PR}#pullrequestreview-55`, outcome: "fixed", reply: "Moved the import." }] } });
+    expect(gh.posted).toEqual([{ repo: "acme/app", number: 7, body: expect.stringContaining("Moved the import.") }]);
+  });
+
+  it("doesn't say ready while a review turn failed or the agent is waiting on the owner", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "SUCCESS";
+    store.update("r1", { status: "needs_input" });
+    minutes(11);
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(0);
+    gstore.updateWatch("r1", { stuck: "failed" });
+    store.update("r1", { status: "done" });
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(0);
+    gstore.updateWatch("r1", { stuck: null });
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(1);
+  });
+
   describe("/cook comments", () => {
     const comment = (over: Partial<GhComment> = {}): GhComment => ({
       id: 501,
@@ -1270,6 +1293,23 @@ describe("GithubWatcher", () => {
       gh.comments_ = [comment({ number: 21, onPr: true })];
       await w.poll();
       expect(gstore.watch("new1")).toBeUndefined();
+    });
+
+    it("ties the GitHub destination before the turn starts, so a Slack message while it starts stays in Slack", async () => {
+      w = make(["acme/app"]);
+      gh.comments_ = [comment()];
+      // The owner replies in the new DM thread the moment the conversation exists.
+      const submit = runs.submitNew.bind(runs);
+      runs.submitNew = async (input) => {
+        const created = await submit(input);
+        w.ownerJoined(created.id);
+        store.update(created.id, { status: "running" });
+        w.ownerJoined(created.id);
+        return created;
+      };
+      await w.poll();
+      await w.afterReply(store.get("new1")!, { reply: "uses the Slack note", result: { status: "answered" } });
+      expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Answered in Slack")]);
     });
 
     it("doesn't post an answer that looks like it holds a secret", async () => {

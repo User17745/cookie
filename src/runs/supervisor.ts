@@ -49,6 +49,8 @@ export interface NewRequestInput {
   transcript?: Array<{ who: string; text: string }>;
   /** Local paths of files attached to the message(s). */
   attachments?: string[];
+  /** Called as soon as the request exists, before its turn starts (GitHub ties its origin to it). */
+  onCreated?: (row: RequestRow) => void;
 }
 
 /**
@@ -194,6 +196,7 @@ export class Supervisor {
       topLevel: input.topLevel ? 1 : 0,
       solo: input.solo ? 1 : 0,
     });
+    input.onCreated?.(row);
     mkdirSync(this.outputsDir(id), { recursive: true });
     const prompt = buildInitialPrompt(
       this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, attachments: input.attachments }),

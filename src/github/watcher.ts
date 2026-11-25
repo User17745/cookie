@@ -76,6 +76,8 @@ export class GithubWatcher implements SupervisorHooks {
   #viewer: string | null = null;
   #polling = false;
   #flushing = false;
+  /** Conversations this watcher is handing a /cook to right now (their origin is already set). */
+  readonly #starting = new Set<string>();
   /** Latest snapshot per PR (to know which reviewer wrote a finding when the agent reports on it). */
   readonly #snaps = new Map<string, PrSnapshot>();
 
@@ -107,6 +109,7 @@ export class GithubWatcher implements SupervisorHooks {
    * Slack), and the replies on GitHub threads are still posted when it ends.
    */
   ownerJoined(requestId: string): void {
+    if (this.#starting.has(requestId)) return; // the /cook itself, not the owner writing in Slack
     const o = this.#d.gstore.origin(requestId);
     if (!o) return;
     if (o.kind === "trigger") {
@@ -327,7 +330,7 @@ export class GithubWatcher implements SupervisorHooks {
     const caughtUp = !snap.botReviews.length ? waited >= READY_NO_REVIEW_MS : botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
     const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
     const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
-    if (mine && idle && !started && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
+    if (mine && idle && !started && w.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
       const open = openList(snap, gstore.findings(snap.url));
       if (await this.#ping(row, ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered))) patch.readySha = head;
     }
@@ -406,8 +409,23 @@ export class GithubWatcher implements SupervisorHooks {
     const { gstore } = this.#d;
     const prUrl = gstore.watch(row.id)?.prUrl;
     if (!prUrl || !result?.findings?.length) return;
-    const bots = new Map((this.#snaps.get(prUrl)?.findings ?? []).map((f) => [f.url, f.bot]));
+    const snap = this.#snaps.get(prUrl) ?? (await this.#d.gh.pr(prUrl, this.#d.settings.bots).catch(() => undefined));
+    const byUrl = new Map((snap?.findings ?? []).map((f) => [f.url, f]));
+    const bots = new Map([...byUrl].map(([url, f]) => [url, f.bot]));
+    // Only findings this turn was given: the agent's list can't close any other thread.
+    const given = origin.items ? new Set(JSON.parse(origin.items) as string[]) : null;
+    const wasGiven = (url: string) => {
+      if (!given) return true;
+      const t = byUrl.get(url);
+      if (t) return given.has(`finding:${t.commentId}`);
+      const review = /pullrequestreview-(\d+)/.exec(url)?.[1];
+      return !!review && given.has(`review:${review}`);
+    };
     for (const f of result.findings) {
+      if (!wasGiven(f.url)) {
+        this.#d.log(`ignoring a reply for ${f.url}: not one this turn was given`);
+        continue;
+      }
       gstore.recordFinding({ url: f.url, prUrl, bot: bots.get(f.url) ?? "unknown", outcome: f.outcome, reason: f.reason ?? null });
       const body = githubBody(f.reply ?? (f.outcome === "fixed" ? "Fixed." : `Not changed: ${f.reason ?? "see the PR"}.`));
       if (body) gstore.enqueue({ requestId: row.id, kind: "finding", repo: origin.repo, number: origin.number, commentId: null, url: f.url, outcome: f.outcome, body });
@@ -613,12 +631,18 @@ export class GithubWatcher implements SupervisorHooks {
         gstore.markSeen(ackKey);
       }
       if (row.status === "running" || row.status === "queued") return false;
-      await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })]);
+      // The origin is set before the turn is queued, so a Slack message that arrives while it starts
+      // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
+      gstore.setOrigin({ requestId: row.id, ...origin });
+      this.#starting.add(row.id);
+      try {
+        await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })]);
+      } finally {
+        this.#starting.delete(row.id);
+      }
       // Handled from here, whatever happens next: never queued twice.
       gstore.markSeen(`comment:${c.kind}:${c.id}`);
       if (c.onPr && !gstore.watch(row.id)) await this.#enroll(row.id, c, viewer);
-      // Set after queueing (queueing clears a stale one): the answer goes back to GitHub for this turn only.
-      gstore.setOrigin({ requestId: row.id, ...origin });
       this.#d.log(`/cook on ${c.url} continues ${row.id}`);
       return true;
     }
@@ -639,6 +663,11 @@ export class GithubWatcher implements SupervisorHooks {
         channelKind: "dm",
         messages: [triggerMessage({ url: c.url, repo: c.repo, number: c.number, onPr: issue.isPr, title: issue.title, text })],
         transcript: [],
+        // Tied before its turn starts: a Slack reply in the new thread then joins it, not GitHub.
+        onCreated: (r) => {
+          gstore.link(`${c.repo}#${c.number}`.toLowerCase(), r.id);
+          gstore.setOrigin({ requestId: r.id, ...origin });
+        },
       });
     } catch (err) {
       await slack.post(channel, threadTs, ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
@@ -646,8 +675,6 @@ export class GithubWatcher implements SupervisorHooks {
     }
     // 👀 only once it's really queued.
     await gh.react(c.repo, c, "eyes").catch(() => {});
-    gstore.link(`${c.repo}#${c.number}`.toLowerCase(), created.id);
-    gstore.setOrigin({ requestId: created.id, ...origin });
     if (issue.isPr && issue.author.toLowerCase() === viewer.toLowerCase()) await this.#enroll(created.id, c, viewer, issue.author);
     this.#d.log(`/cook on ${c.url} started ${created.id}`);
     return true;

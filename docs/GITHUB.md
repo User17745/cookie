@@ -40,6 +40,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      - Every AI finding has been handled.
      - Every AI reviewer that reviewed the PR has reviewed the latest commit, or 20 minutes have passed.
      - No person has asked for changes.
+     - No automatic review turn has failed, and the conversation isn't waiting on an answer from you.
 
      The ping lists what's still open for you to decide, with the most urgent first:
      1. Findings the agent was given but didn't answer, marked "not answered". The headline says
@@ -121,6 +122,8 @@ Everything else is ignored, trigger or not. Also:
     instead.
   - On a public repo the full answer is still posted. Writing `/cook` there is an explicit request
     for an answer there.
+- **Only what it was given:** the agent's report can only answer or resolve findings its own turn
+  was handed. A link to any other thread is ignored.
 - **Git safety.** The agent fetches and rebases before it changes a PR branch, and never force-pushes.
 
 ## How it works
@@ -170,7 +173,8 @@ relay, and there's no public endpoint.
   happens on them.
 - **A new `/cook` conversation starts at most once.** 👀 goes on only once it's queued. If starting
   fails, the DM thread says so, and the comment isn't picked up again.
-- **A GitHub answer belongs to one turn, and never carries Slack text.**
+- **A GitHub answer belongs to one turn, and never carries Slack text.** Its destination is saved
+  before the turn is queued.
   - If you write in Slack while a `/cook` turn runs, your message joins that turn, so its reply may
     use what you wrote. The reply stays in Slack, and GitHub gets only "Answered in Slack".
   - If a `/cook` turn never finishes and you then write in Slack, the later reply stays in Slack.
@@ -242,6 +246,14 @@ Jira hooks join that list.
 
 The worker uses whichever account `gh` is signed in as. It runs `gh` from `GH_BIN` or the usual
 install paths.
+
+## Known limits
+
+- **Your push during a CI fix turn.** "The commit a CI fix turn left" is the PR's head when that turn
+  ends. If you push during the turn, your commit counts as the fix and skips the one flaky-job rerun.
+  The cost is at most one extra fix attempt, within the budget.
+- **AI findings on a real PR.** These were tested only from saved answers of real public PRs
+  (`test/fixtures/github/`). CodeRabbit rate-limited the sandbox repo during testing.
 
 ## Later
 
