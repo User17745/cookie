@@ -40,6 +40,7 @@ export const jiraLines = {
   receiptPosted: "noted on the ticket",
   answerCopied: (key: string, url: string) => `↪️ Copied to ${link(url, key)} and sent to the agent as an answer.`,
   alreadySigned: "This test result is already signed off. A new test run gives a new result to sign off.",
+  moveFailed: (name: string, why: string) => `couldn't move it to "${name}": ${why}`,
   postFailed: (key: string, why: string) => `⚠️ I couldn't post this on ${key}: ${why}`,
   /** After a test result: the reply that matches the verdict first. */
   signOff: (verdict: "pass" | "fail", pass?: string, fail?: string) => {

@@ -170,6 +170,11 @@ export class JiraBridge {
         const m: JobMode = ev.mode ?? (latest ? mode(latest) : isQaStatus(issue.status, config.qaStatuses) ? "test" : "build");
         store.setJiraState(`unwatched:${ev.key}`, "");
         const existing = latest ?? store.findByJira(ev.key, m);
+        // A closed ticket asks first: a new job, or the label put back on (a comment to an existing job is deliberate).
+        if (!ev.mode && issue.statusCategory === "done" && (!existing || ev.via === "label")) {
+          await this.#dmOwner(jiraLines.closed(ev.key, this.#url(ev.key), issue.status));
+          return;
+        }
         if (existing) {
           const requester = await this.#requester();
           const note = ev.text || "(handed over again, with no note)";
@@ -180,10 +185,6 @@ export class JiraBridge {
           );
           return;
         }
-        if (!ev.mode && issue.statusCategory === "done") {
-          await this.#dmOwner(jiraLines.closed(ev.key, this.#url(ev.key), issue.status));
-          return;
-        }
         await this.startJob({ issue, mode: m, instruction: ev.text, via: "Jira" });
         return;
       }
@@ -191,7 +192,7 @@ export class JiraBridge {
         const row = store.findByJira(ev.key);
         store.setJiraState(`unwatched:${ev.key}`, "1");
         if (!row) return;
-        if (row.status === "running" || row.status === "queued") await this.#d.supervisor.stop(row);
+        await this.#stopAll(ev.key);
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unlabeled(ev.key, config.trigger));
         return;
       }
@@ -202,7 +203,9 @@ export class JiraBridge {
         return;
       }
       case "comment": {
-        const row = this.#watched(ev.key);
+        // Comments go to the job waiting on its questions, if one is; else the latest job.
+        const waiting = this.#unwatched(ev.key) ? undefined : store.jiraJobs(ev.key).find((r) => r.status === "needs_input");
+        const row = waiting ?? this.#watched(ev.key);
         if (!row) return;
         const url = `${this.#url(ev.key)}?focusedCommentId=${ev.id.replace(/^comment:/, "")}`;
         const who = ev.by.displayName || "someone";
@@ -227,6 +230,7 @@ export class JiraBridge {
           buildJiraFollowUp(ev.key, [{ who, text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
         );
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.sentAsAnswer);
+        await this.#startMove(store.get(row.id)!);
         return;
       }
       case "status": {
@@ -239,7 +243,7 @@ export class JiraBridge {
         const who = ev.by.displayName || "someone";
         if (issue.status === ev.to && issue.statusCategory === "done") {
           store.setJiraState(`unwatched:${ev.key}`, "1");
-          if (row.status === "running" || row.status === "queued") await this.#d.supervisor.stop(row);
+          await this.#stopAll(ev.key);
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.closedNow(ev.key, ev.to));
           return;
         }
@@ -342,7 +346,6 @@ export class JiraBridge {
     try {
       await this.#comment(issue.key, toAdf(jiraLines.receipt(m)), requester.name);
       extra.push(jiraLines.receiptPosted);
-      if (m === "build" && config.moves.start) extra.push(await this.#move(issue.key, config.moves.start));
     } catch (err) {
       extra.push(`couldn't comment on the ticket: ${errText(err)}`);
     }
@@ -425,6 +428,7 @@ export class JiraBridge {
     }
     this.#d.store.update(row.id, { jiraPost: 1 });
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerCopied(row.jiraKey, this.#url(row.jiraKey)));
+    await this.#startMove(row);
     return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ who: requester.name, text }], ctx, { from: "Slack", answer: true });
   }
 
@@ -475,6 +479,11 @@ export class JiraBridge {
         await jira.upload(key, info.media).catch((err) => extra.push(`couldn't attach the files: ${errText(err)}`));
         if (!extra.length) extra.push(`${info.media.length} file${info.media.length === 1 ? "" : "s"} attached`);
       }
+      // Work began (it didn't stop to ask first): the start move, then the PR move.
+      if (status !== "needs_input") {
+        const started = await this.#startMove(row, false);
+        if (started) extra.push(started);
+      }
       if (mode(row) === "build" && info.prOpened && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
     } catch (err) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
@@ -489,12 +498,44 @@ export class JiraBridge {
   }
 
   async #prChanged(row: RequestRow, state: "MERGED" | "CLOSED"): Promise<void> {
-    if (!row.jiraKey || mode(row) !== "build" || !row.prUrl) return;
+    if (!row.jiraKey || mode(row) !== "build" || !row.prUrl || this.#unwatched(row.jiraKey)) return;
     const extra: string[] = [];
-    await this.#whoami();
-    await this.#comment(row.jiraKey, toAdf(jiraLines.prComment(state, row.prUrl)), row.requesterName);
-    if (state === "MERGED" && this.#d.config.moves.merge) extra.push(await this.#move(row.jiraKey, this.#d.config.moves.merge));
+    try {
+      await this.#whoami();
+      await this.#comment(row.jiraKey, toAdf(jiraLines.prComment(state, row.prUrl)), row.requesterName);
+      if (state === "MERGED" && this.#d.config.moves.merge) extra.push(await this.#move(row.jiraKey, this.#d.config.moves.merge));
+    } catch (err) {
+      // Shown, not just logged: the merge is recorded already, so nothing would try this again.
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(row.jiraKey, errText(err)));
+      return;
+    }
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.prMerged(row.jiraKey, extra, state === "MERGED"));
+  }
+
+  /**
+   * The start move (JIRA_ON_START), once per build job, when the agent actually starts work: an
+   * answer to its questions arrived, or a turn ended without questions. Not at pickup, so a ticket the
+   * agent is still asking about doesn't look like it's being worked on. `announce`: say so in Slack.
+   */
+  async #startMove(row: RequestRow, announce = true): Promise<string | undefined> {
+    const target = this.#d.config.moves.start;
+    const key = row.jiraKey;
+    if (!target || !key || mode(row) !== "build" || this.#d.store.jiraState(`started:${row.id}`) === "1" || this.#unwatched(key)) return undefined;
+    this.#d.store.setJiraState(`started:${row.id}`, "1");
+    try {
+      const line = await this.#move(key, target);
+      if (announce) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), [line]));
+      return line;
+    } catch (err) {
+      const line = jiraLines.moveFailed(target, errText(err));
+      if (announce) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), [line]));
+      return line;
+    }
+  }
+
+  /** Stops every running or queued job on a ticket. */
+  async #stopAll(key: string): Promise<void> {
+    for (const r of this.#d.store.jiraJobs(key)) if (r.status === "running" || r.status === "queued") await this.#d.supervisor.stop(r);
   }
 
   // ---- Jira writes -------------------------------------------------------------------------

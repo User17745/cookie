@@ -212,6 +212,11 @@ export class Store {
     ) as RequestRow | undefined;
   }
 
+  /** A ticket's jobs, newest first. */
+  jiraJobs(key: string): RequestRow[] {
+    return this.#db.prepare(`SELECT * FROM requests WHERE jiraKey = ? ORDER BY updatedAt DESC`).all(key) as unknown as RequestRow[];
+  }
+
   /** All Jira jobs, newest first. */
   jiraRequests(): RequestRow[] {
     return this.#db.prepare(`SELECT * FROM requests WHERE jiraKey IS NOT NULL ORDER BY updatedAt DESC`).all() as unknown as RequestRow[];

@@ -427,7 +427,7 @@ describe("JiraBridge", () => {
     expect(slack.posts).toEqual([]);
   });
 
-  it("starts a build job from the label: DM thread, prompt, receipt and start move", async () => {
+  it("starts a build job from the label: DM thread, prompt and receipt; the start move waits for work", async () => {
     const row = await handOver();
     expect(row).toMatchObject({ jiraKey: "BUG-1", jiraMode: "build", channel: "D0OWNER1", status: "running" });
     expect(slack.posts[0]).toMatchObject({ channel: "D0OWNER1", threadTs: null });
@@ -437,6 +437,13 @@ describe("JiraBridge", () => {
     expect(t3.started[0]!.prompt).toContain("This conversation is about Jira ticket BUG-1");
     expect(jira.text()).toContain("Picked up.");
     expect(jira.text()).toContain(`coding agent (${brand.name})`);
+    expect(jira.moves).toEqual([]);
+    // Questions first: still not moved. The answer starts the work, and the move.
+    await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
+    expect(jira.moves).toEqual([]);
+    now += 60_000;
+    jira.say("BUG-1", REPORTER, "4.2");
+    await bridge.poll();
     expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }]);
     // The worker's own move isn't announced back, and polling again starts nothing new.
     now += 60_000;
@@ -667,8 +674,7 @@ describe("JiraBridge", () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
-    expect(slack.last()).toContain("Copied to");
-    expect(slack.last()).toContain("sent to the agent as an answer");
+    expect(slack.inThread(row.threadTs).join("\n")).toContain("and sent to the agent as an answer");
   });
 
   it("after the label comes off, nothing more goes on the ticket", async () => {
@@ -709,6 +715,53 @@ describe("JiraBridge", () => {
     await bridge.poll();
     expect(slack.inThread(row.threadTs).some((t) => t.includes("was moved to"))).toBe(false);
     expect(slack.inThread(row.threadTs).join("\n")).toContain("Picked up");
+  });
+
+  it("a job that works straight away gets the start move, then the PR move", async () => {
+    await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }, { key: "BUG-1", to: "Development Done" }]);
+  });
+
+  it("an owner's restricted comment is never a command", async () => {
+    jira.say("BUG-1", OWNER, "@cookie build the secret thing", true);
+    await bridge.poll();
+    expect(t3.started).toEqual([]);
+  });
+
+  it("an answer on the ticket goes to the job that asked, not the latest one", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
+    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe(true); // a newer test job
+    now += 60_000;
+    jira.say("BUG-1", REPORTER, "4.2");
+    await bridge.poll();
+    expect(t3.sent.at(-1)).toMatchObject({ threadId: "t1" });
+  });
+
+  it("after unfollowing, a merge isn't written to the ticket", async () => {
+    await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    now += 60_000;
+    jira.label("BUG-1", OWNER, false);
+    await bridge.poll();
+    const before = jira.posted.length;
+    prState = "MERGED";
+    now += 10 * 60_000;
+    await sup.tick();
+    expect(jira.posted.length).toBe(before);
+  });
+
+  it("putting the label back on a closed ticket asks first", async () => {
+    await handOver();
+    now += 60_000;
+    jira.move("BUG-1", "Tested and Closed", OTHER, "done");
+    jira.label("BUG-1", OWNER, false);
+    await bridge.poll();
+    now += 60_000;
+    jira.label("BUG-1", OWNER);
+    await bridge.poll();
+    expect(slack.last()).toContain("is closed");
   });
 
   it("`take` from Slack works on the ticket in the DM and points there", async () => {

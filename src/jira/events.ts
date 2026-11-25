@@ -87,7 +87,8 @@ export function eventsFor(
     const by = c.author ?? UNKNOWN;
     const text = adfToText(c.body).trim();
     if (opts.isOwn?.(text)) continue;
-    const rest = by.accountId === opts.ownerId ? afterTrigger(text, opts.trigger) : null;
+    // A restricted comment is never read as a command, whoever wrote it: only a link to it goes anywhere.
+    const rest = by.accountId === opts.ownerId && !c.restricted ? afterTrigger(text, opts.trigger) : null;
     if (rest === null) {
       out.push({ kind: "comment", key: issue.key, id, at, by, text, ...(c.restricted ? { restricted: true } : {}) });
       continue;

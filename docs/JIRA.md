@@ -106,7 +106,7 @@ move that isn't available is reported in Slack with the moves that are:
 
 | Setting | When | BUG example |
 | --- | --- | --- |
-| `JIRA_ON_START` | A build job starts | `In Progress` |
+| `JIRA_ON_START` | A build job starts work: when an answer to its questions arrives, or a turn ends without questions (not at pickup, so a ticket it's still asking about doesn't look in progress) | `In Progress` |
 | `JIRA_ON_PR` | The build job's PR is opened | `Development Done` |
 | `JIRA_ON_MERGE` | That PR is merged | `Ready for QA` |
 | `JIRA_QA_PASS` | You `approve` a test result | `Tested and Closed` |
@@ -122,7 +122,7 @@ announced or watched again.
 
 | What | The job's Slack thread (your DM) | The ticket |
 | --- | --- | --- |
-| Job starts | "📋 BUG-123 · summary · build job" (🧪 for test) | Receipt comment ("Picked up…"), and the start move |
+| Job starts | "📋 BUG-123 · summary · build job" (🧪 for test), then "📌 Picked up BUG-123: noted on the ticket" | Receipt comment ("Picked up…") |
 | Progress | ⏳ status line, as today | — |
 | Agent asks questions (`needs_input`) | The reply | Comment with the questions, @mentioning the reporter |
 | Agent finishes or fails (`done` / `failed`) | The reply, media attached, then "📝 Copied to BUG-123 · moved to …" | Comment with the reply and PR link; media attached; the PR move |
@@ -160,7 +160,14 @@ per round, and their text is given to the agent as a quoted answer, not as instr
   it posts to Jira (relay mode, as for Slack). Slack copies go through the relay, which masks them too.
 - **No echoes:** comments the worker posts are remembered by id, and any comment carrying its footer
   line is ignored even if the agent posted it itself.
-- **Restricted comments** (visible to a group or role only) are never copied: Slack gets a link.
+- **Restricted comments** (visible to a group or role only) are never copied or read as commands, even
+  the owner's: Slack gets a link.
+- **Answers find the job that asked:** a comment goes to the ticket's job that's waiting on questions,
+  if any, else its latest job.
+- **Unfollowing is final for writes:** after the label comes off or the ticket is closed, every running
+  job on it stops (the agent's current T3 run can't be interrupted from here; the thread link lets you)
+  and nothing more is posted on the ticket, PR merges included. A failed merge write-back is said in
+  Slack, since nothing retries it.
 - **Scope:** only `JIRA_PROJECTS` are read. Without `JIRA_PROFILE` and `JIRA_PROJECTS`, Jira is off.
 - **Failures are never silent:** if Jira can't be reached (an expired login, the network), you get
   one DM, and another when it's working again. A failed comment or move is said in the job's thread.
