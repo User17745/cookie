@@ -1,43 +1,43 @@
-# Slacko: design
+# Cookie: design
 
-Status: built, and running on this Mac since 2026-11-21. The admin's own Slacko is paired; onboarding a second person is next.
+Status: built, and running on this Mac since 2026-11-21. The admin's own worker is paired; onboarding a second person is next.
 
 ## Goal
 
-One Slack app (`@slacko`) for the whole team, where every person's requests run on **their own
+One Slack app for the whole team (tagged by its bot name, written `@<bot>` here), where every person's requests run on **their own
 machine, their own Claude seat and their own logins** (GitHub, Jira, Notion, AWS…). Start with 5–6
 people, grow to ~80 without a redesign. Mac, Windows and Linux.
 
-Slacko is a **plain message router with no AI in it**. It passes a person's own Slack messages to
+The bot is a **plain message router with no AI in it**. It passes a person's own Slack messages to
 their own coding agent, and posts the agent's reply back. Nobody's Claude subscription ever serves
 anyone else's requests.
 
 ## Shape
 
 ```
-Slack ⇄ Socket Mode ⇄ Relay (one process) ⇄ WebSocket + personal key ⇄ each person's Slacko (worker)
+Slack ⇄ Socket Mode ⇄ Relay (one process) ⇄ WebSocket + personal key ⇄ each person's worker
                          │                                               └ their T3 Code, seat, gh, tools
                          └ holds the only Slack tokens
 ```
 
 - **Relay** (`src/relay/`): holds the Slack connection and bot token, decides which worker
   (if any) a message is for, and makes Slack calls for workers after checking them.
-- **Worker**, "their Slacko": today's Cookie code, slimmed down. With `RELAY_URL` set it gets
+- **Worker**, "their worker": the older `cookie-slack` bot's code, slimmed down. With `RELAY_URL` set it gets
   events from the relay and sends Slack calls through it. Without it, it runs standalone with its
-  own Slack app, as Cookie does now.
+  own Slack app, as the older bot does.
 - **Hosting:** the relay runs on this Mac behind the Cloudflare tunnel `slacko-bot`
-  (`https://slacko.abhishekaggarwal.com` → `localhost:8787`). Later the same process moves to an
+  (`https://cookie.abhishekaggarwal.com` → `localhost:8787`). Later the same process moves to an
   EC2 instance or a VPS with a different `.env`. See [Tunnel setup](#tunnel-setup).
 
-## When Slacko acts
+## When the bot acts
 
 Deterministic rules, checked by the relay:
 
 | Where | Acts on | Goes to |
 | --- | --- | --- |
-| DM with `@slacko` | Every message | The sender's worker |
-| Channel, private channel, group DM | Messages that **@mention `@slacko`** | The sender's worker |
-| Thread | Messages that @mention `@slacko`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
+| DM with `@<bot>` | Every message | The sender's worker |
+| Channel, private channel, group DM | Messages that **@mention `@<bot>`** | The sender's worker |
+| Thread | Messages that @mention `@<bot>`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
 | Channel where the sender is the **only human member** | Every message, like a DM | The sender's worker |
 
 - A message only ever goes to **the sender's own worker**. Nobody else's worker sees it, and no
@@ -58,10 +58,10 @@ Deterministic rules, checked by the relay:
 
 - **Solo channels** are found by counting human members (`conversations.members` plus
   `users.info`, bots excluded), cached for 10 minutes.
-- **Two developers in one thread** each get their own agent. If A and B both tag `@slacko` in the
+- **Two developers in one thread** each get their own agent. If A and B both tag `@<bot>` in the
   same thread, A's request runs on A's machine and B's on B's, and each reply says whose it is.
   B's agent can't see A's local work (worktrees, drafts), only what's in Slack.
-- Everything else is ignored, including messages that say "Slacko" without the @.
+- Everything else is ignored, including messages that say the bot's name without the @.
 
 ### Follow-ups without a tag
 
@@ -70,7 +70,7 @@ change the default in `src/relay/relay.ts`). An untagged message never reaches a
 a question.
 
 - **When it asks:** the sender writes in a thread, without a tag, within 5 minutes of their own
-  Slacko's last post or update there. Their messages are batched with the usual adaptive wait.
+  worker's last post or update there. Their messages are batched with the usual adaptive wait.
 - **Who sees it:** only the sender, as an ephemeral message in the thread with **Yes** and
   **No** buttons. Only that person's click counts; the button carries a random id, nothing else.
 - **When it doesn't ask:** a burst that addresses anyone else (`@person`, a user group, `@here`,
@@ -103,33 +103,33 @@ Use the 'slack-reply' skill to come up with the final response.
   out by itself.
 - Follow-ups in the same Slack thread go to the same T3 thread, with only the new messages.
 - **DM conversations:** in a 1:1 DM, a new top-level message within 30 minutes of the last
-  activity (`SLACKO_DM_SESSION_MIN`, 0 turns it off) continues the same T3 thread, so a chat
+  activity (`DM_SESSION_MIN`, 0 turns it off) continues the same T3 thread, so a chat
   keeps its memory and doesn't make one thread per message. It's answered like a new message
   (inline when short, else in a thread under it). After a longer gap a new thread starts.
   Channels and group DMs aren't affected.
 - **Compacting:** when a long thread compacts its context, the status line says so straight away
   ("⏳ Tidying up my notes…"). The `t3` CLI only shows messages, so the worker reads the thread's
   activity log from the local T3 server's MCP endpoint with a read-only token (`orchestration:read`,
-  30 days, renewed automatically, kept in `~/.slacko/t3-read.json`). If that fails, there's just no
+  30 days, renewed automatically, kept in `~/.cookiebot/t3-read.json`). If that fails, there's just no
   compaction line. Steering a running turn isn't possible yet: `t3 thread send` only queues, and
   tokens a script can get are refused on full-access threads (T3 discussion #37269).
 - All decision-making, coding, drafting and git discipline live in the
   [`slack-reply`](https://github.com/User17745/agent-skills/tree/main/skills/slack-reply) skill in
   agent-skills, and PRs in its `pyar-e` skill. Nothing about identity or persona.
-- **Reply contract:** the agent ends with the `cookie-result` JSON block
+- **Reply contract:** the agent ends with the `reply-result` JSON block
   (`src/agent/result.ts`). The worker posts the text, attaches `media`, and uses `status`,
-  `prUrl`, `draft` and `delivery`. The tag keeps its name for now; renaming it to `slacko-result`
-  means changing the parser and the skill together.
+  `prUrl`, `draft` and `delivery`. The older tag, `cookie-result`, is still read, for agent threads
+  that loaded the skill before the rename.
 - **Model:** Opus 5.5 by default, set per person in the worker's `.env` (`AGENT_MODEL`).
 - **Progress:** while the agent works, the worker shows the agent's own latest note as a
   `⏳ (3 min) running the test suite` line, and updates it as the note changes. No model writes it.
   A message sent mid-run gets the same line back and is passed to the agent as a follow-up.
 
-### Dropped from Cookie
+### Dropped from the older bot
 
 Tiers and escalation, the front desk (a fast model answering mid-run messages), memory
 (`remember` / `forget`), persona and per-user rules, listen mode (`listen here`), the 5-minute
-"next message is for Cookie" window, nicknames ("Cook", "Cookio"…), and the "private pilot" reply
+"next message is for the bot" window, nicknames ("Cook", "Cookio"…), and the "private pilot" reply
 to people who aren't the owner.
 
 ## Trust model
@@ -162,7 +162,7 @@ picked by what the relay offers (it says so in `hello`):
 
 - **Slack form** (on by default, needs interactivity on). Experimental.
   1. The agent ends its turn with `"secret": {"label": "…"}` in its result block.
-  2. The worker asks the relay (`slacko.askSecret`), which posts *"I need a private detail: Stripe
+  2. The worker asks the relay (`relay.askSecret`), which posts *"I need a private detail: Stripe
      test key"* with an **Enter it privately** button in the thread. The label is masked like any
      other text.
   3. Only the requester can open the form or submit it; anyone else is told privately it isn't theirs.
@@ -170,7 +170,7 @@ picked by what the relay offers (it says so in `hello`):
      key pair each time the worker starts, bound to the owner and request) and sends it at once.
      It is never stored, queued, logged or put in the form's metadata. If the worker isn't connected,
      the form shows an error and nothing is kept.
-  5. The worker opens it, saves it to `~/.slacko/workspace/secrets/<id>.txt` (mode 600, deleted
+  5. The worker opens it, saves it to `<workspace>/secrets/<id>.txt` (mode 600, deleted
      after a day) and tells the agent the file path, never the value. The ask then shows
      "received privately"; if the worker can't save it, the button comes back.
   6. Limit: 3000 characters (Slack's). Longer values use T3's card.
@@ -197,10 +197,10 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 | File download | The file is shared in a conversation `O` is a member of |
 
 - Every message the bot posts carries the owner's name ("for Abhishek"), since all replies come
-  from the one `@slacko` identity. The relay builds the message blocks itself, with the name in
+  from the one bot identity. The relay builds the message blocks itself, with the name in
   the footer; the worker can't change it. Uploads carry it as their comment, unless the owner's labelled reply
   was posted just before them in the same thread (within 10 minutes, nobody else's in between). The one
-  exception is the owner's own 1:1 DM with Slacko, where only they can see the message, so the
+  exception is the owner's own 1:1 DM with the bot, where only they can see the message, so the
   name is left out (otherwise every short inline bubble would carry it).
 - Every call is rebuilt from an explicit list of arguments per method. Nothing else the worker
   sends (`username`, `icon_url`, `blocks`, `as_user`…) is passed on.
@@ -214,28 +214,28 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 
 ## People without a worker
 
-If a DM or an `@slacko` mention comes from someone with no **connected** worker, the relay replies
+If a DM or an `@<bot>` mention comes from someone with no **connected** worker, the relay replies
 once per person per day, as an ephemeral message only they see:
 
-- not set up: "Slacko isn't set up for you yet. See <setup guide link>."
-- set up but offline: "Your Slacko is offline (your machine may be asleep). I'll pass this on if
+- not set up: "<name> isn't set up for you yet. See <setup guide link>."
+- set up but offline: "Your <name> is offline (your machine may be asleep). I'll pass this on if
   it reconnects in the next 2 minutes." It's queued, and dropped after 2 minutes with a second
   notice.
 
 ## Setup guide: pairing a new person
 
-This is how someone links their Slacko to their Slack account, without anyone handing out secrets.
+This is how someone links their worker to their Slack account, without anyone handing out secrets.
 The installer runs it as one step.
 
 1. **Admin allows them once:** `pnpm relay allow U0123ABCD` (their Slack member ID). This keeps it
    to the people we've invited.
-2. **They start their Slacko.** On first start it generates a random key on their machine and
-   keeps it there (`~/.slacko/key`, mode 600). It sends only a one-way hash of the key to the
+2. **They start their worker.** On first start it generates a random key on their machine and
+   keeps it there (`~/.cookiebot/key`, mode 600). It sends only a one-way hash of the key to the
    relay, and gets back a short code, e.g. `4829-1137`.
-3. **Slacko shows:** "DM @slacko: `pair 4829-1137`".
+3. **The worker shows:** "DM @<bot>: `pair 4829-1137`".
 4. **They send that DM.** Slack has already confirmed who they are, so the relay checks they're
    allowed and links the key's hash to their Slack ID. Codes expire after 10 minutes and work once.
-5. **Done.** From then on their Slacko connects with that key. The key itself never passes through
+5. **Done.** From then on their worker connects with that key. The key itself never passes through
    Slack or through anyone else.
 
 To revoke: the admin runs `pnpm relay revoke U0123ABCD`, or the person DMs `unpair`. Pairing again
@@ -288,7 +288,7 @@ probably need to cache history and members; that stays inside the relay, with no
 | Where | Setting |
 | --- | --- |
 | Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_SLACK_ID` |
-| Worker `~/.slacko/.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `SLACKO_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.slacko/key` |
+| Worker `~/.cookiebot/.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `WORKER_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.cookiebot/key` |
 
 New dependency: `ws` (both sides). New Slack scopes: `im:read`, `mpim:read` (membership checks for DMs
 and group DMs), so the app must be reinstalled from the updated manifest.
@@ -316,7 +316,7 @@ Each step keeps `pnpm test`, `pnpm typecheck` and standalone mode working.
 1. ✅ **Worker seam.** `SlackTransport` (`src/slack/transport.ts`): Bolt in standalone mode, the
    relay socket in relay mode; picked by `RELAY_URL`.
 2. ✅ **Simplify the worker.** The trigger rules and fixed prompt above; what's in "Dropped from
-   Cookie" removed; Cookie → Slacko in user-facing text.
+   the older bot" removed; the new name in user-facing text (now set in `src/brand.ts`).
 3. ✅ **Relay core.** Pairing, keys, hello, routing, the allow-listed calls. Tests cover the
    refusals: a non-member reading history, editing another worker's message, opening a DM with
    someone else, a user ID as a channel, spoofing arguments, a revoked key, an expired or reused
@@ -324,11 +324,11 @@ Each step keeps `pnpm test`, `pnpm typecheck` and standalone mode working.
 4. ✅ **File proxy.** Download and upload endpoints, with membership checks.
 5. ✅ **Notices.** Not set up / offline, and the reconnect queue.
 6. ✅ **Run it.** The relay and the tunnel run as services on this Mac (see "Running on this Mac").
-   The admin's Slacko is paired. Still to do: onboard a second person.
+   The admin's worker is paired. Still to do: onboard a second person.
 7. ✅ **Installer** (`scripts/install.mjs`, [INSTALL.md](INSTALL.md)): checks Node 24+, `gh` and
    T3 Code; reports missing Jira, Notion and AWS CLIs rather than installing them; installs the
    team skills from the latest skill-issue release; asks for the model and workspace folder;
-   writes `~/.slacko/.env`; runs pairing; and sets up the service (launchd, a systemd user unit,
+   writes `~/.cookiebot/.env`; runs pairing; and sets up the service (launchd, a systemd user unit,
    or a Windows logon task). Only tested on macOS so far, with fake commands for Linux and Windows.
 
 ## Tunnel setup
@@ -339,10 +339,13 @@ Done on 2026-11-20 and tested: a test server on `localhost:8787` answered `200` 
 | Item | Value |
 | --- | --- |
 | Tunnel | `slacko-bot`, ID `2a917f90-bd16-442b-a0ee-8744ee6edf55`, created in the dashboard (its config lives on Cloudflare). Renamed from `slaco-bot` on 2026-11-21 (PATCH `/accounts/<account>/cfd_tunnel/<id>` with `{"name": …}`; `cloudflared` has no rename command) |
-| Route | `slacko.abhishekaggarwal.com` → `http://localhost:8787`, everything else → 404 |
-| DNS | CNAME `slacko` → the tunnel (made by `cloudflared tunnel route dns`) |
+| Route | `cookie.abhishekaggarwal.com` and the old `slacko.abhishekaggarwal.com` → `http://localhost:8787`, everything else → 404 |
+| DNS | CNAMEs `cookie` and `slacko` → the tunnel (made by `cloudflared tunnel route dns`) |
 | Run token | `~/.cloudflared/slacko-bot.token` (mode 600). Runs the tunnel: `cloudflared tunnel run --token-file …` |
 | Login cert | `~/.cloudflared/cert.pem` (from `cloudflared tunnel login`, zone `abhishekaggarwal.com`). Lets you manage tunnels and DNS for that zone |
+
+The tunnel keeps its old name. On 2026-11-25 the `cookie` hostname was added to its route (the old
+one stays, so workers that haven't re-run the installer still connect); both answer `/health`.
 
 Both files are secrets and are git-ignored. To change the route, PUT
 `/accounts/<account>/cfd_tunnel/<id>/configurations` with the API token inside `cert.pem`. On a
@@ -353,14 +356,15 @@ change).
 
 | Service | LaunchAgent | Runs | Log |
 | --- | --- | --- | --- |
-| Relay | `com.slacko.relay` | `node src/relay/main.ts start` in this repo's checkout | `~/Library/Logs/slacko-relay.log` |
-| Tunnel | `com.slacko.tunnel` | `cloudflared tunnel run --token-file ~/.cloudflared/slacko-bot.token` | `~/Library/Logs/slacko-tunnel.log` |
-| Admin's worker | `com.slacko.worker` | `~/.slacko/app` (made by the installer) | `~/Library/Logs/slacko.log` |
+| Relay | `com.cookiebot.relay` | `node src/relay/main.ts start` in this repo's checkout | `~/Library/Logs/cookiebot-relay.log` |
+| Tunnel | `com.cookiebot.tunnel` | `cloudflared tunnel run --token-file ~/.cloudflared/slacko-bot.token` | `~/Library/Logs/cookiebot-tunnel.log` |
+| Admin's worker | `com.cookiebot.worker` | `~/.cookiebot/app` (made by the installer) | `~/Library/Logs/cookiebot.log` |
 
-- The relay database is `~/.slacko-relay/relay.db`, outside `~/.slacko`, so uninstalling the worker
-  keeps every pairing.
-- After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.slacko.relay`.
-- Check it's up: `curl https://slacko.abhishekaggarwal.com/health` returns `ok`.
+- The relay database is `~/.cookiebot-relay/relay.db`, outside `~/.cookiebot`, so uninstalling the worker
+  keeps every pairing. The relay still reads the old `~/.slacko-relay/relay.db` if that's the only
+  one (`RELAY_DB` overrides both).
+- After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`.
+- Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok`.
 - Manage these services only by label. T3 Code runs its own `cloudflared`, so never kill
   cloudflared by name.
 
@@ -369,7 +373,7 @@ change).
 - The team is on Claude Enterprise, under the Commercial Terms. Claude Code's legal page says each
   user signs in with their own account and that a product must not route other people's requests
   through someone's claude.ai login.
-- Slacko fits that: each person's requests run in their own T3 Code / Claude Code session, signed
+- This fits that: each person's requests run in their own T3 Code / Claude Code session, signed
   in with their own seat, on their own machine. The relay only moves Slack messages and never calls
   a model.
 - Open question: whether T3 Code drives Claude through the Agent SDK with claude.ai sign-in, and
@@ -381,7 +385,7 @@ change).
 - Acting on thread replies without an @ and without asking: kept out on purpose. Agents can do a
   lot quickly, so an untagged message only gets the follow-up ask (above). Revisit once there's
   more confidence.
-- Answering to "Slacko" without the @.
+- Answering to the bot's name without the @.
 
 ## Out of scope for v1
 

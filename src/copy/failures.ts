@@ -1,3 +1,5 @@
+import { brand } from "../brand.ts";
+
 export type FailureKind = "quota" | "auth" | "network" | "timeout" | "restart" | "agent" | "unknown";
 
 // Checked in order; the first match wins. Network comes before timeout so ETIMEDOUT reads as network.
@@ -13,17 +15,18 @@ export function classifyFailure(detail: string): FailureKind {
   return "unknown";
 }
 
-// Slacko works for its owner only, so failures speak to them directly: what broke and what to do.
-const MESSAGES: Record<FailureKind, string> = {
-  quota: "Your Claude usage limit was reached, so I stopped. Reply `@slacko retry` once it resets.",
-  auth: "T3 Code couldn't sign in to the agent. Open T3 Code to check your login, then reply `@slacko retry`.",
-  network: "I couldn't reach T3 Code. Check that it's running, then reply `@slacko retry`.",
-  timeout: "The agent timed out on T3's side. Reply `@slacko retry` to try again.",
-  restart: "Slacko restarted before this got going. Reply `@slacko retry` to start it again.",
-  agent: "The agent couldn't finish this (details above). Reply `@slacko retry` or tell me what to change.",
-  unknown: "Something went wrong on my side. Reply `@slacko retry` to try again.",
-};
+// The bot works for its owner only, so failures speak to them directly: what broke and what to do.
+// A function, so the handle is read when the message is built (BOT_HANDLE may be set after import).
+const MESSAGES = (tag: string): Record<FailureKind, string> => ({
+  quota: `Your Claude usage limit was reached, so I stopped. Reply \`${tag} retry\` once it resets.`,
+  auth: `T3 Code couldn't sign in to the agent. Open T3 Code to check your login, then reply \`${tag} retry\`.`,
+  network: `I couldn't reach T3 Code. Check that it's running, then reply \`${tag} retry\`.`,
+  timeout: `The agent timed out on T3's side. Reply \`${tag} retry\` to try again.`,
+  restart: `I restarted before this got going. Reply \`${tag} retry\` to start it again.`,
+  agent: `The agent couldn't finish this (details above). Reply \`${tag} retry\` or tell me what to change.`,
+  unknown: `Something went wrong on my side. Reply \`${tag} retry\` to try again.`,
+});
 
 export function failureMessage(kind: FailureKind): string {
-  return `⚠️ ${MESSAGES[kind]}`;
+  return `⚠️ ${MESSAGES(`@${brand.handle}`)[kind]}`;
 }

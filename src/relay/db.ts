@@ -1,4 +1,4 @@
-// The relay's own state, in SQLite (relay.db): who may use Slacko, each person's key hash,
+// The relay's own state, in SQLite (relay.db): who may use the bot, each person's key hash,
 // pairing codes, and which worker posted which message. No message content is stored.
 import { mkdirSync } from "node:fs";
 import path from "node:path";

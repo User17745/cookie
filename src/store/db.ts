@@ -47,11 +47,11 @@ export interface RequestRow {
   aliasTs: string | null;
   /**
    * DM conversations: the owner's latest top-level message that joined this request (a new DM
-   * soon after Slacko's last reply continues the same agent thread). Replies for the current
+   * soon after the bot's last reply continues the same agent thread). Replies for the current
    * turn go there.
    */
   chatTs: string | null;
-  /** When Slacko last said "still on this, reply stop to stop it" (once per turn). */
+  /** When the bot last said "still on this, reply stop to stop it" (once per turn). */
   longNoticeAt: number | null;
   /** This turn's progress notes for the status timeline, as JSON: { turn: turnStartedAt, items: string[] }. */
   steps: string | null;
@@ -59,13 +59,13 @@ export interface RequestRow {
   prUrl: string | null;
   prState: string | null;
   prCheckedAt: number | null;
-  /** Set when an agentic/code turn ended without a result (unfinished); Slacko keeps watching. */
+  /** Set when an agentic/code turn ended without a result (unfinished); the bot keeps watching. */
   interimAt: number | null;
   /** Nudges sent to an unfinished turn. */
   nudges: number;
   /** Text of the live status line, to avoid re-posting the same thing. */
   lastStatusText: string | null;
-  /** When the latest draft change was shared (no PR yet), what it is, and whether Slacko followed up. */
+  /** When the latest draft change was shared (no PR yet), what it is, and whether the bot followed up. */
   draftAt: number | null;
   draftLabel: string | null;
   draftNudged: number;
@@ -190,7 +190,7 @@ export class Store {
       .all(beforeMs) as unknown as RequestRow[];
   }
 
-  /** Requests with an open PR that Slacko should keep an eye on. */
+  /** Requests with an open PR that the bot should keep an eye on. */
   openPrRequests(): RequestRow[] {
     return this.#db
       .prepare(`SELECT * FROM requests WHERE prUrl IS NOT NULL AND (prState IS NULL OR prState = 'OPEN')`)

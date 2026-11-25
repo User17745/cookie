@@ -1,9 +1,9 @@
-// Starts a worker: "their Slacko", running on its owner's machine with their own T3 Code and logins.
+// Starts a worker: one person's bot, running on its owner's machine with their own T3 Code and logins.
 //
 //   node src/index.ts          run (relay mode when RELAY_URL is set, otherwise standalone)
 //   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this)
 //
-// Settings come from SLACKO_ENV_FILE (default ~/.slacko/.env), then the repo's .env.
+// Settings come from WORKER_ENV_FILE (default .env in the worker's home, see brand.ts), then the repo's .env.
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
 import { loadConfig, type Config } from "./config.ts";
+import { OLD_SLUG, brand, workerHome } from "./brand.ts";
 import { T3Cli } from "./agent/t3.ts";
 import { T3Activity } from "./agent/t3-activity.ts";
 import { Store } from "./store/db.ts";
@@ -25,24 +26,30 @@ import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.t
 import { stripMention } from "./shared/router.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-for (const file of [process.env.SLACKO_ENV_FILE || path.join(os.homedir(), ".slacko", ".env"), path.join(root, ".env")]) {
+// The old home (before the rename) is read last, so an install the installer hasn't moved yet still starts.
+const envFiles = [
+  process.env.WORKER_ENV_FILE || process.env.SLACKO_ENV_FILE || path.join(workerHome(), ".env"),
+  path.join(os.homedir(), `.${OLD_SLUG}`, ".env"),
+  path.join(root, ".env"),
+];
+for (const file of envFiles) {
   // Earlier files win: loadEnvFile never overwrites a variable that's already set.
   if (existsSync(file)) process.loadEnvFile(file);
 }
 
 const pairOnly = process.argv.includes("--pair");
 if (pairOnly && !process.env.RELAY_URL?.trim()) {
-  console.error("--pair needs RELAY_URL (relay mode), e.g. in ~/.slacko/.env.");
+  console.error(`--pair needs RELAY_URL (relay mode), e.g. in ${path.join(workerHome(), ".env")}.`);
   process.exit(1);
 }
 let config: Config;
 try {
   config = loadConfig();
 } catch (err) {
-  console.error(`[slacko] ${(err as Error).message}`);
+  console.error(`${brand.tag} ${(err as Error).message}`);
   process.exit(1);
 }
-const log = (msg: string, extra?: unknown) => console.log(`[slacko] ${msg}`, extra ?? "");
+const log = (msg: string, extra?: unknown) => console.log(`${brand.tag} ${msg}`, extra ?? "");
 
 /** Warns once at startup if the slack-reply skill (which tells the agent how to reply) is missing. */
 function checkSkill(): void {
@@ -81,10 +88,12 @@ async function runRelayMode(cfg: Config): Promise<void> {
     key,
     onPairCode: (code, expiresAt) => {
       const mins = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
-      console.log(`\nDM @slacko: pair ${code}\n(the code works once and expires in ${mins} min)\n`);
+      console.log(`\nDM @${brand.handle}: pair ${code}\n(the code works once and expires in ${mins} min)\n`);
     },
     onHello: async (hello) => {
       identity = { botUserId: hello.botUserId, ownerId: hello.owner.id };
+      // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).
+      if (hello.botHandle && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = hello.botHandle;
       log(`paired with ${hello.owner.name} (${hello.owner.id})`);
       if (pairOnly) {
         client.stop();
@@ -95,7 +104,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm);
       await parts.supervisor.recover();
       setInterval(() => void parts!.supervisor.tick(), cfg.pollIntervalMs);
-      log(`Slacko is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
+      log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
     },
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
     onRequest: (req) => {
@@ -104,7 +113,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       void parts.worker.handle(req);
     },
     onFatal: (why) => {
-      console.error(`[slacko] stopping: ${why}. Run \`node src/index.ts --pair\` to pair again.`);
+      console.error(`${brand.tag} stopping: ${why}. Run \`node src/index.ts --pair\` to pair again.`);
       process.exit(pairOnly ? 1 : 0);
     },
     log: (m) => log(m),
@@ -122,6 +131,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   const transport = new BoltTransport(app.client, { username: cfg.displayName, iconUrl: cfg.iconUrl });
   const auth = await app.client.auth.test();
   const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };
+  if (auth.user && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = auth.user;
   const { store, slack, supervisor, worker } = buildWorker(cfg, transport, () => identity);
 
   // Channels where the owner is the only human count as DMs (re-checked every 10 minutes).
@@ -154,7 +164,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   await app.start();
   await supervisor.recover();
   setInterval(() => void supervisor.tick(), cfg.pollIntervalMs);
-  log(`Slacko is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
+  log(`${brand.name} is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
   shutdownHooks.push(async () => {
     batcher.flushAll();
     if (worker.inFlight.size) await Promise.race([Promise.allSettled([...worker.inFlight]), new Promise((r) => setTimeout(r, 75_000))]);
@@ -174,6 +184,6 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
 if (!pairOnly) checkSkill();
 (config.relayUrl ? runRelayMode(config) : runStandalone(config)).catch((err) => {
-  console.error("[slacko] failed to start", err);
+  console.error(`${brand.tag} failed to start`, err);
   process.exit(1);
 });

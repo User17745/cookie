@@ -51,8 +51,8 @@ function recentFiles(dir: string, sinceMs: number, depth: number, ext = ".jsonl"
 }
 
 /**
- * The session Slacko started for this request: its *first* user prompt carries the request
- * marker. (Other sessions, e.g. one debugging Slacko, may mention the ID later.)
+ * The session the bot started for this request: its *first* user prompt carries the request
+ * marker. (Other sessions, e.g. one debugging the bot, may mention the ID later.)
  */
 function findSession(dir: string, depth: number, requestId: string, sinceMs: number): string | undefined {
   const marker = requestMarker(requestId);

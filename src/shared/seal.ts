@@ -1,4 +1,4 @@
-// Seals a private value (typed into Slacko's Slack form) from the relay to one worker, so only
+// Seals a private value (typed into the bot's Slack form) from the relay to one worker, so only
 // that worker's machine can read it. Anything in between, such as the Cloudflare tunnel, sees only
 // ciphertext. The relay itself sees the value briefly in memory: Slack hands it over as plain text.
 //
@@ -14,7 +14,7 @@ export interface Sealed {
   tag: string;
 }
 
-const INFO = "slacko secret v1";
+const INFO = "relay secret v1";
 
 export interface SealKeys {
   privateKey: KeyObject;
@@ -55,4 +55,4 @@ export function open(keys: SealKeys, sealed: Sealed, aad: string): string {
 }
 
 /** What a sealed value is bound to: its owner and the request that asked for it. */
-export const sealAad = (owner: string, requestId: string) => `slacko-secret-v1\n${owner}\n${requestId}`;
+export const sealAad = (owner: string, requestId: string) => `relay-secret-v1\n${owner}\n${requestId}`;

@@ -15,6 +15,7 @@ import { CLOSE, pickMessage, type RelayToWorker, type SlackMessage, type Trigger
 import { footerOf, withFooter } from "../slack/blocks.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
+import { brand } from "../brand.ts";
 
 /** The relay's Slack connection (Bolt's client in production, a fake in tests). */
 export interface RelaySlack {
@@ -32,7 +33,7 @@ export interface RelayOptions {
   adminId: string;
   /** Base wait for a person's next message (adapted per message; see quietWindowFor). */
   quietMs: number;
-  /** Linked from "Slacko isn't set up for you yet". */
+  /** Linked from "the bot isn't set up for you yet". */
   guideUrl: string;
   displayName?: string;
   iconUrl?: string;
@@ -40,7 +41,7 @@ export interface RelayOptions {
   /** Pause before each reaction (default 1 to 2 s, so it doesn't feel instant). 0 reacts at once. */
   reactionDelayMs?: () => number;
   /**
-   * Ask before acting on an untagged reply in a thread where the sender's Slacko just answered
+   * Ask before acting on an untagged reply in a thread where the sender's worker just answered
    * (see "Follow-ups without a tag" in docs/RELAY.md). On by default; the Slack app needs
    * interactivity turned on for the buttons to work. To turn it off, change the default here.
    */
@@ -56,22 +57,22 @@ export interface RelayOptions {
 
 /** A queued request waits this long for its worker to (re)connect. */
 export const QUEUE_TTL_MS = 2 * 60_000;
-/** An untagged reply this soon after the sender's Slacko last posted in the thread gets the follow-up ask. */
+/** An untagged reply this soon after the sender's worker last posted in the thread gets the follow-up ask. */
 export const FOLLOW_UP_WINDOW_MS = 5 * 60_000;
 /** An unanswered follow-up ask lapses after this long; no answer means no action. */
 export const FOLLOW_UP_TTL_MS = 10 * 60_000;
 /** Button action IDs for the follow-up ask (main.ts routes them to onFollowUpAnswer). */
-export const FOLLOW_UP_ACTIONS = { yes: "slacko_followup_yes", no: "slacko_followup_no" } as const;
+export const FOLLOW_UP_ACTIONS = { yes: "followup_yes", no: "followup_no" } as const;
 /** The "Enter it privately" button and the form it opens (main.ts routes them). */
-export const SECRET_ACTION = "slacko_secret_open";
-export const SECRET_VIEW = "slacko_secret_submit";
+export const SECRET_ACTION = "secret_open";
+export const SECRET_VIEW = "secret_submit";
 /** An unanswered private-value ask lapses after this long. */
 export const SECRET_TTL_MS = 60 * 60_000;
 /** How long the relay waits for the worker to confirm it saved a value before asking again. */
 export const SECRET_ACK_MS = 15_000;
 /** Slack's limit for a text input. Longer values go through T3's own card instead. */
 export const SECRET_MAX_CHARS = 3000;
-/** Someone other than Slacko is addressed: a user, a user group, @here, @channel or @everyone. */
+/** Someone other than the bot is addressed: a user, a user group, @here, @channel or @everyone. */
 const ADDRESSES_OTHERS = (botUserId: string) => new RegExp(`<@(?!${botUserId}>)[UW][A-Z0-9]+>|<!(here|channel|everyone)\\b|<!subteam\\^`);
 const MEMBERS_TTL_MS = 2 * 60_000;
 const SOLO_TTL_MS = 10 * 60_000;
@@ -84,7 +85,7 @@ const PAIR_PER_IP = 5;
 const PAIR_WINDOW_MS = 10 * 60_000;
 const CONVERSATION = /^[CGD][A-Z0-9]{6,}$/;
 const TS = /^\d{10}\.\d{6}$/;
-/** A 1:1 DM with Slacko. Membership is checked first, so it's the owner's own DM. */
+/** A 1:1 DM with the bot. Membership is checked first, so it's the owner's own DM. */
 const ownDm = (channel: string) => channel.startsWith("D");
 const PAIR = /^\s*pair\s+(\d{4}-\d{4})\s*$/i;
 const UNPAIR = /^\s*unpair\s*$/i;
@@ -146,7 +147,7 @@ export class Relay {
   readonly #noticed = new Set<string>();
   readonly #pairAttempts = new Map<string, number[]>();
   readonly #batcher: Batcher;
-  /** When each owner's Slacko last posted in a thread: `${channel}:${thread_ts}:${owner}` → time. */
+  /** When each owner's worker last posted in a thread: `${channel}:${thread_ts}:${owner}` → time. */
   readonly #lastReply = new Map<string, number>();
   /** The thread each worker post sits in (`${channel}:${ts}` → thread_ts), so an update counts as a reply there. */
   readonly #postThread = new Map<string, string>();
@@ -159,7 +160,7 @@ export class Relay {
   readonly #secretAsks = new Map<string, SecretAsk>();
   #timers: NodeJS.Timeout[] = [];
   #persona: { username?: string; icon_url?: string } | null;
-  /** Slacko's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
+  /** The bot's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
   #signatureEmoji: string | undefined;
 
   constructor(opts: RelayOptions) {
@@ -263,7 +264,7 @@ export class Relay {
     // One live connection per key: a second one replaces the first.
     const old = this.#conns.get(owner);
     const conn: Conn = { ws, keyHash, owner, alive: true, unacked: new Map() };
-    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm } });
+    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, botHandle: brand.handle, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm } });
     this.#conns.set(owner, conn);
     if (old) old.ws.close(CLOSE.replaced, "replaced by a newer connection");
     ws.on("pong", () => (conn.alive = true));
@@ -343,7 +344,7 @@ export class Relay {
 
   /** Checks a worker's call against its owner, then makes it. Public for tests. */
   async callFor(owner: string, method: string, args: unknown): Promise<unknown> {
-    if (method === "slacko.askSecret") return this.#askSecret(owner, args);
+    if (method === "relay.askSecret") return this.#askSecret(owner, args);
     const name = await this.#name(owner);
     const vetted = await vetCall(method, args, {
       owner: { id: owner, name },
@@ -354,8 +355,8 @@ export class Relay {
       const { footer, ...rest } = vetted.args;
       // Personal details are masked on the way out too, so an agent can't post them to Slack.
       rest.text = redactText(String(rest.text));
-      // The relay adds whose Slacko this is; the worker can't remove or change it. Not needed in the
-      // owner's own DM with Slacko (vetCall checked it's theirs): only they can see it.
+      // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
+      // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
       const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
       const foot = footerOf(typeof footer === "string" ? footer : undefined, label);
       let res;
@@ -466,7 +467,7 @@ export class Relay {
   /** Every message event from Slack comes through here. */
   async onSlackMessage(event: Record<string, unknown>): Promise<void> {
     // A tag added by editing counts as sent now, except where every message already reached
-    // Slacko when first sent (DMs and channels where the sender is the only human).
+    // the bot when first sent (DMs and channels where the sender is the only human).
     const edited = mentionAddedByEdit(event, this.#o.botUserId);
     const m = edited ?? pickMessage(event);
     if (!isFromPerson(m, this.#o.botUserId)) return;
@@ -493,11 +494,11 @@ export class Relay {
   }
 
   // ---- Follow-ups without a tag ------------------------------------------------------------------
-  // An untagged reply in a thread, from the person whose Slacko posted there in the last 5 minutes,
+  // An untagged reply in a thread, from the person whose worker posted there in the last 5 minutes,
   // is collected until they pause and then asked about, privately: "were those for me?". Only a
   // Yes from that same person sends it. See docs/RELAY.md, "Follow-ups without a tag".
 
-  /** Remembers that the owner's Slacko just posted (or updated a post) in a thread. */
+  /** Remembers that the owner's worker just posted (or updated a post) in a thread. */
   #noteReply(owner: string, channel: string, ts: string | undefined, threadTs: string | undefined): void {
     if (!this.#o.followUpAsk || !ts) return;
     const thread = threadTs ?? this.#postThread.get(`${channel}:${ts}`);
@@ -506,7 +507,7 @@ export class Relay {
     this.#lastReply.set(`${channel}:${thread}:${owner}`, this.#o.now());
   }
 
-  /** An ignored message: collect it for an ask if it's a follow-up to the sender's own Slacko. */
+  /** An ignored message: collect it for an ask if it's a follow-up to the sender's own worker. */
   #maybeFollowUp(m: SlackMessage): void {
     if (!this.#o.followUpAsk || m.channel_type === "im") return;
     const inThread = !!m.thread_ts && m.thread_ts !== m.ts;

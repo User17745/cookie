@@ -4,6 +4,7 @@ import type { SlackPort } from "../runs/supervisor.ts";
 import type { SlackFileRef } from "../shared/protocol.ts";
 import { SIGNATURE_REACTION } from "../copy/lines.ts";
 import { slackErrorCode, type SlackTransport } from "./transport.ts";
+import { brand } from "../brand.ts";
 
 /** A message someone linked to, with the replies under it when it starts a thread. */
 export interface LinkedMessage {
@@ -32,8 +33,8 @@ interface RawMessage {
 }
 
 /**
- * Who a bot post is from, for transcripts. Every Slacko reply comes from the one @slacko app, so
- * the relay's "for <name>" footer is what tells two owners' Slackos apart in a shared thread.
+ * Who a bot post is from, for transcripts. Every the bot reply comes from the one Slack app, so
+ * the relay's "for <name>" footer is what tells two owners' workers apart in a shared thread.
  */
 export function botAuthor(m: RawMessage, botName: string): string {
   const footer = m.blocks?.filter((b) => b.type === "context").flatMap((b) => b.elements ?? []).map((e) => e.text ?? "").at(-1);
@@ -69,7 +70,7 @@ export class SlackAdapter implements SlackPort {
   }
 
   async askSecret(channel: string, threadTs: string, label: string, requestId: string) {
-    await this.#t.call("slacko.askSecret", { channel, thread_ts: threadTs, label, requestId });
+    await this.#t.call("relay.askSecret", { channel, thread_ts: threadTs, label, requestId });
   }
 
   async update(channel: string, ts: string, text: string) {
@@ -106,7 +107,7 @@ export class SlackAdapter implements SlackPort {
       await this.#t.call("reactions.add", { channel, timestamp: ts, name: emoji });
     } catch (err) {
       if (slackErrorCode(err) === "invalid_name" && emoji === this.#signatureEmoji) {
-        console.warn(`[slacko] custom emoji :${emoji}: not found in this workspace; using :+1:`);
+        console.warn(`${brand.tag} custom emoji :${emoji}: not found in this workspace; using :+1:`);
         this.#signatureEmoji = undefined;
         await this.#react(channel, ts, SIGNATURE_REACTION);
       }
@@ -128,9 +129,9 @@ export class SlackAdapter implements SlackPort {
       const file = path.join(destDir, `${f.id}-${safe}`);
       try {
         if (await this.#t.download(f, file)) saved.push(file);
-        else console.warn(`[slacko] couldn't download ${f.name ?? f.id}`);
+        else console.warn(`${brand.tag} couldn't download ${f.name ?? f.id}`);
       } catch (err) {
-        console.warn(`[slacko] download failed for ${f.name ?? f.id}`, (err as Error).message);
+        console.warn(`${brand.tag} download failed for ${f.name ?? f.id}`, (err as Error).message);
       }
     }
     return saved;
@@ -197,7 +198,7 @@ export class SlackAdapter implements SlackPort {
   }
 
   /**
-   * The conversation Slacko was called into, for the agent to read: the whole thread when called
+   * The conversation the bot was called into, for the agent to read: the whole thread when called
    * in a thread, otherwise the channel's recent history (last 50 messages within 24 hours). Each
    * line carries the time, the author (name and Slack ID) and file names; files are returned too.
    */
@@ -276,7 +277,7 @@ export class SlackAdapter implements SlackPort {
       }
       return linked;
     } catch (err) {
-      console.warn("[slacko] couldn't read linked message", link, (err as Error).message);
+      console.warn(`${brand.tag} couldn't read linked message`, link, (err as Error).message);
       return null;
     }
   }

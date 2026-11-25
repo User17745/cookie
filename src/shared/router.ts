@@ -1,6 +1,6 @@
-// When Slacko acts, and how a person's messages are batched into one request. Used by the relay
+// When the bot acts, and how a person's messages are batched into one request. Used by the relay
 // (for everyone) and by a standalone worker (for its one owner), so both behave the same.
-// The rules are in docs/RELAY.md, "When Slacko acts".
+// The rules are in docs/RELAY.md, "When the bot acts".
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
 import { pickOpening } from "../copy/lines.ts";
 import { pickMessage, type SlackMessage, type Trigger } from "./protocol.ts";
@@ -34,9 +34,9 @@ export function mentions(m: SlackMessage, botUserId: string): boolean {
 }
 
 /**
- * An edit that newly @mentions Slacko (a wrong tag corrected, or a forgotten one added) counts as
+ * An edit that newly @mentions the bot (a wrong tag corrected, or a forgotten one added) counts as
  * the message being sent now. Returns the edited message, or null for any other event, including
- * edits to a message that already mentioned Slacko (it was handled when first sent).
+ * edits to a message that already mentioned the bot (it was handled when first sent).
  */
 export function mentionAddedByEdit(event: Record<string, unknown>, botUserId: string): SlackMessage | null {
   if (event.subtype !== "message_changed") return null;
@@ -53,15 +53,15 @@ export function stripMention(text: string, botUserId: string): string {
   return text.replaceAll(`<@${botUserId}>`, "").replace(/\s+/g, " ").trim();
 }
 
-/** True for a person's own message, not a bot's or Slacko's, and not an edit or a join. */
+/** True for a person's own message, not a bot's or the bot's, and not an edit or a join. */
 export function isFromPerson(m: SlackMessage, botUserId: string): boolean {
   return !!m.user && !m.bot_id && m.user !== botUserId && ACTED_ON_SUBTYPES.has(m.subtype);
 }
 
 /**
- * Decides what a message means for its sender's Slacko:
- * - DMs with Slacko: every message.
- * - Channels, private channels, group DMs and threads: only messages that @mention Slacko.
+ * Decides what a message means for its sender's worker:
+ * - DMs with the bot: every message.
+ * - Channels, private channels, group DMs and threads: only messages that @mention the bot.
  * - Channels where the sender is the only human: every message, like a DM.
  * - Once a batch is open, the sender's next messages in the same place join it, tagged or not.
  * - A bare @mention counts too: it points at the message the sender posted just before it.
@@ -70,7 +70,7 @@ export async function decide(m: SlackMessage, ctx: DecideContext): Promise<Decis
   if (!isFromPerson(m, ctx.botUserId)) return { kind: "ignore" };
   const text = stripMention(m.text ?? "", ctx.botUserId);
   const hasFiles = !!m.files?.length || !!m.attachments?.length;
-  // A bare @mention ("@slacko" sent right after their message) is still a request: the worker
+  // A bare @mention ("@bot" sent right after their message) is still a request: the worker
   // treats the sender's message just before it as what they're asking.
   if (!text && !hasFiles && !mentions(m, ctx.botUserId)) return { kind: "ignore" };
 
@@ -102,7 +102,7 @@ export class Batcher {
 
   constructor(quietMs: number, onBatch: (owner: string, trigger: Trigger, messages: SlackMessage[]) => void) {
     this.#bursts = new BurstCollector<Item>(
-      // "fix this @slacko" should be judged by "fix this", not by the mention at the end.
+      // "fix this @bot" should be judged by "fix this", not by the mention at the end.
       (item) => quietWindowFor((item.message.text ?? "").replace(/<@[A-Z0-9]+>/g, " ").trim(), quietMs),
       (_key, items) => onBatch(items[0]!.owner, items[0]!.trigger, items.map((i) => i.message)),
     );

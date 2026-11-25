@@ -53,11 +53,11 @@ function where(ctx: PromptContext): string {
 /** Shortens an older message, saying so in words: a plain "…" would read like the person's own
  * trailing dots. */
 function clip(s: string, n: number): string {
-  return s.length > n ? `${s.slice(0, n)} [Slacko cut this older message here: ${s.length - n} more characters not shown]` : s;
+  return s.length > n ? `${s.slice(0, n)} [cut here: ${s.length - n} more characters not shown]` : s;
 }
 
 /** The latest transcript messages go in whole, line breaks included: one of them is often the
- * request itself, e.g. a long message followed by a bare @slacko tag. Older ones are shortened. */
+ * request itself, e.g. a long message followed by a bare @mention. Older ones are shortened. */
 const RECENT = 5;
 const OLDER_CHARS = 500;
 
@@ -82,9 +82,9 @@ export function requestMarker(requestId: string): string {
   return `Request: ${requestId} ·`;
 }
 
-/** Tells the agent that Slack text is masked, and how to ask for a real value through Slacko's private form. */
+/** Tells the agent that Slack text is masked, and how to ask for a real value through the bot's private form. */
 export const PII_NOTE_FORM =
-  'Personal details in Slack text (email addresses, phone numbers, card, Aadhaar and PAN numbers) are masked, e.g. [email], before they reach you, and masked again in anything you post. If the task needs a real value or a credential, end your turn with status "needs_input" and "secret": {"label": "<what you need, in a few plain words>"} in the cookie-result block: I get a private form in Slack, and my answer comes back as your next message with the path of a file holding it. Use it only inside commands (e.g. "$(cat <file>)"); never print, log or post it. For values over 3000 characters, use the request_secret tool instead. Never ask for a value in a normal Slack message.';
+  'Personal details in Slack text (email addresses, phone numbers, card, Aadhaar and PAN numbers) are masked, e.g. [email], before they reach you, and masked again in anything you post. If the task needs a real value or a credential, end your turn with status "needs_input" and "secret": {"label": "<what you need, in a few plain words>"} in the reply-result block: I get a private form in Slack, and my answer comes back as your next message with the path of a file holding it. Use it only inside commands (e.g. "$(cat <file>)"); never print, log or post it. For values over 3000 characters, use the request_secret tool instead. Never ask for a value in a normal Slack message.';
 
 /** Tells the agent that Slack text is masked, and how to get a real value without Slack. */
 export const PII_NOTE =

@@ -60,7 +60,7 @@ class FakeSlack implements RelaySlack {
       case "chat.getPermalink":
         return { ok: true, permalink: `https://x.slack.com/archives/${args.channel}/p1` };
       case "reactions.add":
-        if (args.name === "slacko") throw Object.assign(new Error("invalid_name"), { data: { error: "invalid_name" } });
+        if (args.name === "cookie") throw Object.assign(new Error("invalid_name"), { data: { error: "invalid_name" } });
         return { ok: true };
       case "files.info":
         return this.files[args.file] ? { ok: true, file: this.files[args.file] } : Promise.reject(Object.assign(new Error("file_not_found"), { data: { error: "file_not_found" } }));
@@ -163,7 +163,7 @@ describe("relay", () => {
       const w = connect(KEY_A);
       await waitFor(() => w.got.codes.length);
       await dm(BHANU, DM_BHANU, `pair ${w.got.codes[0]}`);
-      expect(slack.texts().at(-1)).toBe(`You're not on the Slacko list yet. Ask <@${ADMIN}> to add you.`);
+      expect(slack.texts().at(-1)).toBe(`You're not on the Cookie list yet. Ask <@${ADMIN}> to add you.`);
       expect(w.got.hello).toBeNull();
     });
 
@@ -219,7 +219,7 @@ describe("relay", () => {
       const first = await pairPriya();
       const second = connect(KEY_A);
       await waitFor(() => second.got.hello && first.got.fatal);
-      expect(first.got.fatal).toContain("another Slacko connected");
+      expect(first.got.fatal).toContain("another worker connected");
     });
 
     it("revoke takes effect on the next call", async () => {
@@ -242,14 +242,14 @@ describe("relay", () => {
 
     it("reacts after a short pause, and falls back to :+1: when Slacko's emoji isn't in the workspace", async () => {
       const logs: string[] = [];
-      const slow = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: (m) => void logs.push(m), signatureEmoji: "slacko", reactionDelayMs: () => 60 });
+      const slow = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: (m) => void logs.push(m), signatureEmoji: "cookie", reactionDelayMs: () => 60 });
       await pairPriya();
       await slow.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "thanks, great job!", ts: ts() });
       expect(slack.of("reactions.add")).toHaveLength(0);
       await waitFor(() => slack.of("reactions.add").length === 2);
       // :slacko: was refused, so :+1: went on instead, and the log says how to fix it.
-      expect(slack.of("reactions.add").map((c) => c.args.name)).toEqual(["slacko", "+1"]);
-      expect(logs.some((l) => l.includes("Upload it as :slacko:"))).toBe(true);
+      expect(slack.of("reactions.add").map((c) => c.args.name)).toEqual(["cookie", "+1"]);
+      expect(logs.some((l) => l.includes("Upload it as :cookie:"))).toBe(true);
       // From then on, straight to :+1:.
       await slow.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "perfect", ts: ts() });
       await waitFor(() => slack.of("reactions.add").length === 3);
@@ -265,7 +265,7 @@ describe("relay", () => {
       await new Promise((r) => setTimeout(r, 60));
       expect(w.got.requests).toEqual([]);
       expect(slack.of("chat.postEphemeral")).toHaveLength(1);
-      expect(slack.of("chat.postEphemeral")[0]!.args).toMatchObject({ user: BHANU, text: "Slacko isn't set up for you yet. See https://guide" });
+      expect(slack.of("chat.postEphemeral")[0]!.args).toMatchObject({ user: BHANU, text: "Cookie isn't set up for you yet. See https://guide" });
       expect(slack.of("reactions.add")).toEqual([]);
     });
 
@@ -310,7 +310,7 @@ describe("relay", () => {
       await new Promise((r) => setTimeout(r, 50));
       await dm(PRIYA, DM_PRIYA, "first.");
       await waitFor(() => slack.of("chat.postEphemeral").length === 1);
-      expect(slack.texts("chat.postEphemeral")[0]).toContain("Your Slacko is offline");
+      expect(slack.texts("chat.postEphemeral")[0]).toContain("Your Cookie is offline");
 
       const back = connect(KEY_A);
       await waitFor(() => back.got.requests.length === 1);
@@ -499,7 +499,7 @@ describe("relay", () => {
 
       // Bhanu can't answer Priya's ask, even with the right id.
       expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: BHANU })).toContain("for someone else");
-      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: PRIYA })).toContain("passed to your Slacko");
+      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: PRIYA })).toContain("passed to your Cookie");
       await waitFor(() => w.got.requests.length === 1);
       expect(w.got.requests[0]!.messages.map((m) => m.text)).toEqual(["can you also add a test for the empty case?"]);
       // A second click on the same ask does nothing.
@@ -651,7 +651,7 @@ describe("relay", () => {
       return { w, opened };
     }
     const askFor = async () => {
-      await relay.callFor(PRIYA, "slacko.askSecret", { channel: CHAN, thread_ts: THREAD, label: "Stripe test key", requestId: "req-1" });
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, thread_ts: THREAD, label: "Stripe test key", requestId: "req-1" });
       const post = slack.of("chat.postMessage").at(-1)!.args;
       return { post, id: post.blocks[1].elements[0].value as string };
     };
@@ -714,10 +714,10 @@ describe("relay", () => {
 
     it("masks personal details in the label, refuses when the form is off, and lapses after an hour", async () => {
       await withForm();
-      await relay.callFor(PRIYA, "slacko.askSecret", { channel: CHAN, label: "Login for jane@example.com", requestId: "req-2" });
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: "Login for jane@example.com", requestId: "req-2" });
       expect(slack.of("chat.postMessage").at(-1)!.args.text).toContain("Login for [email]");
       const id = slack.of("chat.postMessage").at(-1)!.args.blocks[1].elements[0].value;
-      await expect(relay.callFor(PRIYA, "slacko.askSecret", { channel: SECRET, label: "x", requestId: "req-3" })).rejects.toThrow("not_in_channel");
+      await expect(relay.callFor(PRIYA, "relay.askSecret", { channel: SECRET, label: "x", requestId: "req-3" })).rejects.toThrow("not_in_channel");
       now += SECRET_TTL_MS + 1;
       await relay.sweep();
       expect(lastUpdate().text).toContain("expired");
@@ -735,7 +735,7 @@ describe("relay", () => {
       url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
       const w = await pairPriya();
       expect(w.got.hello!.features).toEqual({ secretForm: false });
-      await expect(relay.callFor(PRIYA, "slacko.askSecret", { channel: CHAN, label: "x", requestId: "r" })).rejects.toThrow("secret_form_off");
+      await expect(relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: "x", requestId: "r" })).rejects.toThrow("secret_form_off");
     });
   });
 
@@ -766,14 +766,14 @@ describe("relay", () => {
         identity = { botUserId: h.botUserId, ownerId: h.owner.id };
         const adapter = new SlackAdapter(client);
         supervisor = new Supervisor({
-          config: { botName: "Slacko", workspace, agent: { provider: "claudeAgent", model: "claude-opus-5-5" }, maxConcurrentRuns: 2, heartbeatMs: 180_000, longRunNoticeMs: 60_000, statusDelayMs: 20_000, draftFollowUpMs: 3600_000 },
+          config: { botName: "Cookie", workspace, agent: { provider: "claudeAgent", model: "claude-opus-5-5" }, maxConcurrentRuns: 2, heartbeatMs: 180_000, longRunNoticeMs: 60_000, statusDelayMs: 20_000, draftFollowUpMs: 3600_000 },
           store,
           t3,
           slack: adapter,
           usage: () => null,
           log: () => {},
         });
-        worker = new Worker({ slack: adapter, supervisor, store, workspace, botName: "Slacko", identity: () => identity, log: () => {} });
+        worker = new Worker({ slack: adapter, supervisor, store, workspace, botName: "Cookie", identity: () => identity, log: () => {} });
       },
       onRequest: (req) => void worker.handle(req),
       log: () => {},
@@ -792,7 +792,7 @@ describe("relay", () => {
       status: "completed",
       latestRunId: "run:1",
       model: "claude-opus-5-5",
-      messages: [{ role: "assistant", runId: "run:1", text: 'A hero and a signup form.\n\n```json cookie-result\n{"status":"answered","delivery":"inline"}\n```' }],
+      messages: [{ role: "assistant", runId: "run:1", text: 'A hero and a signup form.\n\n```json reply-result\n{"status":"answered","delivery":"inline"}\n```' }],
     });
     await supervisor.tick();
     const reply = slack.of("chat.postMessage").find((c) => c.args.text === "A hero and a signup form.");

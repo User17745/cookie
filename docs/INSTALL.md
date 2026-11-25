@@ -1,8 +1,25 @@
-# Installing your Slacko
+# Installing your worker
 
-Slacko is one Slack app. Your messages to it are routed to **your** Slacko: a worker on your own
+Cookie is one Slack app. Your messages to it are routed to **your** worker: a program on your own
 machine that runs agents with your own Claude seat through T3 Code. This guide sets that up on
 macOS, Linux or Windows.
+
+In Slack you tag the bot by the app's bot name, written `@<bot>` below.
+
+## Renamed from Slacko
+
+If you installed it under its old name (`~/.slacko`), update in place:
+
+```sh
+git -C ~/.slacko/app pull
+node ~/.slacko/app/scripts/install.mjs
+```
+
+The installer stops the old service, moves `~/.slacko` to `~/.cookiebot`, renames the settings in
+`.env` (`SLACKO_WORKSPACE` becomes `WORKER_WORKSPACE`, and so on) and the database
+(`slacko.db` becomes `cookiebot.db`), and sets up the new service. Your key moves with the folder,
+so you stay paired. Don't clone into `~/.cookiebot` first: the move is skipped when that folder
+already exists.
 
 ## Before you start
 
@@ -16,7 +33,7 @@ macOS, Linux or Windows.
 2. **Install these:**
    - **Node 24 or newer** (`node --version`). https://nodejs.org
    - **GitHub CLI**, signed in: `gh auth login`, then check with `gh auth status`. Your account needs
-     read access to `User17745/slacko` and `User17745/skill-issue`.
+     read access to `User17745/cookie` and `User17745/skill-issue`.
    - **T3 Code**, from https://t3.codes. Open it once (that installs its `t3` command) and sign in
      to Claude with your own seat.
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
@@ -30,56 +47,56 @@ macOS / Linux:
 
 ```sh
 gh auth setup-git
-git clone https://github.com/User17745/slacko.git "$HOME/.slacko/app"
-node "$HOME/.slacko/app/scripts/install.mjs"
+git clone https://github.com/User17745/cookie.git "$HOME/.cookiebot/app"
+node "$HOME/.cookiebot/app/scripts/install.mjs"
 ```
 
 Windows (PowerShell):
 
 ```powershell
 gh auth setup-git
-git clone https://github.com/User17745/slacko.git "$env:USERPROFILE\.slacko\app"
-node "$env:USERPROFILE\.slacko\app\scripts\install.mjs"
+git clone https://github.com/User17745/cookie.git "$env:USERPROFILE\.cookiebot\app"
+node "$env:USERPROFILE\.cookiebot\app\scripts\install.mjs"
 ```
 
 If the clone says "Repository not found", the account `gh` is signed in to doesn't have access
 yet: check `gh auth status` and ask the admin to add it.
 
-The installer checks your tools, installs Slacko's dependencies and the team skills, asks for your
-model and workspace folder, writes `~/.slacko/.env`, pairs you with Slack and starts Slacko as a
-background service.
+The installer checks your tools, installs the worker's dependencies and the team skills, asks for
+your model and workspace folder, writes `~/.cookiebot/.env`, pairs you with Slack and starts the
+worker as a background service.
 
 Options: `--yes` (no questions, use defaults), `--dry-run` (show what it would do, change nothing),
 `--no-skills`, `--no-service`, `--relay <url>`.
 
 ## Your workspace folder
 
-The agent starts every request in the workspace folder (default `~/.slacko/workspace`), so it only
-knows about what's there. Pick a folder that holds, or points to, the repos you work on, with an
-`AGENTS.md` saying which repo is which, where worktrees go, and which test accounts or dev URLs to
-use. Your existing projects folder is usually the right choice. You can change it later in
-`~/.slacko/.env` (`SLACKO_WORKSPACE`) and restart Slacko.
+The agent starts every request in the workspace folder (default `~/.cookiebot/workspace`), so it
+only knows about what's there. Pick a folder that holds, or points to, the repos you work on, with
+an `AGENTS.md` saying which repo is which, where worktrees go, and which test accounts or dev URLs
+to use. Your existing projects folder is usually the right choice. You can change it later in
+`~/.cookiebot/.env` (`WORKER_WORKSPACE`) and restart the worker.
 
 ## Pairing
 
 During install you'll see something like:
 
 ```
-DM @slacko: pair 4829-1137
+DM @<bot>: pair 4829-1137
 ```
 
-Send exactly that as a DM to @slacko in Slack. The installer carries on once the relay confirms.
-Codes expire after 10 minutes. Your key stays on your machine (`~/.slacko/key`); nobody else sees
-it.
+Send exactly that as a DM to the bot in Slack. The installer carries on once the relay confirms.
+Codes expire after 10 minutes. Your key stays on your machine (`~/.cookiebot/key`); nobody else
+sees it.
 
 If pairing fails, check the admin has allowed you, then re-pair:
 
 ```sh
-SLACKO_ENV_FILE="$HOME/.slacko/.env" node "$HOME/.slacko/app/src/index.ts" --pair
+WORKER_ENV_FILE="$HOME/.cookiebot/.env" node "$HOME/.cookiebot/app/src/index.ts" --pair
 ```
 
 ```powershell
-$env:SLACKO_ENV_FILE="$env:USERPROFILE\.slacko\.env"; node "$env:USERPROFILE\.slacko\app\src\index.ts" --pair
+$env:WORKER_ENV_FILE="$env:USERPROFILE\.cookiebot\.env"; node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --pair
 ```
 
 Then run the installer again to set up the service. Running it again is always safe; it backs up
@@ -88,52 +105,52 @@ your old `.env` first.
 ## Updating
 
 ```sh
-git -C ~/.slacko/app pull
-node ~/.slacko/app/scripts/install.mjs
+git -C ~/.cookiebot/app pull
+node ~/.cookiebot/app/scripts/install.mjs
 ```
 
-On Linux, then run `systemctl --user restart slacko.service`. On Windows, sign out and back in (or
-end and re-run the `Slacko` task) so the new code is picked up.
+On Linux, then run `systemctl --user restart cookiebot.service`. On Windows, sign out and back in
+(or end and re-run the `cookiebot` task) so the new code is picked up.
 
 ## Logs
 
 | OS | Where |
 | --- | --- |
-| macOS | `~/Library/Logs/slacko.log` |
-| Linux | `journalctl --user -u slacko -f` |
-| Windows | `%USERPROFILE%\.slacko\worker.log` |
+| macOS | `~/Library/Logs/cookiebot.log` |
+| Linux | `journalctl --user -u cookiebot -f` |
+| Windows | `%USERPROFILE%\.cookiebot\worker.log` |
 
-On Linux, run `loginctl enable-linger $USER` once if Slacko should keep running while you're logged
-out.
+On Linux, run `loginctl enable-linger $USER` once if the worker should keep running while you're
+logged out.
 
 ## Uninstall
 
 The last command in each block removes your settings, your key, the app folder and the default
-workspace (`~/.slacko/workspace`). Copy out anything you want to keep first.
+workspace (`~/.cookiebot/workspace`). Copy out anything you want to keep first.
 
 macOS:
 
 ```sh
-launchctl bootout gui/$(id -u)/com.slacko.worker
-rm ~/Library/LaunchAgents/com.slacko.worker.plist
-rm -rf ~/.slacko
+launchctl bootout gui/$(id -u)/com.cookiebot.worker
+rm ~/Library/LaunchAgents/com.cookiebot.worker.plist
+rm -rf ~/.cookiebot
 ```
 
 Linux:
 
 ```sh
-systemctl --user disable --now slacko.service
-rm ~/.config/systemd/user/slacko.service
+systemctl --user disable --now cookiebot.service
+rm ~/.config/systemd/user/cookiebot.service
 systemctl --user daemon-reload
-rm -rf ~/.slacko
+rm -rf ~/.cookiebot
 ```
 
 Windows (PowerShell):
 
 ```powershell
-schtasks /End /TN Slacko
-schtasks /Delete /TN Slacko /F
-Remove-Item -Recurse -Force "$env:USERPROFILE\.slacko"
+schtasks /End /TN cookiebot
+schtasks /Delete /TN cookiebot /F
+Remove-Item -Recurse -Force "$env:USERPROFILE\.cookiebot"
 ```
 
-Ask the admin to run `pnpm relay revoke <your member ID>` too, or DM @slacko `unpair`.
+Ask the admin to run `pnpm relay revoke <your member ID>` too, or DM `@<bot>` `unpair`.

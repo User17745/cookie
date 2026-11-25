@@ -1,5 +1,9 @@
-// The reply contract: the agent ends its final message with a `cookie-result` JSON block (the
-// slack-reply skill defines it). The tag keeps its old name until the parser and skill change together.
+// The reply contract: the agent ends its final message with a `reply-result` JSON block (the
+// slack-reply skill defines it). The older name, `cookie-result`, is still read: an agent thread that
+// loaded the skill before the rename keeps using it.
+
+/** The block's tag, as the agent writes it after ```json. */
+export const RESULT_TAG = "reply-result";
 
 export type ResultStatus = "done" | "needs_input" | "failed" | "answered";
 
@@ -16,12 +20,12 @@ export interface AgentResult {
   draft?: boolean;
   /** DMs only: reply inline (chat-like) or in a thread (longer, detailed answers). */
   delivery?: "inline" | "thread";
-  /** A private value the agent needs; Slacko asks the owner for it through a Slack form. */
+  /** A private value the agent needs; the bot asks the owner for it through a Slack form. */
   secret?: { label: string };
 }
 
 const STATUSES = new Set<ResultStatus>(["done", "needs_input", "failed", "answered"]);
-const BLOCK = /```json[ \t]+cookie-result[^\n]*\n([\s\S]*?)```/g;
+const BLOCK = /```json[ \t]+(?:reply|cookie)-result[^\n]*\n([\s\S]*?)```/g;
 
 /**
  * Splits the agent's final message into the Slack-ready reply and the trailing result block.

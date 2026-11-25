@@ -9,6 +9,7 @@ import path from "node:path";
 import type { App } from "@slack/bolt";
 import type { SlackFileRef } from "../shared/protocol.ts";
 import { withFooter } from "./blocks.ts";
+import { brand } from "../brand.ts";
 
 export interface SlackTransport {
   /** A Slack Web API call. Rejects with the Slack error code (e.g. "not_in_channel"). */
@@ -54,7 +55,7 @@ export class BoltTransport implements SlackTransport {
       } catch (err) {
         const code = slackErrorCode(err);
         if (code !== "missing_scope" && code !== "not_allowed_token_type") throw err;
-        console.warn("[slacko] custom name/icon needs the chat:write.customize scope; posting as the bot user");
+        console.warn(`${brand.tag} custom name/icon needs the chat:write.customize scope; posting as the bot user`);
         this.#persona = null;
       }
     }

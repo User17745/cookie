@@ -1,12 +1,13 @@
-// Every user-facing line Slacko says lives in src/copy/, so the wording is tuned in one place.
+import { brand } from "../brand.ts";
+// Every user-facing line the bot says lives in src/copy/, so the wording is tuned in one place.
 
 export type Rand = () => number;
 
 /**
- * Placeholder reaction for Slacko's own emoji. The Slack layer swaps it for the configured
- * SLACKO_EMOJI (the animated :slacko:), or :+1: when the workspace doesn't have it.
+ * Placeholder reaction for the bot's own emoji. The Slack layer swaps it for the configured
+ * BOT_EMOJI, or :+1: when the workspace doesn't have it.
  */
-export const SIGNATURE_REACTION = "slacko-signature";
+export const SIGNATURE_REACTION = "bot-signature";
 
 export function pick<T>(items: readonly T[], rand: Rand = Math.random): T {
   return items[Math.floor(rand() * items.length) % items.length]!;
@@ -22,7 +23,7 @@ export interface Opening {
 const PRAISE = /\b(thanks?( you)?|thx|ty|cheers|great( job| work)?|awesome|perfect|nice( one| work)?|good job|well done|nailed it|love (it|this)|brilliant|amazing|excellent|fantastic|superb|lgtm|kudos)\b|🙌|🎉|❤️/i;
 
 // Checked in order; the first match wins. Each rule picks one of its reactions at random, so
-// Slacko doesn't answer every message with the same emoji.
+// The bot doesn't answer every message with the same emoji.
 const RULES: Array<{ re: RegExp; reactions: readonly string[] }> = [
   { re: /\b(urgent|asap|prod(uction)? (is )?down|live site|on fire|right now|emergency)\b/i, reactions: ["rotating_light", "zap", "running"] },
   { re: /\b(bug|broken|error|crash(es|ed)?|not working|doesn'?t work|fails?|failing|regression)\b/i, reactions: ["beetle", "bug", "mag", "hammer_and_wrench"] },
@@ -40,7 +41,7 @@ const DEFAULT_REACTIONS = ["eyes", "saluting_face", "ok_hand", "writing_hand", "
 
 /**
  * The reaction for a message that opens a batch, and whether it needs an agent run at all.
- * Praise gets Slacko's own emoji; a short thanks or "great job" needs no run.
+ * Praise gets the bot's own emoji; a short thanks or "great job" needs no run.
  */
 export function pickOpening(text: string, rand: Rand = Math.random): Opening {
   const trimmed = text.trim();
@@ -52,7 +53,7 @@ export function pickOpening(text: string, rand: Rand = Math.random): Opening {
   return { reaction: pick(DEFAULT_REACTIONS, rand), run: true };
 }
 
-/** How long Slacko waits before reacting, so it doesn't feel instant: 1 to 2 s. */
+/** How long the bot waits before reacting, so it doesn't feel instant: 1 to 2 s. */
 export function reactionDelayMs(rand: Rand = Math.random): number {
   return 1000 + Math.floor(rand() * 1000);
 }
@@ -122,7 +123,9 @@ export const lines = {
   /** Reply to a check-in: the note is what the agent is doing right now. */
   progress: (minutes: number, latest: string) =>
     latest ? `⏳ (${minutes} min) _${latest}_` : `⏳ Still on it, ${minutes} min in. Nothing to show yet.`,
-  stalled: "I stopped before finishing this one. Reply `@slacko continue` and I'll pick it up from where I left off.",
+  get stalled() {
+    return `I stopped before finishing this one. Reply \`@${brand.handle} continue\` and I'll pick it up from where I left off.`;
+  },
   draftFollowUp: (who: string, label: string | null) =>
     `${who} the draft change${label ? ` (${label})` : ""} is still waiting here. Want me to finalize it (full checks, then a PR), or keep iterating?`,
   prMerged: (who: string, prUrl: string) => `${who} your change was merged 🎉 (<${prUrl}|pull request>).`,
@@ -143,41 +146,63 @@ export const lines = {
   pickupFailed: "Something went wrong while I was picking that up, so I haven't started on it. Please send it again.",
   nothingToRetry: "Nothing to retry here: the last run didn't fail.",
   longRunning: (who: string, minutes: number) =>
-    `${who} still on this after ${minutes} min. I'll keep going until it's done. If you'd like me to stop, reply \`@slacko stop\`.`,
-  /** Slacko can't interrupt a T3 run (T3 doesn't allow it for full-access threads), only stop following it. */
+    `${who} still on this after ${minutes} min. I'll keep going until it's done. If you'd like me to stop, reply \`@${brand.handle} stop\`.`,
+  /** The bot can't interrupt a T3 run (T3 doesn't allow it for full-access threads), only stop following it. */
   stopped: (link?: string) =>
-    `Stopped. I won't post any more on this. The agent may still finish the step it's on in T3 Code${link ? `; to cut it off now, press stop in <${link}|its T3 thread>` : ""}. Reply \`@slacko retry\` to pick it up again.`,
+    `Stopped. I won't post any more on this. The agent may still finish the step it's on in T3 Code${link ? `; to cut it off now, press stop in <${link}|its T3 thread>` : ""}. Reply \`@${brand.handle} retry\` to pick it up again.`,
   nothingToStop: "Nothing to stop here: I'm not working on anything in this thread.",
 } as const;
 
-/** What the relay says. These come from the shared @slacko app, not from anyone's worker. */
+/** What the relay says. These come from the shared Slack app, not from anyone's worker. */
 export const relayLines = {
-  notSetUp: (guide: string) => `Slacko isn't set up for you yet. See ${guide}`,
-  offline: "Your Slacko is offline (your machine may be asleep). I'll pass this on if it reconnects in the next 2 minutes.",
-  dropped: "Your Slacko didn't come back online in time, so this wasn't delivered. Send it again once it's running.",
-  paired: "Paired. Your Slacko is connected: DM me or tag @slacko anywhere to use it.",
-  badCode: "That code didn't work. Codes work once and expire after 10 minutes; restart your Slacko to get a new one.",
-  notAllowed: (admin: string) => `You're not on the Slacko list yet. Ask <@${admin}> to add you.`,
-  unpaired: "Unpaired. Your Slacko is disconnected; run its setup again to pair a new machine.",
-  nothingToUnpair: "There's no Slacko paired with your account.",
-  /** The follow-up ask: an untagged reply soon after Slacko answered in a thread. Only the sender sees it. */
+  notSetUp: (guide: string) => `${brand.name} isn't set up for you yet. See ${guide}`,
+  get offline() {
+    return `Your ${brand.name} is offline (your machine may be asleep). I'll pass this on if it reconnects in the next 2 minutes.`;
+  },
+  get dropped() {
+    return `Your ${brand.name} didn't come back online in time, so this wasn't delivered. Send it again once it's running.`;
+  },
+  get paired() {
+    return `Paired. Your ${brand.name} is connected: DM me or tag @${brand.handle} anywhere to use it.`;
+  },
+  get badCode() {
+    return `That code didn't work. Codes work once and expire after 10 minutes; restart your ${brand.name} to get a new one.`;
+  },
+  notAllowed: (admin: string) => `You're not on the ${brand.name} list yet. Ask <@${admin}> to add you.`,
+  get unpaired() {
+    return `Unpaired. Your ${brand.name} is disconnected; run its setup again to pair a new machine.`;
+  },
+  get nothingToUnpair() {
+    return `There's no ${brand.name} paired with your account.`;
+  },
+  /** The follow-up ask: an untagged reply soon after the bot answered in a thread. Only the sender sees it. */
   followUpAsk: (n: number) => `Just checking: ${n === 1 ? "was that message" : `were those ${n} messages`} for me? I won't do anything unless you say so.`,
   followUpYes: "Yes",
   followUpNo: "No",
-  followUpSent: "Got it, passed to your Slacko.",
+  get followUpSent() {
+    return `Got it, passed to your ${brand.name}.`;
+  },
   followUpDropped: "Okay, I'll leave those alone.",
   followUpNotYours: "That question was for someone else.",
   secretAsk: (owner: string, label: string) => `<@${owner}> 🔒 I need a private detail from you: *${label}*`,
   secretButton: "Enter it privately",
-  secretFormNote: "Sent only to your own Slacko, encrypted on the way. It isn't posted in Slack or kept by the relay.",
-  secretSending: (label: string) => `🔒 *${label}*: sending it to your Slacko…`,
+  get secretFormNote() {
+    return `Sent only to your own ${brand.name}, encrypted on the way. It isn't posted in Slack or kept by the relay.`;
+  },
+  secretSending: (label: string) => `🔒 *${label}*: sending it to your ${brand.name}…`,
   secretSaved: (label: string) => `🔒 *${label}*: received privately. Carrying on.`,
-  secretRetry: "That didn't reach your Slacko. Please enter it again.",
+  get secretRetry() {
+    return `That didn't reach your ${brand.name}. Please enter it again.`;
+  },
   secretLapsed: (label: string) => `🔒 *${label}*: this request expired. Ask again if you still need it.`,
   secretExpired: "That request has expired or was already answered.",
   secretNotYours: "Only the person who asked for this can answer it.",
   secretEmpty: "Please enter a value.",
   secretBusy: "Still sending the last one. Please wait a moment.",
-  secretOffline: "Your Slacko isn't connected right now, so this wasn't sent. Try again once it's running.",
-  followUpExpired: "That question has expired or was already answered. Tag @slacko if you want me on it.",
+  get secretOffline() {
+    return `Your ${brand.name} isn't connected right now, so this wasn't sent. Try again once it's running.`;
+  },
+  get followUpExpired() {
+    return `That question has expired or was already answered. Tag @${brand.handle} if you want me on it.`;
+  },
 } as const;

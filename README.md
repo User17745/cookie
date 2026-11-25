@@ -1,12 +1,18 @@
-# Slacko
+# Cookie
 
-One Slack app (`@slacko`) for the whole team. Each person's requests run on **their own
-machine, their own Claude seat and their own logins** (GitHub, Jira, Notion, AWS…): their Slacko.
-A small relay with no AI in it passes each person's own Slack messages to their own Slacko and
-posts the replies back. Nobody's subscription serves anyone else's requests.
+A drop-in replacement for copying a Slack conversation into T3 Code, running the agent, and pasting
+its answer back, on a loop, with a few conveniences. Slack is the first source; GitHub and Jira
+support are coming. The agent gets no identity or persona: it's your own coding agent, reached from
+Slack.
+
+One Slack app for the whole team. People tag it by the app's bot name (`@<bot>` below). Each
+person's requests run on **their own machine, their own Claude seat and their own logins** (GitHub,
+Jira, Notion, AWS…): their own worker. A small relay with no AI in it passes each person's own Slack
+messages to their own worker and posts the replies back. Nobody's subscription serves anyone else's
+requests.
 
 ```
-Slack ⇄ Socket Mode ⇄ relay (one process) ⇄ WebSocket + personal key ⇄ each person's Slacko
+Slack ⇄ Socket Mode ⇄ relay (one process) ⇄ WebSocket + personal key ⇄ each person's worker
                          └ holds the only Slack tokens               └ their T3 Code, seat, gh, tools
 ```
 
@@ -15,20 +21,20 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
 
 ## How it behaves
 
-- **When it acts:** every DM to `@slacko`; messages that @mention `@slacko` in channels, group
-  DMs and threads; every message in a channel where the sender is the only human. The word
-  "Slacko" without the @ does nothing. A bare `@slacko` sent right after your message picks up
+- **When it acts:** every DM to `@<bot>`; messages that @mention `@<bot>` in channels, group
+  DMs and threads; every message in a channel where the sender is the only human. The bot's name
+  without the @ does nothing. A bare `@<bot>` sent right after your message picks up
   that message as the request. Forgot the tag, or tagged the wrong person? Edit the message to add
-  `@slacko` and it counts as sent then.
-- **Only for the sender:** a message only ever goes to the sender's own Slacko. Two people tagging
-  `@slacko` in one thread each get their own agent.
-- **Follow-ups without a tag:** an untagged reply in a thread soon after your Slacko answered
+  `@<bot>` and it counts as sent then.
+- **Only for the sender:** a message only ever goes to the sender's own worker. Two people tagging
+  `@<bot>` in one thread each get their own agent.
+- **Follow-ups without a tag:** an untagged reply in a thread soon after your worker answered
   gets a private "were those for me?" with Yes / No buttons. Nothing runs unless you click Yes.
 - **Personal details are masked:** emails, phone numbers, card, Aadhaar and PAN numbers are replaced
   (e.g. `[email]`) before a request reaches anyone's agent, and in what it posts back. Files aren't masked.
 - **Private values:** when the agent needs a real value (a key, a password), you get an **Enter it
   privately** button in the thread (experimental), or a private card in T3 Code.
-  Only you can answer, and the value goes encrypted to your own Slacko, never into the chat.
+  Only you can answer, and the value goes encrypted to your own worker, never into the chat.
 - **Several messages, one request:** after the @mention, the sender's next messages in the same
   place join the request until they pause. The wait adapts to how the last message ends: "go"
   sends now, `.` `?` `!` waits 7.5 s, `:` `,` `…` or "and" waits 30 s, anything else 15 s.
@@ -39,10 +45,10 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
   the agent's own latest note, replaced by the answer. A mid-run "how's it going?" gets that line
   back; anything else mid-run is passed to the agent.
 - **DM conversations:** messages in a DM within 30 minutes of each other share one agent thread
-  (`SLACKO_DM_SESSION_MIN`). When a long thread compacts its context, the status line says so.
+  (`DM_SESSION_MIN`). When a long thread compacts its context, the status line says so.
 - **Replies:** short DM answers inline, everything else in a thread, with a small grey footer:
   model · T3 thread · *for <owner>* (the relay adds the owner's name; workers can't change it).
-  The name is left out in the owner's own DM with Slacko, where only they see it.
+  The name is left out in the owner's own DM with the bot, where only they see it.
   Screenshots and videos from the agent are attached. A new PR is announced once; merges and
   closes are reported; an unfinalized draft gets one reminder after 4 hours.
 - **Failures are never silent:** usage limits, login problems, T3 not running, timeouts and agent
@@ -51,11 +57,11 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
   answer from a second agent, in its own short T3 thread, that reads the busy agent's
   conversation. The main work carries on. Anything that changes the work, or comes with files,
   is queued for the busy agent as its next step.
-- **Long runs are never cut off:** after 45 min (`LONG_RUN_NOTICE_MS`) Slacko says once that it's
-  still going. Reply `stop` to make Slacko stop working on it and stop posting. T3 doesn't let
-  Slacko interrupt the agent itself, so the reply links to the T3 thread, where you can.
-- **People without a Slacko** get a one-line pointer to the setup guide (once a day). If their
-  Slacko is offline, the request waits 2 minutes for it to reconnect, then they're told.
+- **Long runs are never cut off:** after 45 min (`LONG_RUN_NOTICE_MS`) the bot says once that it's
+  still going. Reply `stop` to make the worker stop working on it and stop posting. T3 doesn't let
+  the worker interrupt the agent itself, so the reply links to the T3 thread, where you can.
+- **People without a worker** get a one-line pointer to the setup guide (once a day). If their
+  worker is offline, the request waits 2 minutes for it to reconnect, then they're told.
 
 ## Running the relay (admin)
 
@@ -66,21 +72,21 @@ pnpm install
 cp .env.example .env     # SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID
 pnpm relay start         # Socket Mode + the worker endpoint on 127.0.0.1:8787
 pnpm relay allow U0123ABCD   # let a teammate pair (their Slack member ID)
-pnpm relay revoke U0123ABCD  # remove them and disconnect their Slacko
+pnpm relay revoke U0123ABCD  # remove them and disconnect their worker
 pnpm relay list
 ```
 
 The Slack app comes from [slack-manifest.yaml](slack-manifest.yaml). The tunnel setup is in
 [docs/RELAY.md](docs/RELAY.md#tunnel-setup).
 
-## Running a Slacko (everyone)
+## Running a worker (everyone)
 
 The installer does all of this: [docs/INSTALL.md](docs/INSTALL.md). By hand:
 
 ```bash
 pnpm install
-echo "RELAY_URL=https://slacko.abhishekaggarwal.com" >> ~/.slacko/.env
-pnpm pair      # prints "DM @slacko: pair 1234-5678"; send that DM
+echo "RELAY_URL=https://cookie.abhishekaggarwal.com" >> ~/.cookiebot/.env
+pnpm pair      # prints "DM @<bot>: pair 1234-5678"; send that DM
 pnpm start
 ```
 
@@ -98,7 +104,8 @@ Node 24+ runs the TypeScript directly, so there's no build step.
 
 | Path | What it does |
 | --- | --- |
-| `src/shared/router.ts` | When Slacko acts and how messages are batched (used by the relay and standalone) |
+| `src/brand.ts` | The product's name, @-handle and on-disk names, in one place |
+| `src/shared/router.ts` | When the bot acts and how messages are batched (used by the relay and standalone) |
 | `src/shared/protocol.ts` | Relay ⇄ worker messages |
 | `src/relay/relay.ts` | The relay: pairing, routing, the reconnect queue, notices, file proxy |
 | `src/relay/policy.ts` | The allow-list of Slack calls a worker may make |
@@ -111,6 +118,6 @@ Node 24+ runs the TypeScript directly, so there's no build step.
 | `src/slack/adapter.ts` | The Slack calls a worker makes |
 | `src/runs/supervisor.ts` | Request lifecycle: queue, start, poll, progress, deliver, fail, recover |
 | `src/agent/t3.ts` | The only module that calls the `t3` CLI |
-| `src/agent/prompt.ts`, `result.ts` | The fixed prompt, and parsing of the agent's result block |
-| `src/copy/` | Everything Slacko says |
+| `src/agent/prompt.ts`, `result.ts` | The fixed prompt, and parsing of the agent's `reply-result` block |
+| `src/copy/` | Everything the bot says |
 | `scripts/install.mjs` | The teammate installer (macOS, Linux, Windows) |

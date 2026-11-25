@@ -1,30 +1,35 @@
 // The relay's command line.
 //
 //   pnpm relay start              run the relay (Slack Socket Mode + the worker endpoint)
-//   pnpm relay allow U0123ABCD    let someone pair a Slacko (their Slack member ID)
-//   pnpm relay revoke U0123ABCD   remove them and disconnect their Slacko
+//   pnpm relay allow U0123ABCD    let someone pair a worker (their Slack member ID)
+//   pnpm relay revoke U0123ABCD   remove them and disconnect their worker
 //   pnpm relay list               who's allowed, and who's paired
 //
 // Settings come from the repo's .env: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID,
 // and optionally RELAY_PORT (8787), RELAY_DB, RELAY_GUIDE_URL, BOT_DISPLAY_NAME, BOT_ICON_URL,
-// SLACKO_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
+// BOT_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
 // relay.ts to change that); both need the Slack app's interactivity on, see slack-manifest.yaml.
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
 import { RelayDb } from "./db.ts";
 import { FOLLOW_UP_ACTIONS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
 import { expandHome } from "../config.ts";
+import { OLD_SLUG, brand, relayHome } from "../brand.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
 
 const env = process.env;
 const USER = /^[UW][A-Z0-9]{6,}$/;
-// Kept out of ~/.slacko so uninstalling a worker on the same machine (rm -rf ~/.slacko) keeps every pairing.
-const dbPath = path.resolve(expandHome(env.RELAY_DB?.trim() || "~/.slacko-relay/relay.db"));
+// Kept out of the worker's home (brand.ts) so uninstalling a worker on the same machine keeps every pairing.
+// Falls back to the home it had before the rename until the installer moves it.
+const oldDb = path.join(os.homedir(), `.${OLD_SLUG}-relay`, "relay.db");
+const newDb = path.join(relayHome(), "relay.db");
+const dbPath = path.resolve(expandHome(env.RELAY_DB?.trim() || (!existsSync(newDb) && existsSync(oldDb) ? oldDb : newDb)));
 
 function need(key: string): string {
   const v = env[key]?.trim();
@@ -39,6 +44,8 @@ async function start(): Promise<void> {
   const adminId = need("RELAY_ADMIN_SLACK_ID");
   const app = new bolt.App({ token: need("SLACK_BOT_TOKEN"), appToken: need("SLACK_APP_TOKEN"), socketMode: true, logLevel: bolt.LogLevel.INFO });
   const auth = await app.client.auth.test();
+  // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).
+  if (auth.user && !env.BOT_HANDLE) env.BOT_HANDLE = auth.user;
   const db = new RelayDb(dbPath);
   const token = need("SLACK_BOT_TOKEN");
   const relay = new Relay({
@@ -46,10 +53,10 @@ async function start(): Promise<void> {
     botUserId: auth.user_id ?? "",
     adminId,
     quietMs: Number(env.BURST_QUIET_MS) || 15_000,
-    guideUrl: env.RELAY_GUIDE_URL?.trim() || "https://github.com/User17745/slacko/blob/main/docs/INSTALL.md",
-    displayName: env.BOT_DISPLAY_NAME?.trim() || "Slacko",
+    guideUrl: env.RELAY_GUIDE_URL?.trim() || "https://github.com/User17745/cookie/blob/main/docs/INSTALL.md",
+    displayName: env.BOT_DISPLAY_NAME?.trim() || brand.name,
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
-    signatureEmoji: env.SLACKO_EMOJI?.trim().replace(/^:|:$/g, "") || "slacko",
+    signatureEmoji: (env.BOT_EMOJI || env.SLACKO_EMOJI)?.trim().replace(/^:|:$/g, "") || "cookie",
     slack: {
       call: (method, args) => app.client.apiCall(method, args),
       upload: async ({ thread_ts, ...rest }) => {
@@ -124,10 +131,10 @@ function admin(cmd: string, user?: string): void {
     }
     if (cmd === "allow") {
       db.allow(user);
-      console.log(`${user} can now pair a Slacko. They run the installer, then DM @slacko the code it shows.`);
+      console.log(`${user} can now pair a worker. They run the installer, then DM @${brand.handle} the code it shows.`);
     } else {
       db.revoke(user);
-      console.log(`${user} removed. A running relay disconnects their Slacko on its next message.`);
+      console.log(`${user} removed. A running relay disconnects their worker on its next message.`);
     }
   } finally {
     db.close();

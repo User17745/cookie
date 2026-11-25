@@ -10,6 +10,7 @@ import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
 import { CLOSE, type RelayFeatures, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
 import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
+import { brand } from "../brand.ts";
 
 const CALL_TIMEOUT_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -53,7 +54,7 @@ export function backoffMs(attempt: number, rand: () => number = Math.random): nu
 export interface RelayClientOptions {
   url: string;
   key: string;
-  onHello: (hello: { botUserId: string; owner: { id: string; name: string }; features: RelayFeatures }) => void;
+  onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures }) => void;
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
   onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
   onPairCode: (code: string, expiresAt: number) => void;
@@ -80,7 +81,7 @@ export class RelayClient implements SlackTransport {
   #ready = false;
 
   constructor(opts: RelayClientOptions) {
-    this.#o = { log: (m) => console.log(`[slacko] ${m}`), onFatal: () => {}, onSecret: async () => false, deadAfterMs: DEAD_AFTER_MS, ...opts };
+    this.#o = { log: (m) => console.log(`${brand.tag} ${m}`), onFatal: () => {}, onSecret: async () => false, deadAfterMs: DEAD_AFTER_MS, ...opts };
     this.#addr = relayAddresses(opts.url);
   }
 
@@ -132,7 +133,7 @@ export class RelayClient implements SlackTransport {
       if (this.#ws === ws) this.#ws = null;
       if (this.#stopped) return;
       if (code === CLOSE.revoked || code === CLOSE.replaced) {
-        const why = code === CLOSE.revoked ? "this Slacko was unpaired or revoked" : "another Slacko connected with the same key";
+        const why = code === CLOSE.revoked ? "this worker was unpaired or revoked" : "another worker connected with the same key";
         this.#o.log(`relay closed the connection: ${why}`);
         this.#o.onFatal(why);
         return;
@@ -157,7 +158,7 @@ export class RelayClient implements SlackTransport {
       case "hello":
         this.#ready = true;
         this.#send({ type: "publicKey", key: this.#keys.publicKey });
-        this.#o.onHello({ botUserId: msg.botUserId, owner: msg.owner, features: msg.features ?? {} });
+        this.#o.onHello({ botUserId: msg.botUserId, botHandle: msg.botHandle, owner: msg.owner, features: msg.features ?? {} });
         return;
       case "secret":
         void this.#o

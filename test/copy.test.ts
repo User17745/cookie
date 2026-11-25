@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { SIGNATURE_REACTION, STEP_CHARS, addStep, clipStep, pickOpening, reactionDelayMs, renderTimeline, TIMELINE_DONE_LABEL } from "../src/copy/lines.ts";
 import { classifyFailure, failureMessage } from "../src/copy/failures.ts";
+import { brand } from "../src/brand.ts";
 
 describe("pickOpening", () => {
-  it("treats a short thanks as no-run with Slacko's own reaction", () => {
+  it("treats a short thanks as no-run with the bot's own reaction", () => {
     expect(pickOpening("thanks!")).toEqual({ reaction: SIGNATURE_REACTION, run: false });
     expect(pickOpening("Thank you so much")).toMatchObject({ run: false });
   });
@@ -25,7 +26,7 @@ describe("pickOpening", () => {
     expect(pickOpening("update the FAQ section", last).reaction).toBe("handshake");
   });
 
-  it("gives praise Slacko's own emoji, runs it when there's also a request, and spots complaints", () => {
+  it("gives praise the bot's own emoji, runs it when there's also a request, and spots complaints", () => {
     expect(pickOpening("great job!")).toEqual({ reaction: SIGNATURE_REACTION, run: false });
     expect(pickOpening("well done 🙌")).toEqual({ reaction: SIGNATURE_REACTION, run: false });
     expect(pickOpening("nice work, can you also add a test for it?")).toEqual({ reaction: SIGNATURE_REACTION, run: true });
@@ -102,6 +103,8 @@ describe("failures", () => {
   it.each(["quota", "auth", "network", "timeout", "restart", "agent", "unknown"] as const)("%s speaks to the owner, with no cookie jokes or admin pings", (kind) => {
     const m = failureMessage(kind);
     expect(m.startsWith("⚠️ ")).toBe(true);
-    expect(m).not.toMatch(/cookie|oven|bak|pinged|admin/i);
+    // The @-tag is the bot's real handle (which may be "cookie"); the words around it must stay plain.
+    expect(m).toContain(`@${brand.handle} retry`);
+    expect(m.replaceAll(`@${brand.handle}`, "")).not.toMatch(/cookie|oven|bak|pinged|admin/i);
   });
 });
