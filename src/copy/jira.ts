@@ -15,8 +15,8 @@ export const jiraLines = {
   /** In the Slack thread where `take` / `test` was typed. */
   startedElsewhere: (key: string, permalink: string | undefined) =>
     `On it: ${key} is being worked on in ${permalink ? `<${permalink}|your DM with me>` : "your DM with me"}, where the ticket's comments are copied.`,
-  alreadyRunning: (key: string, m: string, permalink: string | undefined) =>
-    `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}. I've passed your note to it.`,
+  alreadyRunning: (key: string, m: string, permalink: string | undefined, noted = false) =>
+    `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}.${noted ? " I've passed your note to it." : ""}`,
   notWatched: (key: string, projects: string[]) =>
     `${key} isn't in a project I watch (${projects.join(", ")}). Add it to JIRA_PROJECTS in your worker's settings.`,
   notFound: (key: string, why: string) => `I couldn't open ${key} in Jira: ${why}`,

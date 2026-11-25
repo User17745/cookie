@@ -356,7 +356,7 @@ export class JiraBridge {
     const existing = store.findByJira(key, want);
     if (existing) {
       const requester = await this.#requester();
-      await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined));
+      await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined, !!note));
       if (note) await this.#d.supervisor.submitFollowUp(existing, requester, [note]);
       return true;
     }
