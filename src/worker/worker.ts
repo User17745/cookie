@@ -166,6 +166,7 @@ export class Worker {
       permalink: await slack.permalink(first.channel, threadTs),
       messages: texts,
       topLevel: !inThread,
+      solo: !!req.solo,
       transcript: convo.chat,
       attachments,
     });

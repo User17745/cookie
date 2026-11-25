@@ -803,6 +803,18 @@ describe("Supervisor", () => {
     expect(slack.posts.at(-1)).toMatchObject({ threadTs: "2.2", text: "A detailed answer." });
   });
 
+  it("answers short top-level messages inline in a channel with no other people, but threads in a shared one", async () => {
+    await sup.submitNew(input({ channel: "C9", channelKind: "private_channel", threadTs: "3.3", topLevel: true, solo: true }));
+    t3.finish("run:1", "Hey! Good to hear from you." + result({ status: "answered" }));
+    await sup.tick();
+    expect(slack.posts.at(-1)).toMatchObject({ threadTs: null, text: "Hey! Good to hear from you." });
+
+    await sup.submitNew(input({ channel: "C8", channelKind: "private_channel", threadTs: "4.4", topLevel: true }));
+    t3.finish("run:1", "Hey there." + result({ status: "answered", delivery: "inline" }));
+    await sup.tick();
+    expect(slack.posts.at(-1)).toMatchObject({ threadTs: "4.4", text: "Hey there." });
+  });
+
   it("follows up in the thread when the PR is merged", async () => {
     const row = await sup.submitNew(input());
     t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/3" }));

@@ -171,7 +171,7 @@ export class RelayClient implements SlackTransport {
         if (this.#seen.includes(msg.id)) return; // resent after a reconnect; already handled
         this.#seen.push(msg.id);
         if (this.#seen.length > SEEN_IDS) this.#seen.shift();
-        this.#o.onRequest({ id: msg.id, trigger: msg.trigger, messages: msg.messages });
+        this.#o.onRequest({ id: msg.id, trigger: msg.trigger, messages: msg.messages, ...(msg.solo ? { solo: true } : {}) });
         return;
       case "result": {
         const p = this.#pending.get(msg.id);

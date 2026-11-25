@@ -41,6 +41,8 @@ export interface RequestRow {
   replySummary: string | null;
   /** 1 when the request was a top-level message (so a short answer may be posted inline). */
   topLevel: number;
+  /** 1 when the requester was the only person in the channel (bots aside): replies follow the DM rules. */
+  solo: number;
   /** Finished turns so far. */
   turns: number;
   /** ts of an inline answer; thread replies under it belong to this request too. */
@@ -113,6 +115,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["draftLabel", "TEXT"],
   ["draftNudged", "INTEGER NOT NULL DEFAULT 0"],
   ["error", "TEXT"],
+  ["solo", "INTEGER NOT NULL DEFAULT 0"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
 ];
@@ -215,6 +218,7 @@ export class Store {
       requestText: null,
       replySummary: null,
       topLevel: 0,
+      solo: 0,
       turns: 0,
       aliasTs: null,
       chatTs: null,

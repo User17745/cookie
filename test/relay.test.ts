@@ -278,6 +278,15 @@ describe("relay", () => {
       expect(w.got.requests.map((r) => r.trigger).sort()).toEqual(["mention", "solo"]);
     });
 
+    it("marks requests from a channel with no other people as solo, tagged or not", async () => {
+      const w = await pairPriya();
+      await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts() });
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> what changed?`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 2);
+      const byChannel = Object.fromEntries(w.got.requests.map((r) => [r.messages[0]!.channel, r.solo]));
+      expect(byChannel).toEqual({ [SOLO]: true, [CHAN]: undefined });
+    });
+
     it("takes a tag added by editing as a new message, but only the first time and only where it's needed", async () => {
       const w = await pairPriya();
       const edit = (channel: string, channel_type: string, before: string, after: string, at: string) =>

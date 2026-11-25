@@ -1,4 +1,4 @@
-import { mkdtempSync, statSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, statSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -221,7 +221,9 @@ describe("config", () => {
     expect(c.relayUrl).toBe("https://relay");
     expect(c.slackBotToken).toBeUndefined();
     expect(c.agent).toEqual({ provider: "claudeAgent", model: "claude-opus-5-5" });
-    expect(c.workspace).toBe(path.join(os.homedir(), ".slacko", "workspace"));
+    // The old ~/.slacko workspace is used only while it exists and the new one doesn't (before migrating).
+    const [now, old] = [path.join(os.homedir(), ".cookiebot", "workspace"), path.join(os.homedir(), ".slacko", "workspace")];
+    expect(c.workspace).toBe(!existsSync(now) && existsSync(old) ? old : now);
   });
 
   it("standalone needs its own Slack app and owner", () => {
