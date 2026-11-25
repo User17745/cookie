@@ -190,6 +190,7 @@ export class Supervisor {
       solo: input.solo ? 1 : 0,
       jiraKey: input.jiraKey ?? null,
       jiraMode: input.jiraMode ?? null,
+      jiraPost: input.jiraKey ? 1 : 0,
     });
     mkdirSync(this.outputsDir(id), { recursive: true });
     const ctx = this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, attachments: input.attachments });

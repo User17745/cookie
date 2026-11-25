@@ -77,6 +77,8 @@ export interface RequestRow {
   /** A test job's latest verdict ("pass" / "fail" / "blocked"), and 1 once the owner signed it off. */
   jiraQa: string | null;
   jiraSigned: number;
+  /** 1 while the current turn's reply should also go on the ticket (a Jira turn, or an answer to questions). */
+  jiraPost: number;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -124,6 +126,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["jiraMode", "TEXT"],
   ["jiraQa", "TEXT"],
   ["jiraSigned", "INTEGER NOT NULL DEFAULT 0"],
+  ["jiraPost", "INTEGER NOT NULL DEFAULT 0"],
   ["error", "TEXT"],
   ["solo", "INTEGER NOT NULL DEFAULT 0"],
   ["createdAt", "INTEGER NOT NULL"],
@@ -281,6 +284,7 @@ export class Store {
       jiraMode: null,
       jiraQa: null,
       jiraSigned: 0,
+      jiraPost: 0,
       error: null,
       createdAt: now,
       updatedAt: now,

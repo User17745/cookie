@@ -34,7 +34,7 @@ const COMMENT_CHARS = 1_500;
 export function jiraRules(key: string, mode: JobMode): string[] {
   return [
     `This conversation is about Jira ticket ${key} (a ${mode === "test" ? "test (QA)" : "build"} job).`,
-    "- When your reply finishes the work, fails, or asks questions, it's also posted as a comment on the ticket. Write it for both Slack and Jira: short paragraphs, bullet lists, full links, no Slack @mentions.",
+    "- Your replies to the ticket, to answers to your questions, and any reply that finishes the work, fails, asks questions or reports test results are also posted as a comment on the ticket. Write them for both Slack and Jira: short paragraphs, bullet lists, full links, no Slack @mentions.",
     "- Don't comment on, edit or move the ticket yourself (no jira write commands): that's done for you from your reply and its reply-result block.",
     ...(mode === "test"
       ? ['- Add "qa": "pass", "fail" or "blocked" (couldn\'t test) to the reply-result block.']

@@ -65,8 +65,9 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 
 - **Only the owner's own actions count.** A label added or a trigger comment written by anyone
   else is ignored by your worker. A bare "cookie" in a sentence ("Cookie banner broken") never counts.
-- **Build or test:** a ticket in a QA status (`JIRA_QA_STATUSES`, default `Ready for QA`) gets a test
-  job; anything else gets a build job. `build` / `test` after the trigger overrides it.
+- **Build or test:** without a mode word, a ticket that already has a job carries on with its latest
+  job; a ticket with none gets a test job in a QA status (`JIRA_QA_STATUSES`, default `Ready for QA`)
+  and a build job otherwise. `build` / `test` after the trigger picks that job.
 - **Closed tickets ask first:** a ticket in a Done-category status isn't picked up by the label or a
   plain comment; you're told in Slack and can say `build` / `test` explicitly.
 - **One job per kind per ticket.** Handing a ticket over again (or commenting to it) continues its
@@ -122,7 +123,7 @@ the ticket (exactly those words). A `blocked` result can't be signed off.
 | Progress | ⏳ status line, as today | — |
 | Agent asks questions (`needs_input`) | The reply | Comment with the questions, @mentioning the reporter |
 | Agent finishes or fails (`done` / `failed`) | The reply, media attached, then "📝 Copied to BUG-123 · moved to …" | Comment with the reply and PR link; media attached; the PR move |
-| Agent answers a side question (`answered`) | The reply | — |
+| Ordinary chat in the Slack thread (`answered`, started in Slack) | The reply | — |
 | Test result | The reply, then "Reply `approve` … or `send back` …" | Comment with the results and media |
 | PR merged / closed | As today, plus "Reply `test` once it's deployed" | Comment; the merge move |
 | Someone comments on the ticket | "💬 Jira · Name: > text" (restricted comments: a link only) | — |

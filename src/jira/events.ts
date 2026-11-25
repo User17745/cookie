@@ -7,7 +7,7 @@ export type JobMode = "build" | "test";
 
 export type JiraEvent =
   /** The owner handed the ticket over: the label, or a comment starting with the trigger word. */
-  | { kind: "trigger"; key: string; id: string; at: number; by: JiraUser; via: "label" | "comment"; text: string; mode?: JobMode }
+  | { kind: "trigger"; key: string; id: string; at: number; by: JiraUser; via: "label" | "comment"; text: string; mode?: JobMode; raw?: string }
   /** The owner took the label off: stop following the ticket. */
   | { kind: "untrigger"; key: string; id: string; at: number; by: JiraUser }
   /** The owner's verdict on a test job, from a comment ("cookie: approve" / "cookie: send back"). */
@@ -93,7 +93,7 @@ export function eventsFor(
     }
     const parsed = parseInstruction(rest);
     if (parsed.verdict !== undefined) out.push({ kind: "verdict", key: issue.key, id, at, by, pass: parsed.verdict });
-    else out.push({ kind: "trigger", key: issue.key, id, at, by, via: "comment", text: parsed.text, ...(parsed.mode ? { mode: parsed.mode } : {}) });
+    else out.push({ kind: "trigger", key: issue.key, id, at, by, via: "comment", text: parsed.text, raw: text, ...(parsed.mode ? { mode: parsed.mode } : {}) });
   }
   return out.sort((a, b) => a.at - b.at);
 }

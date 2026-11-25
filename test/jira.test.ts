@@ -512,11 +512,34 @@ describe("JiraBridge", () => {
     expect(slack.inThread(row.threadTs).join("\n")).toContain("Reply `test` here once it's deployed");
   });
 
-  it("side answers stay in Slack", async () => {
-    await handOver();
-    const before = jira.posted.length;
-    await agentSays("t1", "run:1", `It's in auth.ts.${result({ status: "answered" })}`);
+  it("the first reply goes on the ticket even as 'answered'; later Slack chat doesn't, answers do", async () => {
+    const row = await handOver();
+    let before = jira.posted.length;
+    await agentSays("t1", "run:1", `Nothing to change: it's a sandbox ticket.${result({ status: "answered" })}`);
+    expect(jira.posted.length).toBe(before + 1);
+    expect(jira.text()).toContain("sandbox ticket");
+    // Ordinary chat in the Slack thread stays there.
+    before = jira.posted.length;
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["where's the auth code?"]);
+    await agentSays("t1", "run:2", `In auth.ts.${result({ status: "answered" })}`);
     expect(jira.posted.length).toBe(before);
+    // A question, then an answer from Slack: both the answer and the reply after it go on the ticket.
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["should we close it?"]);
+    await agentSays("t1", "run:3", `Which status?${result({ status: "needs_input" })}`);
+    const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["Tested and Closed"]);
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["Tested and Closed"], undefined, undefined, custom);
+    before = jira.posted.length;
+    await agentSays("t1", "run:4", `Ok, it can go to Tested and Closed.${result({ status: "answered" })}`);
+    expect(jira.posted.length).toBe(before + 1);
+  });
+
+  it("a test report goes on the ticket even when the agent calls it 'answered'", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `- Heading: fail${result({ status: "answered", qa: "fail" })}`);
+    expect(jira.text()).toContain("Heading: fail");
+    expect(store.get(row.id)!.jiraQa).toBe("fail");
+    expect(slack.last()).toContain("Failed. Reply `send back` (moves it to *To Do-Bugs and Development*)");
   });
 
   it("a move that isn't available is reported, not guessed", async () => {
@@ -538,7 +561,7 @@ describe("JiraBridge", () => {
     const movesBefore = jira.moves.length;
     await agentSays("t2", "run:1", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
     expect(jira.moves.length).toBe(movesBefore);
-    expect(slack.last()).toContain("Reply `approve` to move it to *Tested and Closed*");
+    expect(slack.last()).toContain("Passed. Reply `approve` (moves it to *Tested and Closed*)");
     await bridge.slackCommand(store.get(test.id)!, "approve");
     expect(jira.text()).toContain("QA approved by Abhishek.");
     expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Tested and Closed" });
@@ -589,6 +612,20 @@ describe("JiraBridge", () => {
     expect(t3.started).toHaveLength(1);
     expect(store.get(row.id)!.status).toBe("running");
     expect(t3.sent.at(-1)!.prompt).toContain("also handle the tablet layout");
+  });
+
+  it("a comment without a mode carries on the latest job (a test job stays a test job)", async () => {
+    jira.say("BUG-1", OWNER, "@cookie test");
+    await bridge.poll();
+    const test = store.findByJira("BUG-1")!;
+    expect(test.jiraMode).toBe("test");
+    await agentSays("t1", "run:1", `- a: fail${result({ status: "done", qa: "fail" })}`);
+    now += 60_000;
+    jira.say("BUG-1", OWNER, "@cookie please re-test, the tab title counts");
+    await bridge.poll();
+    expect(t3.started).toHaveLength(1);
+    expect(t3.sent.at(-1)!.threadId).toBe("t1");
+    expect(t3.sent.at(-1)!.prompt).toContain("please re-test");
   });
 
   it("`take` from Slack works on the ticket in the DM and points there", async () => {

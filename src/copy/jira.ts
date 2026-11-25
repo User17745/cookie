@@ -37,10 +37,12 @@ export const jiraLines = {
   movedTo: (to: string) => `moved to *${to}*`,
   moveUnavailable: (name: string, available: string[]) => `couldn't move it to "${name}" (moves available now: ${available.join(", ") || "none"})`,
   postFailed: (key: string, why: string) => `⚠️ I couldn't post this on ${key}: ${why}`,
-  signOff: (pass?: string, fail?: string) =>
-    pass || fail
-      ? `Reply \`approve\`${pass ? ` to move it to *${pass}*` : ""} or \`send back\`${fail ? ` to move it to *${fail}*` : ""}.`
-      : "Reply `approve` or `send back` to record your sign-off on the ticket.",
+  /** After a test result: the reply that matches the verdict first. */
+  signOff: (verdict: "pass" | "fail", pass?: string, fail?: string) => {
+    const approve = `\`approve\`${pass ? ` (moves it to *${pass}*)` : ""}`;
+    const back = `\`send back\`${fail ? ` (moves it to *${fail}*)` : ""}`;
+    return verdict === "pass" ? `Passed. Reply ${approve} to sign it off, or ${back}.` : `Failed. Reply ${back} to sign it off, or ${approve} to pass it anyway.`;
+  },
   nothingToSignOff: "There's no test result here to sign off yet.",
   signedOff: (key: string, pass: boolean, extra: string[]) => `${pass ? "✅ Approved" : "↩️ Sent back"}: ${key}${extra.length ? ` · ${extra.join(" · ")}` : ""}.`,
   prMerged: (key: string, extra: string[], canTest: boolean) =>

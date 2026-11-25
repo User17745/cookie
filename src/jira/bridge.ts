@@ -157,13 +157,17 @@ export class JiraBridge {
     const { store, config } = this.#d;
     switch (ev.kind) {
       case "trigger": {
-        const m: JobMode = ev.mode ?? (isQaStatus(issue.status, config.qaStatuses) ? "test" : "build");
+        // A named mode picks that job; otherwise the ticket's latest job carries on, and only a
+        // ticket with no job yet gets its mode from its status.
+        const latest = ev.mode ? undefined : store.findByJira(ev.key);
+        const m: JobMode = ev.mode ?? (latest ? mode(latest) : isQaStatus(issue.status, config.qaStatuses) ? "test" : "build");
         store.setJiraState(`unwatched:${ev.key}`, "");
-        const existing = store.findByJira(ev.key, m);
+        const existing = latest ?? store.findByJira(ev.key, m);
         if (existing) {
           const requester = await this.#requester();
           const note = ev.text || "(handed over again, with no note)";
-          await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(requester.name, note, this.#url(ev.key)));
+          await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(requester.name, ev.raw ?? note, this.#url(ev.key)));
+          store.update(existing.id, { jiraPost: 1 });
           await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, (ctx) =>
             buildJiraFollowUp(ev.key, [{ who: requester.name, text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
           );
@@ -210,6 +214,7 @@ export class JiraBridge {
           return;
         }
         const requester = await this.#requester();
+        store.update(row.id, { jiraPost: 1 });
         await this.#d.supervisor.submitFollowUp(row, requester, [ev.text], undefined, undefined, (ctx) =>
           buildJiraFollowUp(ev.key, [{ who, text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
         );
@@ -404,6 +409,7 @@ export class JiraBridge {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(row.jiraKey, errText(err)));
       return undefined;
     }
+    this.#d.store.update(row.id, { jiraPost: 1 });
     return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ who: requester.name, text }], ctx, { from: "Slack", answer: true });
   }
 
@@ -428,8 +434,13 @@ export class JiraBridge {
   async #afterReply(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean }): Promise<void> {
     const key = row.jiraKey;
     const status = info.result?.status;
-    // Side answers and turns without a result stay in Slack.
-    if (!key || !info.result || status === "answered") return;
+    if (!key || !info.result) return;
+    // What goes on the ticket: replies to turns Jira started (and the job's first turn), answers to
+    // its questions, new questions, finished work, failures and test results. Ordinary Slack chat
+    // in the thread ("answered", started in Slack) stays in Slack.
+    const post = row.jiraPost === 1 || status !== "answered" || !!info.result.qa;
+    if (row.jiraPost) this.#d.store.update(row.id, { jiraPost: 0 });
+    if (!post) return;
     const { config, jira } = this.#d;
     await this.#whoami();
     const extra: string[] = [];
@@ -452,7 +463,7 @@ export class JiraBridge {
     let tail = "";
     if (mode(row) === "test" && info.result.qa) {
       this.#d.store.update(row.id, { jiraQa: info.result.qa, jiraSigned: 0 });
-      if (info.result.qa !== "blocked") tail = `\n${jiraLines.signOff(config.moves.pass, config.moves.fail)}`;
+      if (info.result.qa !== "blocked") tail = `\n${jiraLines.signOff(info.result.qa, config.moves.pass, config.moves.fail)}`;
     }
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), extra) + tail);
   }
