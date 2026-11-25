@@ -1537,6 +1537,56 @@ describe("Supervisor with GitHub support", () => {
     expect(slack.posts.some((p) => p.text.includes("ready for you"))).toBe(false);
   });
 
+  it("retry after a failed channel /cook still answers on GitHub, with only a link in the channel", async () => {
+    let now = 5_000_000;
+    const store = new Store(":memory:", () => now);
+    const gstore = new GithubStore(":memory:", () => now);
+    const gh = new FakeGh();
+    const slack = new SupSlack();
+    const t3 = new SupT3();
+    let watcher: GithubWatcher;
+    const sup = new Supervisor({
+      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup5-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      store,
+      t3,
+      slack,
+      usage: () => null,
+      now: () => now,
+      log: () => {},
+      hooks: combineHooks({
+        isQuiet: (id) => watcher.isQuiet(id),
+        isAuto: (id) => watcher.isAuto(id),
+        slackReplacement: (id, f) => watcher.slackReplacement(id, f),
+        ownerJoined: (id) => watcher.ownerJoined(id),
+        afterReply: (r, e) => watcher.afterReply(r, e),
+        announcePr: (r, u) => watcher.announcePr(r, u),
+      }),
+    });
+    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, repos: ["acme/app"], maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    // A channel conversation linked to issue #3, idle.
+    await sup.submitNew({ channel: "C1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "channel", messages: ["look at #3"] });
+    t3.finish("run:1", `Looked.\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered" })}\n\`\`\``);
+    now += 1000;
+    await sup.tick();
+    const id = store.listByStatus("done")[0]!.id;
+    gstore.link("acme/app#3", id);
+    gh.comments_ = [{ id: 9, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook secret plan?", url: "https://github.com/acme/app/issues/3#issuecomment-9", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "N9" }];
+    await watcher.poll();
+    t3.finish("run:2", "API Error: overloaded", "failed");
+    await sup.tick();
+    expect(store.get(id)!.status).toBe("failed");
+    const before = slack.posts.length;
+    await sup.retry(store.get(id)!);
+    t3.finish("run:3", `The secret plan is X.\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered" })}\n\`\`\``);
+    now += 1000;
+    await sup.tick();
+    const after = slack.posts.slice(before).map((p) => p.text);
+    expect(after.some((t) => t.includes("secret plan is X"))).toBe(false);
+    expect(after.some((t) => t.includes("Answered on GitHub"))).toBe(true);
+    expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("The secret plan is X.")]);
+  });
+
   it("a check-in while a turn runs doesn't count as the owner joining it", async () => {
     const joined: string[] = [];
     const t3 = new SupT3();

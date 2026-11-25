@@ -193,6 +193,8 @@ relay, and there's no public endpoint.
   happens on them.
 - **A new `/cook` conversation starts at most once.** 👀 goes on only once it's queued. If starting
   fails, the DM thread says so, and the comment isn't picked up again.
+- **A failed or stopped `/cook` turn keeps its place.** `retry` answers on GitHub, and in a
+  channel the answer is still only a link there.
 - **A GitHub answer belongs to one turn, and never carries Slack text.** Its destination is saved
   before the turn is queued.
   - If you write in Slack while a `/cook` turn runs, your message joins that turn, so its reply may

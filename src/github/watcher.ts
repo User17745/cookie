@@ -195,6 +195,12 @@ export class GithubWatcher implements SupervisorHooks {
       const head = await this.#d.gh.pr(watch.prUrl, this.#d.settings.bots).then((s) => s.headSha).catch(() => null);
       if (head) gstore.updateWatch(row.id, { ciFixSha: head });
     }
+    if (origin.kind === "trigger" && (!info.result || info.result.status === "failed")) {
+      // A /cook turn that failed or was stopped: kept, so `retry` answers on GitHub (and, in a channel,
+      // stays a link there). Anything else the owner writes first is a turn of its own (ownerJoined).
+      gstore.setOrigin(origin);
+      return;
+    }
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) {
       await this.#postAnswer(row, origin, origin.joined ? ghLines.answeredInSlack : info.reply);
       if (info.quiet) {
