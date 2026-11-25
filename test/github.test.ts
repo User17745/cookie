@@ -782,11 +782,40 @@ describe("GithubWatcher", () => {
     minutes(4);
     await w.poll();
     expect(runs.autos).toHaveLength(1);
-    idle();
     gh.snap.headSha = "h2"; // the agent's fix, still red
+    await w.afterReply(store.get("r1")!, { reply: "fixed", result: { status: "done" } });
+    idle();
     await w.poll();
     expect(gh.reruns).toEqual([[9]]); // only the first rerun
     expect(runs.autos).toHaveLength(2);
+  });
+
+  it("reruns first when someone else pushed after a CI fix", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/9/job/1" }];
+    await w.poll();
+    minutes(4);
+    await w.poll();
+    gh.snap.headSha = "h2";
+    await w.afterReply(store.get("r1")!, { reply: "fixed", result: { status: "done" } });
+    idle();
+    gh.snap.headSha = "h3"; // the owner's own push, red again
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/14/job/1" }];
+    await w.poll();
+    expect(gh.reruns).toEqual([[9], [14]]);
+    expect(runs.autos).toHaveLength(1);
+  });
+
+  it("picks up again the findings of a review turn that failed", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.findings = [finding()];
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+    idle();
+    await w.poll();
+    expect(runs.autos).toHaveLength(2);
+    expect(runs.autos[1]!.prompt).toContain("AI reviewers left comments");
   });
 
   it("doesn't say ready while a review body is unhandled, and says it again only after something new", async () => {

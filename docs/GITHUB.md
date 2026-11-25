@@ -140,7 +140,10 @@ relay, and there's no public endpoint.
   - If you write in the thread while one runs, the reply is for you and is posted as usual. Its
     replies on the GitHub threads are still posted.
   - If an automatic turn fails or needs something from you, its reply is posted, tagging you.
-    `retry` runs it again.
+    `retry` runs it again. The findings a failed review turn was given are picked up again on the
+    next poll, so Ready waits for them.
+  - The flaky-job rerun is skipped only for the exact commit a CI fix turn left behind. A push by
+    you or a review fix gets the rerun first.
 - **Budgets:**
   - A turn with at least one major finding is one review round. After 3 rounds
     (`GITHUB_MAX_ROUNDS`) Cookie stops and tells you; `resume` gives 3 more. The limit exists because

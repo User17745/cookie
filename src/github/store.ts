@@ -36,8 +36,10 @@ export interface Watch {
   state: string | null;
   /** The last automatic turn's summary (said when CI stays red after it). */
   note: string | null;
-  /** The kind of the last automatic turn ("review" or "ci"): only a CI fix's own commit skips the rerun. */
+  /** The kind of the last automatic turn ("review" or "ci"). */
   lastAuto: string | null;
+  /** The head commit right after a CI fix turn ended: only that commit skips the flaky-job rerun. */
+  ciFixSha: string | null;
   updatedAt: number;
 }
 
@@ -53,6 +55,8 @@ export interface Origin {
   commentKind: "issue" | "review" | null;
   /** 1 once the owner wrote in the thread during an automatic turn: its reply is posted for them. */
   joined?: number;
+  /** A review turn: the "seen" keys of what it was given, JSON (retried if the turn fails). */
+  items?: string | null;
 }
 
 /**
@@ -107,6 +111,7 @@ const WATCH_DEFAULTS: Omit<Watch, "requestId" | "prUrl" | "updatedAt"> = {
   state: null,
   note: null,
   lastAuto: null,
+  ciFixSha: null,
 };
 
 export class GithubStore {
@@ -121,11 +126,11 @@ export class GithubStore {
     this.#table("gh_watch", `requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
       rounds INTEGER NOT NULL DEFAULT 0, polish INTEGER NOT NULL DEFAULT 0, ciFixes INTEGER NOT NULL DEFAULT 0,
       ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT,
-      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, updatedAt INTEGER NOT NULL DEFAULT 0`);
+      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, ciFixSha TEXT, updatedAt INTEGER NOT NULL DEFAULT 0`);
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#table("gh_seen", `key TEXT PRIMARY KEY, at INTEGER NOT NULL`);
     this.#table("gh_origin", `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
-      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0`);
+      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0, items TEXT`);
     // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
     this.#table("gh_link", `target TEXT PRIMARY KEY, requestId TEXT NOT NULL`);
     // Per repo and kind of comment: comments are read from here on.
@@ -175,6 +180,11 @@ export class GithubStore {
     return this.watch(requestId)!;
   }
 
+  unsee(...keys: string[]): void {
+    const stmt = this.#db.prepare(`DELETE FROM gh_seen WHERE key = ?`);
+    for (const k of keys) stmt.run(k);
+  }
+
   seen(key: string): boolean {
     return !!this.#db.prepare(`SELECT 1 FROM gh_seen WHERE key = ?`).get(key);
   }
@@ -186,8 +196,8 @@ export class GithubStore {
 
   setOrigin(o: Origin): void {
     this.#db
-      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind, o.joined ?? 0);
+      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined, items) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind, o.joined ?? 0, o.items ?? null);
   }
 
   joinOrigin(requestId: string): void {

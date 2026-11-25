@@ -75,6 +75,7 @@ export class GithubWatcher implements SupervisorHooks {
   readonly #d: Required<WatcherDeps>;
   #viewer: string | null = null;
   #polling = false;
+  #flushing = false;
   /** Latest snapshot per PR (to know which reviewer wrote a finding when the agent reports on it). */
   readonly #snaps = new Map<string, PrSnapshot>();
 
@@ -131,7 +132,16 @@ export class GithubWatcher implements SupervisorHooks {
     // A CI turn that failed or asked the owner something already tagged them: no second "not fixed" ping.
     const toldOwner = origin.kind === "ci" && (!info.result || info.result.status === "failed" || info.result.status === "needs_input");
     if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { stuck: `nofix:${watch.headSha}` } : {}) });
-    if (origin.kind === "review") await this.#postFindingReplies(row, origin, info.result);
+    if (origin.kind === "review") {
+      // A review turn that failed or crashed: what it was given is picked up again on the next poll.
+      if (!info.result || info.result.status === "failed") gstore.unsee(...(JSON.parse(origin.items ?? "[]") as string[]));
+      else await this.#postFindingReplies(row, origin, info.result);
+    }
+    if (origin.kind === "ci" && watch) {
+      // The commit the CI fix pushed (or the same one, if it pushed nothing).
+      const head = await this.#d.gh.pr(watch.prUrl, this.#d.settings.bots).then((s) => s.headSha).catch(() => null);
+      if (head) gstore.updateWatch(row.id, { ciFixSha: head });
+    }
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) {
       await this.#postAnswer(row, origin, origin.joined ? ghLines.answeredInSlack : info.reply);
     }
@@ -279,9 +289,10 @@ export class GithubWatcher implements SupervisorHooks {
           gstore.markSeen(...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`));
         } else {
           const prompt = reviewPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap, findings: fresh, reviewIds: bodyReviews.map((r) => r.id) });
-          if (await this.#auto(row, "review", snap, prompt)) {
+          const items = [...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`)];
+          if (await this.#auto(row, "review", snap, prompt, items)) {
             started = true;
-            gstore.markSeen(...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`));
+            gstore.markSeen(...items);
             Object.assign(patch, major ? { rounds: w.rounds + 1 } : { polish: w.polish + 1 });
           }
         }
@@ -312,7 +323,7 @@ export class GithubWatcher implements SupervisorHooks {
     let stage = w.ciRerun;
     if (w.ciSha !== snap.headSha) {
       // A commit the agent pushed as a CI fix goes straight to fixing again: no second rerun.
-      stage = w.ciRerun === 2 && w.lastAuto === "ci" ? 1 : 0;
+      stage = w.ciRerun === 2 && w.ciFixSha === snap.headSha ? 1 : 0;
       Object.assign(patch, { ciSha: snap.headSha, ciRerun: stage, ciAt: stage === 1 ? 0 : now });
     }
     const ciAt = patch.ciAt !== undefined ? patch.ciAt : w.ciAt;
@@ -355,10 +366,10 @@ export class GithubWatcher implements SupervisorHooks {
     return false;
   }
 
-  async #auto(row: RequestRow, kind: "review" | "ci", snap: PrSnapshot, prompt: string): Promise<boolean> {
+  async #auto(row: RequestRow, kind: "review" | "ci", snap: PrSnapshot, prompt: string, items: string[] = []): Promise<boolean> {
     const { gstore, runs } = this.#d;
     const pr = parsePrUrl(snap.url)!;
-    gstore.setOrigin({ requestId: row.id, kind, repo: pr.repo, number: pr.number, commentId: null, commentKind: null });
+    gstore.setOrigin({ requestId: row.id, kind, repo: pr.repo, number: pr.number, commentId: null, commentKind: null, items: JSON.stringify(items) });
     const ok = await runs.submitAuto(row, prompt).catch((err) => {
       this.#d.log(`starting a ${kind} turn for ${row.id} failed`, err);
       return false;
@@ -398,6 +409,17 @@ export class GithubWatcher implements SupervisorHooks {
 
   /** Sends what's waiting for GitHub. A post that keeps failing is given up after a few polls, and the owner told. */
   async #flush(): Promise<void> {
+    // One at a time: a turn ending (supervisor timer) and a poll (GitHub timer) can both flush.
+    if (this.#flushing) return;
+    this.#flushing = true;
+    try {
+      await this.#flushOnce();
+    } finally {
+      this.#flushing = false;
+    }
+  }
+
+  async #flushOnce(): Promise<void> {
     const { gh, gstore, store, settings } = this.#d;
     const snaps = new Map<string, PrSnapshot>();
     for (const item of gstore.outbox()) {
