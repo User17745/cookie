@@ -36,6 +36,10 @@ export const jiraLines = {
   posted: (key: string, url: string, extra: string[]) => `📝 Copied to ${link(url, key)}${extra.length ? ` · ${extra.join(" · ")}` : ""}.`,
   movedTo: (to: string) => `moved to *${to}*`,
   moveUnavailable: (name: string, available: string[]) => `couldn't move it to "${name}" (moves available now: ${available.join(", ") || "none"})`,
+  pickedUp: (key: string, url: string, extra: string[]) => `📌 Picked up ${link(url, key)}${extra.length ? `: ${extra.join(" · ")}` : ""}.`,
+  receiptPosted: "noted on the ticket",
+  answerCopied: (key: string, url: string) => `↪️ Copied to ${link(url, key)} and sent to the agent as an answer.`,
+  alreadySigned: "This test result is already signed off. A new test run gives a new result to sign off.",
   postFailed: (key: string, why: string) => `⚠️ I couldn't post this on ${key}: ${why}`,
   /** After a test result: the reply that matches the verdict first. */
   signOff: (verdict: "pass" | "fail", pass?: string, fail?: string) => {

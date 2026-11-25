@@ -62,8 +62,12 @@ export interface JiraTransition {
 export interface JiraPort {
   /** The signed-in account (the worker's owner) and the site's base URL. */
   me(): Promise<JiraUser & { site: string }>;
-  /** Issues in these projects updated in the last `minutes`, with their changelog. */
-  updatedIssues(projects: string[], minutes: number): Promise<JiraIssue[]>;
+  /**
+   * Issues in these projects updated in the last `minutes` that could hold an event for this
+   * worker: they carry the trigger label, a comment mentions the trigger word, or they have a job
+   * (`keys`). With their changelog, every page.
+   */
+  updatedIssues(projects: string[], minutes: number, opts: { words: string[]; label: string; keys: string[] }): Promise<JiraIssue[]>;
   issue(key: string): Promise<JiraIssue>;
   /** The newest comments, oldest first. */
   comments(key: string, max?: number): Promise<JiraComment[]>;
@@ -123,10 +127,25 @@ export class JiraCli implements JiraPort {
     return { accountId: String(s.account_id), displayName: String(s.display_name ?? ""), site: String(s.site ?? "").replace(/\/$/, "") };
   }
 
-  async updatedIssues(projects: string[], minutes: number): Promise<JiraIssue[]> {
-    const jql = `project in (${projects.map((p) => `"${p}"`).join(", ")}) AND updated >= -${Math.max(1, Math.ceil(minutes))}m ORDER BY updated ASC`;
-    const res = await this.#send("/rest/api/3/search/jql", "POST", { jql, fields: FIELDS, expand: "changelog", maxResults: 50 });
-    return ((res?.issues ?? []) as unknown[]).map(toIssue);
+  async updatedIssues(projects: string[], minutes: number, opts: { words: string[]; label: string; keys: string[] }): Promise<JiraIssue[]> {
+    const q = (s: string) => `"${s.replace(/["\\]/g, "")}"`;
+    const which = [
+      // Labels stay in the changelog after removal, but a ticket that lost the label only matters if it has a job (keys).
+      `labels = ${q(opts.label)}`,
+      ...opts.words.map((w) => `comment ~ ${q(w)}`),
+      ...(opts.keys.length ? [`key in (${opts.keys.join(", ")})`] : []),
+    ];
+    const jql = `project in (${projects.map(q).join(", ")}) AND updated >= -${Math.max(1, Math.ceil(minutes))}m AND (${which.join(" OR ")}) ORDER BY updated ASC`;
+    const out: JiraIssue[] = [];
+    let nextPageToken: string | undefined;
+    // Every page, so a busy night isn't cut off at the first 50 (bounded at 1000 tickets).
+    for (let page = 0; page < 20; page++) {
+      const res = await this.#send("/rest/api/3/search/jql", "POST", { jql, fields: FIELDS, expand: "changelog", maxResults: 50, ...(nextPageToken ? { nextPageToken } : {}) });
+      out.push(...((res?.issues ?? []) as unknown[]).map(toIssue));
+      nextPageToken = res?.nextPageToken;
+      if (!nextPageToken || res?.isLast) break;
+    }
+    return out;
   }
 
   async issue(key: string): Promise<JiraIssue> {

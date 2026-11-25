@@ -23,9 +23,9 @@ const UNKNOWN: JiraUser = { accountId: "", displayName: "someone" };
  * What follows the trigger at the start of a comment, or null when it doesn't start with one. Only
  * `@cookie`, `/cookie` or `cookie:` count (a bare "cookie banner is broken" doesn't).
  */
-export function afterTrigger(text: string, word: string): string | null {
-  const esc = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const m = new RegExp(`^\\s*(?:[@/]${esc}\\b[\\s:,.!-]*|${esc}\\s*:\\s*)([\\s\\S]*)$`, "i").exec(text);
+export function afterTrigger(text: string, word: string | string[]): string | null {
+  const esc = (Array.isArray(word) ? word : [word]).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const m = new RegExp(`^\\s*(?:[@/](?:${esc})\\b[\\s:,.!-]*|(?:${esc})\\s*:\\s*)([\\s\\S]*)$`, "i").exec(text);
   return m ? m[1]!.trim() : null;
 }
 
@@ -49,7 +49,8 @@ export function eventsFor(
   comments: JiraComment[],
   opts: {
     ownerId: string;
-    trigger: string;
+    /** The trigger word(s); the first is also the label. */
+    trigger: string | string[];
     sinceMs: number;
     seen: (id: string) => boolean;
     /** True for a comment the worker posted (it carries the worker's footer). */
@@ -61,7 +62,7 @@ export function eventsFor(
     const at = Date.parse(created);
     return !opts.seen(id) && Number.isFinite(at) && at >= opts.sinceMs ? at : null;
   };
-  const label = opts.trigger.toLowerCase();
+  const label = (Array.isArray(opts.trigger) ? opts.trigger[0]! : opts.trigger).toLowerCase();
 
   for (const h of issue.histories) {
     const id = `history:${h.id}`;

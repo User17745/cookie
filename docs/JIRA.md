@@ -27,7 +27,8 @@ Jira  ⇄  jira CLI (owner's login)  ⇄  worker  ⇄  T3 Code
 ```
 
 - The worker asks Jira every minute (`JIRA_POLL_MS`) what changed in the watched projects, on its
-  own timer so a slow Jira never holds up Slack replies. All Jira reads and writes go through the
+  own timer. It only reads tickets that could matter (the label, a comment mentioning the trigger word,
+  or a ticket with a job), every page of them, so a slow Jira never holds up Slack replies. All Jira reads and writes go through the
   owner's `jira` CLI (`JIRA_PROFILE`), so it can do on Jira exactly what its owner can, nothing more.
 - **No relay code changes.** The relay never calls Jira and holds no Jira credentials. Each worker
   knows its owner's Jira account from `jira auth status`, so no Jira → Slack identity table is needed.
@@ -57,7 +58,7 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 | You do | It does |
 | --- | --- |
 | Add the `cookie` label (Jira) | Starts a job on the ticket |
-| Comment `@cookie …`, `/cookie …` or `cookie: …` (Jira) | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
+| Comment `@cookie …`, `/cookie …`, `/cook …` (as on GitHub) or `cookie: …` (Jira) | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
 | `@cookie build …` / `@cookie test …` (Jira) | Starts that kind of job, whatever the status |
 | `@cookie take BUG-123 …` / `@cookie test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked |
 | `test` in a build job's thread (Slack) | Starts a test job for the same ticket |
@@ -113,7 +114,9 @@ move that isn't available is reported in Slack with the moves that are:
 
 Unset means "don't move". A QA verdict decides whether work ships, so it waits for a person:
 `approve` / `send back` in the test job's Slack thread, or `@cookie approve` / `@cookie send back` on
-the ticket (exactly those words). A `blocked` result can't be signed off.
+the ticket (exactly those words). A `blocked` result can't be signed off, and a result is signed off once (a new test run gives a
+new one). A test job never owns a PR: a PR link in its result is the one it tested, so it isn't
+announced or watched again.
 
 ## Where things go
 
@@ -128,7 +131,7 @@ the ticket (exactly those words). A `blocked` result can't be signed off.
 | PR merged / closed | As today, plus "Reply `test` once it's deployed" | Comment; the merge move |
 | Someone comments on the ticket | "💬 Jira · Name: > text" (restricted comments: a link only) | — |
 | Someone moves the ticket | "🔀 BUG-123 was moved to X by Name" (+ "reply `test`" for a QA status) | — |
-| Ticket closed by someone, or label removed | One line; following stops | — |
+| Ticket closed by someone, or label removed | One line; a running job stops, and nothing more is posted on the ticket | — |
 
 `retry`, `stop`, "how's it going?" and ordinary Slack chat in the thread aren't copied to Jira.
 
@@ -139,7 +142,7 @@ While the agent waits on its questions (the job is `needs_input`):
 - **Your answer in Slack** (a reply in the job's thread) is copied to the ticket as "Answer from
   <you> (in Slack): …" and sent to the agent.
 - **An answer on the ticket** is copied to the Slack thread and sent to the agent, but only when it's
-  from the **reporter, the assignee or you**. Anyone else's comment is copied to Slack only, with a
+  from the **reporter or you** (not the assignee: anyone who can assign can make themselves it). Anyone else's comment is copied to Slack only, with a
   note that it wasn't passed on; you can pass it on by replying.
 - The agent is told where the answer came from and that it's already been copied: *"Answers to your
   questions, received in Jira (already copied to the Slack thread; you don't need to copy them)"*. It
@@ -148,7 +151,7 @@ While the agent waits on its questions (the job is `needs_input`):
   `needs_input`; later comments are copied to Slack only, until the agent asks again.
 
 **The one trust change from Slack:** there, only the owner can start a turn on their seat. Here the
-reporter or assignee can too, but only to answer the questions the agent asked on that ticket, once
+reporter can too, but only to answer the questions the agent asked on that ticket, once
 per round, and their text is given to the agent as a quoted answer, not as instructions.
 
 ## Safety
