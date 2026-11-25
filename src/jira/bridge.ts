@@ -236,8 +236,10 @@ export class JiraBridge {
       case "status": {
         const row = this.#watched(ev.key);
         if (!row) return;
-        if (store.jiraState(`ourMove:${ev.key}`) === ev.to && ev.by.accountId === (await this.#whoami()).accountId) {
-          store.setJiraState(`ourMove:${ev.key}`, "");
+        // Each move the worker made is remembered by ticket and status (it can make two in a row).
+        const ours = `ourMove:${ev.key}:${ev.to.toLowerCase()}`;
+        if (store.jiraState(ours) === "1" && ev.by.accountId === (await this.#whoami()).accountId) {
+          store.setJiraState(ours, "");
           return;
         }
         const who = ev.by.displayName || "someone";
@@ -552,7 +554,7 @@ export class JiraBridge {
     const options = await this.#d.jira.transitions(key);
     const t = options.find((o) => norm(o.name) === norm(name)) ?? options.find((o) => norm(o.to) === norm(name));
     if (!t) return jiraLines.moveUnavailable(name, options.map((o) => o.to));
-    this.#d.store.setJiraState(`ourMove:${key}`, t.to);
+    this.#d.store.setJiraState(`ourMove:${key}:${t.to.toLowerCase()}`, "1");
     await this.#d.jira.transition(key, t.id);
     return jiraLines.movedTo(t.to);
   }

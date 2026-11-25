@@ -708,6 +708,16 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("already signed off");
   });
 
+  it("two moves in a row aren't announced either", async () => {
+    const row = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(jira.moves.map((m) => m.to)).toEqual(["In Progress", "Development Done"]);
+    make();
+    now += 60_000;
+    await bridge.poll();
+    expect(slack.inThread(row.threadTs).some((t) => t.includes("was moved to"))).toBe(false);
+  });
+
   it("its own moves aren't announced, even after a restart", async () => {
     const row = await handOver(); // moved to In Progress by the worker
     make(); // a restart: a new bridge with the same database
