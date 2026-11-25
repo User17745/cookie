@@ -111,7 +111,7 @@ export function reviewPrompt(p: PromptBase & { snap: PrSnapshot; findings: Findi
     "- Check it against the actual code. Decide whether it's right and worth changing.",
     "- If it's valid, fix it. If it isn't (wrong, already handled, or not worth the change), don't change the code.",
     ...(p.reviewIds.length
-      ? [`- Also read the body of review(s) ${p.reviewIds.join(", ")} (gh api repos/${parseRepo(p.snap.url)}/pulls/${p.snap.number}/reviews/<id>): it lists findings outside the diff. Handle those the same way; use the review's link as their url.`]
+      ? [`- Also read the body of review(s) ${p.reviewIds.join(", ")} (gh api repos/${parseRepo(p.snap.url)}/pulls/${p.snap.number}/reviews/<id>): it lists findings outside the diff and/or nitpicks. Handle those the same way; use the review's link as their url.`]
       : []),
     GIT_RULES,
     "- Push all fixes in as few commits as makes sense.",

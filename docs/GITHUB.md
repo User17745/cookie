@@ -48,8 +48,9 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      person asking for changes. A ping that Slack didn't accept is retried on the next poll.
    - **Stuck:** the review-round or CI-fix budget is used up, CI is red on the base branch too, or a
      turn failed.
-   - **A person asked for changes** (a `CHANGES_REQUESTED` review). Other comments from people only
-     show as a count on the card.
+   - **A person asked for changes** (a `CHANGES_REQUESTED` review), once per review. Ready waits
+     while GitHub's review decision still says changes are requested, and comes once that's settled.
+     Other comments from people only show as a count on the card.
    - **Merged / closed**, as before.
 5. **`/cook` or `/cookie` on GitHub.** Write it at the start of a line in your own comment, on an issue
    or PR in a repo you list, or on a PR Cookie opened for you. Within a minute your worker puts 👀 on
@@ -134,15 +135,16 @@ relay, and there's no public endpoint.
     conversation is idle. If it's busy, the next poll tries again.
   - Automatic turns are quiet: no status line, and their reply updates the card instead of being
     posted.
-  - If you write in the thread while one runs, the reply is for you and is posted as usual.
+  - If you write in the thread while one runs, the reply is for you and is posted as usual. Its
+    replies on the GitHub threads are still posted.
   - If an automatic turn fails or needs something from you, its reply is posted, tagging you.
     `retry` runs it again.
 - **Budgets:**
   - A turn with at least one major finding is one review round. After 3 rounds
     (`GITHUB_MAX_ROUNDS`) Cookie stops and tells you; `resume` gives 3 more. The limit exists because
     review bots re-review after every push.
-  - Minor findings (CodeRabbit Minor/Trivial/nitpick, Greptile P2/P3, Macroscope Low) don't use
-    rounds. They get at most 2 turns of their own per PR; after that they're left for you.
+  - Minor findings don't use rounds. They are CodeRabbit Minor, Trivial and its "🧹 Nitpick
+    comments" section in the review body, Greptile P2/P3, and Macroscope Low. They get at most 2 turns of their own per PR; after that they're left for you.
 - **Recovery:**
   - Each comment, finding and review is handled once, by its GitHub id, and marked handled only
     after its turn has started.
@@ -150,8 +152,11 @@ relay, and there's no public endpoint.
     on each poll until it runs, however long that takes.
   - After the worker is offline, comments are read from where it stopped. A `/cook` older than
     6 hours is skipped.
-- **Upgrade:** PRs already open when this ships start with everything on them marked as seen. They
-  get no card until something new happens on them.
+- **Upgrade:** PRs already open when this ships start with everything on them marked as seen. That
+  includes red CI, which is left alone until a new commit. They get no card until something new
+  happens on them.
+- **A new `/cook` conversation starts at most once.** If starting it fails, the failure is logged
+  and the comment isn't picked up again.
 
 ### The agent's report
 
@@ -173,18 +178,28 @@ Saved answers from real PRs are the test fixtures (`test/fixtures/github/`).
 | Greptile | `greptile-apps[bot]` | review threads; a summary comment | P0/P1 vs P2/P3 badges |
 | Macroscope | `macroscopeapp[bot]` | review threads; approvability reviews | 🔴/🟡 vs 🟢/🔵 |
 
-## Jira (`feat/jira`): the contract
+## Jira (`feat/jira`): the contract, and what to do at merge
 
-Both branches extend the same `SupervisorHooks` interface in `src/runs/supervisor.ts`, under the same
-`hooks` key, with matching signatures. Merging them combines one hooks object in `src/index.ts`
-that calls both.
+Both branches extend the same `SupervisorHooks` interface (`src/runs/supervisor.ts`, the `hooks`
+key on the supervisor). `combineHooks(...)` in `src/index.ts` runs every integration's hooks, so the
+Jira hooks join that list.
 
 | Hook | From | What it's for |
 | --- | --- | --- |
-| `afterReply(row, { reply, result, media, prOpened, quiet })` | both | Jira copies replies to the ticket. GitHub posts `/cook` answers and finding replies. **Jira skips `quiet` turns:** automatic review and CI fixes stay off the ticket. |
+| `afterReply(row, { reply, result, media, prOpened, quiet })` | both | Jira copies replies to the ticket. GitHub posts `/cook` answers and finding replies. |
 | `prChanged(row, "MERGED" \| "CLOSED")` | Jira | Fed by the supervisor's existing PR poll, the one source of merge events. The GitHub watcher only edits the card. |
 | `notes(row)` | Jira | Standing lines added to every prompt |
 | `isQuiet`, `ownerJoined`, `announcePr` | GitHub | Automatic turns, and the PR card that replaces the "PR opened" message (`prOpened` is still `true` in `afterReply`) |
+
+**At merge (not done yet on `feat/jira`):**
+
+1. Rebase `feat/jira` on `main`. As of this writing it drops `solo` from #23.
+2. Keep one `SupervisorHooks` interface and one `#hook` helper. Add `notes` (concatenated) and
+   `prChanged` (each one called) to `combineHooks`.
+3. In `src/index.ts`, pass Jira's hooks as a second argument to `combineHooks`, in place of
+   `Object.assign(hooks, …)`, which would overwrite GitHub's `afterReply`.
+4. Jira's `afterReply` takes the `quiet` flag and returns early when it's set. Automatic review and
+   CI fixes stay off the ticket.
 
 - **Ticket key:** the Jira side owns `jiraKey` on the conversation row. The card shows it. When it's
   missing, the card falls back to a key found in the branch or PR title.

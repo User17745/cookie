@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { parseSnapshot, severityOf, reviewHasBodyFindings, ticketKey, parsePrUrl, botsCaughtUp, isReviewBot, type PrSnapshot, type Finding } from "../src/github/snapshot.ts";
+import { parseSnapshot, severityOf, bodyFindings, ticketKey, parsePrUrl, botsCaughtUp, isReviewBot, type PrSnapshot, type Finding } from "../src/github/snapshot.ts";
 import { parseTrigger, slackToMarkdown, githubBody, MARKER, renderCard, looksSecret } from "../src/github/text.ts";
 import { GithubStore } from "../src/github/store.ts";
 import { GithubWatcher, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";
@@ -11,7 +11,7 @@ import type { GhComment, GhIssue, GhPort } from "../src/github/gh.ts";
 import { runIdsOf, GhCli } from "../src/github/gh.ts";
 import { Store, type RequestRow } from "../src/store/db.ts";
 import type { NewRequestInput, Requester } from "../src/runs/supervisor.ts";
-import { Supervisor, type SlackPort } from "../src/runs/supervisor.ts";
+import { Supervisor, combineHooks, type SlackPort } from "../src/runs/supervisor.ts";
 import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
 import { parseAgentReply } from "../src/agent/result.ts";
 import { loadConfig } from "../src/config.ts";
@@ -69,10 +69,11 @@ describe("snapshot helpers", () => {
   });
 
   it("finds review bodies that list findings outside the diff", () => {
-    expect(reviewHasBodyFindings("**Actionable comments posted: 1**\n<details><summary>⚠️ Outside diff range comments (2)</summary>")).toBe(true);
-    expect(reviewHasBodyFindings("<h3>Comments Outside Diff</h3>\n\nNo findings outside the diff remain.")).toBe(false);
-    expect(reviewHasBodyFindings("<details><summary>🧹 Nitpick comments (0)</summary>")).toBe(false);
-    expect(reviewHasBodyFindings("")).toBe(false);
+    expect(bodyFindings("**Actionable comments posted: 1**\n<details><summary>⚠️ Outside diff range comments (2)</summary>")).toBe("major");
+    expect(bodyFindings("<h3>Comments Outside Diff</h3>\n\nNo findings outside the diff remain.")).toBeNull();
+    expect(bodyFindings("<details><summary>🧹 Nitpick comments (0)</summary>")).toBeNull();
+    expect(bodyFindings("<details><summary>🧹 Nitpick comments (3)</summary>")).toBe("minor");
+    expect(bodyFindings("")).toBeNull();
   });
 
   it("finds a ticket key and parses PR links", () => {
@@ -143,6 +144,20 @@ describe("the agent's findings report", () => {
       { url: "u1", outcome: "fixed" },
       { url: "u2", outcome: "pushed_back", reason: "style only" },
     ]);
+  });
+});
+
+describe("combineHooks", () => {
+  it("runs every integration's hooks", async () => {
+    const seen: string[] = [];
+    const h = combineHooks(
+      { afterReply: async () => void seen.push("a"), isQuiet: () => false, announcePr: async () => false },
+      { afterReply: async () => void seen.push("b"), isQuiet: () => true, announcePr: async () => true },
+    );
+    await h.afterReply!({} as RequestRow, { reply: "", result: null, media: [], prOpened: false, quiet: false });
+    expect(seen).toEqual(["a", "b"]);
+    expect(h.isQuiet!("x")).toBe(true);
+    expect(await h.announcePr!({} as RequestRow, PR)).toBe(true);
   });
 });
 
@@ -235,6 +250,7 @@ function snapOf(over: Partial<PrSnapshot> = {}): PrSnapshot {
     findings: [],
     botReviews: [],
     changesRequested: [],
+    changesPending: false,
     humanComments: 0,
     ...over,
   };
@@ -765,6 +781,63 @@ describe("GithubWatcher", () => {
     expect(slack.posts.find((p) => p.text.includes("ready for you"))!.text).toContain("still a draft");
   });
 
+  it("says ready after a person's change request was settled", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "SUCCESS";
+    gh.snap.changesRequested = [{ id: 9, author: "maria", url: null }];
+    gh.snap.changesPending = true;
+    minutes(11);
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(0);
+    gh.snap.changesPending = false; // maria approved later
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("ready for you"))).toHaveLength(1);
+  });
+
+  it("still posts the thread replies when the owner joined during the automatic turn", async () => {
+    await w.announcePr(row, PR);
+    const f = finding();
+    gh.snap.findings = [f];
+    await w.poll();
+    w.ownerJoined("r1");
+    expect(w.isQuiet("r1")).toBe(false);
+    await w.afterReply(store.get("r1")!, { reply: "done", result: { status: "done", findings: [{ url: f.url, outcome: "fixed", reply: "Fixed." }] } });
+    expect(gh.replies).toHaveLength(1);
+    expect(gh.resolved).toEqual([f.threadId]);
+  });
+
+  it("leaves red CI on an already-open PR alone, silently", async () => {
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: null }];
+    await w.poll();
+    minutes(5);
+    await w.poll();
+    await w.poll();
+    expect(runs.autos).toHaveLength(0);
+    expect(slack.posts).toHaveLength(0);
+  });
+
+  it("doesn't ping twice when a CI fix turn failed (the failure already tagged the owner)", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "test", state: "FAILURE", url: null }];
+    await w.poll();
+    minutes(4);
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "I couldn't run the tests.", result: { status: "failed" } });
+    idle();
+    await w.poll();
+    expect(slack.posts.filter((p) => p.text.includes("didn't change anything"))).toHaveLength(0);
+  });
+
+  it("handles a nitpick-only review body as minor", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.botReviews = [{ id: 56, bot: "coderabbitai", state: "COMMENTED", body: "🧹 Nitpick comments (2)", commit: "h1" }];
+    await w.poll();
+    expect(runs.autos).toHaveLength(1);
+    expect(gstore.watch("r1")).toMatchObject({ rounds: 0, polish: 1 });
+  });
+
   describe("/cook comments", () => {
     const comment = (over: Partial<GhComment> = {}): GhComment => ({
       id: 501,
@@ -876,6 +949,20 @@ describe("GithubWatcher", () => {
       const note = slack.posts.find((p) => p.text.startsWith("↪️"))!;
       expect(note.text).not.toContain("private repo detail");
       expect(runs.followUps[0]!.messages[0]).toContain("quote nothing from Slack");
+    });
+
+    it("never starts two conversations for one /cook, even if starting fails", async () => {
+      w = make(["acme/app"]);
+      gh.comments_ = [comment()];
+      const submit = runs.submitNew.bind(runs);
+      runs.submitNew = async () => {
+        throw new Error("T3 down");
+      };
+      await w.poll();
+      runs.submitNew = submit;
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+      expect(slack.posts.filter((p) => p.text.includes("`/cook` on"))).toHaveLength(1);
     });
 
     it("ignores a /cook added by editing the comment later", async () => {

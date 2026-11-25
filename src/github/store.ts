@@ -49,6 +49,8 @@ export interface Origin {
   /** The /cook comment (to reply in its review thread). */
   commentId: number | null;
   commentKind: "issue" | "review" | null;
+  /** 1 once the owner wrote in the thread during an automatic turn: its reply is posted for them. */
+  joined?: number;
 }
 
 export interface FindingOutcome {
@@ -95,7 +97,7 @@ export class GithubStore {
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_seen (key TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_origin (requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
-      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT);`);
+      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0);`);
     // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS gh_link (target TEXT PRIMARY KEY, requestId TEXT NOT NULL);`);
     // Per repo: comments are read from here on.
@@ -142,8 +144,12 @@ export class GithubStore {
 
   setOrigin(o: Origin): void {
     this.#db
-      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind) VALUES (?, ?, ?, ?, ?, ?)`)
-      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind);
+      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind, o.joined ?? 0);
+  }
+
+  joinOrigin(requestId: string): void {
+    this.#db.prepare(`UPDATE gh_origin SET joined = 1 WHERE requestId = ?`).run(requestId);
   }
 
   origin(requestId: string): Origin | undefined {

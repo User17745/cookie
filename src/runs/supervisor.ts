@@ -72,6 +72,24 @@ export interface SupervisorHooks {
   announcePr?(row: RequestRow, prUrl: string): Promise<boolean>;
 }
 
+/**
+ * Several integrations' hooks as one (GitHub today, Jira next): every afterReply and ownerJoined
+ * runs; a turn is quiet if any says so; the first integration that announces a PR wins.
+ */
+export function combineHooks(...all: SupervisorHooks[]): SupervisorHooks {
+  return {
+    afterReply: async (row, info) => {
+      for (const h of all) await h.afterReply?.(row, info);
+    },
+    isQuiet: (id) => all.some((h) => h.isQuiet?.(id) ?? false),
+    ownerJoined: (id) => all.forEach((h) => h.ownerJoined?.(id)),
+    announcePr: async (row, url) => {
+      for (const h of all) if (await h.announcePr?.(row, url)) return true;
+      return false;
+    },
+  };
+}
+
 /** Short answers to top-level messages in DMs go inline instead of into a thread. */
 const INLINE_MAX_CHARS = 700;
 

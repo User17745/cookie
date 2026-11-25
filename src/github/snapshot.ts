@@ -58,8 +58,10 @@ export interface PrSnapshot {
   baseFailing: string[];
   findings: Finding[];
   botReviews: BotReview[];
-  /** Reviews by people asking for changes. */
+  /** Reviews by people asking for changes (each pinged once), including ones settled since. */
   changesRequested: Array<{ id: number; author: string; url: string | null }>;
+  /** True while a person's request for changes still stands (GitHub's review decision). */
+  changesPending: boolean;
   /** Conversation comments and reviews by people other than the PR's author. */
   humanComments: number;
 }
@@ -166,19 +168,21 @@ export function parseSnapshot(raw: unknown, bots: ReadonlySet<string>): PrSnapsh
     findings,
     botReviews,
     changesRequested,
+    changesPending: pr.reviewDecision === "CHANGES_REQUESTED",
     humanComments,
   };
 }
 
 /**
- * True when a bot review's own text lists findings that aren't review threads (CodeRabbit puts
- * "outside diff range" notes in the review body; Greptile has "Comments Outside Diff").
- * Nitpick-only sections don't count: they're minor.
+ * Findings a bot review lists in its own text rather than as review threads: "major" for notes
+ * outside the diff (CodeRabbit "Outside diff range comments", Greptile "Comments Outside Diff"),
+ * "minor" for a nitpick section only (CodeRabbit "🧹 Nitpick comments (n)"), null for none.
  */
-export function reviewHasBodyFindings(body: string): boolean {
+export function bodyFindings(body: string): Severity | null {
   const text = body.replace(/<!--[\s\S]*?-->/g, "");
-  if (/no (?:findings|comments) outside (?:of )?the diff/i.test(text)) return false;
-  return /outside (?:of )?(?:the )?diff range|comments? outside (?:the )?diff/i.test(text);
+  const outside = !/no (?:findings|comments) outside (?:of )?the diff/i.test(text) && /outside (?:of )?(?:the )?diff range|comments? outside (?:the )?diff/i.test(text);
+  if (outside) return "major";
+  return /nitpick comments? \((?!0\))\d+\)/i.test(text) ? "minor" : null;
 }
 
 /** A ticket key like BUG-123 in the branch name or title (the Jira work links on it). */

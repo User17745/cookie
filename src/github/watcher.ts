@@ -12,7 +12,7 @@ import type { NewRequestInput, Requester, SupervisorHooks } from "../runs/superv
 import { anchorOf } from "../runs/supervisor.ts";
 import type { GhComment, GhPort } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
-import { botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, reviewHasBodyFindings, ticketKey, type PrSnapshot } from "./snapshot.ts";
+import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
 import type { GithubStore, Origin, Watch } from "./store.ts";
 import { ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerMessage, triggerNote } from "./text.ts";
 import { brand } from "../brand.ts";
@@ -95,13 +95,16 @@ export class GithubWatcher implements SupervisorHooks {
 
   /** True while an automatic turn runs: no status line, and the reply goes to the card, not the thread. */
   isQuiet(requestId: string): boolean {
-    const kind = this.#d.gstore.origin(requestId)?.kind;
-    return kind === "review" || kind === "ci";
+    const o = this.#d.gstore.origin(requestId);
+    return !!o && !o.joined && (o.kind === "review" || o.kind === "ci");
   }
 
-  /** The owner wrote in the thread while an automatic turn ran: its reply is for them now. */
+  /**
+   * The owner wrote in the thread while an automatic turn ran: its reply is for them now (posted in
+   * Slack), and the replies on GitHub threads are still posted when it ends.
+   */
   ownerJoined(requestId: string): void {
-    if (this.isQuiet(requestId)) this.#d.gstore.clearOrigin(requestId);
+    if (this.isQuiet(requestId)) this.#d.gstore.joinOrigin(requestId);
   }
 
   /** A turn ended: post the agent's answers on GitHub for turns GitHub started, and keep score. */
@@ -111,7 +114,10 @@ export class GithubWatcher implements SupervisorHooks {
     if (!origin) return;
     gstore.clearOrigin(row.id);
     const note = (info.result?.summary ?? info.reply).replace(/\s+/g, " ").trim().slice(0, 200) || null;
-    if (gstore.watch(row.id)) gstore.updateWatch(row.id, { note });
+    const watch = gstore.watch(row.id);
+    // A CI turn that failed or asked the owner something already tagged them: no second "not fixed" ping.
+    const toldOwner = origin.kind === "ci" && (info.result?.status === "failed" || info.result?.status === "needs_input");
+    if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { stuck: `nofix:${watch.headSha}` } : {}) });
     if (origin.kind === "review") await this.#postFindingReplies(row, origin, info.result);
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) await this.#postAnswer(row, origin, info.reply);
   }
@@ -217,7 +223,8 @@ export class GithubWatcher implements SupervisorHooks {
         ...snap.botReviews.map((r) => `review:${r.id}`),
         ...snap.changesRequested.map((r) => `human:${r.id}`),
       );
-      Object.assign(patch, { baseline: 0, readySha: head, ...(isFailing(snap.ci) ? { ciSha: head, ciRerun: 2 } : {}) });
+      // Red CI from before: left alone, silently, until a new commit.
+      Object.assign(patch, { baseline: 0, readySha: head, ...(isFailing(snap.ci) ? { ciSha: head, ciRerun: 2, stuck: `nofix:${head}` } : {}) });
     }
 
     // Auto-fix only on the owner's own PR, opened during this conversation (the agent's result
@@ -237,7 +244,7 @@ export class GithubWatcher implements SupervisorHooks {
       if (!mine || (await this.#ping(row, ghLines.changesRequested(who, cr.url ?? snap.url, cr.author)))) gstore.markSeen(`human:${cr.id}`);
     }
     // Reviews with nothing outside the diff need nothing; only their threads do.
-    gstore.markSeen(...snap.botReviews.filter((r) => !reviewHasBodyFindings(r.body)).map((r) => `review:${r.id}`));
+    gstore.markSeen(...snap.botReviews.filter((r) => !bodyFindings(r.body)).map((r) => `review:${r.id}`));
 
     const fresh = snap.findings.filter((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`));
     const bodyReviews = snap.botReviews.filter((r) => !gstore.seen(`review:${r.id}`));
@@ -247,7 +254,7 @@ export class GithubWatcher implements SupervisorHooks {
 
     if (mine && !w.paused && idle && !firstLook) {
       if (fresh.length || bodyReviews.length) {
-        const major = bodyReviews.length > 0 || fresh.some((f) => f.severity === "major");
+        const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
           if (w.stuck === "rounds" || (await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds)))) patch.stuck = "rounds";
         } else if (!major && w.polish >= MAX_POLISH) {
@@ -272,7 +279,7 @@ export class GithubWatcher implements SupervisorHooks {
     const caughtUp = !snap.botReviews.length ? waited >= READY_NO_REVIEW_MS : botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
     const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
     const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
-    if (mine && idle && !started && snap.ci === "SUCCESS" && !unhandled && caughtUp && !readySaid && !snap.changesRequested.length) {
+    if (mine && idle && !started && snap.ci === "SUCCESS" && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
       if (await this.#ping(row, ghLines.ready(who, snap.url, openList(snap, gstore.findings(snap.url)), snap.isDraft))) patch.readySha = head;
     }
 
@@ -514,6 +521,8 @@ export class GithubWatcher implements SupervisorHooks {
     const issue = await gh.issue(c.repo, c.number);
     const channel = await slack.openDm(ownerId);
     if (!channel) throw new Error("couldn't open the owner's DM");
+    // At most once from here: a failure below is logged, never a second conversation.
+    gstore.markSeen(`comment:${c.kind}:${c.id}`);
     await gh.react(c.repo, c, "eyes").catch(() => {});
     const threadTs = await slack.post(channel, null, `🍪 \`/cook\` on <${issue.url}|${c.repo}#${c.number}> · ${issue.title}\n>${text.slice(0, 600).replace(/\n/g, "\n>")}`);
     if (!threadTs) throw new Error("couldn't post in the owner's DM");

@@ -54,7 +54,7 @@ export interface GhPort {
 export const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      number title state isDraft headRefName headRefOid url createdAt
+      number title state isDraft headRefName headRefOid url createdAt reviewDecision
       author{login __typename}
       reviews(last:100){ nodes{ databaseId url state author{login __typename} commit{oid} body } }
       reviewThreads(last:100){ nodes{ id isResolved isOutdated path line
