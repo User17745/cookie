@@ -1,3 +1,4 @@
+import type { GhComment } from "./gh.ts";
 // GitHub state, in its own tables of the worker's database. Kept out of the `requests` table on
 // purpose: every write there bumps `updatedAt`, which DM continuation and queue order rely on.
 import { mkdirSync } from "node:fs";
@@ -141,8 +142,12 @@ export class GithubStore {
       number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0, items TEXT, major INTEGER NOT NULL DEFAULT 0`);
     // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
     this.#table("gh_link", `target TEXT PRIMARY KEY, requestId TEXT NOT NULL`);
-    // Per repo and kind of comment: comments are read from here on.
+    // Read points. "feed": when the owner's activity feed was first read (no backlog before it).
+    // Older per-repo rows ("owner/repo:issue") are left from before the feed and unused.
     this.#table("gh_cursor", `repo TEXT PRIMARY KEY, since TEXT NOT NULL`);
+    // /cook comments waiting for their turn (the conversation was busy, or GitHub didn't answer),
+    // kept so they're tried again even once they've dropped off the feed. JSON GhComment.
+    this.#table("gh_pending", `key TEXT PRIMARY KEY, comment TEXT NOT NULL`);
     this.#table("gh_outbox", `id INTEGER PRIMARY KEY AUTOINCREMENT, requestId TEXT NOT NULL,
       kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, url TEXT, outcome TEXT,
       body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL,
@@ -234,6 +239,20 @@ export class GithubStore {
 
   setCursor(repo: string, since: string): void {
     this.#db.prepare(`INSERT OR REPLACE INTO gh_cursor (repo, since) VALUES (?, ?)`).run(repo, since);
+  }
+
+  /** /cook comments waiting for their turn, oldest first. */
+  pending(): GhComment[] {
+    const rows = this.#db.prepare(`SELECT comment FROM gh_pending`).all() as Array<{ comment: string }>;
+    return rows.map((r) => JSON.parse(r.comment) as GhComment).sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  pend(key: string, comment: GhComment): void {
+    this.#db.prepare(`INSERT OR REPLACE INTO gh_pending (key, comment) VALUES (?, ?)`).run(key, JSON.stringify(comment));
+  }
+
+  unpend(key: string): void {
+    this.#db.prepare(`DELETE FROM gh_pending WHERE key = ?`).run(key);
   }
 
   enqueue(item: Omit<OutboxItem, "id" | "attempts" | "replied" | "nextAt" | "createdAt">): void {

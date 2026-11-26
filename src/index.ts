@@ -148,6 +148,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
 function startGithub(cfg: Config, github: GithubWatcher | null): void {
   if (!github) return;
   void github.viewer().then((login) => log(login ? `GitHub: watching as ${login}` : "GitHub: gh isn't signed in; GitHub support is idle"));
+  if (process.env.GITHUB_REPOS?.trim()) log("GITHUB_REPOS is no longer used: /cook works in every repo your gh login can see. You can remove it.");
   setInterval(() => void github.poll(), cfg.github.pollMs);
 }
 

@@ -3,7 +3,7 @@
 //   within a budget; the worker posts the agent's replies on the threads; a PR card in the Slack
 //   thread is edited as things change; the owner is pinged only when needed (ready, stuck, a person
 //   asked for changes).
-// - repos in GITHUB_REPOS (and the PRs it watches): the owner's own `/cook` comments start or
+// - the owner's activity feed: their own `/cook` comments, in any repo they can see, start or
 //   continue a conversation, answered on GitHub as well as in Slack.
 // See docs/GITHUB.md.
 import type { AgentResult } from "../agent/result.ts";
@@ -23,8 +23,6 @@ import { brand } from "../brand.ts";
 export interface GithubSettings {
   /** AI reviewers whose findings are handled automatically (bare logins, lower case). */
   bots: ReadonlySet<string>;
-  /** owner/repo where /cook comments are picked up. */
-  repos: string[];
   maxRounds: number;
   maxCiFixes: number;
 }
@@ -77,6 +75,8 @@ const READY_NO_REVIEW_MS = 10 * 60_000;
 const RERUN_WAIT_MS = 3 * 60_000;
 /** A /cook older than this when first seen (e.g. written while the laptop slept for a day) is skipped. */
 const TRIGGER_MAX_AGE_MS = 6 * 3600_000;
+/** gh_cursor row: when the owner's activity feed was first read. */
+const FEED_CURSOR = "feed";
 const COMMANDS = /^(pause|resume|rerun|ready)[.!]?$/i;
 /** Widget actions for GitHub buttons are "gh_" plus the command (see WIDGET_ACTIONS). */
 const ACTION_PREFIX = "gh_";
@@ -746,73 +746,80 @@ export class GithubWatcher implements SupervisorHooks {
 
   // ---- /cook on GitHub ------------------------------------------------------------------------
 
+  /**
+   * The owner's own /cook comments, in any repo they can see: read from their activity feed, plus
+   * the ones still waiting for their turn.
+   */
   async #scanTriggers(viewer: string): Promise<void> {
-    const { gh, gstore, settings } = this.#d;
-    const listed = new Set(settings.repos.map((r) => r.toLowerCase()));
+    const { gh, gstore } = this.#d;
+    const now = this.#d.now();
+    // First time: from now on, no backlog.
+    let start = gstore.cursor(FEED_CURSOR);
+    if (!start) {
+      start = new Date(now - 60_000).toISOString();
+      gstore.setCursor(FEED_CURSOR, start);
+    }
+    let fresh: GhComment[] = [];
+    try {
+      fresh = await gh.myComments(viewer, Math.max(Date.parse(start), now - TRIGGER_MAX_AGE_MS));
+    } catch (err) {
+      this.#d.log("reading the owner's GitHub activity failed", err);
+    }
     const watched = new Map<string, string>();
     for (const w of gstore.watches()) {
       const pr = parsePrUrl(w.prUrl);
       if (pr && (!w.state || w.state === "OPEN")) watched.set(`${pr.repo}#${pr.number}`.toLowerCase(), w.requestId);
     }
-    const repos = new Set([...listed, ...[...watched.keys()].map((k) => k.split("#")[0]!)]);
-    const now = this.#d.now();
-    // Issue/PR comments and inline review comments are read separately, each from its own point.
-    for (const [repo, kind] of [...repos].flatMap((r) => [[r, "issue"], [r, "review"]] as const)) {
-      const cursorKey = `${repo}:${kind}`;
-      // First time: from now on, no backlog.
-      const since = gstore.cursor(cursorKey) ?? new Date(now - 60_000).toISOString();
-      let comments: GhComment[];
-      try {
-        comments = await gh.comments(repo, kind, since);
-      } catch (err) {
-        this.#d.log(`reading ${kind} comments in ${repo} failed`, err);
-        continue;
-      }
-      let next = Date.parse(since);
-      let deferredAt: number | null = null;
-      for (const c of comments) {
-        next = Math.max(next, c.updatedAt);
-        const key = `comment:${c.kind}:${c.id}`;
-        if (gstore.seen(key) || c.authorType === "Bot" || c.author.toLowerCase() !== viewer.toLowerCase()) continue;
-        const text = parseTrigger(c.body);
-        if (text === null) continue;
-        const target = `${c.repo}#${c.number}`.toLowerCase();
-        const requestId = gstore.linked(target) ?? watched.get(target);
-        if (!listed.has(repo) && !requestId) continue;
-        // Edited by someone other than the owner (or GitHub won't say who): not a request. REST's
-        // updated_at can't tell this (a comment in a submitted review is "updated" at submit time),
-        // so GitHub is asked who edited it, only for comments that would trigger.
-        if (c.updatedAt !== c.createdAt) {
-          let editor: string | null;
-          try {
-            editor = await gh.editedBy(c.nodeId);
-          } catch (err) {
-            // GitHub didn't answer: read it again next time, don't drop it.
-            this.#d.log(`checking who edited ${c.url} failed`, err);
-            deferredAt = Math.min(deferredAt ?? c.updatedAt, c.updatedAt);
-            continue;
-          }
-          if (editor !== null && editor.toLowerCase() !== viewer.toLowerCase()) {
-            gstore.markSeen(key);
-            continue;
-          }
-        }
-        const acked = gstore.seen(`ack:${key}`);
-        // Too old when first seen (written while the worker was off for long): not a request.
-        if (!acked && now - c.createdAt > TRIGGER_MAX_AGE_MS) {
-          gstore.markSeen(key);
-          continue;
-        }
-        const done = await this.#trigger(c, text, requestId, acked, viewer).catch((err) => {
-          this.#d.log(`picking up ${c.url} failed`, err);
-          return false;
-        });
-        if (done) gstore.markSeen(key);
-        else deferredAt = Math.min(deferredAt ?? c.updatedAt, c.updatedAt);
-      }
-      // A comment that couldn't be picked up yet (its conversation is busy) is read again next time.
-      gstore.setCursor(cursorKey, new Date(deferredAt !== null ? deferredAt - 1000 : next).toISOString());
+    // Waiting ones first (oldest first), then new ones; each comment once.
+    const todo = new Map<string, GhComment>();
+    for (const c of [...gstore.pending(), ...fresh]) {
+      const key = `comment:${c.kind}:${c.id}`;
+      if (!todo.has(key)) todo.set(key, c);
     }
+    for (const [key, c] of todo) {
+      const wait = await this.#consider(key, c, viewer, now, watched);
+      if (wait && !gstore.seen(key)) gstore.pend(key, c);
+      else gstore.unpend(key);
+    }
+  }
+
+  /** Handles one comment of the owner's. True: not done yet, try it again next time. */
+  async #consider(key: string, c: GhComment, viewer: string, now: number, watched: Map<string, string>): Promise<boolean> {
+    const { gh, gstore } = this.#d;
+    if (gstore.seen(key) || c.authorType === "Bot" || c.author.toLowerCase() !== viewer.toLowerCase()) return false;
+    const text = parseTrigger(c.body);
+    if (text === null) return false;
+    const target = `${c.repo}#${c.number}`.toLowerCase();
+    const requestId = gstore.linked(target) ?? watched.get(target);
+    // Edited by someone other than the owner (or GitHub won't say who): not a request. REST's
+    // updated_at can't tell this (a comment in a submitted review is "updated" at submit time),
+    // so GitHub is asked who edited it, only for comments that would trigger.
+    if (c.updatedAt !== c.createdAt) {
+      let editor: string | null;
+      try {
+        editor = await gh.editedBy(c.nodeId);
+      } catch (err) {
+        // GitHub didn't answer: try again next time, don't drop it.
+        this.#d.log(`checking who edited ${c.url} failed`, err);
+        return true;
+      }
+      if (editor !== null && editor.toLowerCase() !== viewer.toLowerCase()) {
+        gstore.markSeen(key);
+        return false;
+      }
+    }
+    const acked = gstore.seen(`ack:${key}`);
+    // Too old when first seen (written while the worker was off for long): not a request.
+    if (!acked && now - c.createdAt > TRIGGER_MAX_AGE_MS) {
+      gstore.markSeen(key);
+      return false;
+    }
+    const done = await this.#trigger(c, text, requestId, acked, viewer).catch((err) => {
+      this.#d.log(`picking up ${c.url} failed`, err);
+      return false;
+    });
+    if (done) gstore.markSeen(key);
+    return !done;
   }
 
   /**
