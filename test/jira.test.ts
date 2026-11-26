@@ -1350,6 +1350,22 @@ describe("JiraBridge", () => {
       expect(slack.current(again.ts)!.text).toContain("Testing started");
     });
 
+    it("starting a test cancels a pending reminder, so a finished result isn't offered for testing again", async () => {
+      const build = await handOver();
+      await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+      prState = "MERGED";
+      now += 10 * 60_000;
+      await sup.tick();
+      await bridge.onAction({ action: "jira_remind", ref: "BUG-1" });
+      expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
+      const test = store.findByJira("BUG-1", "test")!;
+      await agentSays("t2", "run:1", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
+      now += 61 * 60_000;
+      await bridge.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(0);
+      expect(store.get(test.id)!.jiraQa).toBe("pass");
+    });
+
     it("questions get one Answer form; its answer goes on the ticket, in the thread and to the agent", async () => {
       const row = await handOver();
       await agentSays("t1", "run:1", `Two questions.${result({ status: "needs_input", questions: ["Which colour?", "Which page?"], options: [["Blue", "Red"], []] })}`);

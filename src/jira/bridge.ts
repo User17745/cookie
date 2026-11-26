@@ -394,7 +394,10 @@ export class JiraBridge {
     store.setJiraState(`via:${row.id}`, opts.via);
     store.setJiraState(`summary:${row.id}`, summary);
     store.setJiraState(`status:${issue.key}`, issue.status);
-    if (m === "test") await this.#retire(`testMsg:${issue.key}`, jiraLines.testStarted);
+    if (m === "test") {
+      this.#cancelReminder(issue.key);
+      await this.#retire(`testMsg:${issue.key}`, jiraLines.testStarted);
+    }
 
     // The receipt and the start move tell people watching the ticket that it was picked up.
     const extra: string[] = [];
@@ -539,6 +542,7 @@ export class JiraBridge {
     const prUrl = this.#d.store.findByJira(key, "build")?.prUrl ?? undefined;
     this.#d.store.update(testJob.id, { jiraPost: 1, jiraQa: null, jiraSigned: 0 });
     await this.#retire(`signoff:${testJob.id}`, jiraLines.retestVoid);
+    this.#cancelReminder(key);
     await this.#retire(`testMsg:${key}`, jiraLines.testStarted);
     await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, "jira", (ctx) => buildRetest(key, prUrl, ctx, note && this.#clean(note)));
     await this.#refresh(key);
@@ -780,6 +784,11 @@ export class JiraBridge {
       await this.#retire(`signoff:${r.id}`);
       await this.#retire(`ask:${r.id}`);
     }
+    this.#cancelReminder(key);
+  }
+
+  /** The test offer is done with (testing started, or the ticket unfollowed): no reminder brings it back. */
+  #cancelReminder(key: string): void {
     const all = this.#reminders();
     if (all[key]) {
       delete all[key];
