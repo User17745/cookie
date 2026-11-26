@@ -325,6 +325,8 @@ export const ghLines = {
       ? `${who} I couldn't post my answer on <${url}|GitHub> (GitHub kept refusing for hours). It's here in Slack only.`
       : `${who} a reply on a review comment wasn't posted on <${url}|the PR> (GitHub kept refusing for hours). The fix itself was pushed; the thread just has no answer.`,
   answeredInSlack: "Answered in Slack, where the conversation continued.",
+  /** The owner's answer in Slack to a question the agent asked here. */
+  fromSlack: (text: string) => `Answered in Slack:\n\n${text.replace(/^/gm, "> ")}`,
   answeredOnGithub: (url: string, label: string) => `↪️ Answered on GitHub: <${url}|${label}>.`,
   linkOnly: (url: string, label: string, failed: boolean) =>
     failed ? `I couldn't answer your \`/cook\` on <${url}|${label}>. Reply \`retry\` here to try again.` : `I need something from you to answer your \`/cook\`: see <${url}|${label}>.`,

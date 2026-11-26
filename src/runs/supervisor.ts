@@ -90,8 +90,11 @@ export interface SupervisorHooks {
    * its reply isn't posted unless it failed or needs the owner.
    */
   isQuiet?(requestId: string): boolean;
-  /** The owner wrote in the thread: whatever runs next answers them, so it isn't quiet any more. */
-  ownerJoined?(requestId: string): void;
+  /**
+   * The owner wrote in the thread: whatever runs next answers them, so it isn't quiet any more.
+   * `said` is their Slack message, when it may be copied elsewhere (not a private-form value).
+   */
+  ownerJoined?(requestId: string, said?: string[]): void;
   /** The agent opened a PR. True when the hook announced it (the PR card), so the plain message isn't needed. */
   announcePr?(row: RequestRow, prUrl: string): Promise<boolean>;
   /** True while a turn nobody typed runs (GitHub fixing review comments or CI): afterReply's `auto`. */
@@ -128,7 +131,7 @@ export function combineHooks(...all: SupervisorHooks[]): SupervisorHooks {
       }
       return undefined;
     },
-    ownerJoined: (id) => all.forEach((h) => h.ownerJoined?.(id)),
+    ownerJoined: (id, said) => all.forEach((h) => h.ownerJoined?.(id, said)),
     announcePr: async (row, url) => {
       for (const h of all) if (await h.announcePr?.(row, url)) return true;
       return false;
@@ -286,8 +289,11 @@ export class Supervisor {
     messages: string[],
     attachments?: string[],
     since?: Array<{ who: string; text: string }>,
-    /** "github": a /cook comment; "jira": a Jira message (the owner, so it still joins the turn). */
-    source: "slack" | "github" | "jira" = "slack",
+    /**
+     * "github": a /cook comment; "jira": a Jira message (the owner, so it still joins the turn);
+     * "secret": a value from the private form (joins too, but is never copied anywhere).
+     */
+    source: "slack" | "github" | "jira" | "secret" = "slack",
     /** A ready-made prompt (Jira messages); also skips the status-question and btw shortcuts. */
     custom?: (ctx: PromptContext) => string,
   ): Promise<void> {
@@ -295,7 +301,7 @@ export class Supervisor {
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
-      if (source !== "github") this.#d.hooks.ownerJoined?.(row.id);
+      if (source !== "github") this.#d.hooks.ownerJoined?.(row.id, source === "slack" ? messages : undefined);
     };
     const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs });
     const prompt = custom ? custom(ctx) : buildFollowUpPrompt(ctx);

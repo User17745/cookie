@@ -90,7 +90,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
     isQuiet: (id) => github?.isQuiet(id) ?? false,
     isAuto: (id) => github?.isAuto(id) ?? false,
     slackReplacement: (id, failed) => github?.slackReplacement(id, failed),
-    ownerJoined: (id) => github?.ownerJoined(id),
+    ownerJoined: (id, said) => github?.ownerJoined(id, said),
     afterReply: async (row, info) => github?.afterReply(row, info),
     announcePr: async (row, url) => (github ? github.announcePr(row, url) : false),
     },
