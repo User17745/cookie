@@ -454,6 +454,12 @@ export class JiraBridge {
       }
       return true;
     }
+    // A new test job waits too while the build job is still making its fix.
+    const blocked = want === "test" ? this.#testBlocked(key) : null;
+    if (blocked) {
+      await this.#d.slack.post(origin.channel, origin.threadTs, blocked);
+      return true;
+    }
     let issue: JiraIssue;
     try {
       issue = await this.#d.jira.issue(key);

@@ -1174,6 +1174,19 @@ describe("JiraBridge", () => {
     expect(t3.started).toHaveLength(2);
   });
 
+  it("`test BUG-1` with a busy build job and no test job waits, from Slack and from the link prompt", async () => {
+    widgetsOn = true;
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Draft ready.${result({ status: "done", job: "build", draft: true })}`);
+    await sup.submitFollowUp(store.get(build.id)!, owner, ["also the footer"]); // the build job is working again
+    expect(await bridge.startFromSlack("test BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" })).toBe(true);
+    expect(slack.last()).toContain("still working");
+    await bridge.onAction({ action: "jira_take", ref: "test:BUG-1:C0TEAM01:1700000000.000001" });
+    expect(slack.last()).toContain("still working");
+    expect(store.findByJira("BUG-1", "test")).toBeUndefined();
+    expect(t3.started).toHaveLength(1);
+  });
+
   it("a `take` note to an existing job goes on the ticket, and the agent knows it's from Slack", async () => {
     await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done" })}`);
