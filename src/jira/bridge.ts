@@ -15,10 +15,16 @@ import { adfToText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, type JiraEvent, type JobMode } from "./events.ts";
 import { buildJiraFollowUp, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
+import type { HomeSpec, Widget, WidgetEvent } from "../slack/widgets.ts";
+import { answerText, answerWidget, card, failedChecks, homeSpec, signOffWidget, testWidget, type HomeItem } from "./widgets.ts";
 
 /** The Slack calls the bridge makes (SlackAdapter has them all). */
 export interface JiraSlack {
-  post(channel: string, threadTs: string | null, text: string): Promise<string | undefined>;
+  post(channel: string, threadTs: string | null, text: string, opts?: { widget?: Widget }): Promise<string | undefined>;
+  /** Edits a message; without `widget`, its buttons go. */
+  update(channel: string, ts: string, text: string, widget?: Widget): Promise<void>;
+  publishHome(home: HomeSpec): Promise<void>;
+  watchLinks(site: string, projects: string[]): Promise<void>;
   openDm(userId: string): Promise<string | undefined>;
   permalink(channel: string, ts: string): Promise<string | undefined>;
   userName(userId: string): Promise<string>;
@@ -35,6 +41,10 @@ export interface JiraBridgeDeps {
   ownerId: () => string;
   /** Relay mode: personal details are masked in Jira text, both ways, as Slack text is. */
   redact: boolean;
+  /** Buttons, forms, the live card and the Home tab are on (the relay offers them). */
+  widgets?: () => boolean;
+  /** The GitHub card's CI and review line for a conversation's PR, when GitHub support has one. */
+  prLine?: (requestId: string) => string | undefined;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -53,6 +63,9 @@ const APPROVE = /^approve\W*$/i;
 /** `send back`, optionally with a reason: `send back: the button is still hidden`. */
 const SEND_BACK = /^send\s+back\b(?:\s*[:,-]\s*|\s+(?:because\s+)?)?([\s\S]*)$/i;
 const TEST = /^(?:test|test it|qa)\W*$/i;
+const REMIND_MS = 3600_000;
+/** How often the worker tells the relay which Jira links to prompt about (it forgets on restart). */
+const LINKS_EVERY_MS = 10 * 60_000;
 
 export class JiraBridge {
   readonly #d: Required<JiraBridgeDeps>;
@@ -62,15 +75,24 @@ export class JiraBridge {
   readonly #attempts = new Map<string, number>();
   /** Polls in a row a ticket's comments couldn't be read. */
   readonly #ticketFailures = new Map<string, number>();
+  /** The owner has opened the Home tab since the worker started: keep it up to date. */
+  #homeSeen = false;
+  /** Widget actions in progress, per ticket (see onAction). */
+  readonly #lanes = new Map<string, Promise<void>>();
+  #linksAt = 0;
 
   constructor(deps: JiraBridgeDeps) {
-    this.#d = { now: Date.now, log: (m, e) => console.log(`${brand.tag} jira: ${m}`, e ?? ""), ...deps };
+    this.#d = { now: Date.now, log: (m, e) => console.log(`${brand.tag} jira: ${m}`, e ?? ""), widgets: () => false, prLine: () => undefined, ...deps };
+  }
+
+  #w(): boolean {
+    return this.#d.widgets();
   }
 
   /** The supervisor hooks that tie a conversation to its ticket. */
   hooks(): SupervisorHooks {
     return {
-      notes: (row) => (row.jiraKey ? jiraRules(row.jiraKey, mode(row)) : undefined),
+      notes: (row) => (row.jiraKey ? jiraRules(row.jiraKey, mode(row), this.#w()) : undefined),
       afterReply: (row, info) => this.#afterReply(row, info),
       prChanged: (row, state) => this.#prChanged(row, state),
     };
@@ -111,6 +133,11 @@ export class JiraBridge {
         this.#d.log(`watching ${[...config.projects.keys()].join(", ")} as ${me.displayName}`);
         return;
       }
+      if (this.#w() && now - this.#linksAt >= LINKS_EVERY_MS) {
+        this.#linksAt = now;
+        await this.#d.slack.watchLinks(me.site, [...config.projects.keys()]).catch((err) => this.#d.log("couldn't ask for link prompts", err));
+      }
+      await this.#dueReminders(now);
       const lastPoll = Number(store.jiraState("lastPoll")) || now;
       const floor = Math.max(startedAt, lastPoll - OVERLAP_MS, now - CATCH_UP_MS);
       const keys = store
@@ -234,6 +261,8 @@ export class JiraBridge {
         if (!row) return;
         await this.#stopAll(ev.key);
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unlabeled(ev.key, config.trigger));
+        await this.#retireAll(ev.key);
+        await this.#refresh(ev.key);
         return;
       }
       case "verdict": {
@@ -275,6 +304,7 @@ export class JiraBridge {
           buildJiraFollowUp(ev.key, [{ who, text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
         );
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.sentAsAnswer);
+        await this.#retire(`ask:${row.id}`, jiraLines.answered);
         await this.#startMove(store.get(row.id)!);
         return;
       }
@@ -285,18 +315,23 @@ export class JiraBridge {
         const ours = `ourMove:${ev.key}:${ev.to.toLowerCase()}`;
         const own = store.jiraState(ours) === "1" && ev.by.accountId === (await this.#whoami()).accountId;
         if (own) store.setJiraState(ours, "");
+        store.setJiraState(`status:${ev.key}`, ev.to);
         const who = ev.by.displayName || "someone";
         // Closed (by anyone, the worker's own sign-off move included): stop following it.
         if (issue.status === ev.to && issue.statusCategory === "done") {
           store.setJiraState(`unwatched:${ev.key}`, "1");
           await this.#stopAll(ev.key);
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.closedNow(ev.key, ev.to));
+          await this.#retireAll(ev.key);
+          await this.#refresh(ev.key);
           return;
         }
+        await this.#refresh(ev.key);
         if (own) return;
         const testJob = store.findByJira(ev.key, "test");
         const qa = isQaStatus(ev.to, config.qaStatuses) && !(testJob && (testJob.status === "running" || testJob.status === "queued"));
-        await this.#d.slack.post(row.channel, row.threadTs, qa ? jiraLines.movedToQa(ev.key, ev.to, who) : jiraLines.moved(ev.key, ev.to, who));
+        if (qa) await this.#offerTest(row, jiraLines.movedToQa(ev.key, ev.to, who));
+        else await this.#d.slack.post(row.channel, row.threadTs, jiraLines.moved(ev.key, ev.to, who));
         return;
       }
     }
@@ -388,6 +423,10 @@ export class JiraBridge {
         ),
     });
     this.#d.log(`started a ${m} job for ${issue.key} (${row.id})`);
+    store.setJiraState(`via:${row.id}`, opts.via);
+    store.setJiraState(`summary:${row.id}`, summary);
+    store.setJiraState(`status:${issue.key}`, issue.status);
+    if (m === "test") await this.#retire(`testMsg:${issue.key}`, jiraLines.testStarted);
 
     // The receipt and the start move tell people watching the ticket that it was picked up.
     const extra: string[] = [];
@@ -399,6 +438,7 @@ export class JiraBridge {
     }
     await this.#d.slack.post(dm, headerTs, jiraLines.pickedUp(issue.key, url, extra));
     if (opts.origin) await this.#d.slack.post(opts.origin.channel, opts.origin.threadTs, jiraLines.startedElsewhere(issue.key, permalink));
+    await this.#refresh(issue.key);
     return row;
   }
 
@@ -521,7 +561,10 @@ export class JiraBridge {
     const requester = await this.#requester();
     const prUrl = this.#d.store.findByJira(key, "build")?.prUrl ?? undefined;
     this.#d.store.update(testJob.id, { jiraPost: 1, jiraQa: null, jiraSigned: 0 });
+    await this.#retire(`signoff:${testJob.id}`, jiraLines.retestVoid);
+    await this.#retire(`testMsg:${key}`, jiraLines.testStarted);
     await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, "jira", (ctx) => buildRetest(key, prUrl, ctx, note && this.#clean(note)));
+    await this.#refresh(key);
   }
 
   /**
@@ -541,14 +584,20 @@ export class JiraBridge {
     }
     this.#d.store.update(row.id, { jiraPost: 1 });
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerCopied(row.jiraKey, this.#url(row.jiraKey)));
+    await this.#retire(`ask:${row.id}`, jiraLines.answered);
     await this.#startMove(row);
     return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ who: requester.name, text }], ctx, { from: "Slack", answer: true });
   }
 
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
   /** True when it was signed off; false when it couldn't be (the reason is posted). */
-  async verdict(row: RequestRow, pass: boolean, reason?: string): Promise<boolean> {
+  async verdict(row: RequestRow, pass: boolean, reason?: string, seq?: number): Promise<boolean> {
     const key = row.jiraKey!;
+    // A button signs off the result it was shown under, never a newer one.
+    if (seq !== undefined && seq !== Number(this.#d.store.jiraState(`qaSeq:${row.id}`))) {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.staleResult);
+      return false;
+    }
     if (this.#unwatched(key)) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unfollowed(key));
       return false;
@@ -597,7 +646,9 @@ export class JiraBridge {
       await this.#d.slack.post(build.channel, build.threadTs, jiraLines.sentBackToBuild(key, row.permalink ?? undefined));
       extra.push(jiraLines.reportPassed);
     }
+    await this.#retire(`signoff:${row.id}`, jiraLines.signedOffBy(pass));
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.signedOff(key, pass, extra));
+    await this.#refresh(key);
     return true;
   }
 
@@ -644,12 +695,37 @@ export class JiraBridge {
       return;
     }
     let tail = "";
+    let widget: Widget | undefined;
+    let remember: string | undefined;
+    const { store } = this.#d;
     if (mode(row) === "test" && info.result.qa) {
-      this.#d.store.update(row.id, { jiraQa: info.result.qa, jiraSigned: 0 });
-      this.#d.store.setJiraState(`qaReport:${row.id}`, this.#clean(info.reply));
-      if (info.result.qa !== "blocked") tail = `\n${jiraLines.signOff(info.result.qa, config.moves.pass, config.moves.fail)}`;
+      store.update(row.id, { jiraQa: info.result.qa, jiraSigned: 0 });
+      store.setJiraState(`qaReport:${row.id}`, this.#clean(info.reply));
+      // Each result gets a number; its buttons sign off that result only.
+      const seq = (Number(store.jiraState(`qaSeq:${row.id}`)) || 0) + 1;
+      store.setJiraState(`qaSeq:${row.id}`, String(seq));
+      await this.#retire(`signoff:${row.id}`, jiraLines.replaced);
+      const qa = info.result.qa;
+      if (qa !== "blocked") {
+        tail = `\n${this.#w() ? jiraLines.signOffButtons(qa) : jiraLines.signOff(qa, config.moves.pass, config.moves.fail)}`;
+        widget = signOffWidget(`${row.id}:${seq}`, qa, config.moves, qa === "fail" ? failedChecks(this.#clean(info.reply)) : "");
+        remember = `signoff:${row.id}`;
+      }
     }
-    await this.#d.slack.post(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), extra) + tail);
+    if (status === "needs_input" && !info.result.secret) {
+      // A new round of questions: one answer form for it (not for a private value: that has its own form).
+      const seq = (Number(store.jiraState(`askSeq:${row.id}`)) || 0) + 1;
+      const questions = (info.result.questions ?? []).map((q) => this.#clean(q));
+      const options = (info.result.options ?? []).map((o) => o.map((c) => this.#clean(c)));
+      store.setJiraState(`askSeq:${row.id}`, String(seq));
+      store.setJiraState(`askQs:${row.id}`, JSON.stringify({ questions, options }));
+      await this.#retire(`ask:${row.id}`);
+      widget = answerWidget(`${row.id}:${seq}`, questions, options);
+      remember = `ask:${row.id}`;
+    }
+    await this.#postW(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), extra) + tail, widget, remember);
+    // The turn has ended, though the supervisor marks it so only after this hook.
+    await this.#refresh(key, { id: row.id, status: status === "needs_input" ? "needs_input" : status === "failed" ? "failed" : "done" });
   }
 
   async #prChanged(row: RequestRow, state: "MERGED" | "CLOSED"): Promise<void> {
@@ -664,7 +740,9 @@ export class JiraBridge {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(row.jiraKey, errText(err)));
       return;
     }
-    await this.#d.slack.post(row.channel, row.threadTs, jiraLines.prMerged(row.jiraKey, extra, state === "MERGED"));
+    if (state === "MERGED") await this.#offerTest(row, jiraLines.prMerged(row.jiraKey, extra, true));
+    else await this.#d.slack.post(row.channel, row.threadTs, jiraLines.prMerged(row.jiraKey, extra, false));
+    await this.#refresh(row.jiraKey);
   }
 
   /**
@@ -686,6 +764,302 @@ export class JiraBridge {
       if (announce) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.workStarted(key, this.#url(key), line));
       return line;
     }
+  }
+
+  // ---- Buttons, forms, the live card and the Home tab (docs/JIRA.md, "Buttons and forms") ------
+
+  /** Posts a message with a widget (when widgets are on), remembering it under `remember` to retire later. */
+  async #postW(channel: string, threadTs: string | null, text: string, widget?: Widget, remember?: string): Promise<string | undefined> {
+    const on = this.#w() && !!widget;
+    const ts = await this.#d.slack.post(channel, threadTs, text, on ? { widget } : undefined);
+    if (on && ts && remember) this.#d.store.setJiraState(remember, JSON.stringify({ channel, ts, text }));
+    return ts;
+  }
+
+  /** Takes the buttons off a remembered message (it stays, with `note` added). */
+  async #retire(remember: string, note?: string): Promise<void> {
+    const raw = this.#d.store.jiraState(remember);
+    if (!raw) return;
+    this.#d.store.setJiraState(remember, "");
+    try {
+      const m = JSON.parse(raw) as { channel: string; ts: string; text: string };
+      await this.#d.slack.update(m.channel, m.ts, note ? `${m.text}\n${note}` : m.text);
+    } catch (err) {
+      this.#d.log(`couldn't retire ${remember}`, err);
+    }
+  }
+
+  /** No more buttons for a ticket the owner stopped following (closed, label off, or Stop following). */
+  async #retireAll(key: string): Promise<void> {
+    await this.#retire(`testMsg:${key}`);
+    for (const r of this.#d.store.jiraJobs(key)) {
+      await this.#retire(`signoff:${r.id}`);
+      await this.#retire(`ask:${r.id}`);
+    }
+    const all = this.#reminders();
+    if (all[key]) {
+      delete all[key];
+      this.#d.store.setJiraState("reminders", JSON.stringify(all));
+    }
+  }
+
+  /** "Ready to test" with Test now / Remind me buttons. */
+  async #offerTest(row: RequestRow, text: string): Promise<void> {
+    const key = row.jiraKey!;
+    await this.#retire(`testMsg:${key}`);
+    await this.#postW(row.channel, row.threadTs, text, testWidget(row.id, key), `testMsg:${key}`);
+  }
+
+  /** Reminders that are due: the test offer again, in the ticket's latest thread. */
+  async #dueReminders(now: number): Promise<void> {
+    const all = this.#reminders();
+    const due = Object.entries(all).filter(([, r]) => r.due <= now);
+    if (!due.length) return;
+    for (const [key] of due) delete all[key];
+    this.#d.store.setJiraState("reminders", JSON.stringify(all));
+    for (const [key] of due) {
+      const row = this.#watched(key);
+      if (row) await this.#offerTest(row, jiraLines.reminder(key, this.#url(key))).catch((err) => this.#d.log(`reminder for ${key} failed`, err));
+    }
+  }
+
+  #reminders(): Record<string, { due: number }> {
+    try {
+      return JSON.parse(this.#d.store.jiraState("reminders") || "{}") as Record<string, { due: number }>;
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * The owner used a button, menu or form (the relay checked it was them). Each one does what the
+   * typed command does; anything that can't happen any more says why in the thread.
+   */
+  async onAction(ev: WidgetEvent): Promise<void> {
+    // One at a time per ticket, so a double click can't sign off, send back or start a test twice.
+    const lane = this.#laneOf(ev);
+    const prev = this.#lanes.get(lane) ?? Promise.resolve();
+    const run = prev.then(() => this.#runAction(ev));
+    this.#lanes.set(lane, run);
+    try {
+      await run;
+    } finally {
+      if (this.#lanes.get(lane) === run) this.#lanes.delete(lane);
+    }
+  }
+
+  #laneOf(ev: WidgetEvent): string {
+    if (ev.action === "jira_take") return ev.ref.split(":")[1] ?? ev.ref;
+    return this.#rowOf(ev.ref)?.jiraKey ?? ev.ref;
+  }
+
+  async #runAction(ev: WidgetEvent): Promise<void> {
+    try {
+      await this.#onAction(ev);
+    } catch (err) {
+      this.#d.log(`${ev.action} failed`, err);
+      const row = this.#rowOf(ev.ref);
+      if (row) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.eventFailed(row.jiraKey!, errText(err))).catch(() => {});
+    }
+  }
+
+  /** The row a ref points at (`rowId`, `rowId:seq`, or a ticket key's latest job). */
+  #rowOf(ref: string): RequestRow | undefined {
+    const id = ref.split(":")[0]!;
+    return this.#d.store.get(id) ?? (/^[A-Z][A-Z0-9_]+-\d+$/.test(ref) ? this.#d.store.findByJira(ref) : undefined);
+  }
+
+  async #onAction(ev: WidgetEvent): Promise<void> {
+    const { store } = this.#d;
+    switch (ev.action) {
+      case "jira_approve":
+      case "jira_send_back": {
+        const [id, seq] = ev.ref.split(":");
+        const row = store.get(id!);
+        if (!row?.jiraKey) return;
+        const reason = ev.values?.reason?.trim();
+        await this.verdict(row, ev.action === "jira_approve", reason ? this.#clean(reason) : undefined, Number(seq));
+        return;
+      }
+      case "jira_test": {
+        const row = store.get(ev.ref);
+        if (row?.jiraKey) await this.slackCommand(row, "test");
+        return;
+      }
+      case "jira_remind": {
+        const key = ev.ref;
+        if (!this.#watched(key)) return;
+        const due = this.#d.now() + REMIND_MS;
+        this.#d.store.setJiraState("reminders", JSON.stringify({ ...this.#reminders(), [key]: { due } }));
+        await this.#retire(`testMsg:${key}`, jiraLines.remindAt(Math.round(due / 1000)));
+        return;
+      }
+      case "jira_answer": {
+        const [id, seq] = ev.ref.split(":");
+        const row = store.get(id!);
+        if (!row?.jiraKey) return;
+        if (row.status !== "needs_input" || Number(seq) !== Number(store.jiraState(`askSeq:${row.id}`))) {
+          await this.#d.slack.post(row.channel, row.threadTs, jiraLines.staleAsk);
+          return;
+        }
+        let asked: { questions: string[] } = { questions: [] };
+        try {
+          asked = JSON.parse(store.jiraState(`askQs:${row.id}`) || "{}") as typeof asked;
+        } catch {
+          // no questions stored: the values are taken as they are
+        }
+        const text = this.#clean(answerText(asked.questions ?? [], ev.values ?? {}));
+        if (!text) return;
+        const requester = await this.#requester();
+        // Shown in the thread too, so Slack reads the same as the ticket.
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.formAnswer(requester.name, text));
+        const custom = await this.fromSlack(row, requester, [text]);
+        if (custom === "held" || !custom) return;
+        await this.#d.supervisor.submitFollowUp(store.get(row.id)!, requester, [text], undefined, undefined, "slack", custom);
+        return;
+      }
+      case "jira_unfollow": {
+        const key = ev.ref;
+        const row = store.findByJira(key);
+        store.setJiraState(`unwatched:${key}`, "1");
+        await this.#stopAll(key);
+        if (row) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unfollowedByYou(key));
+        await this.#retireAll(key);
+        await this.#refresh(key);
+        return;
+      }
+      case "jira_move": {
+        const key = ev.ref;
+        const row = this.#watched(key);
+        if (!row || !ev.value) return;
+        const line = await this.#move(key, ev.value);
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.movedByYou(key, line));
+        await this.#refresh(key);
+        return;
+      }
+      case "jira_take": {
+        // From a pasted-link prompt: `mode:KEY:channel:ts`, made by the relay from the owner's own message.
+        const [m, key, channel, ts] = ev.ref.split(":");
+        if (!key || !channel || !ts) return;
+        await this.startFromSlack(`${m === "test" ? "test" : "take"} ${key}`, { channel, threadTs: ts });
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /** Brings each of the ticket's job cards (the top of its threads) up to date, and the Home tab. */
+  async #refresh(key: string, idle?: Settled): Promise<void> {
+    if (!this.#w()) return;
+    const { store } = this.#d;
+    try {
+      const build = store.findByJira(key, "build");
+      const test = store.findByJira(key, "test");
+      const unwatched = this.#unwatched(key);
+      let moves: string[] = [];
+      const now = store.jiraState(`status:${key}`);
+      if (!unwatched)
+        moves = (await this.#d.jira.transitions(key).catch(() => []))
+          .map((o) => o.to)
+          .filter((v, i, all) => all.indexOf(v) === i && v.toLowerCase() !== now?.toLowerCase());
+      const settled = (r?: RequestRow) => (r ? settle(r, idle) : r);
+      for (const row of [settled(build), settled(test)]) {
+        if (!row) continue;
+        const c = card({
+          row,
+          url: this.#url(key),
+          summary: this.#summary(row),
+          prLine: build ? this.#d.prLine(build.id) : undefined,
+          via: store.jiraState(`via:${row.id}`) || "Jira",
+          status: store.jiraState(`status:${key}`) || undefined,
+          build: settled(build),
+          test: settled(test),
+          unwatched,
+          moves,
+        });
+        const sig = JSON.stringify(c);
+        if (store.jiraState(`card:${row.id}`) === sig) continue;
+        await this.#d.slack.update(row.channel, row.threadTs, c.text, c.widget);
+        store.setJiraState(`card:${row.id}`, sig);
+      }
+    } catch (err) {
+      this.#d.log(`couldn't update the card for ${key}`, err);
+    }
+    if (this.#homeSeen) await this.#publishHome(idle);
+  }
+
+  /** A job's ticket summary: saved when it started, else from its first message ("KEY: summary"). */
+  #summary(row: RequestRow): string {
+    return this.#d.store.jiraState(`summary:${row.id}`) || (row.requestText ?? "").replace(/^[A-Z][A-Z0-9_]+-\d+:\s*/, "").split("\n")[0] || row.jiraKey!;
+  }
+
+  /** The owner opened the Home tab. */
+  async homeOpened(): Promise<void> {
+    if (!this.#w()) return;
+    this.#homeSeen = true;
+    await this.#whoami().catch(() => null);
+    await this.#publishHome();
+  }
+
+  async #publishHome(idle?: Settled): Promise<void> {
+    const { store } = this.#d;
+    const rows = store.jiraRequests().map((r) => settle(r, idle));
+    const now = this.#d.now();
+    const waiting: HomeItem[] = [];
+    const running: HomeItem[] = [];
+    const recent: HomeItem[] = [];
+    const seen = new Set<string>();
+    const reminders = this.#reminders();
+    const item = (row: RequestRow, line: string, widget?: Widget): HomeItem => ({
+      key: row.jiraKey!,
+      url: this.#url(row.jiraKey!),
+      summary: this.#summary(row),
+      permalink: row.permalink ?? undefined,
+      line,
+      ...(widget ? { widget } : {}),
+    });
+    for (const row of rows) {
+      const key = row.jiraKey!;
+      if (this.#unwatched(key) || now - row.updatedAt > 7 * 24 * 3600_000) continue;
+      if (row.status === "running" || row.status === "queued") {
+        running.push(item(row, jiraLines.homeRunning(mode(row))));
+        seen.add(row.id);
+        continue;
+      }
+      if (row.status === "needs_input") {
+        let asked: { questions?: string[]; options?: string[][] } = {};
+        try {
+          asked = JSON.parse(store.jiraState(`askQs:${row.id}`) || "{}") as typeof asked;
+        } catch {
+          // shown without the form
+        }
+        const seq = store.jiraState(`askSeq:${row.id}`);
+        waiting.push(item(row, jiraLines.homeWaitingAsk(asked.questions?.length || 1), seq ? answerWidget(`${row.id}:${seq}`, asked.questions ?? [], asked.options) : undefined));
+        seen.add(row.id);
+        continue;
+      }
+      if (mode(row) === "test" && (row.jiraQa === "pass" || row.jiraQa === "fail") && !row.jiraSigned) {
+        const seq = store.jiraState(`qaSeq:${row.id}`);
+        const report = store.jiraState(`qaReport:${row.id}`) ?? "";
+        waiting.push(item(row, jiraLines.homeWaitingSignOff(row.jiraQa), seq ? signOffWidget(`${row.id}:${seq}`, row.jiraQa, this.#d.config.moves, row.jiraQa === "fail" ? failedChecks(report) : "") : undefined));
+        seen.add(row.id);
+      }
+    }
+    for (const row of rows) {
+      const key = row.jiraKey!;
+      if (seen.has(row.id) || now - row.updatedAt > 7 * 24 * 3600_000) continue;
+      // Closed or unfollowed tickets stay under Recent, with no buttons.
+      if (!this.#unwatched(key) && store.jiraState(`testMsg:${key}`) && !reminders[key] && !waiting.some((w) => w.key === key)) {
+        waiting.push(item(row, jiraLines.homeReadyForQa, testWidget(row.id, key)));
+        continue;
+      }
+      if (!recent.some((r) => r.key === key) && !waiting.some((w) => w.key === key) && !running.some((r) => r.key === key)) {
+        recent.push(item(row, jiraLines.homeStatus(store.jiraState(`status:${key}`) || undefined)));
+      }
+    }
+    const otherRunning = store.listByStatus("running").filter((r) => !r.jiraKey).length;
+    await this.#d.slack.publishHome(homeSpec({ waiting, running, recent: recent.slice(0, 10), otherRunning })).catch((err) => this.#d.log("couldn't publish the Home tab", err));
   }
 
   /** Stops every running or queued job on a ticket. */
@@ -714,6 +1088,7 @@ export class JiraBridge {
     this.#d.store.setJiraState(ours, "1");
     try {
       await this.#d.jira.transition(key, t.id);
+      this.#d.store.setJiraState(`status:${key}`, t.to);
     } catch (err) {
       // Not moved: a later move to this status by someone else must still be announced.
       this.#d.store.setJiraState(ours, "");
@@ -726,6 +1101,13 @@ export class JiraBridge {
 /** The words that hand a ticket over: the trigger, and `/cook` as on GitHub when it's "cookie". */
 function triggerWords(trigger: string): string[] {
   return trigger.toLowerCase() === "cookie" ? ["cookie", "cook"] : [trigger];
+}
+
+/** A job whose turn just ended, with how it ended (the supervisor records it only after the hooks). */
+type Settled = { id: string; status: RequestRow["status"] };
+
+function settle(r: RequestRow, idle?: Settled): RequestRow {
+  return idle && r.id === idle.id && (r.status === "running" || r.status === "queued") ? { ...r, status: idle.status } : r;
 }
 
 function mode(row: RequestRow): JobMode {

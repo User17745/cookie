@@ -155,6 +155,11 @@ export const lines = {
 
 /** What the relay says. These come from the shared Slack app, not from anyone's worker. */
 export const relayLines = {
+  homeOffline: `Your agent's machine is offline, so there's nothing to show yet. This tab fills in once it's back.`,
+  linkPrompt: (key: string) => `You linked *${key}*. Hand it to your agent?`,
+  linkBuild: "Build it",
+  linkTest: "Test it",
+  linkDismiss: "Not now",
   notSetUp: (guide: string) => `${brand.name} isn't set up for you yet. See ${guide}`,
   get offline() {
     return `Your ${brand.name} is offline (your machine may be asleep). I'll pass this on if it reconnects in the next 2 minutes.`;

@@ -31,13 +31,16 @@ const DESCRIPTION_CHARS = 12_000;
 const COMMENT_CHARS = 1_500;
 
 /** The standing rules of a Jira job, repeated on every turn. */
-export function jiraRules(key: string, mode: JobMode): string[] {
+export function jiraRules(key: string, mode: JobMode, choices = false): string[] {
   return [
     `This conversation is about Jira ticket ${key} (a ${mode === "test" ? "test (QA)" : "build"} job).`,
     "- Your replies to the ticket, to answers to your questions, and any reply that finishes the work, fails, asks questions or reports test results are also posted as a comment on the ticket. Write them for both Slack and Jira: short paragraphs, bullet lists, full links, no Slack @mentions.",
     "- Don't comment on, edit or move the ticket yourself (no jira write commands): that's done for you from your reply and its reply-result block.",
     ...(mode === "test"
       ? ['- Add "qa": "pass", "fail" or "blocked" (couldn\'t test) to the reply-result block.']
+      : []),
+    ...(choices
+      ? ['- When you ask questions, a question with a few fixed answers can offer them as choices: add "options" to the reply-result block, one list per question in the same order ([] for an open question), e.g. "options": [["Blue", "Red"], []].']
       : []),
   ];
 }

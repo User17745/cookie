@@ -5,6 +5,9 @@
 // Every call is rebuilt from an explicit list of arguments; nothing the worker sends is passed
 // through blindly (so it can't set username, icon_url, blocks, or another channel).
 
+import { cleanWidget } from "../slack/widgets.ts";
+import { redactText } from "./redact.ts";
+
 export class PolicyError extends Error {
   readonly code: string;
   constructor(code: string) {
@@ -71,6 +74,15 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
     if (ctx.postOwner(channel, ts) !== ctx.owner.id) throw new PolicyError("not_your_message");
     return ts;
   };
+  // A widget is checked and rebuilt by the relay (cleanWidget), never passed on as blocks.
+  const widget = () => {
+    if (a.widget === undefined) return undefined;
+    try {
+      return cleanWidget(a.widget, redactText);
+    } catch (err) {
+      throw new PolicyError(`invalid_arguments: ${(err as Error).message}`);
+    }
+  };
   const clean = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
 
   switch (method) {
@@ -80,12 +92,12 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
       return {
         method,
         recordPost: true,
-        args: clean({ channel, text: text("text"), thread_ts, reply_broadcast: thread_ts && a.reply_broadcast === true ? true : undefined, footer: str("footer") }),
+        args: clean({ channel, text: text("text"), thread_ts, reply_broadcast: thread_ts && a.reply_broadcast === true ? true : undefined, footer: str("footer"), widget: widget() }),
       };
     }
     case "chat.update": {
       const channel = await member();
-      return { method, args: clean({ channel, ts: ownPost(channel), text: text("text"), footer: str("footer") }) };
+      return { method, args: clean({ channel, ts: ownPost(channel), text: text("text"), footer: str("footer"), widget: widget() }) };
     }
     case "chat.delete": {
       const channel = await member();

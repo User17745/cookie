@@ -1,6 +1,6 @@
 # Jira: design
 
-Status: in `main` since v0.16.0 (alongside GitHub support), tested against the RTR site's `BUG` project. Builds on the Slack flow in
+Status: in `main` since v0.16.0 (alongside GitHub support); buttons and forms since v0.17.0, tested against the RTR site's `BUG` project. Builds on the Slack flow in
 [RELAY.md](RELAY.md); read that first.
 
 ## Goal
@@ -231,10 +231,30 @@ The two integrations meet without depending on each other (the full hook contrac
 | `JIRA_POLL_MS` | `60000` | How often to check Jira |
 | `JIRA_BIN` | `jira` on PATH | The `jira` CLI |
 
-## Not in this version (and why)
+## Buttons and forms
 
-- **Buttons** for approve / send back: Slack buttons are handled by the relay, which would need a new
-  action type routed to the worker. Text replies work today with no relay change.
+With the relay's widgets on (the default; see [RELAY.md](RELAY.md#widgets)), every typed command also
+has a button. Typed replies keep working, and any button that no longer applies is taken off its
+message, with a short note of what happened.
+
+| Where | Widget | Does |
+| --- | --- | --- |
+| Under a test result | **✅ Approve → *status*** · **↩️ Send back…** | Signs off *that* result: a button on an older result says it was replaced. **Send back…** opens a form whose reason starts as the failed checks, editable |
+| Under "merged" / "moved to Ready for QA" | **🧪 Test now** · **⏰ Remind me in 1h** | Starts or re-runs the test job. The reminder posts the offer again in the thread an hour later (kept in the worker's database, so it survives a restart) |
+| Under the agent's questions | **✍️ Answer** | One form, a field per question. A question the agent gave `options` for is a pick list. The answer is copied to the ticket and the thread, and sent to the agent, like a typed answer. Not shown for a private-value ask, which has its own form |
+| The job's first message: a live card | Status, progress (Picked up › PR › Merged › Tested › Signed off), the PR with its CI and AI-review line from the GitHub card, **🧪 Test**, **Stop following** (asks first), **Open in Jira**, **Move to…** (asks first) | Edited in place as things happen. Once the ticket is closed or unfollowed, only **Open in Jira** stays |
+| Cookie's **Home tab** | *Waiting on you* (questions, sign-offs, ready to test), *Running*, *Recent* (7 days), each with the same buttons | Published when the owner opens the tab, and refreshed while the worker runs |
+| A Jira link pasted in a channel (not to the bot) | A private **Build it** · **Test it** · **Not now** | Same as `take` / `test` in that thread. At most once a day per ticket, only for the owner's own message and only for their watched projects; nothing reaches the worker unless they click |
+
+- **Only the owner's clicks count.** The relay checks who clicked; anyone else is told privately the
+  button isn't theirs. Clicks on one ticket run one at a time, so a double click signs off once.
+- **Agent's choices:** the standing notes tell the agent it may add `"options"` (one list per
+  question) to its reply-result block.
+- **The card and the GitHub card:** the Jira card shows the GitHub card's CI and review line, taken
+  when the Jira card is next updated. The GitHub card is still its own message.
+- **Standalone workers** have no buttons (typed replies only): buttons need the relay.
+
+## Not in this version (and why)
 - **Pinging the reporter in Slack** when the agent has a question: needs the relay to DM someone other
   than the owner (the allow-list forbids it on purpose) and a Jira-email → Slack-user lookup (a new
   flow of personal data). The question is posted on the ticket with an @mention, so Jira notifies them.
