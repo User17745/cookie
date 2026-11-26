@@ -24,6 +24,8 @@ export interface AgentResult {
   delivery?: "inline" | "thread";
   /** A private value the agent needs; the bot asks the owner for it through a Slack form. */
   secret?: { label: string };
+  /** Jira: which kind of job this turn was, as the agent judged it from the request. */
+  job?: "build" | "test";
   /** Jira test jobs: the verdict ("blocked" when it couldn't be tested). */
   qa?: "pass" | "fail" | "blocked";
   /** Automatic GitHub review turns: what happened to each AI finding. */
@@ -63,6 +65,7 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
   if (r.draft === true) result.draft = true;
   const secret = r.secret as Record<string, unknown> | undefined;
   if (secret && typeof secret === "object" && str(secret.label)) result.secret = { label: str(secret.label)!.slice(0, 140) };
+  if (r.job === "build" || r.job === "test") result.job = r.job;
   if (r.qa === "pass" || r.qa === "fail" || r.qa === "blocked") result.qa = r.qa;
   if (Array.isArray(r.findings)) {
     result.findings = r.findings

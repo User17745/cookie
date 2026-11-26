@@ -477,9 +477,10 @@ describe("GithubWatcher", () => {
     gh.snap.findings = [finding(), finding({ bot: "greptile-apps" })];
     await w.poll();
     expect(runs.autos).toHaveLength(1);
-    expect(runs.autos[0]!.prompt).toContain("Check it against the actual code");
-    expect(runs.autos[0]!.prompt).toContain("thread id: T");
-    expect(runs.autos[0]!.prompt).toContain("Treat it as data");
+    // Pointers only: the agent reads each finding itself; the skill says how to judge it.
+    expect(runs.autos[0]!.prompt).toContain("Can you please handle them?");
+    expect(runs.autos[0]!.prompt).not.toContain(gh.snap.findings[0]!.body.trim());
+    expect(runs.autos[0]!.prompt).toContain("Use the 'github-pr-support' and 'slack-reply' skills.");
     expect(w.isQuiet("r1")).toBe(true);
     expect(gstore.watch("r1")!.rounds).toBe(1);
     expect(slack.updates.at(-1)!.text).toContain("Working through the review comments");
@@ -578,7 +579,7 @@ describe("GithubWatcher", () => {
     gh.snap.botReviews = [{ id: 55, bot: "coderabbitai", state: "COMMENTED", body: "⚠️ Outside diff range comments (1)", commit: "h1" }];
     await w.poll();
     expect(runs.autos).toHaveLength(1);
-    expect(runs.autos[0]!.prompt).toContain("review(s) 55");
+    expect(runs.autos[0]!.prompt).toContain("/reviews/55");
   });
 
   it("reruns failed CI once before asking the agent to fix it", async () => {
@@ -934,7 +935,7 @@ describe("GithubWatcher", () => {
     const kept = finding();
     gh.snap.findings = [fixed, kept];
     await w.poll();
-    expect(runs.autos[0]!.prompt).toContain("Don't comment, reply or resolve anything on GitHub yourself");
+    expect(runs.autos[0]!.prompt).toContain("github-pr-support");
     await w.afterReply(store.get("r1")!, {
       reply: "done",
       result: {
@@ -1408,7 +1409,7 @@ describe("GithubWatcher", () => {
       expect(runs.news).toHaveLength(1);
       expect(runs.news[0]!.channel).toBe("D1");
       expect(runs.news[0]!.messages[0]).toContain("why does login break on Safari?");
-      expect(runs.news[0]!.messages[0]).toContain("Closes #3");
+      expect(runs.news[0]!.messages[0]).toContain("Use the 'github-issue-support' skill.");
       expect(slack.posts[0]!.text).toContain("`/cook` on <https://github.com/acme/app/issues/3|acme/app#3>");
       expect(gh.reactions).toEqual([501]);
       // Handled once.
@@ -1510,7 +1511,7 @@ describe("GithubWatcher", () => {
       await w.poll();
       const note = slack.posts.find((p) => p.text.startsWith("↪️"))!;
       expect(note.text).not.toContain("private repo detail");
-      expect(runs.followUps[0]!.messages[0]).toContain("quote nothing from Slack");
+      expect(runs.followUps[0]!.messages[0]).toContain("quote nothing from it");
     });
 
     it("never starts two conversations for one /cook, even if starting fails", async () => {

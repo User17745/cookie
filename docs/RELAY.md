@@ -93,7 +93,7 @@ Here's my slack chat transcript:
 For you:
 <the owner's batched messages since the @mention, with downloaded attachment paths>
 
-Request: <id> · From: <owner name> (<Slack ID>) in <DM | #channel | group DM>
+Request: <id> · In: <DM | #channel | group DM>
 Slack thread: <permalink> · Outputs folder: <absolute path>
 
 Use the 'slack-reply' skill to come up with the final response.

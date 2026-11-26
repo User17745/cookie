@@ -33,13 +33,13 @@ Their agent has the same skills, tools and logins it would have if they were wor
    question goes to both sides, and an answer on either side is copied to the other.
    - Good: the agent asks which QA URL to use, on the ticket and in Slack, and carries on with the
      first answer that arrives.
-   - Bad: guessing the URL from the ticket, or keeping a lookup table in Cookie's settings for it.
+   - Bad: guessing the URL from the ticket's title. (A default in Cookie's settings is fine to pass
+     on as a pointer.)
 8. **Personal details: a known caveat.** Cookie masks Slack text, and any Jira text it copies over,
    before the agent sees it. It doesn't mask text the agent fetches itself through the `jira` or
    `gh` CLI. This is accepted. Keep it documented, and mask anything Cookie posts back.
 
-Some existing code predates these rules (for example, the Jira prompt copies the ticket in). Follow
-the rules in new work, and bring old code into line when you touch it.
+Follow these rules in new work, and bring any older code into line when you touch it.
 
 ## Skills live in agent-skills
 

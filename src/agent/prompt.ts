@@ -96,7 +96,7 @@ export const PII_NOTE =
 export function footerLines(ctx: PromptContext): string[] {
   return [
     ...(ctx.notes?.length ? [...ctx.notes, ""] : []),
-    `${requestMarker(ctx.requestId)} From: ${ctx.ownerName} (${ctx.ownerId}) in ${where(ctx)}`,
+    `${requestMarker(ctx.requestId)} In: ${where(ctx)}`,
     `Slack thread: ${ctx.permalink ?? "(no link)"} · Outputs folder: ${ctx.outputsDir}`,
     "",
     "Use the 'slack-reply' skill to come up with the final response.",

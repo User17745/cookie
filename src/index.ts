@@ -117,7 +117,6 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       store,
       supervisor,
       slack,
-      workspace: cfg.workspace,
       ownerId: () => identity().ownerId,
       redact: !!cfg.relayUrl,
       widgets: () => widgets,

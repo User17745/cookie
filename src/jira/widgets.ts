@@ -130,7 +130,7 @@ export function card(c: CardInput): { text: string; widget: Widget } {
         ["Tested", !!test?.jiraQa],
         ["Signed off", !!test?.jiraSigned],
       ];
-  const text = jiraLines.card({ key, url: c.url, summary: c.summary, mode: row.jiraMode ?? "build", via: c.via, status: c.status, pr, prLine: build?.prState === "OPEN" || !build?.prState ? c.prLine : undefined, steps, unwatched: c.unwatched });
+  const text = jiraLines.card({ key, url: c.url, summary: c.summary, mode: row.jiraMode ?? "", via: c.via, status: c.status, pr, prLine: build?.prState === "OPEN" || !build?.prState ? c.prLine : undefined, steps, unwatched: c.unwatched });
   if (c.unwatched) return { text, widget: { links: [{ label: "Open in Jira", url: c.url }] } };
   const busy = row.status === "running" || row.status === "queued";
   return {

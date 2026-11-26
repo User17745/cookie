@@ -69,7 +69,7 @@ describe("prompts", () => {
         "Attached files:",
         "- /w/inbox/x/F1-shot.png",
         "",
-        "Request: r1 · From: Priya (U1) in #marketing",
+        "Request: r1 · In: #marketing",
         "Slack thread: https://slack/p1 · Outputs folder: /w/runs/r1",
         "",
         "Use the 'slack-reply' skill to come up with the final response.",
@@ -92,7 +92,8 @@ describe("prompts", () => {
   it("says when there's no earlier conversation, and names DMs", () => {
     const p = buildInitialPrompt({ ...ctx, transcript: [], attachments: [], channelKind: "dm" });
     expect(p).toContain("Here's my slack chat transcript:\n(no earlier messages)");
-    expect(p).toContain("From: Priya (U1) in DM");
+    expect(p).toContain("Request: r1 · In: DM");
+    expect(p).not.toContain("U1");
     expect(p).not.toContain("Attached files");
   });
 

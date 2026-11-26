@@ -76,7 +76,6 @@ export interface JiraPort {
   /** Posts a comment and returns its id. */
   comment(key: string, body: AdfDoc): Promise<string>;
   upload(key: string, files: string[]): Promise<void>;
-  download(attachmentId: string, dest: string): Promise<boolean>;
 }
 
 export class JiraCliError extends Error {}
@@ -176,15 +175,6 @@ export class JiraCli implements JiraPort {
 
   async upload(key: string, files: string[]): Promise<void> {
     if (files.length) await this.#run(["issue", "attachment", "upload", key, ...files, "--json"]);
-  }
-
-  async download(attachmentId: string, dest: string): Promise<boolean> {
-    try {
-      await this.#run(["issue", "attachment", "download", attachmentId, "--output", dest, "--json"]);
-      return true;
-    } catch {
-      return false;
-    }
   }
 }
 

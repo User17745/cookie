@@ -2,8 +2,6 @@
 // tickets handed over, copies comments and answers between the ticket and the job's Slack thread, and
 // posts the agent's results, files and moves back on the ticket. Every Jira write is made here, in
 // code; the agent only works and replies.
-import path from "node:path";
-import { mkdirSync } from "node:fs";
 import type { JiraConfig } from "../config.ts";
 import type { Store, RequestRow } from "../store/db.ts";
 import type { AfterReplyInfo, Requester, Supervisor, SupervisorHooks } from "../runs/supervisor.ts";
@@ -11,7 +9,7 @@ import type { PromptContext } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
 import { brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
-import { adfToText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
+import { mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, type JiraEvent, type JobMode } from "./events.ts";
 import { buildJiraFollowUp, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
@@ -36,7 +34,6 @@ export interface JiraBridgeDeps {
   store: Store;
   supervisor: Supervisor;
   slack: JiraSlack;
-  workspace: string;
   /** The owner's Slack user ID, once known. */
   ownerId: () => string;
   /** Relay mode: personal details are masked in Jira text, both ways, as Slack text is. */
@@ -54,8 +51,6 @@ const CATCH_UP_MS = 24 * 3600_000;
 /** Look a little further back than the last poll: Jira's search index can lag behind a change. */
 const OVERLAP_MS = 10 * 60_000;
 const MAX_ATTEMPTS = 3;
-const MAX_ATTACHMENT = 20 * 1024 * 1024;
-const PROMPT_COMMENTS = 10;
 /** `take BUG-123 …` / `test BUG-123 …`: the key in capitals, so "test utf-8 handling" isn't one. */
 const TAKE = /^(take|test)\s+([A-Z][A-Z0-9_]+-\d+)\b[\s:,.-]*([\s\S]*)$/;
 const TAKE_WORD = /^(?:take|test)\s/i;
@@ -92,7 +87,7 @@ export class JiraBridge {
   /** The supervisor hooks that tie a conversation to its ticket. */
   hooks(): SupervisorHooks {
     return {
-      notes: (row) => (row.jiraKey ? jiraRules(row.jiraKey, mode(row), this.#w()) : undefined),
+      notes: (row) => (row.jiraKey ? jiraRules(row.jiraKey) : undefined),
       afterReply: (row, info) => this.#afterReply(row, info),
       prChanged: (row, state) => this.#prChanged(row, state),
     };
@@ -214,13 +209,11 @@ export class JiraBridge {
     const { store, config } = this.#d;
     switch (ev.kind) {
       case "trigger": {
-        // A named mode picks that job; otherwise the ticket's latest job carries on, and only a
-        // ticket with no job yet gets its mode from its status.
-        const latest = ev.mode ? undefined : store.findByJira(ev.key);
-        const m: JobMode = ev.mode ?? (latest ? mode(latest) : isQaStatus(issue.status, config.qaStatuses) ? "test" : "build");
-        const existing = latest ?? store.findByJira(ev.key, m);
-        // A closed ticket asks first: a new job, or the label put back on (a comment to an existing job is deliberate).
-        if (!ev.mode && issue.statusCategory === "done" && (!existing || ev.via === "label")) {
+        // The ticket's latest job carries on; a ticket with no job gets one, and the agent decides
+        // from the request whether it's a build or a test.
+        const existing = store.findByJira(ev.key);
+        // A closed ticket asks first when the label is put on it (a comment is deliberate).
+        if (issue.statusCategory === "done" && ev.via === "label") {
           await this.#dmOwner(jiraLines.closed(ev.key, this.#url(ev.key), issue.status));
           return;
         }
@@ -232,27 +225,16 @@ export class JiraBridge {
             await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.followingAgain(ev.key));
             return;
           }
-          // Handed to a test job again: a re-test, the same as `test` in Slack.
-          if (mode(existing) === "test") {
-            await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || "someone", this.#clean(ev.raw ?? ev.text), this.#commentUrl(ev.key, ev.id)));
-            const blocked = this.#testBlocked(ev.key, existing);
-            if (blocked) {
-              await this.#d.slack.post(existing.channel, existing.threadTs, blocked);
-              return;
-            }
-            await this.#retest(existing, ev.text);
-            return;
-          }
           const requester = await this.#requester();
           const note = ev.text || "(handed over again, with no note)";
           await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)));
           store.update(existing.id, { jiraPost: 1 });
           await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, "jira", (ctx) =>
-            buildJiraFollowUp(ev.key, [{ who: requester.name, text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
+            buildJiraFollowUp(ev.key, [{ text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
           );
           return;
         }
-        await this.startJob({ issue, mode: m, instruction: ev.text, via: "Jira" });
+        await this.startJob({ issue, instruction: ev.text, via: "Jira" });
         return;
       }
       case "untrigger": {
@@ -266,7 +248,7 @@ export class JiraBridge {
         return;
       }
       case "verdict": {
-        const row = store.findByJira(ev.key, "test");
+        const row = withResult(store.jiraJobs(ev.key));
         if (!row) {
           const latest = this.#watched(ev.key);
           if (latest) await this.#d.slack.post(latest.channel, latest.threadTs, jiraLines.signOffElsewhere(ev.key, undefined));
@@ -337,6 +319,12 @@ export class JiraBridge {
     }
   }
 
+  /** The ticket's job of this mode; else its latest job, if the agent hasn't said what kind it is yet. */
+  #job(key: string, want: JobMode): RequestRow | undefined {
+    const latest = this.#d.store.findByJira(key);
+    return this.#d.store.findByJira(key, want) ?? (latest && !known(latest) ? latest : undefined);
+  }
+
   /** The ticket's latest job, unless the owner stopped following it. */
   #watched(key: string): RequestRow | undefined {
     return this.#unwatched(key) ? undefined : this.#d.store.findByJira(key);
@@ -363,25 +351,13 @@ export class JiraBridge {
    * Starts a job on a ticket: a thread in the owner's DM, the agent's first prompt, a receipt on
    * the ticket, and the start move. `origin` is the Slack thread where `take` / `test` was typed.
    */
-  async startJob(opts: { issue: JiraIssue; mode: JobMode; instruction: string; via: "Jira" | "Slack"; origin?: { channel: string; threadTs: string } }): Promise<RequestRow> {
+  async startJob(opts: { issue: JiraIssue; mode?: JobMode; instruction: string; via: "Jira" | "Slack"; origin?: { channel: string; threadTs: string } }): Promise<RequestRow> {
     const { issue, mode: m } = opts;
-    const { jira, config, store } = this.#d;
+    const { config, store } = this.#d;
     await this.#whoami();
     const url = this.#url(issue.key);
     const project = config.projects.get(issue.key.split("-")[0]!) ?? {};
     const requester = await this.#requester();
-
-    const comments = (await jira.comments(issue.key, 30))
-      .filter((c) => !adfToText(c.body).includes(footerMark()))
-      .slice(-PROMPT_COMMENTS)
-      .map((c) => ({ who: c.author?.displayName ?? "someone", when: c.created.slice(0, 10), text: c.restricted ? "(restricted comment, not shown)" : this.#clean(adfToText(c.body)) }));
-    const dir = path.join(this.#d.workspace, "inbox", `jira-${issue.key}-${this.#d.now().toString(36)}`);
-    const attachments: string[] = [];
-    for (const a of issue.attachments.filter((a) => a.size <= MAX_ATTACHMENT).slice(0, 10)) {
-      mkdirSync(dir, { recursive: true });
-      const dest = path.join(dir, `${a.id}-${a.filename.replace(/[^\w.-]+/g, "_")}`);
-      if (await jira.download(a.id, dest)) attachments.push(dest);
-    }
 
     const dm = await this.#d.slack.openDm(requester.id);
     if (!dm) throw new Error("couldn't open a DM with the owner");
@@ -389,7 +365,7 @@ export class JiraBridge {
     const headerTs = await this.#d.slack.post(dm, null, jiraLines.header(issue.key, url, summary, m, opts.via));
     if (!headerTs) throw new Error("couldn't post the job's Slack thread");
     const permalink = await this.#d.slack.permalink(dm, headerTs);
-    const buildRow = m === "test" ? store.findByJira(issue.key, "build") : undefined;
+    const buildRow = m === "build" ? undefined : store.findByJira(issue.key, "build");
 
     const row = await this.#d.supervisor.submitNew({
       channel: dm,
@@ -405,16 +381,8 @@ export class JiraBridge {
           {
             key: issue.key,
             url,
-            summary,
-            issueType: issue.issueType,
-            status: issue.status,
-            reporter: issue.reporter?.displayName,
-            description: this.#clean(adfToText(issue.description)),
-            comments,
-            attachments,
             mode: m,
             instruction: this.#clean(opts.instruction),
-            via: opts.via,
             repo: project.repo,
             qaUrl: project.qaUrl,
             prUrl: buildRow?.prUrl ?? undefined,
@@ -422,7 +390,7 @@ export class JiraBridge {
           ctx,
         ),
     });
-    this.#d.log(`started a ${m} job for ${issue.key} (${row.id})`);
+    this.#d.log(`started a ${m ?? "new"} job for ${issue.key} (${row.id})`);
     store.setJiraState(`via:${row.id}`, opts.via);
     store.setJiraState(`summary:${row.id}`, summary);
     store.setJiraState(`status:${issue.key}`, issue.status);
@@ -458,7 +426,7 @@ export class JiraBridge {
     // Not a watched project: an ordinary request ("take SHA-256 out of the hasher"), for the agent.
     if (!config.projects.has(key.split("-")[0]!)) return false;
     store.setJiraState(`unwatched:${key}`, "");
-    const existing = store.findByJira(key, want);
+    const existing = this.#job(key, want);
     if (existing) {
       const say = (line: string) => this.#d.slack.post(origin.channel, origin.threadTs, line);
       // `test BUG-123` again: the same re-test as everywhere else.
@@ -481,7 +449,7 @@ export class JiraBridge {
         }
         store.update(existing.id, { jiraPost: 1 });
         await this.#d.supervisor.submitFollowUp(existing, await this.#requester(), [note], undefined, undefined, "jira", (ctx) =>
-          buildJiraFollowUp(key, [{ who: ctx.ownerName, text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
+          buildJiraFollowUp(key, [{ text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
         );
       }
       return true;
@@ -520,10 +488,13 @@ export class JiraBridge {
       await say(jiraLines.unfollowed(key));
       return "refused";
     }
-    const testJob = row.jiraMode === "test" ? row : this.#d.store.findByJira(key, "test");
+    // `test` in a thread whose job isn't a build yet tests in that same job.
+    const testJob = known(row) === "build" ? this.#job(key, "test") : row;
     if (signOff) {
-      if (row.jiraMode !== "test") {
-        await say(jiraLines.signOffElsewhere(key, testJob?.permalink ?? undefined));
+      // Sign-off happens where the result is: in whichever job tested it.
+      const tested = row.jiraQa ? row : withResult(this.#d.store.jiraJobs(key)) ?? testJob;
+      if (tested?.id !== row.id) {
+        await say(jiraLines.signOffElsewhere(key, tested?.permalink ?? undefined));
         return "refused";
       }
       const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
@@ -586,7 +557,7 @@ export class JiraBridge {
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerCopied(row.jiraKey, this.#url(row.jiraKey)));
     await this.#retire(`ask:${row.id}`, jiraLines.answered);
     await this.#startMove(row);
-    return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ who: requester.name, text }], ctx, { from: "Slack", answer: true });
+    return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ text }], ctx, { from: "Slack", answer: true });
   }
 
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
@@ -607,7 +578,7 @@ export class JiraBridge {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.testRunning);
       return false;
     }
-    if (row.jiraMode !== "test" || !row.jiraQa || row.jiraQa === "blocked") {
+    if (!row.jiraQa || row.jiraQa === "blocked") {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.nothingToSignOff);
       return false;
     }
@@ -642,7 +613,7 @@ export class JiraBridge {
       this.#d.store.setJiraState(`sentBack:${build.id}`, "1");
       // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
       const merged = build.prState === "MERGED" || build.prState === "CLOSED";
-      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) => buildSentBack(key, requester.name, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
+      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) => buildSentBack(key, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
       await this.#d.slack.post(build.channel, build.threadTs, jiraLines.sentBackToBuild(key, row.permalink ?? undefined));
       extra.push(jiraLines.reportPassed);
     }
@@ -664,6 +635,13 @@ export class JiraBridge {
     // in the thread ("answered", started in Slack) stays in Slack.
     const post = row.jiraPost === 1 || status !== "answered" || !!info.result.qa;
     if (row.jiraPost) this.#d.store.update(row.id, { jiraPost: 0 });
+    // What this turn was, as the agent judged it; failing that, the job's own mode, or what the turn
+    // did (a new PR is a build, a verdict a test). A job started without a mode takes the first one.
+    const job = info.result.job ?? known(row) ?? (info.result.qa ? "test" : info.prOpened ? "build" : undefined);
+    if (!row.jiraMode && job) {
+      this.#d.store.update(row.id, { jiraMode: job });
+      row = this.#d.store.get(row.id)!;
+    }
     if (!post) return;
     const { config, jira } = this.#d;
     await this.#whoami();
@@ -681,13 +659,13 @@ export class JiraBridge {
       }
       // Work began (it didn't stop to ask first): the start move, then the PR move.
       if (status !== "needs_input") {
-        const started = await this.#startMove(row, false);
+        const started = await this.#startMove(row, false, job);
         if (started) extra.push(started);
       }
       // After a send-back, the fix counts once it's on a PR that can still merge: a new one, or the open one.
       const fixedAfterSendBack =
         (status === "done" || status === "answered") && this.#d.store.jiraState(`sentBack:${row.id}`) === "1" && (info.prOpened || (!!row.prUrl && row.prState === "OPEN"));
-      if (mode(row) === "build" && (info.prOpened || fixedAfterSendBack) && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
+      if (job === "build" && (info.prOpened || fixedAfterSendBack) && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
       if (fixedAfterSendBack) this.#d.store.setJiraState(`sentBack:${row.id}`, "");
       else if (status === "done" && this.#d.store.jiraState(`sentBack:${row.id}`) === "1") extra.push(jiraLines.fixNotOnOpenPr);
     } catch (err) {
@@ -698,7 +676,7 @@ export class JiraBridge {
     let widget: Widget | undefined;
     let remember: string | undefined;
     const { store } = this.#d;
-    if (mode(row) === "test" && info.result.qa) {
+    if (info.result.qa) {
       store.update(row.id, { jiraQa: info.result.qa, jiraSigned: 0 });
       store.setJiraState(`qaReport:${row.id}`, this.#clean(info.reply));
       // Each result gets a number; its buttons sign off that result only.
@@ -729,7 +707,7 @@ export class JiraBridge {
   }
 
   async #prChanged(row: RequestRow, state: "MERGED" | "CLOSED"): Promise<void> {
-    if (!row.jiraKey || mode(row) !== "build" || !row.prUrl || this.#unwatched(row.jiraKey)) return;
+    if (!row.jiraKey || known(row) === "test" || !row.prUrl || this.#unwatched(row.jiraKey)) return;
     const extra: string[] = [];
     try {
       await this.#whoami();
@@ -750,10 +728,10 @@ export class JiraBridge {
    * answer to its questions arrived, or a turn ended without questions. Not at pickup, so a ticket the
    * agent is still asking about doesn't look like it's being worked on. `announce`: say so in Slack.
    */
-  async #startMove(row: RequestRow, announce = true): Promise<string | undefined> {
+  async #startMove(row: RequestRow, announce = true, job = known(row)): Promise<string | undefined> {
     const target = this.#d.config.moves.start;
     const key = row.jiraKey;
-    if (!target || !key || mode(row) !== "build" || this.#d.store.jiraState(`started:${row.id}`) === "1" || this.#unwatched(key)) return undefined;
+    if (!target || !key || job !== "build" || this.#d.store.jiraState(`started:${row.id}`) === "1" || this.#unwatched(key)) return undefined;
     this.#d.store.setJiraState(`started:${row.id}`, "1");
     try {
       const line = await this.#move(key, target);
@@ -954,7 +932,9 @@ export class JiraBridge {
     if (!this.#w()) return;
     const { store } = this.#d;
     try {
-      const build = store.findByJira(key, "build");
+      // A job the agent hasn't said the kind of yet gets the build card (a PR makes it one).
+      const undecided = store.jiraJobs(key).find((r) => !known(r));
+      const build = store.findByJira(key, "build") ?? undecided;
       const test = store.findByJira(key, "test");
       const unwatched = this.#unwatched(key);
       let moves: string[] = [];
@@ -1023,7 +1003,7 @@ export class JiraBridge {
       const key = row.jiraKey!;
       if (this.#unwatched(key) || now - row.updatedAt > 7 * 24 * 3600_000) continue;
       if (row.status === "running" || row.status === "queued") {
-        running.push(item(row, jiraLines.homeRunning(mode(row))));
+        running.push(item(row, jiraLines.homeRunning(known(row))));
         seen.add(row.id);
         continue;
       }
@@ -1039,7 +1019,7 @@ export class JiraBridge {
         seen.add(row.id);
         continue;
       }
-      if (mode(row) === "test" && (row.jiraQa === "pass" || row.jiraQa === "fail") && !row.jiraSigned) {
+      if ((row.jiraQa === "pass" || row.jiraQa === "fail") && !row.jiraSigned) {
         const seq = store.jiraState(`qaSeq:${row.id}`);
         const report = store.jiraState(`qaReport:${row.id}`) ?? "";
         waiting.push(item(row, jiraLines.homeWaitingSignOff(row.jiraQa), seq ? signOffWidget(`${row.id}:${seq}`, row.jiraQa, this.#d.config.moves, row.jiraQa === "fail" ? failedChecks(report) : "") : undefined));
@@ -1110,8 +1090,14 @@ function settle(r: RequestRow, idle?: Settled): RequestRow {
   return idle && r.id === idle.id && (r.status === "running" || r.status === "queued") ? { ...r, status: idle.status } : r;
 }
 
-function mode(row: RequestRow): JobMode {
-  return row.jiraMode === "test" ? "test" : "build";
+/** The job's mode, once it's known: asked for in so many words, or reported by the agent. */
+function known(row: RequestRow): JobMode | undefined {
+  return row.jiraMode === "test" || row.jiraMode === "build" ? row.jiraMode : undefined;
+}
+
+/** The ticket's latest job holding a test result (jobs come newest first). */
+function withResult(rows: RequestRow[]): RequestRow | undefined {
+  return rows.find((r) => !!r.jiraQa);
 }
 
 function errText(err: unknown): string {

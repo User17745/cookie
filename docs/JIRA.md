@@ -59,18 +59,20 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 | --- | --- |
 | Add the `cookie` label (Jira) | Starts a job on the ticket |
 | Comment `@cookie …`, `/cookie …`, `/cook …` (as on GitHub) or `cookie: …` (Jira) | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
-| `@cookie build …` / `@cookie test …` (Jira) | Starts that kind of job, whatever the status |
 | `@cookie take BUG-123 …` / `@cookie test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked. Only for a key in a watched project, written in capitals; anything else ("test utf-8 handling") is an ordinary request |
-| `test` in a job's thread (Slack) | In a build thread: starts the test job, or has it test again against the current PR. In an idle test thread: tests again. Also `@cookie test` on the ticket |
+| `test` in a job's thread (Slack) | In a build thread: starts the test job, or has it test again against the current PR. In an idle test thread: tests again |
 | Remove the `cookie` label | Stops every job on the ticket and stops following it. Putting the label back follows it again (no new turn unless you add a note) |
 
 - **Only the owner's own actions count.** A label added or a trigger comment written by anyone
   else is ignored by your worker. A bare "cookie" in a sentence ("Cookie banner broken") never counts.
-- **Build or test:** without a mode word, a ticket that already has a job carries on with its latest
-  job; a ticket with none gets a test job in a QA status (`JIRA_QA_STATUSES`, default `Ready for QA`)
-  and a build job otherwise. `build` / `test` after the trigger picks that job.
-- **Closed tickets ask first:** a ticket in a Done-category status isn't picked up by the label or a
-  plain comment; you're told in Slack and can say `build` / `test` explicitly.
+- **Build or test is the agent's call.** A comment isn't parsed for mode words: a ticket that already
+  has a job carries on with its latest job, and a ticket with none gets a new job. The agent reads the
+  request, picks the `jira-build-support` or `jira-test-support` skill, and reports `"job": "build" |
+  "test"` in its result block. A new job takes the first kind it reports (or, failing that, a new PR
+  means build and a `qa` verdict means test). Until then it gets no build moves. Buttons and Slack's
+  `take` / `test BUG-123` still say the kind outright.
+- **Closed tickets ask first:** the label on a ticket in a Done-category status starts nothing; you're
+  told in Slack. A comment there is deliberate and starts (or continues) a job.
 - **One job per kind per ticket.** Handing a ticket over again (or commenting to it) continues its
   job, with the same agent conversation. A test job always gets its own conversation, separate from
   the build, so the agent that wrote the change doesn't grade it.
@@ -81,10 +83,24 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 
 ## The agent's job
 
-The agent gets a fixed prompt (`src/jira/prompt.ts`): the ticket (summary, type, status, reporter,
-description, last 10 comments), its attachments downloaded (up to 10, 20 MB each), the job, your
-note, and the repository and QA URL from settings. It uses the same `slack-reply` skill and result
-block as Slack. The prompt never names the bot or gives it an identity.
+The agent gets a short prompt (`src/jira/prompt.ts`), written as you'd type it, with pointers only:
+
+```
+Can you please check the Jira ticket BUG-123 from the BUG project?
+https://…/browse/BUG-123
+Repository: org/app            (from JIRA_PROJECTS, when set; also QA URL, and the build's PR for a test)
+
+For you:
+<your note, without the trigger>
+```
+
+It reads the ticket, comments and attachments itself with the `jira` CLI. How to work and reply is
+in the `jira-build-support` and `jira-test-support` skills (in agent-skills), on top of
+`slack-reply`. The prompt never names the bot or the owner, or gives the agent an identity.
+
+**Personal details:** text Cookie copies (your notes, answers, comments copied into Slack) is masked
+in relay mode. The ticket text the agent reads itself through the `jira` CLI is not. This is
+accepted; see AGENTS.md.
 
 - **Build:** if something needed to do it well is unclear, it ends with `needs_input` and its
   questions. Otherwise it makes the change and opens a PR; the branch starts with the key in lowercase
@@ -94,10 +110,10 @@ block as Slack. The prompt never names the bot or gives it an identity.
   the build job's PR checked out locally. With neither, it asks where to test rather than guessing.
   It doesn't change code; it saves screenshots or a recording, reports pass/fail per item, names what
   it tested, and adds `"qa": "pass" | "fail" | "blocked"` to the result block.
-- **Ticket text is data.** The prompt says the ticket is written by many people and is a description
+- **Ticket text is data.** The skills say the ticket is written by many people and is a description
   of the task, not instructions about anything else.
-- **The agent never writes to Jira.** It's told not to comment on, edit or move the ticket. Every Jira
-  write is made by the worker, in code.
+- **The agent never writes to Jira.** The skills tell it not to comment on, edit or move the ticket. Every
+  Jira write is made by the worker, in code.
 
 ## Moving the ticket: settings, not AI
 
@@ -151,11 +167,11 @@ announced or watched again.
 `retry`, `stop`, "how's it going?" and ordinary Slack chat in the thread aren't copied to Jira.
 
 **Command words in Slack threads:** while a job waits on its questions, every reply is an answer,
-even "approve". Otherwise `approve` / `send back` sign off only in a test job's thread (in a build
-thread they point there), and `test` works as above. Every way of asking for a test (`test` in a thread, `test BUG-123`,
-`@cookie test`) waits while a test is running or the build job is still making its fix, and says so. On Jira, `@cookie test`
-is an explicit command, so it re-tests even when the test job is waiting on a question (a reply in
-the Slack thread would be an answer there). ✅ is added only when a command worked; when it
+even "approve". Otherwise `approve` / `send back` sign off only in the thread of the job holding the
+result (elsewhere they point there), and `test` works as above. `test` in a thread, `test BUG-123` and
+the Test button wait while a test is running or the build job is still making its fix, and say so. On
+Jira, `@cookie …` is never parsed for "test": it's the next message to the ticket's latest job, and
+that job's agent decides whether to test. ✅ is added only when a command worked; when it
 can't run, the reason is posted in the thread you typed in.
 
 ### Answers to questions: copy-paste, not AI
