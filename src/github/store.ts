@@ -28,13 +28,23 @@ export interface Watch {
   cardText: string | null;
   /** The card's text, footer and buttons as last sent: an update is sent only when one changed. */
   cardKey: string | null;
-  /** Head commit the owner was told is ready, so it's said once per commit. */
+  /** Head commit the owner was told is ready; null again after something new, so it's said once per PR until then. */
   readySha: string | null;
   /** The head commit, and when the worker first saw it (Ready waits from then, not the commit date). */
   headSha: string | null;
   headSeenAt: number | null;
-  /** What's been said about being stuck, so it's said once: "rounds", "ci", "base". */
+  /**
+   * Automatic review fixes stopped: "failed" (a review turn failed; waits for `retry` or `resume`) or
+   * "rounds" (the round budget is used up; said once).
+   */
   stuck: string | null;
+  /**
+   * What's been said about red CI, so it's said once: "ci" (the fix budget is used up), or for one head
+   * commit "base:<sha>" (red on the base branch too), "infra:<sha>" (only cancelled or timed-out jobs)
+   * or "nofix:<sha>" (a fix turn changed nothing or couldn't run). Kept apart from `stuck`, so neither
+   * replaces the other.
+   */
+  ciStuck: string | null;
   /** Last known PR state, to notice changes. */
   state: string | null;
   /** The last automatic turn's summary (said when CI stays red after it). */
@@ -124,6 +134,7 @@ const WATCH_DEFAULTS: Omit<Watch, "requestId" | "prUrl" | "updatedAt"> = {
   headSha: null,
   headSeenAt: null,
   stuck: null,
+  ciStuck: null,
   state: null,
   note: null,
   lastAuto: null,
@@ -143,7 +154,9 @@ export class GithubStore {
     this.#table("gh_watch", `requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
       rounds INTEGER NOT NULL DEFAULT 0, polish INTEGER NOT NULL DEFAULT 0, ciFixes INTEGER NOT NULL DEFAULT 0,
       ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT, cardKey TEXT,
-      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, ciFixSha TEXT, enrolled INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0`);
+      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, ciFixSha TEXT, enrolled INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0, ciStuck TEXT`);
+    // CI's stuck values used to share `stuck`: moved to their own column (a no-op once done).
+    this.#db.exec(`UPDATE gh_watch SET ciStuck = stuck, stuck = NULL WHERE stuck IS NOT NULL AND stuck NOT IN ('failed', 'rounds')`);
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#table("gh_seen", `key TEXT PRIMARY KEY, at INTEGER NOT NULL`);
     this.#table("gh_origin", `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,

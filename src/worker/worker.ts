@@ -56,6 +56,8 @@ export class Worker {
   readonly #d: Required<WorkerDeps>;
   /** Requests being picked up right now; shutdown waits for these so none is dropped halfway. */
   readonly inFlight = new Set<Promise<void>>();
+  /** The last request being picked up per thread (`channel:threadTs`); the next one waits for it. */
+  readonly #threads = new Map<string, Promise<void>>();
 
   constructor(deps: WorkerDeps) {
     this.#d = {
@@ -69,16 +71,73 @@ export class Worker {
     };
   }
 
-  /** Picks up a request without blocking the caller; failures are reported in Slack. */
+  /**
+   * Waits until no request is being picked up, including ones that start while it waits, for at
+   * most `maxMs`. Shutdown uses it so none is dropped halfway.
+   */
+  async settle(maxMs: number): Promise<void> {
+    const end = Date.now() + maxMs;
+    while (this.inFlight.size && Date.now() < end) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.allSettled([...this.inFlight]), new Promise((r) => (timer = setTimeout(r, end - Date.now())))]);
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Picks up a request without blocking the caller; failures are reported in Slack. Requests for the
+   * same thread are picked up one at a time, so a second tag sent while the first is being picked
+   * up finds the first one's request and joins it, instead of starting a second one there.
+   */
   handle(req: WorkerRequest): Promise<void> {
-    const p = this.#handle(req).catch(async (err) => {
-      this.#d.log("picking up a request failed", err);
-      const last = req.messages.at(-1);
-      if (last) await this.#d.slack.post(last.channel, last.thread_ts ?? last.ts, lines.pickupFailed).catch(() => {});
-    });
+    const run = () =>
+      this.#handle(req).catch(async (err) => {
+        this.#d.log("picking up a request failed", err);
+        const last = req.messages.at(-1);
+        if (last) await this.#d.slack.post(last.channel, last.thread_ts ?? last.ts, lines.pickupFailed).catch(() => {});
+      });
+    // A lone `stop` or `retry` acts now, not after the pickup in front of it (which may be a whole
+    // side answer, or a T3 start that hangs).
+    const key = this.#isControl(req) ? null : this.#threadKey(req);
+    const before = key ? this.#threads.get(key) : undefined;
+    // `run` never rejects, so the chain carries on after a failed request.
+    const p = before ? before.then(run) : run();
+    if (key) {
+      this.#threads.set(key, p);
+      void p.finally(() => this.#threads.get(key) === p && this.#threads.delete(key));
+    }
     this.inFlight.add(p);
     void p.finally(() => this.inFlight.delete(p));
     return p;
+  }
+
+  /**
+   * The thread a request would be saved under (`channel:threadTs`, as #handle picks it): a reply's
+   * thread, or a top-level batch's last message, which is where its thread hangs.
+   */
+  /**
+   * A lone `stop` or `retry` with a request to act on: one already saved for its thread, or (at the
+   * top level) whatever runs in the channel. In a thread whose first request is still being picked
+   * up, it waits its turn instead, so it finds that request rather than becoming one.
+   */
+  #isControl(req: WorkerRequest): boolean {
+    const { botUserId, ownerId } = this.#d.identity();
+    const messages = req.messages.filter((m) => m.user === ownerId);
+    const m = messages[0];
+    if (messages.length !== 1 || !m || m.files?.length || m.attachments?.length) return false;
+    const text = stripMention(m.text ?? "", botUserId).trim();
+    if (!STOP.test(text) && !RETRY.test(text)) return false;
+    const inThread = !!m.thread_ts && m.thread_ts !== m.ts;
+    return !inThread || !!this.#d.store.findByThread(m.channel, m.thread_ts!);
+  }
+
+  #threadKey(req: WorkerRequest): string | null {
+    const { ownerId } = this.#d.identity();
+    const messages = req.messages.filter((m) => m.user === ownerId);
+    const first = messages[0];
+    if (!first) return null;
+    const inThread = !!first.thread_ts && first.thread_ts !== first.ts;
+    return `${first.channel}:${inThread ? first.thread_ts : messages.at(-1)!.ts}`;
   }
 
   async #handle(req: WorkerRequest): Promise<void> {
@@ -255,9 +314,18 @@ export class Worker {
     } catch {
       // Windows has no Unix modes; the file sits in the user's own profile folder.
     }
-    const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
+    // Saved: confirm now. Telling the agent can take a while (it may start a turn), longer than the
+    // relay waits for the confirmation, so it runs on its own and its failures are said in the thread.
     const note = `I entered "${msg.label}" in the private form. It's in this file: ${file}. Use it only inside commands, e.g. "$(cat '${file}')". Never print, log or post it. Carry on with the task.`;
-    await this.#d.supervisor.submitFollowUp(row, requester, [note], undefined, undefined, "secret");
+    const tell = (async () => {
+      const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
+      await this.#d.supervisor.submitFollowUp(row, requester, [note], undefined, undefined, "secret");
+    })().catch(async (err) => {
+      this.#d.log(`passing a private value for ${msg.requestId} to the agent failed`, err);
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.pickupFailed).catch(() => {});
+    });
+    this.inFlight.add(tell);
+    void tell.finally(() => this.inFlight.delete(tell));
     return true;
   }
 

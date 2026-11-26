@@ -10,7 +10,7 @@ import type { Supervisor } from "../src/runs/supervisor.ts";
 import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
 import { botAuthor } from "../src/slack/adapter.ts";
 import { WebSocketServer } from "ws";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { loadConfig, defaultT3Bin } from "../src/config.ts";
 import { winQuote } from "../src/agent/t3.ts";
 
@@ -199,6 +199,7 @@ describe("Worker", () => {
     const keys = generateSealKeys();
     const sealed = seal(keys.publicKey, "sk_test_123", sealAad(OWNER, "q1"));
     expect(await worker.receiveSecret({ id: "s1", requestId: "q1", label: "Stripe test key", sealed }, keys)).toBe(true);
+    await worker.settle(1000); // the agent is told after the value is confirmed
     const followUp = calls.find((c) => c.kind === "followUp")!.args as [unknown, unknown, string[]];
     const note = followUp[2][0]!;
     const file = /in this file: (\S+)\./.exec(note)![1]!;
@@ -213,6 +214,143 @@ describe("Worker", () => {
     expect(await worker.receiveSecret({ id: "s3", requestId: "q1", label: "x", sealed: seal(other.publicKey, "v", sealAad(OWNER, "q1")) }, keys)).toBe(false);
     store.create({ id: "q9", channel: "C0000001", threadTs: "1.1", requesterId: "U0000009", requesterName: "Bhanu", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
     expect(await worker.receiveSecret({ id: "s4", requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
+  });
+
+  it("confirms a private value once it's saved, without waiting for the agent's turn", async () => {
+    const { generateSealKeys, seal, sealAad } = await import("../src/shared/seal.ts");
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    const logs: string[] = [];
+    let followUp: (v?: unknown) => void = () => {};
+    let fail: (e: Error) => void = () => {};
+    const supervisor = { submitFollowUp: () => new Promise((resolve, reject) => ((followUp = resolve), (fail = reject))) } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: (m) => void logs.push(m) });
+    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
+    const keys = generateSealKeys();
+    const send = (id: string) => worker.receiveSecret({ id, requestId: "q1", label: "Stripe test key", sealed: seal(keys.publicKey, "sk", sealAad(OWNER, "q1")) }, keys);
+    // The agent's turn hasn't started (it may take longer than the relay waits): still confirmed.
+    const ok = await Promise.race([send("s1"), new Promise((r) => setTimeout(() => r("timed out"), 500))]);
+    expect(ok).toBe(true);
+    expect(worker.inFlight.size).toBe(1);
+    followUp();
+    await worker.settle(1000);
+    // A follow-up that fails is logged and said in the thread, as a failed pickup is.
+    expect(await send("s2")).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    fail(new Error("boom"));
+    await worker.settle(1000);
+    expect(logs.some((l) => l.includes("private value"))).toBe(true);
+    expect(t.calls.filter((c) => c.method === "chat.postMessage").map((c) => [c.args.thread_ts, c.args.text])).toEqual([["1700000000.000001", expect.stringContaining("haven't started on it")]]);
+  });
+
+  it("takes two batches for the same thread one at a time, so the second is a follow-up", async () => {
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    const calls: string[] = [];
+    const supervisor = {
+      // Like the real one: the row is created, keyed by (channel, threadTs).
+      submitNew: async (input: { channel: string; threadTs: string }) => {
+        store.create({ id: `q${calls.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null });
+        calls.push("new");
+      },
+      submitFollowUp: async () => void calls.push("followUp"),
+    } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const msg = (text: string, ts: string, thread_ts?: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, ...(thread_ts ? { thread_ts } : {}) });
+    // Two tags in one thread at once.
+    await Promise.all([
+      worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> first", "1700000000.000002", "1700000000.000001")] }),
+      worker.handle({ id: "b", trigger: "mention", messages: [msg("<@U0BOT001> second", "1700000000.000003", "1700000000.000001")] }),
+    ]);
+    // A top-level batch, and a reply under its last message, at once.
+    await Promise.all([
+      worker.handle({ id: "c", trigger: "mention", messages: [msg("<@U0BOT001> one", "1700000001.000001"), msg("two", "1700000001.000002")] }),
+      worker.handle({ id: "d", trigger: "mention", messages: [msg("<@U0BOT001> three", "1700000001.000003", "1700000001.000002")] }),
+    ]);
+    expect(calls).toEqual(["new", "followUp", "new", "followUp"]);
+    expect(t.calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([]);
+    expect(worker.inFlight.size).toBe(0);
+  });
+
+  it("a lone stop in a thread acts at once, without waiting behind a slow pickup there", async () => {
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "running" });
+    const calls: string[] = [];
+    let release!: () => void;
+    const supervisor = {
+      // A side answer, or a T3 start, that takes a long while.
+      submitFollowUp: () => new Promise<void>((r) => (release = () => (calls.push("followUp"), r()))),
+      stop: async () => void calls.push("stop"),
+    } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const msg = (text: string, ts: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, thread_ts: "1700000000.000001" });
+    const slow = worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> what does the footer do?", "1700000000.000002")] });
+    await new Promise((r) => setTimeout(r, 20));
+    await worker.handle({ id: "b", trigger: "mention", messages: [msg("<@U0BOT001> stop", "1700000000.000003")] });
+    expect(calls).toEqual(["stop"]);
+    release();
+    await slow;
+    expect(calls).toEqual(["stop", "followUp"]);
+  });
+
+  it("a stop in a thread whose first request is still being picked up waits, and stops that request", async () => {
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    const calls: string[] = [];
+    let release!: () => void;
+    const supervisor = {
+      submitNew: async (input: { channel: string; threadTs: string }) => {
+        await new Promise<void>((r) => (release = r));
+        store.create({ id: "q1", channel: input.channel, threadTs: input.threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "running" });
+        calls.push("new");
+      },
+      stop: async (row: { id: string }) => void calls.push(`stop ${row.id}`),
+    } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const msg = (text: string, ts: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, thread_ts: "1700000000.000001" });
+    const first = worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> fix the footer", "1700000000.000002")] });
+    await new Promise((r) => setTimeout(r, 20));
+    const stop = worker.handle({ id: "b", trigger: "mention", messages: [msg("<@U0BOT001> stop", "1700000000.000003")] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toEqual([]);
+    release();
+    await Promise.all([first, stop]);
+    expect(calls).toEqual(["new", "stop q1"]);
+  });
+
+  it("settle waits for requests picked up while it waits, up to its cap", async () => {
+    const { worker } = setup();
+    const gates: Array<() => void> = [];
+    const slow = new Worker({
+      slack: new SlackAdapter(new FakeTransport()),
+      supervisor: { submitNew: () => new Promise<void>((r) => gates.push(r)) } as unknown as Supervisor,
+      store: new Store(":memory:"),
+      workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")),
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: () => {},
+    });
+    const req = (id: string, ts: string) => ({ id, trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi", ts }] });
+    void slow.handle(req("a", "1700000000.000001"));
+    let settled = false;
+    const waiting = slow.settle(5000).then(() => (settled = true));
+    await new Promise((r) => setTimeout(r, 20));
+    // A second request starts while the first is still being picked up.
+    void slow.handle(req("b", "1700000000.000002"));
+    await new Promise((r) => setTimeout(r, 20));
+    gates.shift()!();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled).toBe(false);
+    gates.shift()!();
+    await waiting;
+    expect(slow.inFlight.size).toBe(0);
+    // Nothing in flight: returns at once. Something stuck: gives up at the cap.
+    await worker.settle(5000);
+    void slow.handle(req("c", "1700000000.000003"));
+    const t0 = Date.now();
+    await slow.settle(50);
+    expect(Date.now() - t0).toBeLessThan(1000);
   });
 
   it("says so in Slack when picking up a request fails", async () => {
@@ -318,6 +456,28 @@ describe("relay client connection handling", () => {
     } finally {
       client.stop();
       await new Promise((r) => wss.close(r));
+    }
+  });
+});
+
+describe("relay client handshake", () => {
+  it("gives up on a connect that never completes, and tries again", async () => {
+    // Accepts the TCP connection, then never answers the WebSocket upgrade.
+    const sockets: Socket[] = [];
+    const server = createNetServer((s) => void sockets.push(s));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const client = new RelayClient({ url: `ws://127.0.0.1:${port}`, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: () => {}, log: () => {}, handshakeTimeoutMs: 100 });
+    client.start();
+    try {
+      // The first retry comes about 1 s after the first attempt times out.
+      const end = Date.now() + 4000;
+      while (sockets.length < 2 && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(sockets.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      client.stop();
+      for (const s of sockets) s.destroy();
+      await new Promise((r) => server.close(r));
     }
   });
 });

@@ -66,7 +66,6 @@ export class JiraBridge {
   readonly #d: Required<JiraBridgeDeps>;
   #me: (JiraUser & { site: string }) | null = null;
   #polling = false;
-  #down = false;
   readonly #attempts = new Map<string, number>();
   /** Polls in a row a ticket's comments couldn't be read. */
   readonly #ticketFailures = new Map<string, number>();
@@ -172,14 +171,15 @@ export class JiraBridge {
         for (const ev of events) await this.#handleOnce(issue, ev);
       }
       if (!failed) store.setJiraState("lastPoll", String(now));
-      if (this.#down) {
-        this.#down = false;
+      // Kept in the database, so a restart during an outage neither says it again nor forgets "back".
+      if (store.jiraState("down") === "1") {
+        store.setJiraState("down", "");
         await this.#dmOwner(jiraLines.jiraBack);
       }
     } catch (err) {
       this.#d.log("poll failed", err);
-      if (!this.#down) {
-        this.#down = true;
+      if (store.jiraState("down") !== "1") {
+        store.setJiraState("down", "1");
         await this.#dmOwner(jiraLines.jiraDown(errText(err))).catch(() => {});
       }
     } finally {
@@ -286,7 +286,7 @@ export class JiraBridge {
           buildJiraFollowUp(ev.key, [{ who, text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
         );
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.sentAsAnswer);
-        await this.#retire(`ask:${row.id}`, jiraLines.answered);
+        await this.#closeAsk(row.id, jiraLines.answered);
         await this.#startMove(store.get(row.id)!);
         return;
       }
@@ -394,7 +394,10 @@ export class JiraBridge {
     store.setJiraState(`via:${row.id}`, opts.via);
     store.setJiraState(`summary:${row.id}`, summary);
     store.setJiraState(`status:${issue.key}`, issue.status);
-    if (m === "test") await this.#retire(`testMsg:${issue.key}`, jiraLines.testStarted);
+    if (m === "test") {
+      this.#cancelReminder(issue.key);
+      await this.#retire(`testMsg:${issue.key}`, jiraLines.testStarted);
+    }
 
     // The receipt and the start move tell people watching the ticket that it was picked up.
     const extra: string[] = [];
@@ -452,6 +455,12 @@ export class JiraBridge {
           buildJiraFollowUp(key, [{ text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
         );
       }
+      return true;
+    }
+    // A new test job waits too while the build job is still making its fix.
+    const blocked = want === "test" ? this.#testBlocked(key) : null;
+    if (blocked) {
+      await this.#d.slack.post(origin.channel, origin.threadTs, blocked);
       return true;
     }
     let issue: JiraIssue;
@@ -533,6 +542,7 @@ export class JiraBridge {
     const prUrl = this.#d.store.findByJira(key, "build")?.prUrl ?? undefined;
     this.#d.store.update(testJob.id, { jiraPost: 1, jiraQa: null, jiraSigned: 0 });
     await this.#retire(`signoff:${testJob.id}`, jiraLines.retestVoid);
+    this.#cancelReminder(key);
     await this.#retire(`testMsg:${key}`, jiraLines.testStarted);
     await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, "jira", (ctx) => buildRetest(key, prUrl, ctx, note && this.#clean(note)));
     await this.#refresh(key);
@@ -555,7 +565,7 @@ export class JiraBridge {
     }
     this.#d.store.update(row.id, { jiraPost: 1 });
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerCopied(row.jiraKey, this.#url(row.jiraKey)));
-    await this.#retire(`ask:${row.id}`, jiraLines.answered);
+    await this.#closeAsk(row.id, jiraLines.answered);
     await this.#startMove(row);
     return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ text }], ctx, { from: "Slack", answer: true });
   }
@@ -563,6 +573,9 @@ export class JiraBridge {
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
   /** True when it was signed off; false when it couldn't be (the reason is posted). */
   async verdict(row: RequestRow, pass: boolean, reason?: string, seq?: number): Promise<boolean> {
+    // Buttons, typed replies and Jira comments can sign off at the same time: every check below runs
+    // on the stored row, and the sign-off is claimed before the first await, so exactly one wins.
+    row = this.#d.store.get(row.id) ?? row;
     const key = row.jiraKey!;
     // A button signs off the result it was shown under, never a newer one.
     if (seq !== undefined && seq !== Number(this.#d.store.jiraState(`qaSeq:${row.id}`))) {
@@ -578,6 +591,11 @@ export class JiraBridge {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.testRunning);
       return false;
     }
+    // Nor while it waits on its questions: the turn asked for (a re-test, say) hasn't ended yet.
+    if (row.status === "needs_input") {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.testWaiting);
+      return false;
+    }
     if (!row.jiraQa || row.jiraQa === "blocked") {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.nothingToSignOff);
       return false;
@@ -586,16 +604,18 @@ export class JiraBridge {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.alreadySigned);
       return false;
     }
-    const requester = await this.#requester();
+    // Claimed now; given back if the comment can't be posted, so it can be tried again.
+    this.#d.store.update(row.id, { jiraSigned: 1 });
     const extra: string[] = [];
+    let requester: Requester;
     try {
+      requester = await this.#requester();
       await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass, reason && this.#clean(reason))), requester.name);
     } catch (err) {
+      this.#d.store.update(row.id, { jiraSigned: 0 });
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
       return false;
     }
-    // Signed off once the comment is on the ticket, so trying again never posts it twice.
-    this.#d.store.update(row.id, { jiraSigned: 1 });
     const target = pass ? this.#d.config.moves.pass : this.#d.config.moves.fail;
     if (target) {
       try {
@@ -628,6 +648,8 @@ export class JiraBridge {
   async #afterReply(row: RequestRow, info: AfterReplyInfo): Promise<void> {
     const key = row.jiraKey;
     const status = info.result?.status;
+    // The turn has ended, so any earlier round of questions is over; a new one opens below, if any.
+    if (key) await this.#closeAsk(row.id);
     // Automatic turns (the GitHub integration's review and CI fixes) stay off the ticket.
     if (!key || !info.result || info.auto || this.#unwatched(key)) return;
     // What goes on the ticket: replies to turns Jira started (and the job's first turn), answers to
@@ -685,7 +707,9 @@ export class JiraBridge {
       await this.#retire(`signoff:${row.id}`, jiraLines.replaced);
       const qa = info.result.qa;
       if (qa !== "blocked") {
-        tail = `\n${this.#w() ? jiraLines.signOffButtons(qa) : jiraLines.signOff(qa, config.moves.pass, config.moves.fail)}`;
+        // Tested, however it was asked for: a snoozed offer would only re-test and void this result.
+        this.#cancelReminder(key);
+        tail =`\n${this.#w() ? jiraLines.signOffButtons(qa) : jiraLines.signOff(qa, config.moves.pass, config.moves.fail)}`;
         widget = signOffWidget(`${row.id}:${seq}`, qa, config.moves, qa === "fail" ? failedChecks(this.#clean(info.reply)) : "");
         remember = `signoff:${row.id}`;
       }
@@ -697,7 +721,6 @@ export class JiraBridge {
       const options = (info.result.options ?? []).map((o) => o.map((c) => this.#clean(c)));
       store.setJiraState(`askSeq:${row.id}`, String(seq));
       store.setJiraState(`askQs:${row.id}`, JSON.stringify({ questions, options }));
-      await this.#retire(`ask:${row.id}`);
       widget = answerWidget(`${row.id}:${seq}`, questions, options);
       remember = `ask:${row.id}`;
     }
@@ -767,6 +790,15 @@ export class JiraBridge {
     }
   }
 
+  /**
+   * Closes a job's round of questions (answered, or its turn ended): its Answer form comes off the
+   * thread and the Home tab, and a click on it is refused. Only `#afterReply` opens a new round.
+   */
+  async #closeAsk(id: string, note?: string): Promise<void> {
+    this.#d.store.setJiraState(`askQs:${id}`, "");
+    await this.#retire(`ask:${id}`, note);
+  }
+
   /** No more buttons for a ticket the owner stopped following (closed, label off, or Stop following). */
   async #retireAll(key: string): Promise<void> {
     await this.#retire(`testMsg:${key}`);
@@ -774,6 +806,11 @@ export class JiraBridge {
       await this.#retire(`signoff:${r.id}`);
       await this.#retire(`ask:${r.id}`);
     }
+    this.#cancelReminder(key);
+  }
+
+  /** The test offer is done with (testing started, or the ticket unfollowed): no reminder brings it back. */
+  #cancelReminder(key: string): void {
     const all = this.#reminders();
     if (all[key]) {
       delete all[key];
@@ -876,7 +913,8 @@ export class JiraBridge {
         const [id, seq] = ev.ref.split(":");
         const row = store.get(id!);
         if (!row?.jiraKey) return;
-        if (row.status !== "needs_input" || Number(seq) !== Number(store.jiraState(`askSeq:${row.id}`))) {
+        // Only the open round's form: not one already answered, replaced, or closed by a later turn.
+        if (row.status !== "needs_input" || !store.jiraState(`askQs:${row.id}`) || Number(seq) !== Number(store.jiraState(`askSeq:${row.id}`))) {
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.staleAsk);
           return;
         }
@@ -1009,12 +1047,14 @@ export class JiraBridge {
       }
       if (row.status === "needs_input") {
         let asked: { questions?: string[]; options?: string[][] } = {};
+        const open = store.jiraState(`askQs:${row.id}`);
         try {
-          asked = JSON.parse(store.jiraState(`askQs:${row.id}`) || "{}") as typeof asked;
+          asked = JSON.parse(open || "{}") as typeof asked;
         } catch {
           // shown without the form
         }
-        const seq = store.jiraState(`askSeq:${row.id}`);
+        // The form only for an open round (a private-value ask, for one, has none).
+        const seq = open ? store.jiraState(`askSeq:${row.id}`) : undefined;
         waiting.push(item(row, jiraLines.homeWaitingAsk(asked.questions?.length || 1), seq ? answerWidget(`${row.id}:${seq}`, asked.questions ?? [], asked.options) : undefined));
         seen.add(row.id);
         continue;

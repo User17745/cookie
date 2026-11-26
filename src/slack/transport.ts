@@ -27,6 +27,18 @@ export function slackErrorCode(err: unknown): string | undefined {
   return (err as { data?: { error?: string } })?.data?.error;
 }
 
+const RETRYABLE = new Set(["relay_disconnected", "relay_timeout", "ratelimited", "internal_error", "fatal_error", "service_unavailable", "request_timeout"]);
+
+/**
+ * A Slack call that may work if tried again later (the relay is offline, a rate limit, the network),
+ * as opposed to a refusal that won't change (an archived channel, a deleted thread).
+ */
+export function retryable(err: unknown): boolean {
+  const code = (err as { code?: string })?.code;
+  if (code === "slack_webapi_rate_limited_error" || code === "slack_webapi_request_error") return true;
+  return RETRYABLE.has(slackErrorCode(err) ?? "");
+}
+
 export class BoltTransport implements SlackTransport {
   readonly #client: WebClient;
   /** Name/icon on messages. Needs chat:write.customize; dropped if Slack refuses it. */

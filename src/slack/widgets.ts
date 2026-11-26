@@ -146,6 +146,8 @@ interface Token {
   /** Menu option values, so a forged value can't be sent. */
   values?: string[];
   at: number;
+  /** Its message was shown again with new tokens since; it only lives on in a form left open. */
+  old?: boolean;
 }
 
 /**
@@ -266,6 +268,8 @@ export function cleanHome(raw: unknown, mask: (s: string) => string = (s) => s):
  */
 export class WidgetKit {
   readonly #tokens = new Map<string, Token>();
+  /** The tokens of each message's (or Home tab's) current render, by where it is (see `shown`). */
+  readonly #shown = new Map<string, string[]>();
   readonly #now: () => number;
 
   constructor(now: () => number = Date.now) {
@@ -279,11 +283,38 @@ export class WidgetKit {
     return id;
   }
 
-  /** Forgets expired tokens; `force` also drops the oldest half when the map is full. */
+  /**
+   * Slack now shows `blocks` at `where` (`channel:ts`, or the Home tab), replacing what was there.
+   * The previous render's tokens stay live (a form opened from it can still be sent), but they're
+   * the first to go when the map is full, before any token still on screen.
+   */
+  shown(where: string, blocks: unknown[]): void {
+    const ids = tokenIds(blocks);
+    const live = new Set(ids);
+    for (const id of this.#shown.get(where) ?? []) {
+      const t = this.#tokens.get(id);
+      if (t && !live.has(id)) t.old = true;
+    }
+    if (ids.length) this.#shown.set(where, ids);
+    else this.#shown.delete(where);
+  }
+
+  /**
+   * Forgets expired tokens. `force` (the map is full) first drops tokens from older renders; only if
+   * that frees too little does it drop the oldest tokens, down to half the map.
+   */
   sweep(force = false): void {
     const now = this.#now();
     for (const [id, t] of this.#tokens) if (now - t.at > TOKEN_TTL_MS) this.#tokens.delete(id);
-    if (force && this.#tokens.size >= MAX_TOKENS) [...this.#tokens.keys()].slice(0, MAX_TOKENS / 2).forEach((id) => this.#tokens.delete(id));
+    for (const [where, ids] of this.#shown) {
+      const kept = ids.filter((id) => this.#tokens.has(id));
+      if (kept.length) this.#shown.set(where, kept);
+      else this.#shown.delete(where);
+    }
+    if (!force || this.#tokens.size < MAX_TOKENS) return;
+    for (const [id, t] of this.#tokens) if (t.old) this.#tokens.delete(id);
+    // Freeing a quarter keeps sweeps rare; otherwise make room as before, oldest first.
+    if (this.#tokens.size > (MAX_TOKENS * 3) / 4) [...this.#tokens.keys()].slice(0, this.#tokens.size - MAX_TOKENS / 2).forEach((id) => this.#tokens.delete(id));
   }
 
   /** An actions block for this owner's widget (empty when there's nothing to show). */
@@ -412,6 +443,19 @@ export class WidgetKit {
       ].slice(0, LIMITS.viewBlocks),
     };
   }
+}
+
+/** The tokens in rendered blocks: each button's value, and each menu's (`token|index` options). */
+function tokenIds(blocks: unknown[]): string[] {
+  const ids: string[] = [];
+  for (const b of blocks as Array<{ type?: string; elements?: Array<{ value?: string; options?: Array<{ value?: string }> }> }>) {
+    if (b?.type !== "actions") continue;
+    for (const e of b.elements ?? []) {
+      const v = e.value ?? e.options?.[0]?.value;
+      if (v) ids.push(v.split("|")[0]!);
+    }
+  }
+  return ids;
 }
 
 function confirmObject(c: { title: string; text: string; yes: string }) {

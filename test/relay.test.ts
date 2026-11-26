@@ -119,7 +119,7 @@ describe("relay", () => {
 
   afterEach(async () => {
     for (const c of clients.splice(0)) c.stop();
-    relay.stop();
+    await relay.stop();
     await new Promise((r) => server.close(r));
   });
 
@@ -167,6 +167,13 @@ describe("relay", () => {
       expect(w.got.hello!.owner).toEqual({ id: PRIYA, name: "Priya" });
       expect(slack.texts().at(-1)).toContain("Paired");
       expect(db.ownerOf((await import("../src/relay/db.ts")).hashKey(KEY_A))).toBe(PRIYA);
+    });
+
+    it("forgets a paired socket once it closes", async () => {
+      const w = await pairPriya();
+      expect(relay.openSockets).toBe(1);
+      w.client.stop();
+      await waitFor(() => relay.openSockets === 0);
     });
 
     it("refuses people the admin hasn't allowed", async () => {
@@ -264,7 +271,7 @@ describe("relay", () => {
       await slow.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "perfect", ts: ts() });
       await waitFor(() => slack.of("reactions.add").length === 3);
       expect(slack.of("reactions.add").at(-1)!.args.name).toBe("+1");
-      slow.stop();
+      await slow.stop();
     });
 
     it("never routes someone else's message to a worker, and tells them how to set up (once a day)", async () => {
@@ -321,6 +328,27 @@ describe("relay", () => {
       await edit(SOLO, "channel", "note", `<@${BOT}> note`, "1700000100.000004");
       await new Promise((r) => setTimeout(r, 100));
       expect(w.got.requests).toHaveLength(1);
+    });
+
+    it("sends a channel mention still waiting in its batch when the relay stops", async () => {
+      const w = await pairPriya();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> check the build`, ts: ts() });
+      // Stopped before the batch's quiet window ends: the batch is flushed and must still be sent.
+      await relay.stop();
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages[0]!.text).toBe(`<@${BOT}> check the build`);
+    });
+
+    it("a worker shutting down doesn't take new requests, so the relay resends them to the next one", async () => {
+      const w = await pairPriya();
+      w.client.drain();
+      await dm(PRIYA, DM_PRIYA, "arrived during shutdown.");
+      await new Promise((r) => setTimeout(r, 100));
+      expect(w.got.requests).toEqual([]);
+      w.client.stop();
+      const next = connect(KEY_A);
+      await waitFor(() => next.got.requests.length === 1);
+      expect(next.got.requests[0]!.messages[0]!.text).toBe("arrived during shutdown.");
     });
 
     it("holds requests while the worker is offline, delivers on reconnect, and drops them after 2 minutes", async () => {
@@ -490,7 +518,7 @@ describe("relay", () => {
     const THREAD = "1700000000.000500";
     /** Rebuilds the relay with the follow-up ask on (it's off by default). */
     async function withFollowUps() {
-      relay.stop();
+      await relay.stop();
       await new Promise((r) => server.close(r));
       relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, followUpAsk: true });
       server = createServer();
@@ -601,7 +629,7 @@ describe("relay", () => {
     });
 
     it("can be turned off", async () => {
-      relay.stop();
+      await relay.stop();
       await new Promise((r) => server.close(r));
       relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, followUpAsk: false });
       server = createServer();
@@ -648,7 +676,7 @@ describe("relay", () => {
     const THREAD = "1700000000.000700";
     /** Rebuilds the relay with the form on, and pairs Priya with a worker that opens what it's sent. */
     async function withForm(save: (v: string) => boolean = () => true) {
-      relay.stop();
+      await relay.stop();
       await new Promise((r) => server.close(r));
       relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, secretForm: true });
       server = createServer();
@@ -745,7 +773,7 @@ describe("relay", () => {
     });
 
     it("is refused, and off in hello, when the relay has the form off", async () => {
-      relay.stop();
+      await relay.stop();
       await new Promise((r) => server.close(r));
       relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, secretForm: false });
       server = createServer();
@@ -938,6 +966,23 @@ describe("relay", () => {
       await waitFor(() => again.got.actions.length === 1);
     });
 
+    it("a status line updated many times doesn't expire the buttons still on screen", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: CHAN, text: "Passed.", widget: WIDGET });
+      const [approve] = elements();
+      const status = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working" })) as { ts: string };
+      const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
+      // Each update makes new tokens; 20,000 of them fill the map.
+      for (let i = 0; i < 20_000; i++) await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: status.ts, text: `⏳ step ${i}`, widget: stop });
+      await relay.onWidgetClick({ actionId: approve!.action_id, value: approve!.value, userId: PRIYA, channel: CHAN, ts: "1.1" });
+      await waitFor(() => w.got.actions.length === 1);
+      expect(w.got.actions[0]).toMatchObject({ action: "jira_approve", ref: "r1:1" });
+      // The status line's current Stop button works too.
+      const current = elements(slack.of("chat.update").at(-1)!)[0]!;
+      await relay.onWidgetClick({ actionId: current.action_id, value: current.value, userId: PRIYA, channel: CHAN, ts: status.ts });
+      await waitFor(() => w.got.actions.length === 2);
+    }, 30_000);
+
     it("an edit without a widget takes the buttons off", async () => {
       const w = await pairPriya();
       const res = await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "Passed.", widget: WIDGET });
@@ -981,10 +1026,30 @@ describe("relay", () => {
       await say("https://acme.atlassian.net/browse/OPS-1");
       expect(slack.of("chat.postEphemeral").length).toBe(before);
       const build = (prompt.args.blocks as Array<{ type: string; elements?: Array<Record<string, any>> }>).find((b) => b.type === "actions")!.elements![0]!;
-      await relay.onWidgetClick({ actionId: build.action_id, value: build.value, userId: PRIYA, channel: CHAN });
+      expect(await relay.onWidgetClick({ actionId: build.action_id, value: build.value, userId: PRIYA, channel: CHAN })).toBe(true);
       await waitFor(() => w.got.actions.length === 1);
       expect(w.got.actions[0]!.action).toBe("jira_take");
       expect(w.got.actions[0]!.ref).toMatch(/^build:BUG-12:C0000001:\d+\.\d+$/);
+    });
+
+    it("a link prompt clicked while the worker is offline says so and stays, so it can be clicked again", async () => {
+      const w = await pairPriya();
+      await w.client.call("relay.watchLinks", { site: "https://acme.atlassian.net", projects: ["BUG"] });
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: "https://acme.atlassian.net/browse/BUG-12", ts: ts() });
+      const prompt = slack.of("chat.postEphemeral").at(-1)!;
+      const [build, , dismiss] = (prompt.args.blocks as Array<{ type: string; elements?: Array<Record<string, any>> }>).find((b) => b.type === "actions")!.elements!;
+      w.client.stop();
+      await waitFor(() => !w.client.connected);
+      await new Promise((r) => setTimeout(r, 50));
+      // Offline: false, so main.ts keeps the prompt (it's shown only once a day).
+      expect(await relay.onWidgetClick({ actionId: build!.action_id, value: build!.value, userId: PRIYA, channel: CHAN })).toBe(false);
+      expect(slack.of("chat.postEphemeral").at(-1)!.args.text).toBe(WIDGET_OFFLINE);
+      // Not now needs no worker: the prompt goes.
+      expect(await relay.onWidgetClick({ actionId: dismiss!.action_id, value: dismiss!.value, userId: PRIYA, channel: CHAN })).toBe(true);
+      const again = connect(KEY_A);
+      await waitFor(() => again.got.hello);
+      expect(await relay.onWidgetClick({ actionId: build!.action_id, value: build!.value, userId: PRIYA, channel: CHAN })).toBe(true);
+      await waitFor(() => again.got.actions.length === 1);
     });
   });
 });

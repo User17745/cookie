@@ -267,7 +267,7 @@ export function cardControls(c: CardInput): { commands: GhCommand[]; footer: str
   if (c.working) commands.push("pause");
   else {
     if (watch.stuck === "failed") commands.push("retry");
-    if (watch.paused || watch.stuck === "failed" || watch.stuck === "rounds" || watch.stuck === "ci") commands.push("resume");
+    if (watch.paused || watch.stuck === "failed" || watch.stuck === "rounds" || watch.ciStuck === "ci") commands.push("resume");
     if (isFailing(snap.ci)) commands.push("rerun");
     if (green && snap.isDraft) commands.push("ready");
     if (!commands.includes("resume")) commands.push("pause");

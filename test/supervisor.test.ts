@@ -24,15 +24,22 @@ class FakeSlack implements SlackPort {
   updates: Array<{ ts: string; text: string; widget?: Widget }> = [];
   removed: string[] = [];
   failRemove = false;
+  /** Posts whose text matches are rejected (e.g. the relay is disconnected). */
+  failPost: ((text: string) => boolean) | null = null;
+  /** The Slack error those posts get: by default the relay being offline, which may pass. */
+  postError = "relay_disconnected";
+  failReact = false;
   uploads: Array<Array<{ path: string; title: string }>> = [];
   reactions: Array<{ ts: string; name: string }> = [];
   async react(_c: string, ts: string, name: string) {
+    if (this.failReact) throw new Error("not connected");
     this.reactions.push({ ts, name });
   }
   /** Everything Slacko showed in threads, in order (posts and edits). */
   said: string[] = [];
   #n = 0;
   async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string; widget?: Widget } = {}) {
+    if (this.failPost?.(text)) throw Object.assign(new Error(this.postError), { data: { error: this.postError } });
     const ts = `m${++this.#n}`;
     this.posts.push({ channel, threadTs, text, broadcast: opts.broadcast, footer: opts.footer, ts, ...(opts.widget ? { widget: opts.widget } : {}) });
     this.said.push(text);
@@ -887,6 +894,84 @@ describe("Supervisor", () => {
     expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);
   });
 
+  it("keeps a draft reminder whose post failed, and posts it once Slack is back", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "Draft ready." + result({ status: "done", draft: true }));
+    await sup.tick();
+    now += 4 * 3600_000;
+    slack.failPost = (text) => text.includes("still waiting");
+    await expect(sup.tick()).resolves.toBeUndefined();
+    expect(store.get(row.id)!.draftNudged).toBe(0);
+
+    slack.failPost = null;
+    await sup.tick();
+    await sup.tick();
+    expect(slack.posts.filter((p) => p.text.includes("still waiting"))).toHaveLength(1);
+    expect(store.get(row.id)!.draftNudged).toBe(1);
+  });
+
+  it("keeps a merged-PR notice whose post failed, without skipping the rest of the poll", async () => {
+    const a = await sup.submitNew(input({ threadTs: "1.1" }));
+    t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/3" }));
+    await sup.tick();
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    t3.finish("run:2", "Draft ready." + result({ status: "done", draft: true }));
+    await sup.tick();
+    expect(store.get(b.id)!.status).toBe("done");
+
+    prState = "MERGED";
+    now += 4 * 3600_000;
+    slack.failPost = (text) => text.includes("was merged");
+    await expect(sup.tick()).resolves.toBeUndefined();
+    expect(store.get(a.id)!.prState).toBe("OPEN"); // still to tell
+    expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(true); // the drafts step still ran
+
+    // Back: the notice is posted once, even though the reaction after it fails.
+    slack.failPost = null;
+    slack.failReact = true;
+    now += 5 * 60_000;
+    await expect(sup.tick()).resolves.toBeUndefined();
+    now += 5 * 60_000;
+    await sup.tick();
+    expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);
+    expect(store.get(a.id)!.prState).toBe("MERGED");
+  });
+
+  it("doesn't retry a draft reminder or merged-PR notice that Slack refuses for good", async () => {
+    const a = await sup.submitNew(input({ threadTs: "1.1" }));
+    t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/3" }));
+    await sup.tick();
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    t3.finish("run:2", "Draft ready." + result({ status: "done", draft: true }));
+    await sup.tick();
+
+    prState = "MERGED";
+    now += 4 * 3600_000;
+    slack.postError = "is_archived";
+    slack.failPost = (text) => text.includes("was merged") || text.includes("still waiting");
+    await sup.tick();
+    // Recorded anyway: the merge (so Jira's move still happens) and the reminder, each tried once.
+    expect(store.get(a.id)!.prState).toBe("MERGED");
+    expect(store.get(b.id)!.draftNudged).toBe(1);
+  });
+
+  it("never lets a poll reject, even when the database read fails", async () => {
+    const row = await sup.submitNew(input());
+    const realList = store.listByStatus.bind(store);
+    let fail = true;
+    store.listByStatus = (...s) => {
+      if (fail) {
+        fail = false;
+        throw new Error("database is locked");
+      }
+      return realList(...s);
+    };
+    await expect(sup.tick()).resolves.toBeUndefined();
+    t3.finish("run:1", "Done." + result({ status: "done" }));
+    await sup.tick(); // the next poll works as usual
+    expect(store.get(row.id)!.status).toBe("done");
+  });
+
   it("doesn't fail a run while T3 is still creating its thread", async () => {
     let releaseStart!: () => void;
     const gate = new Promise<void>((r) => (releaseStart = r));
@@ -909,6 +994,210 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1" });
   });
 
+  it("sends a follow-up that arrives while T3 is still creating the thread to that same thread", async () => {
+    let releaseStart!: () => void;
+    const gate = new Promise<void>((r) => (releaseStart = r));
+    const realStart = t3.start.bind(t3);
+    t3.start = async (dir, prompt) => {
+      await gate;
+      return realStart(dir, prompt);
+    };
+
+    const pending = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r)); // waiting on `t3 thread start`
+    const row = store.listByStatus("running")[0]!;
+    const followUp = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make it bigger"]);
+    await new Promise((r) => setImmediate(r));
+    releaseStart();
+    await pending;
+    await followUp;
+
+    expect(t3.started).toHaveLength(1);
+    expect(t3.started[0]!.prompt).toContain("make the CTA green");
+    expect(t3.sent).toEqual([expect.objectContaining({ threadId: "t1", prompt: expect.stringContaining("also make it bigger") })]);
+    expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1", pendingTurns: 2 });
+  });
+
+  it("keeps the request when its thread fails to start while a follow-up waits on it", async () => {
+    let releaseStart!: () => void;
+    const gate = new Promise<void>((r) => (releaseStart = r));
+    const realStart = t3.start.bind(t3);
+    t3.start = async () => {
+      await gate;
+      throw new Error("t3 is down");
+    };
+
+    const pending = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r)); // waiting on `t3 thread start`
+    const row = store.listByStatus("running")[0]!;
+    const followUp = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make it bigger"]);
+    await new Promise((r) => setImmediate(r));
+    t3.start = realStart;
+    releaseStart();
+    await pending;
+    await followUp;
+
+    // The follow-up waited for the failure, then went out together with the request that never reached T3.
+    expect(t3.started).toHaveLength(1);
+    expect(t3.started[0]!.prompt).toContain("make the CTA green");
+    expect(t3.started[0]!.prompt).toContain("also make it bigger");
+    expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1" });
+  });
+
+  it("sends a follow-up to the thread a retry creates, after a stop during thread creation", async () => {
+    const gates: Array<() => void> = [];
+    const realStart = t3.start.bind(t3);
+    t3.start = async (dir, prompt) => {
+      await new Promise<void>((r) => gates.push(r));
+      return realStart(dir, prompt);
+    };
+
+    const first = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r));
+    const row = store.listByStatus("running")[0]!;
+    await sup.stop(store.get(row.id)!);
+    const retried = sup.retry(store.get(row.id)!);
+    await new Promise((r) => setImmediate(r));
+    expect(gates).toHaveLength(2);
+    // The stopped start finishes first; the retry's start is still on its way.
+    gates[0]!();
+    await first;
+    const followUp = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make it bigger"]);
+    await new Promise((r) => setImmediate(r));
+    gates[1]!();
+    await retried;
+    await followUp;
+
+    const final = store.get(row.id)!;
+    expect(t3.sent).toEqual([expect.objectContaining({ threadId: final.t3ThreadId, prompt: expect.stringContaining("also make it bigger") })]);
+  });
+
+  it("keeps following a mid-run follow-up when the turn finishes while it's being sent", async () => {
+    const row = await sup.submitNew(input());
+    let releaseSend!: () => void;
+    const gate = new Promise<void>((r) => (releaseSend = r));
+    const realSend = t3.send.bind(t3);
+    t3.send = async (threadId, prompt) => {
+      await gate;
+      return realSend(threadId, prompt);
+    };
+    const followUp = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    await new Promise((r) => setImmediate(r)); // waiting on `t3 send`
+
+    t3.finish("run:1", "CTA is green." + result({ status: "done" }));
+    await sup.tick(); // the first turn finishes during the send
+    releaseSend();
+    await followUp;
+    expect(store.get(row.id)!).toMatchObject({ status: "running", pendingTurns: 1 });
+
+    t3.finish("run:2", "Footer fixed." + result({ status: "done" }));
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text === "Footer fixed.")).toBe(true);
+    expect(store.get(row.id)!).toMatchObject({ status: "done", pendingTurns: 0 });
+  });
+
+  it("keeps following a mid-run follow-up sent while the previous reply is being posted", async () => {
+    const row = await sup.submitNew(input());
+    let releasePost!: () => void;
+    const gate = new Promise<void>((r) => (releasePost = r));
+    const realPost = slack.post.bind(slack);
+    slack.post = async (channel, threadTs, text, opts) => {
+      if (text === "CTA is green.") await gate;
+      return realPost(channel, threadTs, text, opts);
+    };
+
+    t3.finish("run:1", "CTA is green." + result({ status: "done" }));
+    const ticking = sup.tick();
+    await new Promise((r) => setImmediate(r)); // the reply is being posted
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    expect(t3.sent.at(-1)!.prompt).toContain("also fix the footer");
+    releasePost();
+    await ticking;
+    expect(store.get(row.id)!).toMatchObject({ status: "running", pendingTurns: 1 });
+
+    t3.finish("run:2", "Footer fixed." + result({ status: "done" }));
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text === "Footer fixed.")).toBe(true);
+    expect(store.get(row.id)!).toMatchObject({ status: "done", pendingTurns: 0 });
+  });
+
+  it("doesn't close a folded-run request when a follow-up is sent while it's being polled", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    t3.finish("run:1", "Checked both." + result({ status: "answered" }));
+    await sup.tick();
+    expect(store.get(row.id)!).toMatchObject({ status: "running", pendingTurns: 1 });
+    now += 91_000;
+
+    let releaseShow!: () => void;
+    const gate = new Promise<void>((r) => (releaseShow = r));
+    const realShow = t3.show.bind(t3);
+    let gated = false;
+    t3.show = async () => {
+      if (!gated) {
+        gated = true;
+        await gate;
+      }
+      return realShow();
+    };
+    const ticking = sup.tick();
+    await new Promise((r) => setImmediate(r)); // the poll is waiting on `t3 show`
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["and the header"]);
+    releaseShow();
+    await ticking;
+    expect(store.get(row.id)!.status).toBe("running");
+    await sup.tick(); // T3 hasn't registered the new message yet
+    expect(store.get(row.id)!.status).toBe("running");
+    t3.finish("run:2", "Header done." + result({ status: "done" }));
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text === "Header done.")).toBe(true);
+  });
+
+  it("starts a retried turn with no nudges used, after stopping one that was nudged", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "Looking into it…");
+    await sup.tick();
+    for (let i = 0; i < 2; i++) {
+      now += 2 * 60_000;
+      await sup.tick();
+    }
+    expect(store.get(row.id)!.nudges).toBe(2);
+    await sup.stop(store.get(row.id)!);
+    await sup.retry(store.get(row.id)!);
+    expect(t3.sent.at(-1)!.prompt).toContain("Please retry");
+
+    now += 2 * 60_000;
+    await sup.tick(); // T3 hasn't picked up the retry yet
+    expect(store.get(row.id)!).toMatchObject({ status: "running", interimAt: null, nudges: 0 });
+
+    t3.finish("run:2", "Still digging…");
+    await sup.tick();
+    now += 2 * 60_000;
+    await sup.tick();
+    expect(t3.sent.at(-1)!.prompt).toContain("ended without the reply-result block");
+    expect(store.get(row.id)!).toMatchObject({ status: "running", nudges: 1 });
+  });
+
+  it("shows a retried turn's first status line even when it reads like the stopped turn's last one", async () => {
+    const row = await sup.submitNew(input());
+    const note = (runId: string) => {
+      t3.view = { ...t3.view, status: "running", latestRunId: runId, activeRunId: runId, messages: [{ role: "assistant", runId, text: "Reading the ticket." }] };
+    };
+    note("run:1");
+    now += 30_000;
+    await sup.tick();
+    expect(slack.last()).toBe("⏳ _Reading the ticket._");
+    await sup.stop(store.get(row.id)!);
+
+    t3.view = { ...t3.view, status: "completed", activeRunId: undefined };
+    await sup.retry(store.get(row.id)!);
+    const before = slack.said.length;
+    note("run:2");
+    now += 30_000;
+    await sup.tick();
+    expect(slack.said.slice(before)).toContain("⏳ _Reading the ticket._");
+  });
+
   it("recovers after a restart: fails runs that never reached T3", async () => {
     store.create({
       id: "orphan",
@@ -925,6 +1214,78 @@ describe("Supervisor", () => {
     await sup.recover();
     expect(store.get("orphan")!.status).toBe("failed");
     expect(slack.last()).toContain("restarted");
+  });
+
+  it("recovers after a restart: a follow-up that never reached its T3 thread fails visibly, and retry sends it", async () => {
+    // The worker stopped after the follow-up's turn was marked running but before `t3 send`.
+    store.create({
+      id: "unsent",
+      channel: "C1",
+      threadTs: "9.9",
+      requesterId: "U1",
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "running",
+      t3ThreadId: "t1",
+      baselineRunId: "run:1",
+      turns: 1,
+      pendingTurns: 1,
+      turnStartedAt: now,
+      pendingPrompt: "For you: also fix the footer",
+    });
+    t3.finish("run:1", "CTA is green." + result({ status: "done" }));
+    await sup.recover();
+    expect(store.get("unsent")!.status).toBe("failed");
+    expect(slack.last()).toContain("restarted");
+
+    await sup.retry(store.get("unsent")!);
+    expect(t3.sent.at(-1)).toEqual({ threadId: "t1", prompt: "For you: also fix the footer" });
+    expect(store.get("unsent")!).toMatchObject({ status: "running", pendingPrompt: null });
+  });
+
+  it("lets shutdown wait for a poll in progress", async () => {
+    await sup.submitNew(input());
+    let releaseShow!: () => void;
+    const gate = new Promise<void>((r) => (releaseShow = r));
+    const realShow = t3.show.bind(t3);
+    t3.show = async () => {
+      await gate;
+      return realShow();
+    };
+    await sup.idle(); // nothing in progress
+    const ticking = sup.tick();
+    let idle = false;
+    const waiting = sup.idle().then(() => (idle = true));
+    await new Promise((r) => setImmediate(r));
+    expect(idle).toBe(false);
+    releaseShow();
+    await ticking;
+    await waiting;
+    expect(idle).toBe(true);
+  });
+
+  it("recovers after a restart: keeps following a turn that reached T3", async () => {
+    store.create({
+      id: "sent",
+      channel: "C1",
+      threadTs: "9.9",
+      requesterId: "U1",
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "running",
+      t3ThreadId: "t1",
+      pendingTurns: 1,
+      turnStartedAt: now,
+    });
+    await sup.recover();
+    expect(store.get("sent")!.status).toBe("running");
+    t3.finish("run:1", "All done." + result({ status: "done" }));
+    await sup.tick();
+    expect(store.get("sent")!.status).toBe("done");
   });
 });
 
