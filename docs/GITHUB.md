@@ -118,7 +118,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
 
    The card's buttons run the same commands (and **Retry the fix**, the same as replying `retry`).
    `stop` keeps its meaning and also pauses automatic fixes. Stopping an automatic turn undoes
-   what it booked, the same way a failed one does.
+   what it booked, the same way a failed one does, even after you wrote in its thread.
 7. **Reviews when your review is requested** (`GITHUB_AUTO_REVIEW=on`, off by default). When someone
    asks you, or a team you're in, to review a PR, your agent reviews it on its own.
    - Found in your GitHub notifications, once a minute. They're only read, never marked as read.

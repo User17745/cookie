@@ -2027,6 +2027,30 @@ describe("Supervisor with GitHub support", () => {
     }
   });
 
+  it("a review turn the owner joined still undoes what it booked when stopped, or lost to a restart", async () => {
+    const { store, gstore, gh, t3, sup, watcher, id } = await supWorld();
+    const f = finding();
+    gh.snap.findings = [f];
+    await watcher.poll();
+    expect(store.get(id)!.status).toBe("running");
+    watcher.ownerJoined(id); // the owner wrote in the thread while it ran
+    watcher.pause(id);
+    await sup.stop(store.get(id)!);
+    expect(gstore.watch(id)).toMatchObject({ rounds: 0, stuck: "failed" });
+    expect(gstore.seen(`finding:${f.commentId}`)).toBe(false);
+    // resume: the finding goes to a fresh turn.
+    expect(await watcher.command(store.get(id)!, "resume")).toContain("Back on");
+    await watcher.poll();
+    expect(t3.sent).toHaveLength(2);
+
+    // A restart: a joined turn left running before it reached T3 is failed by recover(), with the same undo.
+    watcher.ownerJoined(id);
+    store.update(id, { status: "running", t3ThreadId: null });
+    await sup.recover();
+    expect(gstore.watch(id)).toMatchObject({ rounds: 0, stuck: "failed" });
+    expect(gstore.seen(`finding:${f.commentId}`)).toBe(false);
+  });
+
   it("stop during an automatic review turn undoes what it booked: findings back, no false Ready", async () => {
     let now = 5_000_000;
     const store = new Store(":memory:", () => now);
