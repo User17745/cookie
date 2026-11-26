@@ -166,7 +166,9 @@ Everything else is ignored, trigger or not. Also:
   - The worker makes every GitHub post. The agent is told not to comment, reply or resolve threads
     itself.
   - An answer goes to GitHub only when GitHub started that turn. A Slack conversation is never copied
-    there. The `github-issue-support` and `github-pr-support` skills tell the agent to quote
+    there, with one exception: when a `/cook` turn asks you something, your answer in Slack is
+    copied to the issue or PR ("Answered in Slack:"), and the reply goes there too. A value you
+    enter in the private form is never copied. The `github-issue-support` and `github-pr-support` skills tell the agent to quote
     nothing from Slack in an answer that goes to GitHub.
   - What's posted has personal details masked, using the same rules the relay uses for Slack. So
     is your `/cook` note in the prompt. Text the agent reads itself with `gh` isn't masked (see
@@ -259,6 +261,8 @@ relay, and there's no public endpoint.
   - If you write in Slack while a `/cook` turn runs, your message joins that turn, so its reply may
     use what you wrote. The reply stays in Slack, and GitHub gets only "Answered in Slack".
   - If a `/cook` turn never finishes and you then write in Slack, the later reply stays in Slack.
+  - If a `/cook` turn asks you something, your next Slack message is the answer: it's copied to
+    GitHub, and the reply goes to both places (in a channel, GitHub plus a link).
 - **GitHub posts are kept until delivered** (`gh_outbox`).
   - A failed post is retried with growing waits, from 1 minute up to an hour.
   - A finding's reply is posted once; if resolving its thread fails, only the resolve is retried.
