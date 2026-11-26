@@ -119,6 +119,20 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    The card's buttons run the same commands (and **Retry the fix**, the same as replying `retry`).
    `stop` keeps its meaning and also pauses automatic fixes. Stopping an automatic turn undoes
    what it booked, the same way a failed one does.
+7. **Reviews when your review is requested** (`GITHUB_AUTO_REVIEW=on`, off by default). When someone
+   asks you, or a team you're in, to review a PR, your agent reviews it on its own.
+   - Found in your GitHub notifications, once a minute. They're only read, never marked as read.
+   - A new conversation starts in your DM ("Your review was requested on …"). The prompt is the same
+     as a `/cook` that says "share a triage of this PR and review it".
+   - The review is posted on the PR. It opens with a fixed notice, added by the worker and not the
+     agent, saying it's an automatic AI review written on your behalf, and that its findings need
+     validating before anyone acts on them.
+   - Only new requests: the ones already in your notifications when it's first turned on are left
+     alone. Each PR is reviewed once; after that, ask again with `/cook` (the same conversation
+     continues, and its answers have no notice).
+   - Skipped: your own PRs, closed or merged ones, and PRs that already have a conversation.
+   - If the agent asks you something, or you write in its Slack thread while it runs, it carries on
+     in Slack. Nothing goes on the PR until you `/cook` there.
 
 ## Who can make it act (trust)
 
@@ -303,6 +317,7 @@ when `auto` is set, so automatic review and CI fixes, including failed ones, sta
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `GITHUB` | `on` | `off` turns all of this off |
+| `GITHUB_AUTO_REVIEW` | `off` | `on`: review PRs where your review is requested, and post the review (with a notice) |
 | `GITHUB_ACCOUNT` | gh's active account, written by the installer | The `gh` login the worker uses on GitHub, and whose `/cook` comments count. With several `gh` logins, set it to the one that can see your repos. Re-running the installer keeps it. |
 | `GITHUB_REVIEW_BOTS` | `coderabbitai,greptile-apps,macroscopeapp` | AI reviewers whose findings are fixed automatically |
 | `GITHUB_POLL_MS` | `60000` | How often to check GitHub |

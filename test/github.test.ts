@@ -8,7 +8,7 @@ import { parseTrigger, slackToMarkdown, githubBody, MARKER, renderCard, looksSec
 import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
 import { GithubWatcher, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";
-import type { GhComment, GhIssue, GhPort } from "../src/github/gh.ts";
+import type { GhComment, GhIssue, GhPort, GhReviewRequest } from "../src/github/gh.ts";
 import { runIdsOf, GhCli } from "../src/github/gh.ts";
 import { Store, type RequestRow } from "../src/store/db.ts";
 import type { NewRequestInput, Requester } from "../src/runs/supervisor.ts";
@@ -147,6 +147,13 @@ describe("posting on GitHub", () => {
     const odd = githubBody("ok", { login: "ada-l", name: "Ada <img src=x> [click](https://evil) @team" })!;
     expect(odd).toContain("on behalf of Ada img srcx clickhttpsevil team ([ada-l]");
     expect(githubBody("ok", { login: "bad login" })).toContain("on behalf of its owner</sub>");
+  });
+
+  it("opens an automatic review with a fixed notice, before the agent's text", () => {
+    const body = githubBody("**Verdict:** fine", { login: "ada-l", name: "Ada" }, { autoReview: true })!;
+    expect(body.startsWith("> [!NOTE]\n> This is an automatic AI review, written on behalf of Ada ([ada-l](https://github.com/ada-l)) because their review was requested.")).toBe(true);
+    expect(body).toContain("validate them before acting on them.\n\n**Verdict:** fine");
+    expect(githubBody("ok", { login: "ada-l" })).not.toContain("[!NOTE]");
   });
 
   it("refuses to post anything that looks like a token or key", () => {
@@ -397,7 +404,13 @@ class FakeGh implements GhPort {
   }
   issueOver: Partial<GhIssue> = {};
   async issue(repo: string, number: number): Promise<GhIssue> {
-    return { title: "Login breaks", isPr: false, url: `https://github.com/${repo}/issues/${number}`, author: "someone", ...this.issueOver };
+    return { title: "Login breaks", isPr: false, url: `https://github.com/${repo}/issues/${number}`, author: "someone", open: true, ...this.issueOver };
+  }
+  reviewRequests_: GhReviewRequest[] = [];
+  reviewSince: Array<string | null> = [];
+  async reviewRequests(since: string | null) {
+    this.reviewSince.push(since);
+    return this.reviewRequests_;
   }
   failEditedBy = false;
   failPosts = 0;
@@ -1452,6 +1465,116 @@ describe("GithubWatcher", () => {
     gh.snap = snapOf({ url: "https://github.com/acme/app/pull/8", number: 8 });
     await w.announcePr(store.get("r1")!, "https://github.com/acme/app/pull/8");
     expect(slack.updates.find((u) => u.ts === firstCard)!.text).toContain("No longer watched");
+  });
+
+  describe("review requests (GITHUB_AUTO_REVIEW)", () => {
+    const auto = () =>
+      new GithubWatcher({ gh, gstore, store, runs, slack, settings: { bots: BOTS, autoReview: true, maxRounds: 2, maxCiFixes: 2 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    const req = (number: number, repo = "acme/api"): GhReviewRequest => ({ repo, number, title: `PR ${number}` });
+    const prOf = (number: number, repo = "acme/api") => ({ isPr: true, url: `https://github.com/${repo}/pull/${number}`, author: "teammate", title: `PR ${number}` });
+
+    it("is off unless turned on: notifications aren't read", async () => {
+      gh.reviewRequests_ = [req(1)];
+      await w.poll();
+      await w.poll();
+      expect(gh.reviewSince).toEqual([]);
+      expect(runs.news).toHaveLength(0);
+    });
+
+    it("leaves the requests already there alone, then reviews each new one once, in the owner's DM", async () => {
+      w = auto();
+      gh.reviewRequests_ = [req(1)]; // backlog
+      await w.poll();
+      expect(gh.reviewSince).toEqual([null]);
+      expect(runs.news).toHaveLength(0);
+      gh.issueOver = prOf(2);
+      gh.reviewRequests_ = [req(1), req(2)];
+      minutes(1);
+      await w.poll();
+      expect(gh.reviewSince[1]).toBe(new Date(now - 2 * 60_000).toISOString());
+      expect(runs.news).toHaveLength(1);
+      expect(runs.news[0]!.channel).toBe("D1");
+      expect(slack.posts.at(-1)!.text).toContain("Your review was requested on <https://github.com/acme/api/pull/2|acme/api#2>");
+      expect(runs.prompts[0]).toContain("Can you please check this GitHub PR? https://github.com/acme/api/pull/2");
+      expect(runs.prompts[0]).toContain("For you:\nshare a triage of this PR and review it.");
+      expect(runs.prompts[0]).toContain("Use the 'github-pr-support' skill.");
+      expect(w.isAuto("new1")).toBe(true);
+      // Requested again (a new push): not reviewed twice.
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+    });
+
+    it("posts the review on the PR, opening with the notice", async () => {
+      w = auto();
+      await w.poll();
+      gh.issueOver = prOf(2);
+      gh.reviewRequests_ = [req(2)];
+      await w.poll();
+      await w.afterReply(store.get("new1")!, { reply: "*Verdict:* needs work", result: { status: "answered" } });
+      expect(gh.posted).toEqual([{ repo: "acme/api", number: 2, body: expect.stringContaining("> [!NOTE]") }]);
+      expect(gh.posted[0]!.body).toContain("**Verdict:** needs work");
+      expect(gh.posted[0]!.body).toContain("on behalf of Owner Name ([owner-gh]");
+    });
+
+    it("a later /cook on that PR continues the conversation, and its answer has no notice", async () => {
+      w = auto();
+      await w.poll();
+      gh.issueOver = prOf(2);
+      gh.reviewRequests_ = [req(2)];
+      await w.poll();
+      await w.afterReply(store.get("new1")!, { reply: "Review", result: { status: "answered" } });
+      store.update("new1", { status: "done" });
+      gh.comments_ = [{ id: 900, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook what about the tests?", url: "https://github.com/acme/api/pull/2#issuecomment-900", repo: "acme/api", number: 2, onPr: true, createdAt: now, updatedAt: now, nodeId: "IC_900" }];
+      await w.poll();
+      expect(runs.followUps).toEqual([{ id: "new1", messages: ["what about the tests?"] }]);
+      await w.afterReply(store.get("new1")!, { reply: "Tests are missing", result: { status: "answered" } });
+      expect(gh.posted).toHaveLength(2);
+      expect(gh.posted[1]!.body).not.toContain("[!NOTE]");
+    });
+
+    it("keeps a question, or a review the owner joined in Slack, off the PR", async () => {
+      w = auto();
+      await w.poll();
+      gh.issueOver = prOf(2);
+      gh.reviewRequests_ = [req(2), req(3)];
+      await w.poll();
+      await w.afterReply(store.get("new1")!, { reply: "Which environment should I check?", result: { status: "needs_input" } });
+      w.ownerJoined("new2");
+      await w.afterReply(store.get("new2")!, { reply: "Here's the review you asked about", result: { status: "answered" } });
+      expect(gh.posted).toEqual([]);
+    });
+
+    it("skips the owner's own PRs, closed ones, and PRs that already have a conversation", async () => {
+      w = auto();
+      await w.poll();
+      gstore.link("acme/api#4", "r1");
+      gh.reviewRequests_ = [req(2), req(3), req(4)];
+      gh.issue = async (repo: string, number: number) => ({ ...prOf(number, repo), author: number === 2 ? "owner-gh" : "teammate", open: number !== 3 });
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+      expect(gstore.seen("review-request:acme/api#2")).toBe(true);
+    });
+
+    it("tries again next time when GitHub fails, and never starts twice when starting fails", async () => {
+      w = auto();
+      await w.poll();
+      gh.reviewRequests_ = [req(2)];
+      const issue = gh.issue.bind(gh);
+      gh.issue = async () => {
+        throw new Error("HTTP 502");
+      };
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+      gh.issue = async (repo: string, number: number) => ({ ...(await issue(repo, number)), ...prOf(number, repo) });
+      runs.submitNew = async () => {
+        throw new Error("T3 down");
+      };
+      await w.poll();
+      await w.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Your review was requested"))).toHaveLength(1);
+      expect(slack.posts.at(-1)!.text).toContain("couldn't start on this");
+    });
   });
 
   describe("/cook comments", () => {

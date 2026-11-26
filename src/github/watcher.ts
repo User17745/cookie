@@ -10,11 +10,11 @@ import type { AgentResult } from "../agent/result.ts";
 import type { Store, RequestRow } from "../store/db.ts";
 import type { NewRequestInput, Requester, SupervisorHooks } from "../runs/supervisor.ts";
 import { anchorOf } from "../runs/supervisor.ts";
-import type { GhComment, GhPort } from "./gh.ts";
+import type { GhComment, GhPort, GhReviewRequest } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
 import type { GithubStore, Origin, Watch } from "./store.ts";
-import { cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
+import { AUTO_REVIEW_ASK, autoReviewHead, cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
 import type { PromptContext } from "../agent/prompt.ts";
 import { GH_BUTTONS, type GhCommand, type Signer } from "./text.ts";
 import type { Widget, WidgetAction, WidgetEvent } from "../slack/widgets.ts";
@@ -23,6 +23,8 @@ import { brand } from "../brand.ts";
 export interface GithubSettings {
   /** AI reviewers whose findings are handled automatically (bare logins, lower case). */
   bots: ReadonlySet<string>;
+  /** Review PRs where the owner's review is requested, and post the review (GITHUB_AUTO_REVIEW). */
+  autoReview?: boolean;
   maxRounds: number;
   maxCiFixes: number;
 }
@@ -75,6 +77,9 @@ const READY_NO_REVIEW_MS = 10 * 60_000;
 const RERUN_WAIT_MS = 3 * 60_000;
 /** A /cook older than this when first seen (e.g. written while the laptop slept for a day) is skipped. */
 const TRIGGER_MAX_AGE_MS = 6 * 3600_000;
+/** gh_cursor row: review requests are read from here (notifications updated since). */
+const REVIEW_CURSOR = "review-requests";
+const reviewKey = (repo: string, number: number) => `review-request:${repo.toLowerCase()}#${number}`;
 /** gh_cursor row: when the owner's activity feed was first read. */
 const FEED_CURSOR = "feed";
 const COMMANDS = /^(pause|resume|rerun|ready)[.!]?$/i;
@@ -134,7 +139,7 @@ export class GithubWatcher implements SupervisorHooks {
   /** A turn nobody typed (fixing review comments or CI). A /cook is the owner's own, even when quiet. */
   isAuto(requestId: string): boolean {
     const o = this.#d.gstore.origin(requestId);
-    return !!o && !o.joined && (o.kind === "review" || o.kind === "ci");
+    return !!o && !o.joined && (o.kind === "review" || o.kind === "ci" || !!o.auto);
   }
 
   /** A channel /cook turn that failed or asks something: a link in the channel, not repo text. */
@@ -224,6 +229,12 @@ export class GithubWatcher implements SupervisorHooks {
       // A /cook turn that failed or was stopped: kept, so `retry` answers on GitHub (and, in a channel,
       // stays a link there). Anything else the owner writes first is a turn of its own (ownerJoined).
       gstore.setOrigin(origin);
+      return;
+    }
+    if (origin.auto && info.result && (info.result.status === "needs_input" || origin.joined)) {
+      // An automatic review that asks the owner something, or that the owner joined in Slack, carries
+      // on in Slack: nobody asked for it on GitHub, so no question (or "answered in Slack") goes on
+      // someone else's PR. The owner's own `/cook` there posts an answer.
       return;
     }
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) {
@@ -417,6 +428,7 @@ export class GithubWatcher implements SupervisorHooks {
         }
       }
       await this.#scanTriggers(viewer);
+      if (this.#d.settings.autoReview) await this.#scanReviewRequests(viewer);
     } finally {
       this.#polling = false;
     }
@@ -633,7 +645,7 @@ export class GithubWatcher implements SupervisorHooks {
 
   /** A /cook answer, queued for where it was asked. */
   async #postAnswer(row: RequestRow, origin: Origin, reply: string): Promise<void> {
-    const body = githubBody(reply, await this.#sign());
+    const body = githubBody(reply, await this.#sign(), { autoReview: !!origin.auto && !origin.joined });
     if (!body) {
       const where = `https://github.com/${origin.repo}/issues/${origin.number}`;
       await this.#d.slack.post(row.channel, anchorOf(row), ghLines.secretBlocked(`<@${row.requesterId}>`, where)).catch(() => {});
@@ -820,6 +832,86 @@ export class GithubWatcher implements SupervisorHooks {
     });
     if (done) gstore.markSeen(key);
     return !done;
+  }
+
+  // ---- Review requests ---------------------------------------------------------------------------
+
+  /**
+   * PRs where the owner's review was requested (to them or a team they're in): each new one gets a
+   * conversation in the owner's DM that reviews it, and the review is posted on the PR with a notice
+   * that it's automatic. Requests already there the first time are left alone (no backlog), and each
+   * PR is reviewed once: later reviews are the owner's own `/cook`.
+   */
+  async #scanReviewRequests(viewer: string): Promise<void> {
+    const { gh, gstore } = this.#d;
+    const now = this.#d.now();
+    const since = gstore.cursor(REVIEW_CURSOR);
+    let list;
+    try {
+      // The first time, every request there is (read or not) counts as old.
+      list = await gh.reviewRequests(since ?? null);
+    } catch (err) {
+      this.#d.log("reading review requests failed", err);
+      return;
+    }
+    if (!since) {
+      gstore.markSeen(...list.map((r) => reviewKey(r.repo, r.number)));
+      gstore.setCursor(REVIEW_CURSOR, new Date(now - 60_000).toISOString());
+      return;
+    }
+    let failed = false;
+    for (const r of list) {
+      const key = reviewKey(r.repo, r.number);
+      if (gstore.seen(key)) continue;
+      const done = await this.#autoReview(r, viewer).catch((err) => {
+        this.#d.log(`starting a review of ${r.repo}#${r.number} failed`, err);
+        return false;
+      });
+      if (done) gstore.markSeen(key);
+      else failed = true;
+    }
+    // A request that couldn't start yet is read again next time (notifications are read from here).
+    if (!failed) gstore.setCursor(REVIEW_CURSOR, new Date(now - 60_000).toISOString());
+  }
+
+  /** Starts the review of one requested PR. False: try again later. True: handled (or skipped). */
+  async #autoReview(r: GhReviewRequest, viewer: string): Promise<boolean> {
+    const { gh, gstore, runs, slack } = this.#d;
+    const target = `${r.repo}#${r.number}`.toLowerCase();
+    // Already a conversation about it (the owner's own /cook): theirs to drive.
+    if (gstore.linked(target)) return true;
+    const pr = await gh.issue(r.repo, r.number);
+    if (!pr.isPr || !pr.open || pr.author.toLowerCase() === viewer.toLowerCase()) return true;
+    const ownerId = this.#d.ownerId();
+    const requester = { id: ownerId, name: await slack.userName(ownerId) };
+    const channel = await slack.openDm(ownerId);
+    if (!channel) return false;
+    const threadTs = await slack.post(channel, null, autoReviewHead(pr.url, r.repo, r.number, pr.title || r.title));
+    if (!threadTs) return false;
+    // At most once from here (the DM thread exists): a failure is said there, never a second review.
+    gstore.markSeen(reviewKey(r.repo, r.number));
+    const origin = { kind: "trigger" as const, repo: r.repo, number: r.number, commentId: null, commentKind: null, auto: 1 };
+    try {
+      const created = await runs.submitNew({
+        channel,
+        threadTs,
+        requester,
+        channelKind: "dm",
+        messages: [`Review requested on ${r.repo}#${r.number}`],
+        prompt: (ctx) => triggerPrompt({ url: pr.url, onPr: true, text: AUTO_REVIEW_ASK }, ctx),
+        transcript: [],
+        // Tied before its turn starts, like a /cook: a later /cook on the PR continues this conversation.
+        onCreated: (row) => {
+          gstore.link(target, row.id);
+          gstore.setOrigin({ requestId: row.id, ...origin });
+        },
+      });
+      this.#d.log(`review requested on ${pr.url}: started ${created.id}`);
+    } catch (err) {
+      await slack.post(channel, threadTs, ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
+      throw err;
+    }
+    return true;
   }
 
   /**

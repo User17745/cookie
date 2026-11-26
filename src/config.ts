@@ -106,6 +106,8 @@ export interface GithubConfig {
   enabled: boolean;
   /** The gh login the worker uses on GitHub (GITHUB_ACCOUNT). Unset: whichever account gh picks. */
   account?: string;
+  /** Review PRs where the owner's review is requested, and post the review on them (off by default). */
+  autoReview: boolean;
   /** AI reviewers whose findings are handled automatically (logins without "[bot]"). */
   bots: Set<string>;
   pollMs: number;
@@ -191,6 +193,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     github: {
       enabled: !/^(off|false|0|no)$/i.test(env.GITHUB?.trim() ?? ""),
       account: githubAccount(env.GITHUB_ACCOUNT),
+      autoReview: /^(on|true|1|yes)$/i.test(env.GITHUB_AUTO_REVIEW?.trim() ?? ""),
       bots: new Set((env.GITHUB_REVIEW_BOTS?.trim() ? list(env.GITHUB_REVIEW_BOTS) : DEFAULT_REVIEW_BOTS).map((b) => b.replace(/\[bot\]$/i, "").toLowerCase())),
       pollMs: intEnv(env, "GITHUB_POLL_MS", 60_000),
       maxRounds: intEnv(env, "GITHUB_MAX_ROUNDS", 3),

@@ -32,6 +32,16 @@ export interface GhIssue {
   url: string;
   /** Who opened it. */
   author: string;
+  /** False once it's closed or merged. */
+  open: boolean;
+}
+
+/** A pull request someone asked the owner (or a team they're in) to review, from their notifications. */
+export interface GhReviewRequest {
+  /** owner/repo, as GitHub writes it. */
+  repo: string;
+  number: number;
+  title: string;
 }
 
 export interface GhPort {
@@ -47,6 +57,11 @@ export interface GhPort {
    */
   myComments(login: string, since: number): Promise<GhComment[]>;
   issue(repo: string, number: number): Promise<GhIssue>;
+  /**
+   * Review requests in the owner's notifications (read or not; they're never marked read), updated
+   * at or after `since` (ISO time), or all of them when it's null.
+   */
+  reviewRequests(since: string | null): Promise<GhReviewRequest[]>;
   /** A new conversation comment on an issue or PR. */
   comment(repo: string, number: number, body: string): Promise<void>;
   /** A reply in an inline review comment's thread. */
@@ -193,7 +208,19 @@ export class GhCli implements GhPort {
 
   async issue(repo: string, number: number): Promise<GhIssue> {
     const r = (await this.#json(["api", `repos/${repo}/issues/${number}`])) as Record<string, any>;
-    return { title: String(r.title ?? ""), isPr: !!r.pull_request, url: String(r.html_url ?? ""), author: String(r.user?.login ?? "") };
+    return { title: String(r.title ?? ""), isPr: !!r.pull_request, url: String(r.html_url ?? ""), author: String(r.user?.login ?? ""), open: r.state === "open" };
+  }
+
+  async reviewRequests(since: string | null): Promise<GhReviewRequest[]> {
+    const q = `all=true&per_page=50${since ? `&since=${encodeURIComponent(since)}` : ""}`;
+    const pages = (await this.#json(["api", "--paginate", "--slurp", `notifications?${q}`])) as Array<Array<Record<string, any>>>;
+    const out: GhReviewRequest[] = [];
+    for (const n of pages.flat()) {
+      if (n.reason !== "review_requested" || n.subject?.type !== "PullRequest") continue;
+      const m = /\/repos\/([\w.-]+\/[\w.-]+)\/pulls\/(\d+)$/.exec(String(n.subject?.url ?? ""));
+      if (m) out.push({ repo: m[1]!, number: Number(m[2]), title: String(n.subject?.title ?? "") });
+    }
+    return out;
   }
 
   async comment(repo: string, number: number, body: string): Promise<void> {
