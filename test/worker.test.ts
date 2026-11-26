@@ -10,7 +10,7 @@ import type { Supervisor } from "../src/runs/supervisor.ts";
 import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
 import { botAuthor } from "../src/slack/adapter.ts";
 import { WebSocketServer } from "ws";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { loadConfig, defaultT3Bin } from "../src/config.ts";
 import { winQuote } from "../src/agent/t3.ts";
 
@@ -409,6 +409,28 @@ describe("relay client connection handling", () => {
     } finally {
       client.stop();
       await new Promise((r) => wss.close(r));
+    }
+  });
+});
+
+describe("relay client handshake", () => {
+  it("gives up on a connect that never completes, and tries again", async () => {
+    // Accepts the TCP connection, then never answers the WebSocket upgrade.
+    const sockets: Socket[] = [];
+    const server = createNetServer((s) => void sockets.push(s));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const client = new RelayClient({ url: `ws://127.0.0.1:${port}`, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: () => {}, log: () => {}, handshakeTimeoutMs: 100 });
+    client.start();
+    try {
+      // The first retry comes about 1 s after the first attempt times out.
+      const end = Date.now() + 4000;
+      while (sockets.length < 2 && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(sockets.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      client.stop();
+      for (const s of sockets) s.destroy();
+      await new Promise((r) => server.close(r));
     }
   });
 });

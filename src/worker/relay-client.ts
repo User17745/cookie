@@ -18,6 +18,9 @@ const MAX_BACKOFF_MS = 30_000;
 /** The relay pings every 30 s. After a laptop sleeps or changes network the socket can die
  * without a close event, so silence for this long means the connection is gone. */
 const DEAD_AFTER_MS = 75_000;
+/** A connect that hasn't completed by then (e.g. a proxy that accepts and never answers) is
+ * given up: the socket errors and closes, and the usual backoff retries it. */
+const HANDSHAKE_TIMEOUT_MS = 30_000;
 /** Request ids remembered, so one resent after a reconnect isn't handled twice. */
 const SEEN_IDS = 500;
 
@@ -69,6 +72,8 @@ export interface RelayClientOptions {
   log?: (msg: string) => void;
   /** For tests: how long without any traffic from the relay before reconnecting. */
   deadAfterMs?: number;
+  /** For tests: how long a connect may take before it's given up and retried. */
+  handshakeTimeoutMs?: number;
 }
 
 export class RelayClient implements SlackTransport {
@@ -88,7 +93,7 @@ export class RelayClient implements SlackTransport {
   #draining = false;
 
   constructor(opts: RelayClientOptions) {
-    this.#o = { log: (m) => console.log(`${brand.tag} ${m}`), onFatal: () => {}, onSecret: async () => false, onAction: () => {}, onHomeOpened: () => {}, deadAfterMs: DEAD_AFTER_MS, ...opts };
+    this.#o = { log: (m) => console.log(`${brand.tag} ${m}`), onFatal: () => {}, onSecret: async () => false, onAction: () => {}, onHomeOpened: () => {}, deadAfterMs: DEAD_AFTER_MS, handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS, ...opts };
     this.#addr = relayAddresses(opts.url);
   }
 
@@ -125,7 +130,7 @@ export class RelayClient implements SlackTransport {
   }
 
   #connect(): void {
-    const ws = new WebSocket(this.#addr.ws, { headers: { Authorization: `Bearer ${this.#o.key}` } });
+    const ws = new WebSocket(this.#addr.ws, { headers: { Authorization: `Bearer ${this.#o.key}` }, handshakeTimeout: this.#o.handshakeTimeoutMs });
     this.#ws = ws;
     const heard = () => (this.#lastHeard = Date.now());
     ws.on("open", () => {
