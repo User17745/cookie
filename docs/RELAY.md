@@ -313,7 +313,18 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   normal `request` and the worker sees its thread is running. If thread replies without an @ come
   back (back burner), the relay will need to learn which threads are running.
 - **Close codes:** 4001 code expired (reconnect for a new one), 4002 replaced by a newer
-  connection, 4003 revoked or unpaired (the worker stops).
+  connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's protocol is too old
+  (the worker stops and says to update it).
+- **Protocol revisions** (`PROTOCOL` in `src/shared/protocol.ts`): one integer, separate from the
+  release version, since most releases change nothing on the wire. `speaks` is the newest
+  revision the code implements, `accepts` the oldest a peer may speak. The worker sends its
+  `speaks` in the `x-relay-protocol` header when it connects; the relay sends its own in `hello`.
+  Each side refuses a peer below its `accepts`: the relay closes with 4004 before pairing, and the
+  worker stops on `hello`. A peer from before revisions sends none and counts as 1. When a change
+  needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
+  teammates update their workers at different times, a relay sending something new should check the
+  worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:
+  the first change that does should store it with the connection.
 - Both sides use the `ws` package (Node's built-in WebSocket client can't send the
   `Authorization` header).
 

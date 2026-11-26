@@ -9,7 +9,8 @@ import { Store } from "../src/store/db.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
 import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
 import { botAuthor } from "../src/slack/adapter.ts";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
+import { CLOSE, PROTOCOL, PROTOCOL_HEADER } from "../src/shared/protocol.ts";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { loadConfig, defaultT3Bin } from "../src/config.ts";
 import { winQuote } from "../src/agent/t3.ts";
@@ -456,6 +457,74 @@ describe("relay client connection handling", () => {
     } finally {
       client.stop();
       await new Promise((r) => wss.close(r));
+    }
+  });
+});
+
+describe("relay client protocol revision", () => {
+  /** A fake relay that runs `onConnection` for each worker, recording the revision header it sent. */
+  async function fakeRelay(onConnection: (ws: WebSocket) => void) {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => wss.once("listening", r));
+    const sent: Array<string | undefined> = [];
+    wss.on("connection", (ws, req) => {
+      sent.push(req.headers[PROTOCOL_HEADER] as string | undefined);
+      onConnection(ws);
+    });
+    return { wss, sent, url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}` };
+  }
+
+  it("sends its revision, and stops (without a pairing hint) on a relay older than it accepts", async () => {
+    const relay = await fakeRelay((ws) => ws.send(JSON.stringify({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" }, protocol: PROTOCOL.accepts - 1 })));
+    const fatal: Array<[string, boolean]> = [];
+    let hellos = 0;
+    const client = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => hellos++, onPairCode: () => {}, onRequest: () => {}, onFatal: (why, pairAgain) => fatal.push([why, pairAgain]), log: () => {} });
+    client.start();
+    try {
+      const end = Date.now() + 3000;
+      while (!fatal.length && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(relay.sent).toEqual([String(PROTOCOL.speaks)]);
+      expect(fatal).toHaveLength(1);
+      expect(fatal[0]![0]).toContain("update it");
+      expect(fatal[0]![1]).toBe(false);
+      expect(hellos).toBe(0);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(relay.sent).toHaveLength(1); // stopped: no reconnect
+    } finally {
+      client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("takes a hello without a revision (a relay from before revisions) as revision 1", async () => {
+    const relay = await fakeRelay((ws) => ws.send(JSON.stringify({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" } })));
+    let hellos = 0;
+    const client = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => hellos++, onPairCode: () => {}, onRequest: () => {}, log: () => {} });
+    client.start();
+    try {
+      const end = Date.now() + 3000;
+      while (!hellos && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(hellos).toBe(1);
+    } finally {
+      client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("stops without reconnecting when the relay closes it as outdated", async () => {
+    const relay = await fakeRelay((ws) => ws.close(CLOSE.outdated, "protocol 1 is too old; this relay accepts 2 and up"));
+    const fatal: Array<[string, boolean]> = [];
+    const client = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: () => {}, onFatal: (why, pairAgain) => fatal.push([why, pairAgain]), log: () => {} });
+    client.start();
+    try {
+      const end = Date.now() + 3000;
+      while (!fatal.length && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(fatal).toEqual([[expect.stringContaining("accepts 2 and up"), false]]);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(relay.sent).toHaveLength(1);
+    } finally {
+      client.stop();
+      await new Promise((r) => relay.wss.close(r));
     }
   });
 });

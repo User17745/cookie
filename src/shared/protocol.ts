@@ -41,7 +41,8 @@ export interface WorkerRequest {
 export type RelayToWorker =
   | { type: "pairCode"; code: string; expiresAt: number }
   /** botHandle: the Slack app's bot username (what people type after @), so the worker's messages name it right. */
-  | { type: "hello"; botUserId: string; botHandle?: string; owner: { id: string; name: string }; features?: RelayFeatures }
+  /** protocol: the relay's `speaks` revision (absent from relays before revisions). */
+  | { type: "hello"; botUserId: string; botHandle?: string; owner: { id: string; name: string }; features?: RelayFeatures; protocol?: number }
   /** A private value the owner typed into the bot's Slack form, sealed to this worker's key. */
   | { type: "secret"; id: string; requestId: string; label: string; sealed: Sealed }
   | ({ type: "request" } & WorkerRequest)
@@ -70,6 +71,23 @@ export interface RelayFeatures {
   widgets?: boolean;
 }
 
+/**
+ * The protocol's revision, separate from the release version (see docs/RELAY.md, "Protocol
+ * revisions"). `speaks`: the newest revision this code implements. `accepts`: the oldest revision a
+ * peer may speak and still work with this code. Bump `speaks` when a message is added or changed;
+ * raise `accepts` only when support for older peers is dropped.
+ */
+export const PROTOCOL = { speaks: 1, accepts: 1 } as const;
+
+/** The header a worker sends its `speaks` revision in when it connects. */
+export const PROTOCOL_HEADER = "x-relay-protocol";
+
+/** A peer's revision as sent. Peers from before revisions send none, and count as revision 1. */
+export function peerRevision(sent: unknown): number {
+  const n = typeof sent === "number" ? sent : typeof sent === "string" && /^\d+$/.test(sent) ? Number(sent) : NaN;
+  return Number.isSafeInteger(n) ? n : 1;
+}
+
 /** WebSocket close codes the relay uses. */
 export const CLOSE = {
   /** Pairing code expired or the key was never paired. */
@@ -78,6 +96,8 @@ export const CLOSE = {
   replaced: 4002,
   /** The key was revoked (admin `revoke`, or the person sent `unpair`). */
   revoked: 4003,
+  /** The worker speaks an older protocol revision than the relay accepts. */
+  outdated: 4004,
 } as const;
 
 /** Keeps only the fields a worker needs from a raw Slack event. */

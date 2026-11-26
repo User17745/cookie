@@ -11,7 +11,7 @@ import { redactDeep, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
-import { CLOSE, pickMessage, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
+import { CLOSE, peerRevision, pickMessage, PROTOCOL, PROTOCOL_HEADER, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
 import { footerOf, withFooter, withWidget } from "../slack/blocks.ts";
 import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
@@ -251,7 +251,15 @@ export class Relay {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       return void socket.destroy();
     }
-    this.#wss.handleUpgrade(req, socket, head, (ws) => this.#onWorker(ws, hashKey(key), this.#clientIp(req)));
+    const speaks = peerRevision(req.headers[PROTOCOL_HEADER]);
+    this.#wss.handleUpgrade(req, socket, head, (ws) => {
+      // Too old to talk to: refused before pairing or delivery, with a close code the worker reports.
+      if (speaks < PROTOCOL.accepts) {
+        this.#o.log(`refused a worker on protocol ${speaks} (this relay accepts ${PROTOCOL.accepts} and up)`);
+        return void ws.close(CLOSE.outdated, `protocol ${speaks} is too old; this relay accepts ${PROTOCOL.accepts} and up`);
+      }
+      this.#onWorker(ws, hashKey(key), this.#clientIp(req));
+    });
   }
 
   #clientIp(req: IncomingMessage): string {
@@ -313,7 +321,7 @@ export class Relay {
     // One live connection per key: a second one replaces the first.
     const old = this.#conns.get(owner);
     const conn: Conn = { ws, keyHash, owner, alive: true, unacked: new Map() };
-    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, botHandle: brand.handle, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm, widgets: !!this.#o.widgets } });
+    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, botHandle: brand.handle, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm, widgets: !!this.#o.widgets }, protocol: PROTOCOL.speaks });
     this.#conns.set(owner, conn);
     if (old) old.ws.close(CLOSE.replaced, "replaced by a newer connection");
     ws.on("pong", () => (conn.alive = true));

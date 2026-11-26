@@ -234,8 +234,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
       if (!parts) return log("request arrived before hello; ignored");
       void parts.worker.handle(req);
     },
-    onFatal: (why) => {
-      console.error(`${brand.tag} stopping: ${why}. Run \`node src/index.ts --pair\` to pair again.`);
+    onFatal: (why, pairAgain) => {
+      console.error(`${brand.tag} stopping: ${why}.${pairAgain ? " Run `node src/index.ts --pair` to pair again." : ""}`);
       // Requests already acknowledged finish being picked up (saved) before the process ends.
       void (parts?.worker.settle(75_000) ?? Promise.resolve()).then(() => process.exit(pairOnly ? 1 : 0));
     },

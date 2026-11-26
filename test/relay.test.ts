@@ -15,7 +15,8 @@ import { Supervisor } from "../src/runs/supervisor.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
 import { Store } from "../src/store/db.ts";
 import type { T3Port, ThreadView } from "../src/agent/t3.ts";
-import type { WorkerRequest } from "../src/shared/protocol.ts";
+import { CLOSE, PROTOCOL, PROTOCOL_HEADER, type WorkerRequest } from "../src/shared/protocol.ts";
+import { WebSocket } from "ws";
 import { blockProblems, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WIDGET_OFFLINE, type WidgetEvent } from "../src/slack/widgets.ts";
 
 const BOT = "U0BOT001";
@@ -167,6 +168,38 @@ describe("relay", () => {
       expect(w.got.hello!.owner).toEqual({ id: PRIYA, name: "Priya" });
       expect(slack.texts().at(-1)).toContain("Paired");
       expect(db.ownerOf((await import("../src/relay/db.ts")).hashKey(KEY_A))).toBe(PRIYA);
+    });
+
+    it("refuses a worker on an older protocol revision than it accepts, before pairing", async () => {
+      /** Connects with a raw socket, so the revision header can be anything; returns the first message or close. */
+      const raw = (headers: Record<string, string>) =>
+        new Promise<{ code?: number; reason?: string; type?: string }>((resolve) => {
+          const ws = new WebSocket(`${url.replace("http", "ws")}/worker`, { headers: { Authorization: `Bearer ${KEY_A}`, ...headers } });
+          ws.on("message", (d) => {
+            resolve({ type: (JSON.parse(String(d)) as { type: string }).type });
+            ws.close();
+          });
+          ws.on("close", (code, reason) => resolve({ code, reason: String(reason) }));
+        });
+      const old = await raw({ [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
+      expect(old.code).toBe(CLOSE.outdated);
+      expect(old.reason).toContain(`accepts ${PROTOCOL.accepts} and up`);
+      expect(db.pendingCodes()).toBe(0);
+      // A worker from before revisions sends no header, and counts as revision 1.
+      expect(await raw({})).toEqual({ type: "pairCode" });
+      expect(await raw({ [PROTOCOL_HEADER]: String(PROTOCOL.speaks) })).toEqual({ type: "pairCode" });
+    });
+
+    it("tells a worker its protocol revision in hello", async () => {
+      db.allow(PRIYA);
+      const ws = new WebSocket(`${url.replace("http", "ws")}/worker`, { headers: { Authorization: `Bearer ${KEY_A}` } });
+      const got: Array<{ type: string; code?: string; protocol?: number }> = [];
+      ws.on("message", (d) => got.push(JSON.parse(String(d))));
+      await waitFor(() => got.length);
+      await dm(PRIYA, DM_PRIYA, `pair ${got[0]!.code}`);
+      await waitFor(() => got.some((m) => m.type === "hello"));
+      expect(got.find((m) => m.type === "hello")!.protocol).toBe(PROTOCOL.speaks);
+      ws.close();
     });
 
     it("forgets a paired socket once it closes", async () => {
