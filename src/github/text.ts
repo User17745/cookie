@@ -1,6 +1,6 @@
 // Words for GitHub: the /cook trigger, the prompts for automatic turns, the PR card, and turning
 // a Slack-formatted reply into something safe to post on GitHub. Pure functions.
-import { requestMarker } from "../agent/prompt.ts";
+import { footerLines, requestMarker, type PromptContext } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
 import { brand } from "../brand.ts";
 import type { Finding, PrSnapshot } from "./snapshot.ts";
@@ -102,7 +102,7 @@ export function reviewPrompt(p: PromptBase & { snap: PrSnapshot; findings: Findi
     "The findings:",
     ...p.findings.map((f, i) => `${i + 1}. ${botName(f.bot)} (${f.severity}) on ${f.path ?? "the PR"}${f.line ? `:${f.line}` : ""}: ${f.url}`),
     ...(p.reviewIds.length
-      ? ["", `Reviews with more findings in their body (outside the diff, or nitpicks): ${p.reviewIds.map((id) => `repos/${repo}/pulls/${p.snap.number}/reviews/${id}`).join(", ")}. Use a review's link as the url of its findings.`]
+      ? ["", `Reviews with more findings in their body (outside the diff, or nitpicks): ${p.reviewIds.map((id) => `repos/${repo}/pulls/${p.snap.number}/reviews/${id}`).join(", ")}.`]
       : []),
     ...footer(p),
   ].join("\n");
@@ -121,20 +121,43 @@ export function ciPrompt(p: PromptBase & { snap: PrSnapshot }): string {
   ].join("\n");
 }
 
-/** A /cook comment: the owner asked for something on GitHub. */
-export function triggerMessage(c: { url: string; repo: string; number: number; onPr: boolean; title: string; text: string }): string {
-  return [
-    `Can you please check this GitHub ${c.onPr ? "PR" : "issue"}, ${c.repo}#${c.number} ("${c.title}")? ${c.url}`,
-    "",
-    c.text,
-    "",
-    `Use the '${c.onPr ? "github-pr-support" : "github-issue-support"}' skill. Your reply is also posted there as a comment.`,
-  ].join("\n");
+/** A /cook comment: where it was written, and what it says without the trigger word. */
+export interface TriggerInput {
+  /** The comment's link. */
+  url: string;
+  onPr: boolean;
+  text: string;
 }
 
-/** A /cook comment that continues a conversation already running. */
-export function triggerFollowUp(c: { url: string; text: string }): string {
-  return [`On GitHub (${c.url}). Your reply is also posted there as a comment, where people can't see Slack, so quote nothing from it:`, "", c.text].join("\n");
+const kindOf = (c: TriggerInput) => (c.onPr ? "PR" : "issue");
+
+/** The note, masked like any Slack or Jira text the agent gets; nothing when the /cook was bare. */
+function forYou(c: TriggerInput, ctx: PromptContext): string[] {
+  const text = c.text.trim();
+  if (!text) return [];
+  return ["", "For you:", ctx.redacted ? redactText(text) : text];
+}
+
+/** Every turn names the skill: an agent thread keeps the skills it loaded first. */
+function triggerSkill(c: TriggerInput): string {
+  return `Use the '${c.onPr ? "github-pr-support" : "github-issue-support"}' skill.`;
+}
+
+/** A /cook comment that starts a conversation: the ask and the link; the agent reads the rest with `gh`. */
+export function triggerPrompt(c: TriggerInput, ctx: PromptContext): string {
+  return [`Can you please check this GitHub ${kindOf(c)}? ${c.url}`, ...forYou(c, ctx), "", triggerSkill(c), ...footerLines(ctx)].join("\n");
+}
+
+/** A /cook comment that continues a conversation already running. Its answer goes there too. */
+export function triggerFollowUp(c: TriggerInput, ctx: PromptContext): string {
+  return [
+    `A new comment on the GitHub ${kindOf(c)}: ${c.url}`,
+    "Your reply is posted there too.",
+    ...forYou(c, ctx),
+    "",
+    triggerSkill(c),
+    ...footerLines(ctx),
+  ].join("\n");
 }
 
 /** Copy of a /cook comment in the Slack thread, so both places show the whole conversation. */
