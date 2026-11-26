@@ -305,7 +305,7 @@ export function openList(snap: PrSnapshot, outcomes: FindingOutcome[]): { text: 
 /** The "working on it" comment on GitHub: GitHub Markdown, before githubBody adds the signature. */
 export const progressLines = {
   start: "🍪 **Working on it.** I'll update this comment every 2 minutes, then replace it with the answer.",
-  update: (minutes: number, steps: string) => `🍪 **Working on it** (${minutes} min)\n\n${steps}\n\nI'll replace this comment with the answer.`,
+  update: (minutes: number, steps: string) => `🍪 **Working on it** (${minutes} min)\n\n${steps ? `${steps}\n\n` : ""}I'll replace this comment with the answer.`,
   failed: "⚠️ I couldn't finish this. Its owner can reply `retry` in Slack, or write a new `/cook` here.",
   stopped: "⏹️ Stopped by its owner. A new `/cook` here starts it again.",
   inSlack: "⏸️ This continues with its owner in Slack. Nothing more is posted here unless they ask for it with `/cook`.",

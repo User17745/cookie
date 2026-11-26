@@ -2072,6 +2072,35 @@ describe("GithubWatcher", () => {
         expect(gh.edits).toHaveLength(0);
       });
 
+      it("posts it once when a follow-up /cook can't be queued and is tried again", async () => {
+        await w.announcePr(row, PR);
+        gh.comments_ = [comment({ number: 7, onPr: true })];
+        const submit = runs.submitFollowUp.bind(runs);
+        let fails = 2;
+        runs.submitFollowUp = async (...args: Parameters<typeof submit>) => {
+          if (fails-- > 0) throw new Error("T3 down");
+          return submit(...args);
+        };
+        await w.poll();
+        await w.poll();
+        await w.poll();
+        expect(runs.followUps).toHaveLength(1);
+        expect(gh.posted.filter((p) => p.body.includes("Working on it."))).toHaveLength(1);
+        // It said "couldn't finish" while failing; the next update replaces that straight away.
+        expect(gh.postedNow[0]!.body).toContain("couldn't finish this");
+        await w.progress(store.get("r1")!, { steps: [], elapsedMs: 5_000 });
+        expect(gh.postedNow[0]!.body).toContain("**Working on it** (1 min)\n\nI'll replace this comment");
+      });
+
+      it("shows the minutes when the agent hasn't written a step yet", async () => {
+        w = make(["acme/app"]);
+        gh.comments_ = [comment()];
+        await w.poll();
+        minutes(4);
+        await w.progress(store.get("new1")!, { steps: [], elapsedMs: 240_000 });
+        expect(gh.edits.map((e) => e.body)).toEqual([expect.stringContaining("**Working on it** (4 min)\n\nI'll replace this comment with the answer.")]);
+      });
+
       it("is a reply in the review thread for an inline /cook, edited there", async () => {
         w = make(["acme/app"]);
         gh.comments_ = [comment({ kind: "review", onPr: true, number: 8, id: 77 })];

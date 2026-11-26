@@ -391,6 +391,9 @@ install paths.
 - **AI findings on a real PR.** These were tested only from saved answers of real public PRs
   (`test/fixtures/github/`). CodeRabbit rate-limited the sandbox repo during testing.
 
+- **The answer doesn't notify anyone on GitHub.** It's an edit of the "working on it" comment, and
+  GitHub sends no notification for edits. People watching the issue or PR are notified when the
+  "working on it" comment is posted, not when the answer or review replaces it.
 - **One PR per conversation.** When the agent opens a second PR in the same conversation, that one
   is watched and the first PR's card says it no longer is. A `/cook` on the first PR watches it again,
   in its own conversation.

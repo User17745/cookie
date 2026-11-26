@@ -272,10 +272,11 @@ export class GithubWatcher implements SupervisorHooks {
   async progress(row: RequestRow, info: { steps: readonly string[]; elapsedMs: number }): Promise<void> {
     const { gh, gstore } = this.#d;
     const o = gstore.origin(row.id);
-    if (!o || o.kind !== "trigger" || o.joined || !o.progressId || !info.steps.length) return;
+    if (!o || o.kind !== "trigger" || o.joined || !o.progressId) return;
     const now = this.#d.now();
     if (now - (o.progressAt ?? 0) < PROGRESS_EVERY_MS) return;
     const steps = info.steps.slice(-PROGRESS_STEPS_SHOWN);
+    // No notes from the agent yet: just the minutes, like Slack's "still working".
     const text = progressLines.update(Math.max(1, Math.round(info.elapsedMs / 60_000)), steps.map((s, i) => (i === steps.length - 1 ? `⏳ _${s}_` : `✅ ${s}`)).join("\n"));
     const body = githubBody(text, await this.#sign(), { autoReview: !!o.auto });
     // Booked first: a slow or failing edit isn't tried again on every poll.
@@ -1041,7 +1042,10 @@ export class GithubWatcher implements SupervisorHooks {
       if (row.status === "running" || row.status === "queued") return false;
       // The origin is set before the turn is queued, so a Slack message that arrives while it starts
       // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
-      const started = { ...origin, ...(await this.#startProgress(origin)) };
+      // Tried before and the turn couldn't be queued: its "working on it" comment is reused.
+      const prev = gstore.origin(row.id);
+      const reuse = prev?.commentId === c.id && prev.commentKind === c.kind && prev.progressId ? { progressId: prev.progressId, progressKind: prev.progressKind, progressAt: 0 } : null;
+      const started = { ...origin, ...(reuse ?? (await this.#startProgress(origin))) };
       gstore.setOrigin({ requestId: row.id, ...started });
       try {
         await runs.submitFollowUp(row, requester, [text], undefined, undefined, "github", (ctx) => triggerFollowUp({ url: c.url, onPr: c.onPr, text }, ctx));

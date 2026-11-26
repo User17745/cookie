@@ -105,7 +105,7 @@ export interface SupervisorHooks {
    */
   slackReplacement?(requestId: string, failed: boolean): string | undefined;
   /**
-   * The turn's progress steps so far (quiet turns too), on every poll that has some: GitHub shows
+   * The turn's progress steps so far (maybe none yet; quiet turns too), on every poll: GitHub shows
    * them in its "working on it" comment, throttling as it likes.
    */
   progress?(row: RequestRow, info: { steps: readonly string[]; elapsedMs: number }): Promise<void>;
@@ -604,7 +604,7 @@ export class Supervisor {
     const note = latestNote(view, row.baselineRunId);
     const items = note ? this.#recordStep(row, note) : this.#steps(row);
     // GitHub's "working on it" comment, for quiet turns too (a /cook answered in a channel).
-    if (items.length) await this.#hook("progress", row, () => this.#d.hooks.progress?.(row, { steps: items, elapsedMs: elapsed }));
+    await this.#hook("progress", row, () => this.#d.hooks.progress?.(row, { steps: items, elapsedMs: elapsed }));
     if (this.#isQuiet(row.id)) return;
     // Compacting a long conversation can take a minute or two: say so straight away.
     if (row.t3ThreadId && (await this.#d.compacting(row.t3ThreadId))) {
