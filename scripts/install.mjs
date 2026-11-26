@@ -6,6 +6,7 @@
  * Usage:
  *   node <app>/scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills]
  *                                  [--relay <url>] [--home <dir>]
+ *                                  [--github-app-id <id>] [--github-app-key <file.pem>]
  *
  * <app> is the cloned repo (normally <worker home>/app, see brand.ts). This script finds it from its own
  * location, so it works wherever the repo was cloned.
@@ -17,9 +18,12 @@
  *   2. App dependencies: `npm install --omit=dev` in the app folder.
  *   3. Team skills (skip with --no-skills): download the latest skill-issue release with gh,
  *      extract it and run its install.mjs. A failure here only warns.
- *   4. Preferences: model and workspace folder (asked only on a terminal without --yes).
- *   5. Env file: write <worker home>/.env (backing up an existing one first). No secrets go in
- *      it; the worker creates <worker home>/key itself.
+ *   4. Preferences: model, workspace folder, GitHub account (asked only on a terminal without
+ *      --yes), and the optional GitHub App: its ID and private key, checked with GitHub. A key given
+ *      with --github-app-key is copied to <worker home>/github-app.pem (owner-only).
+ *   5. Env file: write <worker home>/.env (backing up an existing one first). Settings added by
+ *      hand to the old file are kept. No secrets go in it; the worker creates <worker home>/key
+ *      itself, and the App's key stays in its own file.
  *   6. Pairing: run `node <app>/src/index.ts --pair`, which prints "DM @<bot>: pair XXXX-XXXX"
  *      and exits 0 once paired. A failure stops the install.
  *   7. Service (skip with --no-service): launchd on macOS, a systemd user unit on Linux, a
@@ -38,7 +42,9 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
+import { createPrivateKey } from "node:crypto";
 import { OLD_SLUG, SLUG, brand } from "../src/brand.ts";
+import { GithubApp } from "../src/github/app.ts";
 
 /** Folder of the repo this script belongs to (the parent of scripts/). */
 export const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -82,10 +88,10 @@ const T3_HINT = "install T3 Code from https://t3.codes and open it once";
 /**
  * Parses command-line flags.
  * @param {string[]} argv Arguments after `node install.mjs`.
- * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, help: boolean }}
+ * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
  */
 export function parseArgs(argv) {
-  /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, help: boolean }} */
+  /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
   const out = { yes: false, dryRun: false, noService: false, noSkills: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -102,6 +108,8 @@ export function parseArgs(argv) {
     else if (flag === "--no-skills") out.noSkills = true;
     else if (flag === "--relay") out.relay = value();
     else if (flag === "--home") out.home = value();
+    else if (flag === "--github-app-id") out.githubAppId = value();
+    else if (flag === "--github-app-key") out.githubAppKey = value();
     else if (flag === "--help" || flag === "-h") out.help = true;
     else throw new Error(`Unknown option: ${arg}`);
   }
@@ -182,7 +190,8 @@ function envValue(v) {
 
 /**
  * Contents of the worker's .env. Never contains a key or token.
- * @param {{ relayUrl: string, model: string, workspace: string, t3Bin: string, githubAccount?: string }} prefs
+ * @param {{ relayUrl: string, model: string, workspace: string, t3Bin: string, githubAccount?: string, githubApp?: { id: string, keyFile: string }, kept?: string[] }} prefs
+ *   `kept`: lines from the old file for settings the installer doesn't manage, carried over as they were.
  */
 export function envFileContent(prefs) {
   return [
@@ -193,8 +202,31 @@ export function envFileContent(prefs) {
     `T3_BIN=${envValue(prefs.t3Bin)}`,
     // The gh login the worker uses on GitHub. Change it here, or re-run the installer.
     ...(prefs.githubAccount ? [`GITHUB_ACCOUNT=${prefs.githubAccount}`] : []),
+    // Cookie's GitHub App, so its posts show as the App (docs/GITHUB.md, "Posting as Cookie").
+    ...(prefs.githubApp ? [`GITHUB_APP_ID=${prefs.githubApp.id}`, `GITHUB_APP_KEY_FILE=${envValue(prefs.githubApp.keyFile)}`] : []),
+    ...(prefs.kept?.length ? ["", "# Kept from the previous file:", ...prefs.kept] : []),
     "",
   ].join("\n");
+}
+
+/** Settings the installer writes itself; every other setting in an old file is kept. */
+export const MANAGED_SETTINGS = ["RELAY_URL", "AGENT_MODEL", "WORKER_WORKSPACE", "SLACKO_WORKSPACE", "T3_BIN", "GITHUB_ACCOUNT", "GITHUB_APP_ID", "GITHUB_APP_KEY_FILE"];
+
+/**
+ * The setting lines of an existing env file that the installer doesn't manage (JIRA_*,
+ * GITHUB_AUTO_REVIEW, tuning, …), as written, so re-running the installer keeps them.
+ * @param {string} envFile
+ * @returns {string[]}
+ */
+export function keptSettings(envFile) {
+  if (!fs.existsSync(envFile)) return [];
+  return fs
+    .readFileSync(envFile, "utf8")
+    .split(/\r?\n/)
+    .filter((line) => {
+      const key = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line)?.[1];
+      return !!key && !MANAGED_SETTINGS.includes(key);
+    });
 }
 
 /**
@@ -386,6 +418,7 @@ export function uninstallCommands(platform, home) {
  *   now?: () => Date,
  *   uid?: number,
  *   interactive?: boolean,
+ *   fetch?: ConstructorParameters<typeof GithubApp>[2],
  * }} opts
  * @returns {Promise<number>}
  */
@@ -428,6 +461,7 @@ export async function install(opts) {
 
   if (args.help) {
     log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>]");
+    log("                                [--github-app-id <id>] [--github-app-key <file.pem>]");
     return 0;
   }
 
@@ -533,10 +567,11 @@ export async function install(opts) {
   log(`  model:     ${model}`);
   log(`  workspace: ${workspace}`);
   log(`  GitHub:    ${githubAccount ?? "(gh's active account)"}`);
+  const githubApp = await setUpGithubApp({ args, ask, envFile, workerDir, home, dry, log, now, fetch: opts.fetch, platform });
 
   // 5. Env file ---------------------------------------------------------------------------------
   log("\n5. Writing settings");
-  const content = envFileContent({ relayUrl, model, workspace, t3Bin, githubAccount });
+  const content = envFileContent({ relayUrl, model, workspace, t3Bin, githubAccount, githubApp, kept: keptSettings(envFile) });
   if (dry) {
     log(`  [dry-run] would create ${workerDir} (mode 700) and ${workspace}`);
     if (fs.existsSync(envFile)) log(`  [dry-run] would back up ${envFile} to ${path.join(workerDir, backupName(now()))}`);
@@ -618,6 +653,78 @@ export async function install(opts) {
   log("  Uninstall:");
   for (const c of uninstallCommands(platform, home)) log(`    ${c}`);
   return 0;
+}
+
+/**
+ * The optional GitHub App (docs/GITHUB.md, "Posting as Cookie"): its ID and private key, checked
+ * with GitHub. Returns the settings to write, or undefined for none (posts then go out as the owner).
+ *
+ * - The ID comes from --github-app-id, else the old .env, else a question (blank: no App).
+ * - The key comes from --github-app-key (copied to <worker home>/github-app.pem, owner-only, an
+ *   older one backed up first), else the old .env's GITHUB_APP_KEY_FILE, else that default file.
+ * - Both or neither are written: the worker won't start with only one.
+ * @param {{ args: ReturnType<typeof parseArgs>, ask: false | ((q: string, d: string) => Promise<string>) | undefined, envFile: string, workerDir: string, home: string, dry: boolean, log: (line: string) => void, now: () => Date, fetch?: ConstructorParameters<typeof GithubApp>[2], platform: string }} o
+ * @returns {Promise<{ id: string, keyFile: string } | undefined>}
+ */
+async function setUpGithubApp(o) {
+  const defaultId = o.args.githubAppId ?? currentSetting(o.envFile, "GITHUB_APP_ID") ?? "";
+  const id = (o.ask && !o.args.githubAppId ? await o.ask("GitHub App ID (blank for none)", defaultId) : defaultId).trim();
+  if (!id) {
+    if (o.args.githubAppKey) o.log("  warning: --github-app-key was given without an App ID (--github-app-id); not used.");
+    return undefined;
+  }
+  if (!/^\d+$/.test(id)) {
+    o.log(`  warning: GitHub App ID must be a number, got "${id}". Skipping the App; posts go out as you.`);
+    return undefined;
+  }
+  const target = path.join(o.workerDir, "github-app.pem");
+  const keyHelp = `Generate one on the App's settings page (Private keys), then run the installer again with --github-app-key <file.pem>.`;
+  let keyFile = o.args.githubAppKey ? path.resolve(expandHome(o.args.githubAppKey, o.home)) : expandHome(currentSetting(o.envFile, "GITHUB_APP_KEY_FILE") ?? target, o.home);
+  if (!fs.existsSync(keyFile)) {
+    o.log(`  warning: GitHub App ${id}: no private key at ${keyFile}. ${keyHelp} Posts go out as you until then.`);
+    return undefined;
+  }
+  const pem = fs.readFileSync(keyFile, "utf8");
+  try {
+    createPrivateKey(pem);
+  } catch {
+    o.log(`  warning: ${keyFile} isn't a private key. ${keyHelp}`);
+    return undefined;
+  }
+  // Ask GitHub whether this key belongs to this App. Offline is fine (checked again when the worker
+  // starts); a definite "no" isn't written.
+  try {
+    const app = await new GithubApp(id, pem, o.fetch).describe();
+    o.log(`  GitHub App: ${app.name} (${app.slug}), key checked with GitHub`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/HTTP 401|HTTP 404/.test(msg)) {
+      o.log(`  warning: GitHub App ${id}: ${msg}. Check the App ID and key. Skipping the App; posts go out as you.`);
+      return undefined;
+    }
+    o.log(`  warning: couldn't check the GitHub App with GitHub (${msg}); writing it anyway.`);
+  }
+  // A key given on the command line is filed away in the worker home, readable only by its owner.
+  if (o.args.githubAppKey && path.resolve(keyFile) !== target) {
+    if (o.dry) {
+      o.log(`  [dry-run] would copy ${keyFile} to ${target} (mode 600)`);
+    } else {
+      fs.mkdirSync(o.workerDir, { recursive: true, mode: 0o700 });
+      if (fs.existsSync(target) && fs.readFileSync(target, "utf8") !== pem) {
+        const old = `${target}.${backupName(o.now()).replace(/^\.env\./, "")}`;
+        fs.renameSync(target, old);
+        o.log(`  kept the previous key as ${old}`);
+      }
+      fs.writeFileSync(target, pem, { mode: 0o600 });
+      o.log(`  copied the App's key to ${target} (only you can read it). You can delete ${keyFile} now.`);
+    }
+    keyFile = target;
+  }
+  if (!o.dry && o.platform !== "win32" && (fs.statSync(keyFile).mode & 0o077) !== 0) {
+    fs.chmodSync(keyFile, 0o600);
+    o.log(`  made ${keyFile} readable only by you`);
+  }
+  return { id, keyFile };
 }
 
 /**

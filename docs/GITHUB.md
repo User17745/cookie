@@ -134,6 +134,38 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    - If the agent asks you something, or you write in its Slack thread while it runs, it carries on
      in Slack. Nothing goes on the PR until you `/cook` there.
 
+## Posting as Cookie (a GitHub App)
+
+Without an App, everything the worker posts (answers, review replies, 👀) shows under your own
+account. With one, it shows as the App, with its name and avatar ("Cookie [bot]"). The signature line
+still names you.
+
+- **Only posts change.** The worker still reads GitHub as you, and commits the agent pushes are still
+  yours. Your `/cook` comments are what count, as before. The App's comments are a bot's, so they
+  never trigger anything.
+- **Per repo:** where the App is installed it posts as the App, and elsewhere as you. If the App's
+  post fails (say, a permission it doesn't have), the same post goes out as you, and the log says
+  why.
+- **Setup (once):**
+  1. Create a GitHub App: Settings → Developer settings → GitHub Apps → New GitHub App, under the
+     org if you can manage its apps, or under your own account.
+     - Name: what comments show, such as `Cookie`. Names are unique across GitHub.
+     - Webhook: untick **Active**.
+     - Repository permissions: **Issues** read and write, **Pull requests** read and write.
+       Metadata read-only is set automatically. Nothing else.
+     - Where it can be installed: **Only on this account** under the org; **Any account** under your
+       own account, so the org can install it. Without the key, nobody else can use it.
+  2. On the App's page: upload `assets/cookie-avatar.png` as its logo, note the **App ID**, and
+     generate a **private key** (`.pem`).
+  3. Install it on the org (Install App). If you're not an org admin, an admin approves the request.
+  4. Run the installer with `--github-app-id <id> --github-app-key <downloaded .pem>` (INSTALL.md,
+     "Cookie's GitHub App"). It checks the key with GitHub, files it away as
+     `~/.cookiebot/github-app.pem` (owner-only) and writes both settings. When the worker starts, its
+     log says "posting as GitHub App …".
+- **How:** the worker signs a short JWT with the key, looks up the installation for the repo, and gets
+  an installation token (valid for 1 hour, cached) to post with. "Not installed here" is asked about
+  again after 10 minutes.
+
 ## Who can make it act (trust)
 
 Issue and PR text is untrusted input to an agent with a shell on your machine. Cookie acts on
@@ -328,6 +360,8 @@ when `auto` is set, so automatic review and CI fixes, including failed ones, sta
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `GITHUB` | `on` | `off` turns all of this off |
+| `GITHUB_APP_ID` | (none) | Cookie's GitHub App, to post as the App ("Posting as Cookie"). Needs `GITHUB_APP_KEY_FILE` |
+| `GITHUB_APP_KEY_FILE` | (none) | The App's private key, e.g. `~/.cookiebot/github-app.pem` |
 | `GITHUB_AUTO_REVIEW` | `off` | `on`: review PRs where your review is requested, and post the review (with a notice) |
 | `GITHUB_ACCOUNT` | gh's active account, written by the installer | The `gh` login the worker uses on GitHub, and whose `/cook` comments count. With several `gh` logins, set it to the one that can see your repos. Re-running the installer keeps it. |
 | `GITHUB_REVIEW_BOTS` | `coderabbitai,greptile-apps,macroscopeapp` | AI reviewers whose findings are fixed automatically |
@@ -346,9 +380,6 @@ install paths.
 - **AI findings on a real PR.** These were tested only from saved answers of real public PRs
   (`test/fixtures/github/`). CodeRabbit rate-limited the sandbox repo during testing.
 
-- **The installer drops settings it doesn't write.** Re-running it keeps `GITHUB_ACCOUNT` but drops
-  `GITHUB_AUTO_REVIEW` and the other GitHub settings. Copy them back from the `.env` backup it makes
-  (see INSTALL.md, "Settings the installer doesn't keep").
 - **One PR per conversation.** When the agent opens a second PR in the same conversation, that one
   is watched and the first PR's card says it no longer is. A `/cook` on the first PR watches it again,
   in its own conversation.

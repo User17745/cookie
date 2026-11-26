@@ -99,8 +99,8 @@ WORKER_ENV_FILE="$HOME/.cookiebot/.env" node "$HOME/.cookiebot/app/src/index.ts"
 $env:WORKER_ENV_FILE="$env:USERPROFILE\.cookiebot\.env"; node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --pair
 ```
 
-Then run the installer again to set up the service. Running it again is safe; it backs up
-your old `.env` first. But see "Settings the installer doesn't keep" below.
+Then run the installer again to set up the service. Running it again is always safe; it backs up
+your old `.env` first and keeps the settings you added.
 
 ## Updating
 
@@ -112,25 +112,32 @@ node ~/.cookiebot/app/scripts/install.mjs
 On Linux, then run `systemctl --user restart cookiebot.service`. On Windows, sign out and back in
 (or end and re-run the `cookiebot` task) so the new code is picked up.
 
-### Settings the installer doesn't keep
+### Settings you added are kept
 
-The installer writes `.env` from scratch with only the settings it knows: `RELAY_URL`,
-`AGENT_MODEL`, `WORKER_WORKSPACE`, `T3_BIN` and `GITHUB_ACCOUNT`. Anything you added by hand is
-**dropped** on every run, for example:
+The installer writes the settings it manages (`RELAY_URL`, `AGENT_MODEL`, `WORKER_WORKSPACE`,
+`T3_BIN`, `GITHUB_ACCOUNT` and the GitHub App's two settings) and carries every other line over as
+it was, under "Kept from the previous file", for example `GITHUB_AUTO_REVIEW=on` or `JIRA_*`. The
+old file is still backed up first, as `.env.<date>-<time>`.
 
-- `GITHUB_AUTO_REVIEW=on` (automatic reviews when your review is requested)
-- `GITHUB=off`, `GITHUB_REVIEW_BOTS`, `GITHUB_MAX_ROUNDS` and the other GitHub settings
-- `JIRA_*` (Jira support)
-- tuning such as `MAX_CONCURRENT_RUNS`
+## Cookie's GitHub App (optional)
 
-Your old file is kept next to it as `.env.<date>-<time>`. After running the installer, copy those
-lines back from it into `.env`, then restart the worker:
+With a GitHub App, Cookie's comments on GitHub show as the App instead of you (see GITHUB.md,
+"Posting as Cookie"). The installer sets it up from the App ID and its private key:
 
 ```sh
-ls -t ~/.cookiebot/.env.*                    # the newest backup is first
-grep -E '^(GITHUB_|JIRA_)' ~/.cookiebot/.env.<date>-<time> >> ~/.cookiebot/.env
-launchctl kickstart -k gui/$(id -u)/com.cookiebot.worker   # macOS
+node ~/.cookiebot/app/scripts/install.mjs --github-app-id 5938906 --github-app-key ~/Downloads/<app>.private-key.pem
 ```
+
+- It checks with GitHub that the key belongs to that App, copies the key to
+  `~/.cookiebot/github-app.pem` (readable only by you), and writes `GITHUB_APP_ID` and
+  `GITHUB_APP_KEY_FILE`. You can delete the downloaded file afterwards.
+- Run interactively, it asks for the App ID instead. Re-running keeps what's set.
+- If GitHub rejects the key, or there's no key, the App isn't written and Cookie posts as you.
+
+**New machine, or the key is lost:** the key can always be replaced. On the App's settings page
+(github.com → Settings → Developer settings → GitHub Apps → your App → Private keys), generate a new
+key, then run the command above with it. If the old machine was lost, delete its key on that page
+too. The App's install on your org belongs to the App, so nothing else needs redoing.
 
 ## Logs
 

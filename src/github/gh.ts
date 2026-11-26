@@ -2,6 +2,7 @@
 // the worker reads or writes on GitHub goes through GhPort, so tests swap in a fake.
 // With GITHUB_ACCOUNT set, every call uses that login's token, whichever account is active in gh.
 import { spawnRunner, type Runner } from "../agent/t3.ts";
+import type { AppTokens } from "./app.ts";
 import { parseSnapshot, type PrSnapshot } from "./snapshot.ts";
 
 /** A comment on an issue or PR: a conversation comment, or an inline review comment. */
@@ -121,13 +122,21 @@ export class GhCli implements GhPort {
   readonly #bin: string;
   readonly #run: Runner;
   readonly #account: string | undefined;
+  readonly #app: AppTokens | undefined;
+  readonly #log: (msg: string, err?: unknown) => void;
   #token: { value: string; at: number } | null = null;
 
-  /** `account` is a gh login (GITHUB_ACCOUNT). Without it, gh picks the account as usual. */
-  constructor(bin = "gh", run: Runner = spawnRunner, account?: string) {
+  /**
+   * `account` is a gh login (GITHUB_ACCOUNT). Without it, gh picks the account as usual.
+   * `app`: Cookie's GitHub App. Comments, replies and reactions are posted as the App where it's
+   * installed, and as the owner elsewhere (or if the App's post fails).
+   */
+  constructor(bin = "gh", run: Runner = spawnRunner, account?: string, app?: AppTokens, log: (msg: string, err?: unknown) => void = () => {}) {
     this.#bin = bin;
     this.#run = run;
     this.#account = account;
+    this.#app = app;
+    this.#log = log;
   }
 
   /**
@@ -146,8 +155,23 @@ export class GhCli implements GhPort {
     return { ...withoutTokens(process.env), GH_TOKEN: this.#token.value };
   }
 
-  async #gh(args: string[], stdin?: string): Promise<string> {
-    const { stdout, stderr, code } = await this.#run(this.#bin, args, stdin, await this.env());
+  /** Posts something visible on GitHub: as the App where it's installed, else as the owner. */
+  async #post(repo: string, args: string[], stdin?: string): Promise<void> {
+    const token = this.#app ? await this.#app.token(repo).catch((err) => (this.#log(`GitHub App: no token for ${repo}, posting as the owner`, err), null)) : null;
+    if (token) {
+      try {
+        await this.#gh(args, stdin, { ...withoutTokens(process.env), GH_TOKEN: token });
+        return;
+      } catch (err) {
+        // Not posted (e.g. a permission the App lacks): the owner's post goes out instead.
+        this.#log(`GitHub App: posting in ${repo} failed, posting as the owner`, err);
+      }
+    }
+    await this.#gh(args, stdin);
+  }
+
+  async #gh(args: string[], stdin?: string, env?: NodeJS.ProcessEnv): Promise<string> {
+    const { stdout, stderr, code } = await this.#run(this.#bin, args, stdin, env ?? (await this.env()));
     if (code !== 0) throw new Error(`gh ${args.slice(0, 2).join(" ")} failed (${code}): ${stderr.trim().slice(0, 300)}`);
     return stdout;
   }
@@ -224,11 +248,11 @@ export class GhCli implements GhPort {
   }
 
   async comment(repo: string, number: number, body: string): Promise<void> {
-    await this.#gh(["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "--input", "-"], JSON.stringify({ body }));
+    await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "--input", "-"], JSON.stringify({ body }));
   }
 
   async replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<void> {
-    await this.#gh(["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-"], JSON.stringify({ body }));
+    await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-"], JSON.stringify({ body }));
   }
 
   async editedBy(nodeId: string): Promise<string | null> {
@@ -245,7 +269,7 @@ export class GhCli implements GhPort {
 
   async react(repo: string, comment: Pick<GhComment, "id" | "kind">, content: string): Promise<void> {
     const path = comment.kind === "issue" ? "issues/comments" : "pulls/comments";
-    await this.#gh(["api", "-X", "POST", `repos/${repo}/${path}/${comment.id}/reactions`, "-f", `content=${content}`]);
+    await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/${path}/${comment.id}/reactions`, "-f", `content=${content}`]);
   }
 
   async rerunFailed(repo: string, runIds: number[]): Promise<void> {

@@ -4,7 +4,7 @@
 //   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this)
 //
 // Settings come from WORKER_ENV_FILE (default .env in the worker's home, see brand.ts), then the repo's .env.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -21,6 +21,7 @@ import { BoltTransport } from "./slack/transport.ts";
 import { Worker } from "./worker/worker.ts";
 import { GithubWatcher } from "./github/watcher.ts";
 import { GhCli } from "./github/gh.ts";
+import { GithubApp } from "./github/app.ts";
 import { GithubStore } from "./github/store.ts";
 import { combineHooks } from "./runs/supervisor.ts";
 import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
@@ -73,10 +74,27 @@ const prStateVia = (gh: GhCli) => async (prUrl: string) => {
   );
 };
 
+/**
+ * Cookie's GitHub App (GITHUB_APP_ID + GITHUB_APP_KEY_FILE), so its posts show as the App. A missing
+ * or unreadable key is said once at startup, and posts go out as the owner.
+ */
+function githubApp(cfg: Config): GithubApp | undefined {
+  const app = cfg.github.app;
+  if (!app) return undefined;
+  try {
+    const made = new GithubApp(app.id, readFileSync(app.keyFile, "utf8"));
+    log(`GitHub: posting as GitHub App ${app.id} where it's installed`);
+    return made;
+  } catch (err) {
+    log(`GitHub App ${app.id}: can't use the key in ${app.keyFile}; posting as you instead`, err instanceof Error ? err.message : err);
+    return undefined;
+  }
+}
+
 /** Wires the parts that are the same in both modes. */
 function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false, widgets = false) {
   const store = new Store(cfg.dbPath);
-  const gh = new GhCli(ghBin, undefined, cfg.github.account);
+  const gh = new GhCli(ghBin, undefined, cfg.github.account, githubApp(cfg), (msg, err) => log(msg, err));
   const prState = prStateVia(gh);
   const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji, reactionDelayMs: () => reactionDelayMs() });
   // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
