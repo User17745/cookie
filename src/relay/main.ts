@@ -102,11 +102,15 @@ async function start(): Promise<void> {
     await ack();
     const a = action as { action_id?: string; value?: string; selected_option?: { value?: string } };
     const b = body as { user: { id: string }; trigger_id?: string; channel?: { id?: string }; message?: { ts?: string }; container?: { is_ephemeral?: boolean } };
-    await relay
+    const handled = await relay
       .onWidgetClick({ actionId: a.action_id ?? "", value: a.value ?? a.selected_option?.value, userId: b.user.id, triggerId: b.trigger_id, channel: b.channel?.id, ts: b.container?.is_ephemeral ? undefined : b.message?.ts })
-      .catch((err) => console.log("[relay] widget click failed", err?.data?.error ?? err?.message));
+      .catch((err) => {
+        console.log("[relay] widget click failed", err?.data?.error ?? err?.message);
+        return false;
+      });
     // A private prompt (a pasted link) goes away once answered; it can only be edited through respond.
-    if (b.container?.is_ephemeral) await respond({ delete_original: true }).catch(() => {});
+    // It stays when the click didn't get through (worker offline): it's shown only once a day.
+    if (handled && b.container?.is_ephemeral) await respond({ delete_original: true }).catch(() => {});
   });
   app.view(WIDGET_VIEW, async ({ ack, view, body }) => {
     const errors = relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: body.user.id, state: view.state.values as never });

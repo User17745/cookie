@@ -213,7 +213,8 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   projects; repeated every 10 minutes, since the relay keeps it in memory). When its owner posts a
   link to one of those tickets in a message not meant for the bot, the relay shows the owner alone a
   private **Build it · Test it · Not now** prompt. This happens once a day per ticket, and is shown
-  instead of the follow-up ask. Nothing reaches the worker unless they click.
+  instead of the follow-up ask. Nothing reaches the worker unless they click. The prompt goes once
+  it's answered, except when the worker was offline: then it says so and stays, to click again.
 
 ## Slack calls: the allow-list
 

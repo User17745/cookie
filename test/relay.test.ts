@@ -1009,10 +1009,30 @@ describe("relay", () => {
       await say("https://acme.atlassian.net/browse/OPS-1");
       expect(slack.of("chat.postEphemeral").length).toBe(before);
       const build = (prompt.args.blocks as Array<{ type: string; elements?: Array<Record<string, any>> }>).find((b) => b.type === "actions")!.elements![0]!;
-      await relay.onWidgetClick({ actionId: build.action_id, value: build.value, userId: PRIYA, channel: CHAN });
+      expect(await relay.onWidgetClick({ actionId: build.action_id, value: build.value, userId: PRIYA, channel: CHAN })).toBe(true);
       await waitFor(() => w.got.actions.length === 1);
       expect(w.got.actions[0]!.action).toBe("jira_take");
       expect(w.got.actions[0]!.ref).toMatch(/^build:BUG-12:C0000001:\d+\.\d+$/);
+    });
+
+    it("a link prompt clicked while the worker is offline says so and stays, so it can be clicked again", async () => {
+      const w = await pairPriya();
+      await w.client.call("relay.watchLinks", { site: "https://acme.atlassian.net", projects: ["BUG"] });
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: "https://acme.atlassian.net/browse/BUG-12", ts: ts() });
+      const prompt = slack.of("chat.postEphemeral").at(-1)!;
+      const [build, , dismiss] = (prompt.args.blocks as Array<{ type: string; elements?: Array<Record<string, any>> }>).find((b) => b.type === "actions")!.elements!;
+      w.client.stop();
+      await waitFor(() => !w.client.connected);
+      await new Promise((r) => setTimeout(r, 50));
+      // Offline: false, so main.ts keeps the prompt (it's shown only once a day).
+      expect(await relay.onWidgetClick({ actionId: build!.action_id, value: build!.value, userId: PRIYA, channel: CHAN })).toBe(false);
+      expect(slack.of("chat.postEphemeral").at(-1)!.args.text).toBe(WIDGET_OFFLINE);
+      // Not now needs no worker: the prompt goes.
+      expect(await relay.onWidgetClick({ actionId: dismiss!.action_id, value: dismiss!.value, userId: PRIYA, channel: CHAN })).toBe(true);
+      const again = connect(KEY_A);
+      await waitFor(() => again.got.hello);
+      expect(await relay.onWidgetClick({ actionId: build!.action_id, value: build!.value, userId: PRIYA, channel: CHAN })).toBe(true);
+      await waitFor(() => again.got.actions.length === 1);
     });
   });
 });

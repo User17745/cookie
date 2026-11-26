@@ -762,17 +762,26 @@ export class Relay {
   // worker as an `action`. Form values are masked like messages before they leave the relay. Tokens
   // and form templates live in memory only, so after a relay restart old buttons say they've expired.
 
-  /** A widget button or menu was used. `triggerId` (3 s) opens a form at once if the button has one. */
-  async onWidgetClick(c: { actionId: string; value?: string; userId: string; triggerId?: string; channel?: string; ts?: string }): Promise<void> {
+  /**
+   * A widget button or menu was used. `triggerId` (3 s) opens a form at once if the button has one.
+   * False when the click couldn't reach the owner's worker (offline), so the caller keeps a private
+   * prompt for another try; true when it was handled.
+   */
+  async onWidgetClick(c: { actionId: string; value?: string; userId: string; triggerId?: string; channel?: string; ts?: string }): Promise<boolean> {
     const out = this.#kit.click(c);
-    if (!out) return; // a link button: Slack opened the page
+    if (!out) return true; // a link button: Slack opened the page
     if (out.kind === "form") {
       await this.#o.slack.call("views.open", { trigger_id: c.triggerId, view: out.view }).catch((err) => this.#o.log("couldn't open a widget form", slackErrorCode(err) ?? err));
-      return;
+      return true;
     }
-    if (out.kind === "notice") return this.#widgetNotice(c.userId, c.channel, c.triggerId, out.text);
-    if (out.event.action === "dismiss") return; // the prompt is removed by the caller
-    if (!this.#sendAction(out.owner, out.event)) await this.#widgetNotice(c.userId, c.channel, c.triggerId, WIDGET_OFFLINE);
+    if (out.kind === "notice") {
+      await this.#widgetNotice(c.userId, c.channel, c.triggerId, out.text);
+      return true;
+    }
+    if (out.event.action === "dismiss") return true; // the prompt is removed by the caller
+    if (this.#sendAction(out.owner, out.event)) return true;
+    await this.#widgetNotice(c.userId, c.channel, c.triggerId, WIDGET_OFFLINE);
+    return false;
   }
 
   /** A widget form was submitted. Returns field errors to show, or null to close it. */
