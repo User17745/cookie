@@ -16,6 +16,7 @@ import { SlackAdapter } from "../src/slack/adapter.ts";
 import { Store } from "../src/store/db.ts";
 import type { T3Port, ThreadView } from "../src/agent/t3.ts";
 import type { WorkerRequest } from "../src/shared/protocol.ts";
+import { blockProblems, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WIDGET_OFFLINE, type WidgetEvent } from "../src/slack/widgets.ts";
 
 const BOT = "U0BOT001";
 const ADMIN = "U0ADMIN1";
@@ -124,7 +125,14 @@ describe("relay", () => {
 
   /** A worker connection, recording what it receives. */
   function connect(key: string, onSecret?: ConstructorParameters<typeof RelayClient>[0]["onSecret"]) {
-    const got = { codes: [] as string[], hello: null as null | { owner: { id: string; name: string }; features?: { secretForm?: boolean } }, requests: [] as WorkerRequest[], fatal: null as string | null };
+    const got = {
+      codes: [] as string[],
+      hello: null as null | { owner: { id: string; name: string }; features?: { secretForm?: boolean; widgets?: boolean } },
+      requests: [] as WorkerRequest[],
+      fatal: null as string | null,
+      actions: [] as WidgetEvent[],
+      homeOpened: 0,
+    };
     const client = new RelayClient({
       url,
       key,
@@ -132,6 +140,8 @@ describe("relay", () => {
       onHello: (h) => (got.hello = h),
       onRequest: (r) => got.requests.push(r),
       onFatal: (why) => (got.fatal = why),
+      onAction: (e) => got.actions.push(e),
+      onHomeOpened: () => got.homeOpened++,
       ...(onSecret ? { onSecret } : {}),
       log: () => {},
     });
@@ -668,7 +678,7 @@ describe("relay", () => {
 
     it("tells workers in hello whether the form is on", async () => {
       const { w } = await withForm();
-      expect(w.got.hello!.features).toEqual({ secretForm: true });
+      expect(w.got.hello!.features).toEqual({ secretForm: true, widgets: true });
     });
 
     it("posts a button, opens the form only for the owner, and seals the value to the owner's worker", async () => {
@@ -743,7 +753,7 @@ describe("relay", () => {
       await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
       url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
       const w = await pairPriya();
-      expect(w.got.hello!.features).toEqual({ secretForm: false });
+      expect(w.got.hello!.features).toMatchObject({ secretForm: false });
       await expect(relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: "x", requestId: "r" })).rejects.toThrow("secret_form_off");
     });
   });
@@ -817,5 +827,163 @@ describe("relay", () => {
     writeFileSync(path.join(workspace, "out.png"), "png");
     await client.upload(DM_PRIYA, "1700000000.000001", [{ path: path.join(workspace, "out.png"), title: "after" }]);
     expect(slack.uploads.at(-1)).toMatchObject({ channel_id: DM_PRIYA, filename: "out.png" });
+  });
+
+  describe("widgets", () => {
+    /** The interactive elements of the last post (or a given call). */
+    const elements = (call = slack.of("chat.postMessage").at(-1)!) =>
+      (call.args.blocks as Array<{ type: string; elements?: Array<Record<string, any>> }>).filter((b) => b.type === "actions").flatMap((b) => b.elements ?? []);
+    const WIDGET = {
+      buttons: [
+        { action: "jira_approve", label: "✅ Approve", ref: "r1:1", style: "primary" },
+        { action: "jira_send_back", label: "↩️ Send back…", ref: "r1:1", form: { title: "Send back", submit: "Send back", fields: [{ id: "reason", label: "Reason", optional: true }] } },
+      ],
+      menu: { action: "jira_move", placeholder: "Move to…", ref: "BUG-1", options: [{ label: "Done", value: "Done" }, { label: "In Progress", value: "In Progress" }] },
+      links: [{ label: "Open in Jira", url: "https://acme.atlassian.net/browse/BUG-1" }],
+    };
+
+    it("renders a worker's widget as buttons the relay owns, within Slack's limits", async () => {
+      const w = await pairPriya();
+      expect(w.got.hello!.features).toMatchObject({ widgets: true });
+      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "Passed.", widget: WIDGET, footer: "m" });
+      const post = slack.of("chat.postMessage").at(-1)!;
+      const els = elements(post);
+      expect(els.map((e) => e.type)).toEqual(["button", "button", "static_select", "button"]);
+      // Values are random tokens, not the worker's refs.
+      expect(els[0]!.value).not.toContain("r1");
+      expect(els[3]!.url).toBe("https://acme.atlassian.net/browse/BUG-1");
+      // Buttons sit above the footer.
+      expect((post.args.blocks as Array<{ type: string }>).at(-1)!.type).toBe("context");
+      expect(blockProblems(post.args.blocks)).toEqual([]);
+    });
+
+    it("refuses raw blocks, unknown actions and odd links from a worker", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", blocks: [{ type: "section", text: { type: "mrkdwn", text: "sneaky" } }] });
+      expect(JSON.stringify(slack.of("chat.postMessage").at(-1)!.args.blocks)).not.toContain("sneaky");
+      await expect(w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "delete_everything", label: "x", ref: "r" }] } })).rejects.toThrow(/invalid widget action/);
+      await expect(w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "jira_test", label: "x", ref: "has spaces and <tags>" }] } })).rejects.toThrow(/invalid widget ref/);
+      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { links: [{ label: "x", url: "javascript:alert(1)" }, { label: "y", url: "http://plain" }] } });
+      expect(elements()).toEqual([]);
+    });
+
+    it("masks personal details in button labels and form text", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", {
+        channel: DM_PRIYA,
+        text: "x",
+        widget: { buttons: [{ action: "jira_answer", label: "Mail priya@example.com", ref: "r1:1", form: { title: "Answer", submit: "Send", fields: [{ id: "q0", label: "Is it priya@example.com?" }] } }] },
+      });
+      const btn = elements()[0]!;
+      expect(btn.text.text).toBe("Mail [email]");
+      await relay.onWidgetClick({ actionId: btn.action_id, value: btn.value, userId: PRIYA, triggerId: "T1", channel: DM_PRIYA, ts: "1.1" });
+      expect(JSON.stringify(slack.of("views.open").at(-1)!.args.view)).toContain("Is it [email]?");
+    });
+
+    it("delivers the owner's click to their worker, and refuses anyone else's", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: CHAN, text: "Passed.", widget: WIDGET });
+      const [approve] = elements();
+      await relay.onWidgetClick({ actionId: approve!.action_id, value: approve!.value, userId: BHANU, triggerId: "T1", channel: CHAN, ts: "1.1" });
+      expect(slack.of("chat.postEphemeral").at(-1)!.args).toMatchObject({ user: BHANU, text: WIDGET_NOT_YOURS });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(w.got.actions).toEqual([]);
+      await relay.onWidgetClick({ actionId: approve!.action_id, value: approve!.value, userId: PRIYA, triggerId: "T2", channel: CHAN, ts: "1.1" });
+      await waitFor(() => w.got.actions.length === 1);
+      expect(w.got.actions[0]).toEqual({ action: "jira_approve", ref: "r1:1", channel: CHAN, ts: "1.1" });
+    });
+
+    it("a menu only accepts the options it was shown with", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "card", widget: WIDGET });
+      const menu = elements().find((e) => e.type === "static_select")!;
+      const token = String(menu.options[1].value).split("|")[0];
+      await relay.onWidgetClick({ actionId: menu.action_id, value: `${token}|7`, userId: PRIYA, channel: DM_PRIYA });
+      expect(slack.of("chat.postEphemeral").at(-1)!.args.text).toBe(WIDGET_EXPIRED);
+      await relay.onWidgetClick({ actionId: menu.action_id, value: menu.options[1].value, userId: PRIYA, channel: DM_PRIYA, ts: "1.1" });
+      await waitFor(() => w.got.actions.length === 1);
+      expect(w.got.actions[0]).toMatchObject({ action: "jira_move", ref: "BUG-1", value: "In Progress" });
+    });
+
+    it("a form opens for the owner, and its values reach the worker masked", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "Failed.", widget: WIDGET });
+      const back = elements()[1]!;
+      await relay.onWidgetClick({ actionId: back.action_id, value: back.value, userId: PRIYA, triggerId: "T1", channel: DM_PRIYA, ts: "9.9" });
+      const view = slack.of("views.open").at(-1)!.args.view as Record<string, any>;
+      expect(blockProblems(view)).toEqual([]);
+      expect(view.private_metadata).not.toContain("reason");
+      const errors = relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: PRIYA, state: { reason: { v: { value: "mail me at priya@example.com" } } } });
+      expect(errors).toBeNull();
+      await waitFor(() => w.got.actions.length === 1);
+      expect(w.got.actions[0]).toEqual({ action: "jira_send_back", ref: "r1:1", values: { reason: "mail me at [email]" }, channel: DM_PRIYA, ts: "9.9" });
+      // Someone else can't submit it.
+      expect(relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: BHANU, state: { reason: { v: { value: "x" } } } })).toEqual({ reason: WIDGET_NOT_YOURS });
+    });
+
+    it("an offline worker: the form says so and can be sent again later", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "Failed.", widget: WIDGET });
+      const back = elements()[1]!;
+      await relay.onWidgetClick({ actionId: back.action_id, value: back.value, userId: PRIYA, triggerId: "T1", channel: DM_PRIYA });
+      const view = slack.of("views.open").at(-1)!.args.view as Record<string, any>;
+      w.client.stop();
+      await waitFor(() => !w.client.connected);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: PRIYA, state: { reason: { v: { value: "x" } } } })).toEqual({ reason: WIDGET_OFFLINE });
+      const again = connect(KEY_A);
+      await waitFor(() => again.got.hello);
+      expect(relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: PRIYA, state: { reason: { v: { value: "x" } } } })).toBeNull();
+      await waitFor(() => again.got.actions.length === 1);
+    });
+
+    it("an edit without a widget takes the buttons off", async () => {
+      const w = await pairPriya();
+      const res = await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "Passed.", widget: WIDGET });
+      await w.client.call("chat.update", { channel: DM_PRIYA, ts: res.ts, text: "Passed.\n_Approved._" });
+      expect(elements(slack.of("chat.update").at(-1)!)).toEqual([]);
+    });
+
+    it("the Home tab goes to the worker; it publishes for its own owner only", async () => {
+      const w = await pairPriya();
+      await relay.onHomeOpened(PRIYA);
+      await waitFor(() => w.got.homeOpened === 1);
+      await w.client.call("relay.publishHome", { home: { title: "Your tickets", sections: [{ title: "Waiting", items: [{ text: "BUG-1", widget: WIDGET }] }] } });
+      const pub = slack.of("views.publish").at(-1)!;
+      expect(pub.args.user_id).toBe(PRIYA);
+      expect(blockProblems(pub.args.view)).toEqual([]);
+      // A user_id the worker slips in is ignored.
+      await w.client.call("relay.publishHome", { user_id: BHANU, home: { title: "x", sections: [] } });
+      expect(slack.of("views.publish").every((c) => c.args.user_id === PRIYA)).toBe(true);
+    });
+
+    it("the Home tab of someone whose worker is offline says so", async () => {
+      db.allow(BHANU);
+      await relay.onHomeOpened(BHANU);
+      expect(JSON.stringify(slack.of("views.publish").at(-1)!.args)).toContain("isn't set up");
+    });
+
+    it("a pasted Jira link gets a private Build it / Test it prompt, once a day, and nothing reaches the worker until clicked", async () => {
+      const w = await pairPriya();
+      await w.client.call("relay.watchLinks", { site: "https://acme.atlassian.net", projects: ["BUG"] });
+      const say = (text: string, user = PRIYA) => relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user, text, ts: ts() });
+      await say("look at https://acme.atlassian.net/browse/BUG-12 please");
+      const prompt = slack.of("chat.postEphemeral").at(-1)!;
+      expect(prompt.args).toMatchObject({ channel: CHAN, user: PRIYA });
+      expect(prompt.args.text).toContain("BUG-12");
+      expect(w.got.requests).toEqual([]);
+      // Again today: no second prompt. Someone else's link, or another site/project: none.
+      const before = slack.of("chat.postEphemeral").length;
+      await say("again https://acme.atlassian.net/browse/BUG-12");
+      await say("https://acme.atlassian.net/browse/BUG-13", BHANU);
+      await say("https://other.atlassian.net/browse/BUG-14");
+      await say("https://acme.atlassian.net/browse/OPS-1");
+      expect(slack.of("chat.postEphemeral").length).toBe(before);
+      const build = (prompt.args.blocks as Array<{ type: string; elements?: Array<Record<string, any>> }>).find((b) => b.type === "actions")!.elements![0]!;
+      await relay.onWidgetClick({ actionId: build.action_id, value: build.value, userId: PRIYA, channel: CHAN });
+      await waitFor(() => w.got.actions.length === 1);
+      expect(w.got.actions[0]!.action).toBe("jira_take");
+      expect(w.got.actions[0]!.ref).toMatch(/^build:BUG-12:C0000001:\d+\.\d+$/);
+    });
   });
 });

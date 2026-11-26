@@ -107,6 +107,13 @@ export function withFooter(text: string, footer: string, opts: { tables?: boolea
   return [...body.slice(0, 49), ...(footer ? [{ type: "context", elements: [{ type: "mrkdwn", text: footer }] }] : [])];
 }
 
+/** Puts widget blocks (buttons, menus) after the message text and before its footer. */
+export function withWidget(blocks: unknown[], widget: unknown[]): unknown[] {
+  if (!widget.length) return blocks;
+  const last = blocks.at(-1) as { type?: string } | undefined;
+  return last?.type === "context" ? [...blocks.slice(0, -1), ...widget, last] : [...blocks, ...widget];
+}
+
 /** Joins footer parts with " · ", skipping empty ones. */
 export function footerOf(...parts: Array<string | undefined>): string {
   return parts.filter((p) => p && p.trim()).join(" · ");

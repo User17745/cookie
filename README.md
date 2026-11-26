@@ -88,7 +88,9 @@ pnpm relay list
 ```
 
 The Slack app comes from [slack-manifest.yaml](slack-manifest.yaml). The tunnel setup is in
-[docs/RELAY.md](docs/RELAY.md#tunnel-setup).
+[docs/RELAY.md](docs/RELAY.md#tunnel-setup). Since v0.17.0 the manifest turns on the Home tab and the
+`app_home_opened` event, for Jira's buttons and Home tab ([docs/JIRA.md](docs/JIRA.md#buttons-and-forms)).
+For an existing app, update it from the manifest (or switch both on by hand), then restart the relay.
 
 ## Running a worker (everyone)
 

@@ -9,7 +9,7 @@ display_information:
   background_color: "#8b5a2b"
 features:
   app_home:
-    home_tab_enabled: false
+    home_tab_enabled: true
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
   bot_user:
@@ -40,7 +40,10 @@ settings:
       - message.groups
       - message.im
       - message.mpim
-  # Buttons on the follow-up ask ("were those for me?"). Socket Mode needs no request URL.
+      # The Home tab (your tickets, with buttons), filled in when you open it.
+      - app_home_opened
+  # Buttons and forms: the follow-up ask ("were those for me?"), private values, and Jira's
+  # sign-off, test, answer and card buttons. Socket Mode needs no request URL.
   interactivity:
     is_enabled: true
   org_deploy_enabled: false

@@ -183,6 +183,33 @@ picked by what the relay offers (it says so in `hello`):
 memory for a moment, in plain text. The tunnel (Cloudflare) and anything after the relay see only
 ciphertext. Prefer the T3 card for anything that must never leave the owner's own machine.
 
+## Widgets
+
+Buttons, menus and forms on the bot's messages, the Home tab, and the private prompt for a pasted Jira
+link (`src/slack/widgets.ts`). On by default (`widgets` in hello); they need interactivity on, and the
+Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slack-manifest.yaml`).
+
+- **A worker never sends blocks.** It sends `widget` on `chat.postMessage` / `chat.update`: buttons,
+  one menu and links from a fixed set of actions (`WIDGET_ACTIONS`), each with its own `ref`. The
+  relay checks it (`cleanWidget`: known actions, a plain `ref`, https links, text cut to Slack's
+  limits and masked like messages) and renders the blocks itself. An edit without `widget` removes
+  the buttons.
+- **Each control carries a random token**, and nothing else. The relay keeps, in memory, the token's
+  owner, action, `ref`, and any form or menu options. On a click it checks the token is live (14
+  days) and that the clicker is the owner. It opens the form if there is one, then sends the worker
+  `{type: "action", event: {action, ref, value?, values?, channel?, ts?}}`. A menu accepts only the
+  options it was shown with. Form values are masked like messages. A form can be sent again if the
+  worker was offline; the worker refuses a second sign-off or answer itself.
+- **After a relay restart** old buttons say they've expired, and typed replies still work.
+- **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
+  answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
+  publishes for that owner only. If the worker is offline, the relay publishes a line saying so.
+- **Link prompts:** a worker sends `relay.watchLinks {site, projects}` (its Jira site and watched
+  projects; repeated every 10 minutes, since the relay keeps it in memory). When its owner posts a
+  link to one of those tickets in a message not meant for the bot, the relay shows the owner alone a
+  private **Build it · Test it · Not now** prompt. This happens once a day per ticket, and is shown
+  instead of the follow-up ask. Nothing reaches the worker unless they click.
+
 ## Slack calls: the allow-list
 
 Workers can only make these calls, each checked against the key's owner (`O`):
@@ -203,7 +230,10 @@ Workers can only make these calls, each checked against the key's owner (`O`):
   exception is the owner's own 1:1 DM with the bot, where only they can see the message, so the
   name is left out (otherwise every short inline bubble would carry it).
 - Every call is rebuilt from an explicit list of arguments per method. Nothing else the worker
-  sends (`username`, `icon_url`, `blocks`, `as_user`…) is passed on.
+  sends (`username`, `icon_url`, `blocks`, `as_user`…) is passed on. Buttons come only from a
+  `widget` the relay checks and renders itself (see "Widgets").
+- `relay.publishHome` publishes only for the worker's own owner; `relay.watchLinks` only sets what
+  that owner's own messages are checked for.
 - `channel` must be a conversation ID (C/G/D). A user ID would let `chat.postMessage` open a DM
   with anyone, bypassing the `conversations.open` rule.
 - File downloads resolve the file through `files.info`, check the owner is in a conversation it's
@@ -259,6 +289,8 @@ relay → worker  {type:"request", id, trigger:"dm"|"mention"|"solo", messages:[
 worker → relay  {type:"ack", id}                            // got the request; stop holding it
 worker → relay  {type:"call", id, method, args}             // allow-listed Slack call
 relay → worker  {type:"result", id, ok, data | error}
+relay → worker  {type:"action", id, event:{action, ref, value?, values?, channel?, ts?}}   // the owner used a widget
+relay → worker  {type:"homeOpened"}                         // the owner opened the Home tab
 ```
 
 - **Pairing needs no separate message:** a connection whose key hash the relay doesn't know gets

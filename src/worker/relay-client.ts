@@ -10,6 +10,7 @@ import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
 import { CLOSE, type RelayFeatures, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
 import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
+import type { WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
 
 const CALL_TIMEOUT_MS = 30_000;
@@ -59,6 +60,10 @@ export interface RelayClientOptions {
   onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
   onPairCode: (code: string, expiresAt: number) => void;
   onRequest: (req: WorkerRequest) => void;
+  /** The owner used a widget on one of this worker's messages. */
+  onAction?: (event: WidgetEvent) => void;
+  /** The owner opened the bot's Home tab. */
+  onHomeOpened?: () => void;
   /** The relay closed for good (key revoked or unpaired); the worker should stop. */
   onFatal?: (reason: string) => void;
   log?: (msg: string) => void;
@@ -81,7 +86,7 @@ export class RelayClient implements SlackTransport {
   #ready = false;
 
   constructor(opts: RelayClientOptions) {
-    this.#o = { log: (m) => console.log(`${brand.tag} ${m}`), onFatal: () => {}, onSecret: async () => false, deadAfterMs: DEAD_AFTER_MS, ...opts };
+    this.#o = { log: (m) => console.log(`${brand.tag} ${m}`), onFatal: () => {}, onSecret: async () => false, onAction: () => {}, onHomeOpened: () => {}, deadAfterMs: DEAD_AFTER_MS, ...opts };
     this.#addr = relayAddresses(opts.url);
   }
 
@@ -172,6 +177,12 @@ export class RelayClient implements SlackTransport {
         this.#seen.push(msg.id);
         if (this.#seen.length > SEEN_IDS) this.#seen.shift();
         this.#o.onRequest({ id: msg.id, trigger: msg.trigger, messages: msg.messages, ...(msg.solo ? { solo: true } : {}) });
+        return;
+      case "action":
+        if (msg.event && typeof msg.event === "object") this.#o.onAction(msg.event);
+        return;
+      case "homeOpened":
+        this.#o.onHomeOpened();
         return;
       case "result": {
         const p = this.#pending.get(msg.id);

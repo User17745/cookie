@@ -12,7 +12,8 @@ import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
 import { CLOSE, pickMessage, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
-import { footerOf, withFooter } from "../slack/blocks.ts";
+import { footerOf, withFooter, withWidget } from "../slack/blocks.ts";
+import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
@@ -51,6 +52,11 @@ export interface RelayOptions {
    * customer detail) through a Slack form. On by default; needs interactivity on.
    */
   secretForm?: boolean;
+  /**
+   * Buttons, menus and forms on workers' messages, the Home tab and link prompts (src/slack/widgets.ts).
+   * On by default; needs interactivity on (and, for the Home tab, the app_home_opened event).
+   */
+  widgets?: boolean;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -158,13 +164,20 @@ export class Relay {
   readonly #askFor = new Map<string, string>();
   /** Private-value asks by random id. */
   readonly #secretAsks = new Map<string, SecretAsk>();
+  /** Buttons and forms on workers' messages: tokens and templates (in memory only). */
+  readonly #kit: WidgetKit;
+  /** Jira links each owner's worker wants a prompt for (sent by the worker on each connect). */
+  readonly #linkWatch = new Map<string, { site: string; projects: string[] }>();
+  /** Link prompts already shown: `${owner}:${key}:${day}`, so one ticket prompts once a day. */
+  readonly #linkPrompted = new Set<string>();
   #timers: NodeJS.Timeout[] = [];
   #persona: { username?: string; icon_url?: string } | null;
   /** The bot's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
   #signatureEmoji: string | undefined;
 
   constructor(opts: RelayOptions) {
-    this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), followUpAsk: true, secretForm: true, ...opts };
+    this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), followUpAsk: true, secretForm: true, widgets: true, ...opts };
+    this.#kit = new WidgetKit(this.#o.now);
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
     this.#signatureEmoji = opts.signatureEmoji;
     this.#o.db.allow(opts.adminId);
@@ -264,7 +277,7 @@ export class Relay {
     // One live connection per key: a second one replaces the first.
     const old = this.#conns.get(owner);
     const conn: Conn = { ws, keyHash, owner, alive: true, unacked: new Map() };
-    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, botHandle: brand.handle, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm } });
+    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, botHandle: brand.handle, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm, widgets: !!this.#o.widgets } });
     this.#conns.set(owner, conn);
     if (old) old.ws.close(CLOSE.replaced, "replaced by a newer connection");
     ws.on("pong", () => (conn.alive = true));
@@ -345,6 +358,8 @@ export class Relay {
   /** Checks a worker's call against its owner, then makes it. Public for tests. */
   async callFor(owner: string, method: string, args: unknown): Promise<unknown> {
     if (method === "relay.askSecret") return this.#askSecret(owner, args);
+    if (method === "relay.publishHome") return this.#publishHome(owner, args);
+    if (method === "relay.watchLinks") return this.#watchLinks(owner, args);
     const name = await this.#name(owner);
     const vetted = await vetCall(method, args, {
       owner: { id: owner, name },
@@ -352,7 +367,10 @@ export class Relay {
       postOwner: (channel, ts) => this.#o.db.postOwner(channel, ts),
     });
     if (vetted.method === "chat.postMessage" || vetted.method === "chat.update") {
-      const { footer, ...rest } = vetted.args;
+      const { footer, widget, ...rest } = vetted.args;
+      // Buttons only when they're on; tokens are made fresh for each post or edit. An edit without a
+      // widget removes the buttons (that's how a worker retires them).
+      const controls = this.#o.widgets && widget ? this.#kit.blocks(owner, widget as Widget) : [];
       // Personal details are masked on the way out too, so an agent can't post them to Slack.
       rest.text = redactText(String(rest.text));
       // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
@@ -361,11 +379,11 @@ export class Relay {
       const foot = footerOf(typeof footer === "string" ? footer : undefined, label);
       let res;
       try {
-        res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot) });
+        res = await this.#post(vetted.method, { ...rest, blocks: withWidget(withFooter(String(rest.text), foot), controls) });
       } catch (err) {
-        // If Slack ever rejects a table block, send the reply as plain text rather than lose it.
+        // If Slack ever rejects a table or a widget, send the reply as plain text rather than lose it.
         if (!/invalid_blocks/.test(slackErrorCode(err) ?? "")) throw err;
-        this.#o.log(`Slack rejected the message blocks (${slackErrorCode(err)}); sending without tables`);
+        this.#o.log(`Slack rejected the message blocks (${slackErrorCode(err)}); sending without tables or buttons`);
         res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot, { tables: false }) });
       }
       if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
@@ -480,7 +498,11 @@ export class Relay {
       if (UNPAIR.test(text)) return this.#unpair(m);
     }
     const d = await decide(m, { botUserId: this.#o.botUserId, hasOpenBatch: (k) => this.#batcher.has(k), isSolo: (c) => this.#isSolo(c) });
-    if (d.kind === "ignore") return this.#maybeFollowUp(m);
+    if (d.kind === "ignore") {
+      // A pasted Jira link gets a private prompt instead of the follow-up ask, not both.
+      if (await this.#linkPrompt(m)) return;
+      return this.#maybeFollowUp(m);
+    }
     // A tag settles it: untagged messages waiting to be asked about, or an open ask, are dropped.
     // The worker reads the whole thread anyway, so nothing the person wrote is lost.
     if (d.kind === "collect") this.#cancelAsk(batchKey(m));
@@ -701,6 +723,116 @@ export class Relay {
       .catch(() => {});
   }
 
+  // ---- Widgets: buttons, menus and forms on workers' messages --------------------------------
+  // A worker describes a widget from a fixed set; the relay renders it (src/slack/widgets.ts) with a
+  // random token per control. A click from anyone but the owner is refused; the owner's reaches their
+  // worker as an `action`. Form values are masked like messages before they leave the relay. Tokens
+  // and form templates live in memory only, so after a relay restart old buttons say they've expired.
+
+  /** A widget button or menu was used. `triggerId` (3 s) opens a form at once if the button has one. */
+  async onWidgetClick(c: { actionId: string; value?: string; userId: string; triggerId?: string; channel?: string; ts?: string }): Promise<void> {
+    const out = this.#kit.click(c);
+    if (!out) return; // a link button: Slack opened the page
+    if (out.kind === "form") {
+      await this.#o.slack.call("views.open", { trigger_id: c.triggerId, view: out.view }).catch((err) => this.#o.log("couldn't open a widget form", slackErrorCode(err) ?? err));
+      return;
+    }
+    if (out.kind === "notice") return this.#widgetNotice(c.userId, c.channel, c.triggerId, out.text);
+    if (out.event.action === "dismiss") return; // the prompt is removed by the caller
+    if (!this.#sendAction(out.owner, out.event)) await this.#widgetNotice(c.userId, c.channel, c.triggerId, WIDGET_OFFLINE);
+  }
+
+  /** A widget form was submitted. Returns field errors to show, or null to close it. */
+  onWidgetSubmit(s: { privateMetadata: string; userId: string; state: Record<string, Record<string, { value?: string | null; selected_option?: { value?: string } | null }>> }): Record<string, string> | null {
+    const out = this.#kit.submit(s);
+    if (out.kind === "errors") return out.errors;
+    // Typed text is masked before it reaches the worker, the same as a message.
+    const values = Object.fromEntries(Object.entries(out.event.values ?? {}).map(([k, v]) => [k, redactText(v)]));
+    if (!this.#sendAction(out.owner, { ...out.event, values })) return { [Object.keys(s.state)[0] ?? "f0"]: WIDGET_OFFLINE };
+    return null;
+  }
+
+  #sendAction(owner: string, event: WidgetEvent): boolean {
+    const conn = this.#conns.get(owner);
+    if (!conn || !this.#stillValid(conn)) return false;
+    return this.#send(conn.ws, { type: "action", id: randomUUID(), event });
+  }
+
+  async #widgetNotice(user: string, channel: string | undefined, triggerId: string | undefined, text: string): Promise<void> {
+    if (channel) {
+      await this.#o.slack.call("chat.postEphemeral", { channel, user, text }).catch(() => {});
+      return;
+    }
+    // On the Home tab there's no channel: a small window says it.
+    if (triggerId) {
+      await this.#o.slack
+        .call("views.open", { trigger_id: triggerId, view: { type: "modal", title: { type: "plain_text", text: brand.name.slice(0, 24) }, close: { type: "plain_text", text: "OK" }, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] } })
+        .catch(() => {});
+    }
+  }
+
+  /** The owner opened the bot's Home tab: their worker publishes it, or a static view says why not. */
+  async onHomeOpened(user: string): Promise<void> {
+    if (!this.#o.widgets) return;
+    const conn = this.#conns.get(user);
+    if (conn && this.#stillValid(conn) && this.#send(conn.ws, { type: "homeOpened" })) return;
+    const why = this.#o.db.isAllowed(user) && this.#o.db.hasKey(user) ? relayLines.homeOffline : relayLines.notSetUp(this.#o.guideUrl);
+    await this.#o.slack
+      .call("views.publish", { user_id: user, view: { type: "home", blocks: [{ type: "section", text: { type: "mrkdwn", text: why } }] } })
+      .catch((err) => this.#o.log("home tab publish failed", slackErrorCode(err) ?? err));
+  }
+
+  /** A worker's Home tab: only ever published for that worker's own owner. */
+  async #publishHome(owner: string, raw: unknown): Promise<{ ok: true }> {
+    if (!this.#o.widgets) throw new PolicyError("widgets_off");
+    let home;
+    try {
+      home = cleanHome((raw as { home?: unknown } | null)?.home, redactText);
+    } catch (err) {
+      throw new PolicyError(`invalid_arguments: ${(err as Error).message}`);
+    }
+    await this.#o.slack.call("views.publish", { user_id: owner, view: this.#kit.homeView(owner, home) });
+    return { ok: true };
+  }
+
+  /** Which Jira links this owner wants a prompt for (their site and watched projects). */
+  #watchLinks(owner: string, raw: unknown): { ok: true } {
+    const a = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const site = typeof a.site === "string" && /^https:\/\/[\w.-]+$/.test(a.site) ? a.site : "";
+    const projects = Array.isArray(a.projects) ? a.projects.filter((p): p is string => typeof p === "string" && /^[A-Z][A-Z0-9_]{0,20}$/.test(p)).slice(0, 50) : [];
+    if (!site || !projects.length) this.#linkWatch.delete(owner);
+    else this.#linkWatch.set(owner, { site, projects });
+    return { ok: true };
+  }
+
+  /**
+   * The owner pasted a link to a ticket in a watched project (not to the bot): a private prompt with
+   * Build it / Test it. Only the sender's own worker, only their own message, at most once a day per
+   * ticket. Nothing reaches the worker unless they click. True when a prompt was shown.
+   */
+  async #linkPrompt(m: SlackMessage): Promise<boolean> {
+    if (!this.#o.widgets || m.channel_type === "im" || !m.user) return false;
+    const watch = this.#linkWatch.get(m.user);
+    if (!watch || !this.#conns.has(m.user)) return false;
+    const day = new Date(this.#o.now()).toISOString().slice(0, 10);
+    const key = linkedTickets(m.text ?? "", watch.site, watch.projects).find((k) => !this.#linkPrompted.has(`${m.user}:${k}:${day}`));
+    if (!key) return false;
+    this.#linkPrompted.add(`${m.user}:${key}:${day}`);
+    const where = m.thread_ts ?? m.ts;
+    const widget: Widget = {
+      buttons: [
+        { action: "jira_take", label: relayLines.linkBuild, ref: `build:${key}:${m.channel}:${where}`, style: "primary" },
+        { action: "jira_take", label: relayLines.linkTest, ref: `test:${key}:${m.channel}:${where}` },
+        { action: "dismiss", label: relayLines.linkDismiss, ref: "dismiss" },
+      ],
+    };
+    const text = relayLines.linkPrompt(key);
+    await this.#o.slack
+      .call("chat.postEphemeral", { channel: m.channel, user: m.user, ...(m.thread_ts ? { thread_ts: m.thread_ts } : {}), text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }, ...this.#kit.blocks(m.user, widget)] })
+      .catch((err) => this.#o.log("link prompt failed", slackErrorCode(err) ?? err));
+    return true;
+  }
+
   /** Reacts after a short, human-feeling pause. Never blocks or fails the message's handling. */
   async #react(m: SlackMessage, name: string): Promise<void> {
     const delay = (this.#o.reactionDelayMs ?? (() => reactionDelayMs()))();
@@ -760,6 +892,8 @@ export class Relay {
   /** Drops queued requests whose worker didn't come back in time, telling the person. */
   async sweep(): Promise<void> {
     const now = this.#o.now();
+    this.#kit.sweep();
+    if (this.#linkPrompted.size > 10_000) this.#linkPrompted.clear();
     for (const [id, ask] of this.#asks) {
       if (ask.expiresAt > now) continue;
       this.#asks.delete(id);

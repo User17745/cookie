@@ -1,0 +1,467 @@
+// Buttons, menus and forms on the bot's messages (docs/RELAY.md, "Widgets").
+//
+// A worker never sends Slack blocks: it describes a widget from a fixed set (these types), and
+// whoever holds the Slack connection (the relay, or a standalone worker's own app) turns it into
+// blocks with `WidgetKit`. Each button carries only a random token. On a click the kit checks the
+// token is live and that the person clicking is the widget's owner, opens a form if the button has
+// one, and hands the worker a typed event: the action, the worker's own `ref`, and the form's values.
+// Nothing in a click is trusted beyond the token lookup.
+import { randomUUID } from "node:crypto";
+
+/** What a widget can do. Fixed, so a worker can't make the bot show arbitrary controls. */
+export const WIDGET_ACTIONS = [
+  "jira_approve",
+  "jira_send_back",
+  "jira_test",
+  "jira_remind",
+  "jira_answer",
+  "jira_unfollow",
+  "jira_move",
+  "jira_take",
+  "dismiss",
+] as const;
+export type WidgetAction = (typeof WIDGET_ACTIONS)[number];
+
+/** A form a button opens. Values come back keyed by field id. */
+export interface WidgetForm {
+  title: string;
+  submit: string;
+  /** A line above the fields. */
+  intro?: string;
+  fields: Array<{
+    id: string;
+    label: string;
+    /** Free text (multiline), or one of `choices`. */
+    choices?: string[];
+    initial?: string;
+    optional?: boolean;
+  }>;
+}
+
+export interface WidgetButton {
+  action: WidgetAction;
+  label: string;
+  /** The worker's own reference (what the button is for); handed back on the click. */
+  ref: string;
+  style?: "primary" | "danger";
+  /** Opens this form first; the event carries its values. */
+  form?: WidgetForm;
+  /** Asks "are you sure?" before acting. */
+  confirm?: { title: string; text: string; yes: string };
+}
+
+/** A link button (opens a page; nothing reaches the worker). */
+export interface WidgetLink {
+  label: string;
+  url: string;
+}
+
+export interface WidgetMenu {
+  action: WidgetAction;
+  placeholder: string;
+  ref: string;
+  options: Array<{ label: string; value: string }>;
+  confirm?: { title: string; text: string; yes: string };
+}
+
+export interface Widget {
+  buttons?: WidgetButton[];
+  links?: WidgetLink[];
+  menu?: WidgetMenu;
+}
+
+/** The Home tab: titled sections of items, each a line of text and its widget. */
+export interface HomeSpec {
+  title: string;
+  sections: Array<{ title: string; empty?: string; items: Array<{ text: string; widget?: Widget }> }>;
+  note?: string;
+}
+
+/** What reaches the worker when its owner uses a widget. */
+export interface WidgetEvent {
+  action: WidgetAction;
+  ref: string;
+  /** The menu choice, or form values by field id. */
+  value?: string;
+  values?: Record<string, string>;
+  /** The message the widget sits on (absent on the Home tab). */
+  channel?: string;
+  ts?: string;
+}
+
+/** What the kit wants done after a click. */
+export type ClickOutcome =
+  | { kind: "deliver"; owner: string; event: WidgetEvent }
+  | { kind: "form"; view: Record<string, unknown> }
+  | { kind: "notice"; text: string };
+
+// Slack's limits (docs.slack.dev, Block Kit reference). Text over a limit is cut, never refused.
+export const LIMITS = {
+  buttonText: 75,
+  buttonValue: 2000,
+  url: 3000,
+  actionsElements: 25,
+  optionText: 75,
+  optionValue: 150,
+  options: 100,
+  placeholder: 150,
+  confirmTitle: 100,
+  confirmText: 300,
+  confirmButton: 30,
+  modalTitle: 24,
+  modalButton: 24,
+  inputLabel: 2000,
+  inputValue: 3000,
+  sectionText: 3000,
+  viewBlocks: 100,
+  privateMetadata: 3000,
+} as const;
+
+/** Live tokens are dropped after this long; an older click says the button has expired. */
+export const TOKEN_TTL_MS = 14 * 24 * 3600_000;
+const MAX_TOKENS = 20_000;
+const MAX_FIELDS = 10;
+const REF = /^[\w.:@/-]{1,200}$/;
+const URL_OK = /^https:\/\/[^\s<>|]+$/;
+/** Bolt action ids: one pattern routes them all. */
+export const WIDGET_ACTION_ID = /^w:(button|menu|link):\d+$/;
+export const WIDGET_VIEW = "widget_form";
+
+const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const plain = (text: string, n: number) => ({ type: "plain_text", text: cut(text.replace(/\s+/g, " ").trim() || " ", n), emoji: true });
+
+interface Token {
+  owner: string;
+  action: WidgetAction;
+  ref: string;
+  form?: WidgetForm;
+  /** Menu option values, so a forged value can't be sent. */
+  values?: string[];
+  at: number;
+}
+
+/**
+ * Checks a widget a worker sent (anything it sends is untrusted) and returns it cleaned, or throws.
+ * `mask` runs over every piece of text shown, as the relay masks message text.
+ */
+export function cleanWidget(raw: unknown, mask: (s: string) => string = (s) => s): Widget {
+  if (!raw || typeof raw !== "object") throw new Error("invalid widget");
+  const w = raw as Record<string, unknown>;
+  const text = (v: unknown, n: number) => (typeof v === "string" && v.trim() ? cut(mask(v), n) : null);
+  const action = (v: unknown) => {
+    if (typeof v !== "string" || !(WIDGET_ACTIONS as readonly string[]).includes(v)) throw new Error("invalid widget action");
+    return v as WidgetAction;
+  };
+  const ref = (v: unknown) => {
+    if (typeof v !== "string" || !REF.test(v)) throw new Error("invalid widget ref");
+    return v;
+  };
+  const confirm = (v: unknown) => {
+    if (!v || typeof v !== "object") return undefined;
+    const c = v as Record<string, unknown>;
+    const title = text(c.title, LIMITS.confirmTitle);
+    const body = text(c.text, LIMITS.confirmText);
+    const yes = text(c.yes, LIMITS.confirmButton);
+    return title && body && yes ? { title, text: body, yes } : undefined;
+  };
+  const form = (v: unknown): WidgetForm | undefined => {
+    if (!v || typeof v !== "object") return undefined;
+    const f = v as Record<string, unknown>;
+    const fields = (Array.isArray(f.fields) ? f.fields : [])
+      .slice(0, MAX_FIELDS)
+      .map((x, i) => {
+        const o = (x ?? {}) as Record<string, unknown>;
+        const label = text(o.label, LIMITS.inputLabel);
+        if (!label) return null;
+        const choices = Array.isArray(o.choices)
+          ? o.choices
+              .map((c) => text(c, LIMITS.optionText))
+              .filter((c): c is string => !!c)
+              .slice(0, LIMITS.options)
+          : [];
+        return {
+          id: typeof o.id === "string" && /^\w{1,40}$/.test(o.id) ? o.id : `f${i}`,
+          label,
+          ...(choices.length ? { choices } : {}),
+          ...(text(o.initial, LIMITS.inputValue) ? { initial: text(o.initial, LIMITS.inputValue)! } : {}),
+          ...(o.optional === true ? { optional: true } : {}),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => !!x);
+    if (!fields.length) throw new Error("invalid widget form");
+    return {
+      title: text(f.title, LIMITS.modalTitle) ?? "Reply",
+      submit: text(f.submit, LIMITS.modalButton) ?? "Send",
+      ...(text(f.intro, LIMITS.sectionText) ? { intro: text(f.intro, LIMITS.sectionText)! } : {}),
+      fields,
+    };
+  };
+  const buttons = (Array.isArray(w.buttons) ? w.buttons : []).slice(0, 10).map((b) => {
+    const o = (b ?? {}) as Record<string, unknown>;
+    return {
+      action: action(o.action),
+      label: text(o.label, LIMITS.buttonText) ?? "OK",
+      ref: ref(o.ref),
+      ...(o.style === "primary" || o.style === "danger" ? { style: o.style } : {}),
+      ...(form(o.form) ? { form: form(o.form) } : {}),
+      ...(confirm(o.confirm) ? { confirm: confirm(o.confirm) } : {}),
+    } as WidgetButton;
+  });
+  const links = (Array.isArray(w.links) ? w.links : [])
+    .slice(0, 5)
+    .map((l) => {
+      const o = (l ?? {}) as Record<string, unknown>;
+      const url = typeof o.url === "string" && URL_OK.test(o.url) && o.url.length <= LIMITS.url ? o.url : null;
+      return url ? { label: text(o.label, LIMITS.buttonText) ?? "Open", url } : null;
+    })
+    .filter((l): l is WidgetLink => !!l);
+  let menu: WidgetMenu | undefined;
+  if (w.menu && typeof w.menu === "object") {
+    const m = w.menu as Record<string, unknown>;
+    const options = (Array.isArray(m.options) ? m.options : [])
+      .map((x) => {
+        const o = (x ?? {}) as Record<string, unknown>;
+        const label = text(o.label, LIMITS.optionText);
+        const value = typeof o.value === "string" && o.value.length <= LIMITS.optionValue && o.value.trim() ? o.value : null;
+        return label && value ? { label, value } : null;
+      })
+      .filter((o): o is { label: string; value: string } => !!o)
+      .slice(0, LIMITS.options);
+    if (options.length) menu = { action: action(m.action), placeholder: text(m.placeholder, LIMITS.placeholder) ?? "Choose…", ref: ref(m.ref), options, ...(confirm(m.confirm) ? { confirm: confirm(m.confirm) } : {}) };
+  }
+  return { ...(buttons.length ? { buttons } : {}), ...(links.length ? { links } : {}), ...(menu ? { menu } : {}) };
+}
+
+/** Same as cleanWidget for a Home tab spec. */
+export function cleanHome(raw: unknown, mask: (s: string) => string = (s) => s): HomeSpec {
+  if (!raw || typeof raw !== "object") throw new Error("invalid home");
+  const h = raw as Record<string, unknown>;
+  const text = (v: unknown, n: number) => (typeof v === "string" && v.trim() ? cut(mask(v), n) : "");
+  const sections = (Array.isArray(h.sections) ? h.sections : []).slice(0, 6).map((s) => {
+    const o = (s ?? {}) as Record<string, unknown>;
+    return {
+      title: text(o.title, 150),
+      ...(text(o.empty, 300) ? { empty: text(o.empty, 300) } : {}),
+      items: (Array.isArray(o.items) ? o.items : []).slice(0, 12).map((it) => {
+        const i = (it ?? {}) as Record<string, unknown>;
+        return { text: text(i.text, LIMITS.sectionText) || " ", ...(i.widget ? { widget: cleanWidget(i.widget, mask) } : {}) };
+      }),
+    };
+  });
+  return { title: text(h.title, 150) || "Home", sections, ...(text(h.note, 1000) ? { note: text(h.note, 1000) } : {}) };
+}
+
+/**
+ * Turns widgets into Slack blocks and clicks back into events. One per Slack connection (the relay,
+ * or a standalone worker). Tokens live in memory: after a restart, old buttons say they've expired,
+ * and a typed reply (`approve`, `test`…) still works.
+ */
+export class WidgetKit {
+  readonly #tokens = new Map<string, Token>();
+  readonly #now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
+
+  #token(t: Omit<Token, "at">): string {
+    if (this.#tokens.size >= MAX_TOKENS) this.sweep(true);
+    const id = randomUUID();
+    this.#tokens.set(id, { ...t, at: this.#now() });
+    return id;
+  }
+
+  /** Forgets expired tokens; `force` also drops the oldest half when the map is full. */
+  sweep(force = false): void {
+    const now = this.#now();
+    for (const [id, t] of this.#tokens) if (now - t.at > TOKEN_TTL_MS) this.#tokens.delete(id);
+    if (force && this.#tokens.size >= MAX_TOKENS) [...this.#tokens.keys()].slice(0, MAX_TOKENS / 2).forEach((id) => this.#tokens.delete(id));
+  }
+
+  /** An actions block for this owner's widget (empty when there's nothing to show). */
+  blocks(owner: string, w: Widget): unknown[] {
+    const elements: unknown[] = [];
+    let n = 0;
+    for (const b of w.buttons ?? []) {
+      const value = this.#token({ owner, action: b.action, ref: b.ref, form: b.form });
+      elements.push({
+        type: "button",
+        action_id: `w:button:${n++}`,
+        text: plain(b.label, LIMITS.buttonText),
+        value,
+        ...(b.style ? { style: b.style } : {}),
+        ...(b.confirm ? { confirm: confirmObject(b.confirm) } : {}),
+      });
+    }
+    if (w.menu?.options.length) {
+      const value = this.#token({ owner, action: w.menu.action, ref: w.menu.ref, values: w.menu.options.map((o) => o.value) });
+      elements.push({
+        type: "static_select",
+        action_id: `w:menu:${n++}`,
+        placeholder: plain(w.menu.placeholder, LIMITS.placeholder),
+        // The token rides in each option's value; Slack sends back the chosen one.
+        options: w.menu.options.map((o, i) => ({ text: plain(o.label, LIMITS.optionText), value: `${value}|${i}` })),
+        ...(w.menu.confirm ? { confirm: confirmObject(w.menu.confirm) } : {}),
+      });
+    }
+    for (const l of w.links ?? []) elements.push({ type: "button", action_id: `w:link:${n++}`, text: plain(l.label, LIMITS.buttonText), url: l.url });
+    return elements.length ? [{ type: "actions", elements: elements.slice(0, LIMITS.actionsElements) }] : [];
+  }
+
+  /**
+   * A click on a widget button or menu. `value` is the element's value (a button's token, or a menu
+   * option's `token|index`); link buttons have none and need nothing done.
+   */
+  click(c: { actionId: string; value?: string; userId: string; channel?: string; ts?: string }): ClickOutcome | null {
+    if (/^w:link:/.test(c.actionId) || !c.value) return null;
+    const [id, index] = c.value.split("|");
+    const t = this.#live(id!);
+    if (typeof t === "string") return { kind: "notice", text: t };
+    if (t.owner !== c.userId) return { kind: "notice", text: WIDGET_NOT_YOURS };
+    const where = { ...(c.channel ? { channel: c.channel } : {}), ...(c.ts ? { ts: c.ts } : {}) };
+    if (t.values) {
+      const value = t.values[Number(index)];
+      if (value === undefined) return { kind: "notice", text: WIDGET_EXPIRED };
+      return { kind: "deliver", owner: t.owner, event: { action: t.action, ref: t.ref, value, ...where } };
+    }
+    if (t.form) return { kind: "form", view: this.#formView(id!, t.form, where) };
+    return { kind: "deliver", owner: t.owner, event: { action: t.action, ref: t.ref, ...where } };
+  }
+
+  /** A widget form was submitted. Returns the event to deliver, or field errors to show. */
+  submit(s: { privateMetadata: string; userId: string; state: Record<string, Record<string, { value?: string | null; selected_option?: { value?: string } | null }>> }):
+    | { kind: "deliver"; owner: string; event: WidgetEvent }
+    | { kind: "errors"; errors: Record<string, string> } {
+    let meta: { id?: string; channel?: string; ts?: string } = {};
+    try {
+      meta = JSON.parse(s.privateMetadata) as typeof meta;
+    } catch {
+      // fall through: an unknown form
+    }
+    const t = this.#live(String(meta.id ?? ""));
+    // Errors show on a field of the form that was open.
+    const first = Object.keys(s.state)[0] ?? "f0";
+    if (typeof t === "string") return { kind: "errors", errors: { [first]: t } };
+    if (t.owner !== s.userId || !t.form) return { kind: "errors", errors: { [first]: WIDGET_NOT_YOURS } };
+    const values: Record<string, string> = {};
+    for (const f of t.form.fields) {
+      const cell = s.state[f.id]?.v;
+      const v = f.choices ? (f.choices[Number(cell?.selected_option?.value)] ?? "") : (cell?.value ?? "");
+      if (v.trim()) values[f.id] = v.slice(0, LIMITS.inputValue);
+    }
+    // The token stays live: if delivery fails the owner can send the form again, and the worker
+    // refuses a second sign-off or answer for the same round itself.
+    return {
+      kind: "deliver",
+      owner: t.owner,
+      event: { action: t.action, ref: t.ref, values, ...(meta.channel ? { channel: meta.channel } : {}), ...(meta.ts ? { ts: meta.ts } : {}) },
+    };
+  }
+
+  /** The Home tab view. */
+  homeView(owner: string, h: HomeSpec): Record<string, unknown> {
+    const blocks: unknown[] = [{ type: "header", text: plain(h.title, 150) }];
+    for (const s of h.sections) {
+      if (blocks.length > LIMITS.viewBlocks - 6) break;
+      blocks.push({ type: "divider" }, { type: "section", text: { type: "mrkdwn", text: `*${cut(s.title, 150)}*` } });
+      if (!s.items.length && s.empty) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: cut(s.empty, 300) }] });
+      for (const it of s.items) {
+        if (blocks.length > LIMITS.viewBlocks - 3) break;
+        blocks.push({ type: "section", text: { type: "mrkdwn", text: cut(it.text, LIMITS.sectionText) } });
+        if (it.widget) blocks.push(...this.blocks(owner, it.widget));
+      }
+    }
+    if (h.note) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: cut(h.note, 1000) }] });
+    return { type: "home", blocks: blocks.slice(0, LIMITS.viewBlocks) };
+  }
+
+  #live(id: string): Token | string {
+    const t = this.#tokens.get(id);
+    if (!t || this.#now() - t.at > TOKEN_TTL_MS) return WIDGET_EXPIRED;
+    return t;
+  }
+
+  #formView(id: string, f: WidgetForm, where: { channel?: string; ts?: string }): Record<string, unknown> {
+    return {
+      type: "modal",
+      callback_id: WIDGET_VIEW,
+      // Only the token and where the message is: never anything typed.
+      private_metadata: JSON.stringify({ id, ...where }).slice(0, LIMITS.privateMetadata),
+      title: plain(f.title, LIMITS.modalTitle),
+      submit: plain(f.submit, LIMITS.modalButton),
+      close: plain("Cancel", LIMITS.modalButton),
+      blocks: [
+        ...(f.intro ? [{ type: "section", text: { type: "mrkdwn", text: cut(f.intro, LIMITS.sectionText) } }] : []),
+        ...f.fields.map((x) => ({
+          type: "input",
+          block_id: x.id,
+          optional: !!x.optional,
+          label: plain(x.label, LIMITS.inputLabel),
+          element: x.choices
+            ? { type: "static_select", action_id: "v", placeholder: plain("Choose…", LIMITS.placeholder), options: x.choices.map((c, i) => ({ text: plain(c, LIMITS.optionText), value: String(i) })) }
+            : { type: "plain_text_input", action_id: "v", multiline: true, max_length: LIMITS.inputValue, ...(x.initial ? { initial_value: x.initial } : {}) },
+        })),
+      ].slice(0, LIMITS.viewBlocks),
+    };
+  }
+}
+
+function confirmObject(c: { title: string; text: string; yes: string }) {
+  return { title: plain(c.title, LIMITS.confirmTitle), text: plain(c.text, LIMITS.confirmText), confirm: plain(c.yes, LIMITS.confirmButton), deny: plain("Cancel", LIMITS.confirmButton) };
+}
+
+/**
+ * Jira ticket keys linked in a message (`https://<site>/browse/KEY-1`), for the projects a worker
+ * watches. Only links: a bare "BUG-1" in chat is too common to prompt about.
+ */
+export function linkedTickets(text: string, site: string, projects: string[]): string[] {
+  const host = site.replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase();
+  const keys = new Set<string>();
+  for (const m of text.matchAll(/https?:\/\/([\w.-]+)\/browse\/([A-Z][A-Z0-9_]+-\d+)/g)) {
+    if (m[1]!.toLowerCase() === host && projects.includes(m[2]!.split("-")[0]!)) keys.add(m[2]!);
+  }
+  return [...keys];
+}
+
+export const WIDGET_EXPIRED = "This button has expired. Reply in the thread instead (for example `approve` or `test`).";
+export const WIDGET_NOT_YOURS = "This button is for the person whose agent posted it.";
+export const WIDGET_OFFLINE = "Your agent's machine is offline, so nothing happened. Try again once it's back.";
+
+/**
+ * Checks rendered blocks against Slack's limits (for tests: every block the kit makes must pass).
+ * Returns the problems found.
+ */
+export function blockProblems(blocks: unknown, path = "blocks"): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown, p: string, parent?: Record<string, unknown>) => {
+    if (Array.isArray(v)) return v.forEach((x, i) => walk(x, `${p}[${i}]`, parent));
+    if (!v || typeof v !== "object") return;
+    const o = v as Record<string, unknown>;
+    const len = (x: unknown) => (typeof x === "object" && x && typeof (x as { text?: unknown }).text === "string" ? ((x as { text: string }).text.length) : 0);
+    if (o.type === "actions" && Array.isArray(o.elements) && o.elements.length > LIMITS.actionsElements) out.push(`${p}: too many elements`);
+    if (o.type === "button") {
+      if (len(o.text) > LIMITS.buttonText) out.push(`${p}: button text`);
+      if (typeof o.value === "string" && o.value.length > LIMITS.buttonValue) out.push(`${p}: button value`);
+    }
+    if (o.type === "static_select" && Array.isArray(o.options)) {
+      if (o.options.length > LIMITS.options) out.push(`${p}: too many options`);
+      for (const opt of o.options as Array<Record<string, unknown>>) {
+        if (len(opt.text) > LIMITS.optionText) out.push(`${p}: option text`);
+        if (typeof opt.value === "string" && opt.value.length > LIMITS.optionValue) out.push(`${p}: option value`);
+      }
+    }
+    if (o.type === "modal") {
+      if (len(o.title) > LIMITS.modalTitle || len(o.submit) > LIMITS.modalButton || len(o.close) > LIMITS.modalButton) out.push(`${p}: modal title/buttons`);
+      if (typeof o.private_metadata === "string" && o.private_metadata.length > LIMITS.privateMetadata) out.push(`${p}: private_metadata`);
+    }
+    if ((o.type === "modal" || o.type === "home") && Array.isArray(o.blocks) && o.blocks.length > LIMITS.viewBlocks) out.push(`${p}: too many blocks`);
+    if (o.type === "section" && len(o.text) > LIMITS.sectionText) out.push(`${p}: section text`);
+    if (o.confirm && typeof o.confirm === "object") {
+      const c = o.confirm as Record<string, unknown>;
+      if (len(c.title) > LIMITS.confirmTitle || len(c.text) > LIMITS.confirmText || len(c.confirm) > LIMITS.confirmButton || len(c.deny) > LIMITS.confirmButton) out.push(`${p}: confirm`);
+    }
+    for (const [k, x] of Object.entries(o)) if (x && typeof x === "object") walk(x, `${p}.${k}`, o);
+  };
+  walk(blocks, path);
+  return out;
+}

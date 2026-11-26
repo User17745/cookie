@@ -1,6 +1,7 @@
 // Messages between the relay and a worker (one person's bot): JSON over one WebSocket.
 // See docs/RELAY.md, "Protocol".
 import type { Sealed } from "./seal.ts";
+import type { WidgetEvent } from "../slack/widgets.ts";
 
 /** Why a batch was sent to the worker. */
 export type Trigger = "dm" | "mention" | "solo";
@@ -44,6 +45,10 @@ export type RelayToWorker =
   /** A private value the owner typed into the bot's Slack form, sealed to this worker's key. */
   | { type: "secret"; id: string; requestId: string; label: string; sealed: Sealed }
   | ({ type: "request" } & WorkerRequest)
+  /** The owner used a button, menu or form on one of this worker's messages (see src/slack/widgets.ts). */
+  | { type: "action"; id: string; event: WidgetEvent }
+  /** The owner opened the bot's Home tab: publish it with "relay.publishHome". */
+  | { type: "homeOpened" }
   | { type: "result"; id: string; ok: true; data: unknown }
   | { type: "result"; id: string; ok: false; error: string };
 
@@ -61,6 +66,8 @@ export type WorkerToRelay =
 export interface RelayFeatures {
   /** The private-value form in Slack (the "relay.askSecret" call). */
   secretForm?: boolean;
+  /** Buttons, menus and forms on messages ("widget" on chat.postMessage / chat.update), the Home tab and link prompts. */
+  widgets?: boolean;
 }
 
 /** WebSocket close codes the relay uses. */

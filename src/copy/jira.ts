@@ -71,6 +71,55 @@ export const jiraLines = {
   jiraBack: "✅ Jira is reachable again; tickets are being picked up.",
   eventFailed: (key: string, why: string) => `⚠️ Something on ${key} couldn't be handled after 3 tries, so I've skipped it: ${why}`,
 
+  // ---- Buttons and forms (docs/JIRA.md, "Buttons and forms") ----
+  /** With sign-off buttons, the line under a test result. */
+  signOffButtons: (verdict: "pass" | "fail") =>
+    `${verdict === "pass" ? "Passed." : "Failed."} Sign it off with the buttons, or reply \`approve\` / \`send back: …\`.`,
+  sendBackIntro: (fail?: string) =>
+    `The test report goes to the build job, word for word, with your reason${fail ? `, and the ticket moves to *${fail}*` : ""}. The failed checks are filled in; edit them freely.`,
+  answerIntro: "Your answer is posted on the ticket and in this thread, then sent to the agent.",
+  /** After the answer form: the answer in the thread, so Slack shows what was sent. */
+  formAnswer: (who: string, text: string) => `✍️ ${who} answered (form):\n${quote(text)}`,
+  answered: "_Answered._",
+  testStarted: "_→ 🧪 Testing started._",
+  remindAt: (unix: number) => `_⏰ I'll remind you at <!date^${unix}^{time}|in an hour>._`,
+  reminder: (key: string, url: string) => `⏰ Reminder: ${link(url, key)} is ready to be tested.`,
+  staleResult: "That result was replaced by a newer test run. Sign off the latest one.",
+  staleAsk: "Those questions were already answered, or replaced by newer ones.",
+  replaced: "_Replaced by a newer test result._",
+  retestVoid: "_Testing again; this result no longer counts._",
+  signedOffBy: (pass: boolean) => (pass ? "_✅ Approved._" : "_↩️ Sent back._"),
+  unfollowedByYou: (key: string) => `🛑 Stopped following ${key}: running work stopped, and nothing more goes on the ticket. Put the label back to follow it again.`,
+  movedByYou: (key: string, line: string) => `🔀 ${key}: ${line} (from the card).`,
+  card: (c: {
+    key: string;
+    url: string;
+    summary: string;
+    mode: string;
+    via: string;
+    status?: string;
+    pr?: { url: string; state: string | null };
+    prLine?: string;
+    steps: Array<[string, boolean]>;
+    unwatched: boolean;
+  }) => {
+    const pr = c.pr ? ` · *PR:* <${c.pr.url}|#${c.pr.url.split("/").pop()}>${c.pr.state && c.pr.state !== "OPEN" ? ` ${c.pr.state.toLowerCase()}` : ""}` : "";
+    return [
+      `${c.mode === "test" ? "🧪" : "📋"} *${link(c.url, c.key)}* · ${c.summary}`,
+      `${c.mode === "test" ? "Test" : "Build"} job, handed over in ${c.via}. Replies here go to the agent; the ticket's comments are copied here.`,
+      `*Status:* ${c.status ?? "unknown"}${pr}${c.prLine ? ` · ${c.prLine}` : ""}`,
+      c.steps.map(([label, done]) => `${done ? "✅" : "▫️"} ${label}`).join("  ›  "),
+      ...(c.unwatched ? ["_Not followed: nothing more goes on the ticket._"] : []),
+    ].join("\n");
+  },
+  homeNote: (otherRunning: number) =>
+    `${otherRunning ? `${otherRunning} other conversation${otherRunning === 1 ? " is" : "s are"} running. ` : ""}Buttons here do the same as in the threads; typed replies there still work.`,
+  homeWaitingAsk: (n: number) => `The agent has ${n === 1 ? "a question" : `${n} questions`} before going ahead.`,
+  homeWaitingSignOff: (verdict: string) => `Test ${verdict === "pass" ? "passed" : "failed"}: waiting for your sign-off.`,
+  homeReadyForQa: "Ready to be tested.",
+  homeRunning: (m: string) => (m === "test" ? "Testing." : "Building."),
+  homeStatus: (status?: string) => (status ? `Status: ${status}.` : "Idle."),
+
   // On the ticket (posted as the owner, with the footer).
   receipt: (m: string) =>
     m === "test" ? "Picked up for testing. The results will be posted here." : "Picked up. Questions, if any, and the result will be posted here.",

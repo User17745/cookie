@@ -5,6 +5,7 @@ import type { SlackFileRef } from "../shared/protocol.ts";
 import { SIGNATURE_REACTION } from "../copy/lines.ts";
 import { slackErrorCode, type SlackTransport } from "./transport.ts";
 import { brand } from "../brand.ts";
+import type { HomeSpec, Widget } from "./widgets.ts";
 
 /** A message someone linked to, with the replies under it when it starts a thread. */
 export interface LinkedMessage {
@@ -59,12 +60,14 @@ export class SlackAdapter implements SlackPort {
     this.#reactionDelayMs = opts.reactionDelayMs ?? (() => 0);
   }
 
-  async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string } = {}) {
+  /** `widget`: buttons, a menu or links under the message (only when the transport offers widgets). */
+  async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string; widget?: Widget } = {}) {
     const res = await this.#t.call("chat.postMessage", {
       channel,
       text,
       ...(threadTs ? { thread_ts: threadTs, reply_broadcast: opts.broadcast ?? false } : {}),
       ...(opts.footer ? { footer: opts.footer } : {}),
+      ...(opts.widget ? { widget: opts.widget } : {}),
     });
     return res?.ts as string | undefined;
   }
@@ -73,8 +76,19 @@ export class SlackAdapter implements SlackPort {
     await this.#t.call("relay.askSecret", { channel, thread_ts: threadTs, label, requestId });
   }
 
-  async update(channel: string, ts: string, text: string) {
-    await this.#t.call("chat.update", { channel, ts, text });
+  /** Edits a message. Without `widget`, any buttons on it are removed. */
+  async update(channel: string, ts: string, text: string, widget?: Widget) {
+    await this.#t.call("chat.update", { channel, ts, text, ...(widget ? { widget } : {}) });
+  }
+
+  /** The owner's Home tab (published for the owner only). */
+  async publishHome(home: HomeSpec) {
+    await this.#t.call("relay.publishHome", { home });
+  }
+
+  /** Asks for a private prompt when the owner pastes a link to a ticket in these projects. */
+  async watchLinks(site: string, projects: string[]) {
+    await this.#t.call("relay.watchLinks", { site, projects });
   }
 
   async remove(channel: string, ts: string) {

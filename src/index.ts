@@ -71,7 +71,7 @@ const prState = (prUrl: string) =>
   );
 
 /** Wires the parts that are the same in both modes. */
-function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false) {
+function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false, widgets = false) {
   const store = new Store(cfg.dbPath);
   const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji, reactionDelayMs: () => reactionDelayMs() });
   // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
@@ -96,10 +96,11 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
     },
   );
   const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, hooks });
+  const gstore = cfg.github.enabled ? new GithubStore(cfg.dbPath) : null;
   if (cfg.github.enabled) {
     github = new GithubWatcher({
       gh: new GhCli(ghBin),
-      gstore: new GithubStore(cfg.dbPath),
+      gstore: gstore!,
       store,
       runs: supervisor,
       slack,
@@ -118,6 +119,9 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       workspace: cfg.workspace,
       ownerId: () => identity().ownerId,
       redact: !!cfg.relayUrl,
+      widgets: () => widgets,
+      // The GitHub card's CI and review line (its second line), shown on the Jira card too.
+      prLine: (id) => gstore?.watch(id)?.cardText?.split("\n")[1],
     });
   }
   const worker = new Worker({
@@ -140,6 +144,11 @@ function startGithub(cfg: Config, github: GithubWatcher | null): void {
   if (!github) return;
   void github.viewer().then((login) => log(login ? `GitHub: watching as ${login}` : "GitHub: gh isn't signed in; GitHub support is idle"));
   setInterval(() => void github.poll(), cfg.github.pollMs);
+}
+
+/** The Home tab of a worker without Jira: says what the tab is for. */
+function plainHome() {
+  return { title: brand.name, sections: [], note: `Your tickets show here once Jira is turned on for your ${brand.name} (docs/JIRA.md). Everything else works from Slack messages.` };
 }
 
 /** Polls Jira on its own timer, so a slow Jira never holds up Slack replies. */
@@ -176,7 +185,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       }
       if (started) return;
       started = true;
-      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm);
+      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, !!hello.features.widgets);
       await parts.supervisor.recover();
       setInterval(() => void parts!.supervisor.tick(), cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
@@ -184,6 +193,9 @@ async function runRelayMode(cfg: Config): Promise<void> {
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
     },
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
+    // Buttons and the Home tab: only Jira uses them so far.
+    onAction: (event) => void parts?.jira?.onAction(event),
+    onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome()).catch(() => {})),
     onRequest: (req) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.
       if (!parts) return log("request arrived before hello; ignored");
@@ -209,6 +221,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   const auth = await app.client.auth.test();
   const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };
   if (auth.user && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = auth.user;
+  // Buttons, forms and the Home tab come from the relay; a standalone worker uses typed replies.
   const { store, slack, supervisor, worker, github, jira } = buildWorker(cfg, transport, () => identity);
 
   // Channels where the owner is the only human count as DMs (re-checked every 10 minutes).

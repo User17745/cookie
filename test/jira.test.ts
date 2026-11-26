@@ -14,6 +14,7 @@ import { Store } from "../src/store/db.ts";
 import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
 import { parseAgentReply } from "../src/agent/result.ts";
 import { brand } from "../src/brand.ts";
+import type { HomeSpec, Widget } from "../src/slack/widgets.ts";
 
 const OWNER: JiraUser = { accountId: "acc-owner", displayName: "Abhishek" };
 const REPORTER: JiraUser = { accountId: "acc-rep", displayName: "Priya" };
@@ -127,17 +128,37 @@ interface Post {
   threadTs: string | null;
   text: string;
   ts: string;
+  widget?: Widget;
 }
 
 class FakeSlack implements SlackPort {
   posts: Post[] = [];
+  updates: Array<{ channel: string; ts: string; text: string; widget?: Widget }> = [];
+  homes: HomeSpec[] = [];
+  watched: Array<{ site: string; projects: string[] }> = [];
   #n = 0;
-  async post(channel: string, threadTs: string | null, text: string) {
+  async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string; widget?: Widget } = {}) {
     const ts = `${1_700_000_000 + ++this.#n}.000100`;
-    this.posts.push({ channel, threadTs, text, ts });
+    this.posts.push({ channel, threadTs, text, ts, ...(opts.widget ? { widget: opts.widget } : {}) });
     return ts;
   }
-  async update() {}
+  async update(channel: string, ts: string, text: string, widget?: Widget) {
+    this.updates.push({ channel, ts, text, ...(widget ? { widget } : {}) });
+  }
+  async publishHome(home: HomeSpec) {
+    this.homes.push(home);
+  }
+  async watchLinks(site: string, projects: string[]) {
+    this.watched.push({ site, projects });
+  }
+  /** The latest post with buttons. */
+  withWidget(): Post | undefined {
+    return [...this.posts].reverse().find((p) => p.widget);
+  }
+  /** The latest version of a message (its last edit, or the post). */
+  current(ts: string): { text: string; widget?: Widget } | undefined {
+    return [...this.updates].reverse().find((u) => u.ts === ts) ?? this.posts.find((p) => p.ts === ts);
+  }
   async remove() {}
   async upload() {}
   async openDm() {
@@ -359,6 +380,8 @@ describe("JiraBridge", () => {
   let config: JiraConfig;
   let prState: string | null;
 
+  let widgetsOn = false;
+  let prLine: string | undefined;
   const make = (redact = false) => {
     const hooks = {};
     sup = new Supervisor({
@@ -383,12 +406,14 @@ describe("JiraBridge", () => {
       hooks,
       log: () => {},
     });
-    bridge = new JiraBridge({ config, jira, store, supervisor: sup, slack, workspace: mkdtempSync(path.join(os.tmpdir(), "jira-in-")), ownerId: () => "U0OWNER1", redact, now: () => now, log: () => {} });
+    bridge = new JiraBridge({ config, jira, store, supervisor: sup, slack, workspace: mkdtempSync(path.join(os.tmpdir(), "jira-in-")), ownerId: () => "U0OWNER1", redact, now: () => now, log: () => {}, widgets: () => widgetsOn, prLine: () => prLine });
     Object.assign(hooks, bridge.hooks());
   };
 
   beforeEach(async () => {
     now = T0;
+    widgetsOn = false;
+    prLine = undefined;
     jira = new FakeJira(() => now);
     slack = new FakeSlack();
     t3 = new FakeT3();
@@ -1147,5 +1172,239 @@ describe("JiraBridge", () => {
     expect(t3.started[0]!.prompt).not.toContain("priya@example.com");
     await agentSays("t1", "run:1", `Emailed test@example.com.${result({ status: "done" })}`);
     expect(jira.text()).not.toContain("test@example.com");
+  });
+
+  describe("buttons and forms", () => {
+    beforeEach(() => {
+      widgetsOn = true;
+    });
+    const buttons = (p?: { widget?: Widget }) => (p?.widget?.buttons ?? []).map((b) => b.action);
+    /** A build job with a PR, and its test job with a result. */
+    const tested = async (qa: "pass" | "fail", report = "- Login works: pass") => {
+      const build = await handOver();
+      await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+      await bridge.slackCommand(store.get(build.id)!, "test");
+      const test = store.findByJira("BUG-1", "test")!;
+      await agentSays("t2", "run:1", `${report}${result({ status: "done", qa })}`);
+      return { build, test };
+    };
+
+    it("a test result gets Approve / Send back buttons; Approve signs off that result", async () => {
+      const { test } = await tested("pass");
+      const post = slack.withWidget()!;
+      expect(post.text).toContain("Sign it off with the buttons");
+      expect(buttons(post)).toEqual(["jira_approve", "jira_send_back"]);
+      expect(post.widget!.buttons![0]!.label).toBe("✅ Approve → Tested and Closed");
+      await bridge.onAction({ action: "jira_approve", ref: post.widget!.buttons![0]!.ref });
+      expect(jira.text()).toContain("QA approved by Abhishek.");
+      expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Tested and Closed" });
+      // The buttons come off, with what happened.
+      expect(slack.current(post.ts)).toMatchObject({ text: expect.stringContaining("Approved.") });
+      expect(slack.current(post.ts)!.widget).toBeUndefined();
+      expect(store.get(test.id)!.jiraSigned).toBe(1);
+    });
+
+    it("a double click signs off once", async () => {
+      await tested("pass");
+      const ref = slack.withWidget()!.widget!.buttons![0]!.ref;
+      await Promise.all([bridge.onAction({ action: "jira_approve", ref }), bridge.onAction({ action: "jira_approve", ref })]);
+      expect(jira.posted.filter((c) => adfToText(c.body).includes("QA approved")).length).toBe(1);
+      expect(jira.moves.filter((m) => m.to === "Tested and Closed")).toHaveLength(1);
+    });
+
+    it("Send back… starts with the failed checks, and the reason from the form goes everywhere", async () => {
+      const { build } = await tested("fail", "| Check | Result |\n|---|---|\n| Login on iPad | Fail: button hidden |\n| Login on web | Pass |");
+      const back = slack.withWidget()!.widget!.buttons![1]!;
+      expect(back.form!.fields[0]!.initial).toBe("Login on iPad · Fail: button hidden");
+      expect(back.style).toBe("primary");
+      await bridge.onAction({ action: "jira_send_back", ref: back.ref, values: { reason: "the button is still hidden on iPad" } });
+      expect(jira.text()).toContain("Reason: the button is still hidden on iPad");
+      expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "To Do-Bugs and Development" });
+      expect(t3.sent.at(-1)).toMatchObject({ threadId: "t1" });
+      expect(t3.sent.at(-1)!.prompt).toContain("Login on iPad | Fail: button hidden");
+      expect(slack.inThread(build.threadTs).join("\n")).toContain("was sent back from");
+    });
+
+    it("buttons on an older result can't sign off a newer one", async () => {
+      const { test } = await tested("fail");
+      const old = slack.withWidget()!;
+      await bridge.slackCommand(store.get(test.id)!, "test");
+      // The old result's buttons come off as soon as a new test starts.
+      expect(slack.current(old.ts)!.widget).toBeUndefined();
+      await agentSays("t2", "run:2", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
+      await bridge.onAction({ action: "jira_approve", ref: old.widget!.buttons![0]!.ref });
+      expect(slack.last()).toContain("replaced by a newer test run");
+      expect(jira.text()).not.toContain("QA approved");
+      await bridge.onAction({ action: "jira_approve", ref: slack.withWidget()!.widget!.buttons![0]!.ref });
+      expect(jira.text()).toContain("QA approved");
+    });
+
+    it("typed replies still work, and take the buttons off", async () => {
+      const { test } = await tested("pass");
+      const post = slack.withWidget()!;
+      expect(await bridge.slackCommand(store.get(test.id)!, "approve")).toBe("done");
+      expect(slack.current(post.ts)!.widget).toBeUndefined();
+    });
+
+    it("merged: Test now starts the test job; Remind me brings the offer back in an hour", async () => {
+      const build = await handOver();
+      await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+      prState = "MERGED";
+      now += 10 * 60_000;
+      await sup.tick();
+      const offer = slack.withWidget()!;
+      expect(offer.text).toContain("noted the merge");
+      expect(buttons(offer)).toEqual(["jira_test", "jira_remind"]);
+      await bridge.onAction({ action: "jira_remind", ref: "BUG-1" });
+      expect(slack.current(offer.ts)!.text).toContain("I'll remind you");
+      expect(slack.current(offer.ts)!.widget).toBeUndefined();
+      now += 30 * 60_000;
+      await bridge.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(0);
+      now += 31 * 60_000;
+      await bridge.poll();
+      const again = slack.withWidget()!;
+      expect(again.text).toContain("Reminder: <");
+      expect(again.threadTs).toBe(build.threadTs);
+      await bridge.onAction({ action: "jira_test", ref: again.widget!.buttons![0]!.ref });
+      expect(store.findByJira("BUG-1", "test")).toBeTruthy();
+      expect(slack.current(again.ts)!.text).toContain("Testing started");
+    });
+
+    it("questions get one Answer form; its answer goes on the ticket, in the thread and to the agent", async () => {
+      const row = await handOver();
+      await agentSays("t1", "run:1", `Two questions.${result({ status: "needs_input", questions: ["Which colour?", "Which page?"], options: [["Blue", "Red"], []] })}`);
+      const ask = slack.withWidget()!;
+      const form = ask.widget!.buttons![0]!.form!;
+      expect(form.fields.map((f) => f.label)).toEqual(["Which colour?", "Which page?", "Anything else (optional)"]);
+      expect(form.fields[0]!.choices).toEqual(["Blue", "Red"]);
+      expect(form.fields[1]!.choices).toBeUndefined();
+      await bridge.onAction({ action: "jira_answer", ref: ask.widget!.buttons![0]!.ref, values: { q0: "Blue", q1: "The login page" } });
+      expect(jira.text()).toContain("Answer from Abhishek (in Slack)");
+      expect(jira.text()).toContain("Which colour?\n→ Blue");
+      expect(slack.inThread(row.threadTs).join("\n")).toContain("answered (form)");
+      expect(t3.sent.at(-1)!.prompt).toContain("Which page?\n→ The login page");
+      expect(slack.current(ask.ts)!.widget).toBeUndefined();
+      expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }]);
+      // Sent once: the same form again is refused (the questions were answered).
+      const sent = t3.sent.length;
+      await bridge.onAction({ action: "jira_answer", ref: ask.widget!.buttons![0]!.ref, values: { q0: "Red" } });
+      expect(t3.sent.length).toBe(sent);
+      expect(slack.last()).toContain("already answered");
+    });
+
+    it("an answer from the ticket takes the Answer button off; a private-value ask gets no Answer form", async () => {
+      await handOver();
+      await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input", questions: ["Which version?"] })}`);
+      const ask = slack.withWidget()!;
+      now += 60_000;
+      jira.say("BUG-1", REPORTER, "4.2");
+      await bridge.poll();
+      expect(slack.current(ask.ts)!.widget).toBeUndefined();
+      const before = slack.posts.filter((p) => p.widget).length;
+      await agentSays("t1", "run:2", `I need the API key.${result({ status: "needs_input", secret: { label: "Stripe test key" } })}`);
+      expect(slack.posts.filter((p) => p.widget).length).toBe(before);
+    });
+
+    it("the job's first message becomes a live card: status, steps, PR with CI, and controls", async () => {
+      const build = await handOver();
+      const header = () => slack.current(build.threadTs)!;
+      expect(header().text).toContain("*Status:* To Do-Bugs and Development");
+      expect(header().text).toContain("✅ Picked up");
+      expect(header().widget!.menu!.options.map((o) => o.label)).toContain("In Progress");
+      expect(header().widget!.links![0]!.url).toContain("/browse/BUG-1");
+      prLine = "CI ✅ · CodeRabbit 2 → all resolved";
+      await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+      expect(header().text).toContain("*Status:* Development Done");
+      expect(header().text).toContain("<https://github.com/org/app/pull/7|#7>");
+      expect(header().text).toContain("CI ✅ · CodeRabbit 2 → all resolved");
+      expect(header().text).toContain("✅ PR");
+      expect(buttons(header())).toEqual(["jira_test", "jira_unfollow"]);
+      // Move from the card's menu.
+      await bridge.onAction({ action: "jira_move", ref: "BUG-1", value: "Ready for QA" });
+      expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Ready for QA" });
+      expect(header().text).toContain("*Status:* Ready for QA");
+      expect(slack.last()).toContain("(from the card)");
+    });
+
+    it("Stop following stops the work, retires every button and leaves a plain card", async () => {
+      const build = await handOver();
+      await agentSays("t1", "run:1", `Which page?${result({ status: "needs_input", questions: ["Which page?"] })}`);
+      const ask = slack.withWidget()!;
+      await bridge.onAction({ action: "jira_unfollow", ref: "BUG-1" });
+      expect(slack.current(ask.ts)!.widget).toBeUndefined();
+      const card = slack.current(build.threadTs)!;
+      expect(card.text).toContain("Not followed");
+      expect(card.widget).toEqual({ links: [{ label: "Open in Jira", url: expect.stringContaining("/browse/BUG-1") }] });
+      expect(slack.last()).toContain("Stopped following BUG-1");
+      const posted = jira.posted.length;
+      await bridge.onAction({ action: "jira_move", ref: "BUG-1", value: "Done" });
+      expect(jira.posted.length).toBe(posted);
+      expect(jira.moves).toEqual([]);
+    });
+
+    it("a ticket closed after approval: the card and any offer lose their buttons", async () => {
+      const { build, test } = await tested("pass");
+      await bridge.onAction({ action: "jira_approve", ref: slack.withWidget()!.widget!.buttons![0]!.ref });
+      jira.issues.get("BUG-1")!.statusCategory = "done";
+      now += 60_000;
+      await bridge.poll();
+      for (const row of [build, test]) {
+        const card = slack.current(row.threadTs)!;
+        expect(card.text).toContain("Not followed");
+        expect(card.widget!.buttons).toBeUndefined();
+      }
+    });
+
+    it("the Home tab lists what waits on the owner, with the same buttons", async () => {
+      await bridge.homeOpened();
+      expect(slack.homes.at(-1)!.sections[0]!.items).toEqual([]);
+      await tested("pass");
+      const home = slack.homes.at(-1)!;
+      const waiting = home.sections[0]!.items;
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0]!.text).toContain("Test passed: waiting for your sign-off");
+      expect(waiting[0]!.widget!.buttons!.map((b) => b.action)).toEqual(["jira_approve", "jira_send_back"]);
+      // The same ref as in the thread, so either signs off the same result.
+      expect(waiting[0]!.widget!.buttons![0]!.ref).toBe(slack.withWidget()!.widget!.buttons![0]!.ref);
+      await bridge.onAction({ action: "jira_approve", ref: waiting[0]!.widget!.buttons![0]!.ref });
+      expect(slack.homes.at(-1)!.sections[0]!.items).toEqual([]);
+    });
+
+    it("on the Home tab, a job that just asked questions waits on the owner, with the Answer form", async () => {
+      await bridge.homeOpened();
+      await handOver();
+      expect(slack.homes.at(-1)!.sections[1]!.items[0]!.text).toContain("Building.");
+      await agentSays("t1", "run:1", `Which page?${result({ status: "needs_input", questions: ["Which page?"] })}`);
+      const waiting = slack.homes.at(-1)!.sections[0]!.items;
+      expect(waiting[0]!.text).toContain("a question before going ahead");
+      expect(waiting[0]!.widget!.buttons![0]!.action).toBe("jira_answer");
+      expect(slack.homes.at(-1)!.sections[1]!.items).toEqual([]);
+    });
+
+    it("a pasted-link prompt's Build it starts a job from that thread", async () => {
+      await bridge.onAction({ action: "jira_take", ref: "build:BUG-1:C0TEAM01:1700000000.000001" });
+      const row = store.findByJira("BUG-1")!;
+      expect(row.jiraMode).toBe("build");
+      expect(slack.posts.some((p) => p.channel === "C0TEAM01" && p.text.includes("On it: BUG-1"))).toBe(true);
+    });
+
+    it("asks the relay for link prompts for the watched projects", async () => {
+      await bridge.poll();
+      expect(slack.watched.at(-1)).toEqual({ site: expect.any(String), projects: ["BUG"] });
+    });
+
+    it("tells the agent it can offer choices", async () => {
+      await handOver();
+      expect(t3.started[0]!.prompt).toContain('"options": [["Blue", "Red"], []]');
+    });
+
+    it("with widgets off, nothing changes: typed replies, no buttons, no card edits", async () => {
+      widgetsOn = false;
+      await tested("pass");
+      expect(slack.posts.some((p) => p.widget)).toBe(false);
+      expect(slack.updates).toEqual([]);
+      expect(slack.last()).toContain("Passed. Reply `approve`");
+    });
   });
 });

@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
 import { RelayDb } from "./db.ts";
 import { FOLLOW_UP_ACTIONS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
+import { WIDGET_ACTION_ID, WIDGET_VIEW } from "../slack/widgets.ts";
 import { expandHome } from "../config.ts";
 import { OLD_SLUG, brand, relayHome } from "../brand.ts";
 
@@ -94,6 +95,26 @@ async function start(): Promise<void> {
     const value = (view.state.values as Record<string, Record<string, { value?: string | null }>>).secret?.value?.value ?? "";
     const error = relay.onSecretSubmit({ id: view.private_metadata, userId: body.user.id, value });
     await ack(error ? { response_action: "errors", errors: { secret: error } } : undefined);
+  });
+
+  // Widget buttons and menus on workers' messages (src/slack/widgets.ts). Always acknowledged first.
+  app.action(WIDGET_ACTION_ID, async ({ ack, action, body, respond }) => {
+    await ack();
+    const a = action as { action_id?: string; value?: string; selected_option?: { value?: string } };
+    const b = body as { user: { id: string }; trigger_id?: string; channel?: { id?: string }; message?: { ts?: string }; container?: { is_ephemeral?: boolean } };
+    await relay
+      .onWidgetClick({ actionId: a.action_id ?? "", value: a.value ?? a.selected_option?.value, userId: b.user.id, triggerId: b.trigger_id, channel: b.channel?.id, ts: b.container?.is_ephemeral ? undefined : b.message?.ts })
+      .catch((err) => console.log("[relay] widget click failed", err?.data?.error ?? err?.message));
+    // A private prompt (a pasted link) goes away once answered; it can only be edited through respond.
+    if (b.container?.is_ephemeral) await respond({ delete_original: true }).catch(() => {});
+  });
+  app.view(WIDGET_VIEW, async ({ ack, view, body }) => {
+    const errors = relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: body.user.id, state: view.state.values as never });
+    await ack(errors ? { response_action: "errors", errors } : undefined);
+  });
+  app.event("app_home_opened", async ({ event }) => {
+    const e = event as { user?: string; tab?: string };
+    if (e.tab === "home" && e.user) await relay.onHomeOpened(e.user).catch(() => {});
   });
 
   const port = Number(env.RELAY_PORT) || 8787;
