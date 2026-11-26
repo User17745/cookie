@@ -1402,6 +1402,45 @@ describe("JiraBridge", () => {
       expect(slack.posts.filter((p) => p.widget).length).toBe(before);
     });
 
+    it("an answered round's form is closed: not on the Home tab, and refused during a private-value ask", async () => {
+      await bridge.homeOpened();
+      const row = await handOver();
+      await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input", questions: ["Which version?"] })}`);
+      const oldRef = slack.withWidget()!.widget!.buttons![0]!.ref;
+      now += 60_000;
+      jira.say("BUG-1", REPORTER, "4.2");
+      await bridge.poll();
+      await agentSays("t1", "run:2", `I need the API key.${result({ status: "needs_input", secret: { label: "Stripe test key" } })}`);
+      expect(store.get(row.id)!.status).toBe("needs_input");
+      const waiting = slack.homes.at(-1)!.sections[0]!.items;
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0]!.widget).toBeUndefined();
+      const sent = t3.sent.length;
+      await bridge.onAction({ action: "jira_answer", ref: oldRef, values: { q0: "sk_test_123" } });
+      expect(t3.sent.length).toBe(sent);
+      expect(jira.posted.some((c) => adfToText(c.body).includes("sk_test_123"))).toBe(false);
+      expect(slack.last()).toContain("already answered");
+    });
+
+    it("a round whose questions couldn't go on the ticket doesn't reopen the old form", async () => {
+      await handOver();
+      await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input", questions: ["Which version?"] })}`);
+      const oldRef = slack.withWidget()!.widget!.buttons![0]!.ref;
+      now += 60_000;
+      jira.say("BUG-1", REPORTER, "4.2");
+      await bridge.poll();
+      const comment = jira.comment.bind(jira);
+      jira.comment = async () => {
+        throw new Error("503 from Jira");
+      };
+      await agentSays("t1", "run:2", `Which OS?${result({ status: "needs_input", questions: ["Which OS?"] })}`);
+      jira.comment = comment;
+      const sent = t3.sent.length;
+      await bridge.onAction({ action: "jira_answer", ref: oldRef, values: { q0: "4.3" } });
+      expect(t3.sent.length).toBe(sent);
+      expect(slack.last()).toContain("already answered");
+    });
+
     it("the job's first message becomes a live card: status, steps, PR with CI, and controls", async () => {
       const build = await handOver();
       const header = () => slack.current(build.threadTs)!;

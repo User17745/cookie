@@ -286,7 +286,7 @@ export class JiraBridge {
           buildJiraFollowUp(ev.key, [{ who, text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
         );
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.sentAsAnswer);
-        await this.#retire(`ask:${row.id}`, jiraLines.answered);
+        await this.#closeAsk(row.id, jiraLines.answered);
         await this.#startMove(store.get(row.id)!);
         return;
       }
@@ -565,7 +565,7 @@ export class JiraBridge {
     }
     this.#d.store.update(row.id, { jiraPost: 1 });
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerCopied(row.jiraKey, this.#url(row.jiraKey)));
-    await this.#retire(`ask:${row.id}`, jiraLines.answered);
+    await this.#closeAsk(row.id, jiraLines.answered);
     await this.#startMove(row);
     return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ text }], ctx, { from: "Slack", answer: true });
   }
@@ -638,6 +638,8 @@ export class JiraBridge {
   async #afterReply(row: RequestRow, info: AfterReplyInfo): Promise<void> {
     const key = row.jiraKey;
     const status = info.result?.status;
+    // The turn has ended, so any earlier round of questions is over; a new one opens below, if any.
+    if (key) await this.#closeAsk(row.id);
     // Automatic turns (the GitHub integration's review and CI fixes) stay off the ticket.
     if (!key || !info.result || info.auto || this.#unwatched(key)) return;
     // What goes on the ticket: replies to turns Jira started (and the job's first turn), answers to
@@ -707,7 +709,6 @@ export class JiraBridge {
       const options = (info.result.options ?? []).map((o) => o.map((c) => this.#clean(c)));
       store.setJiraState(`askSeq:${row.id}`, String(seq));
       store.setJiraState(`askQs:${row.id}`, JSON.stringify({ questions, options }));
-      await this.#retire(`ask:${row.id}`);
       widget = answerWidget(`${row.id}:${seq}`, questions, options);
       remember = `ask:${row.id}`;
     }
@@ -775,6 +776,15 @@ export class JiraBridge {
     } catch (err) {
       this.#d.log(`couldn't retire ${remember}`, err);
     }
+  }
+
+  /**
+   * Closes a job's round of questions (answered, or its turn ended): its Answer form comes off the
+   * thread and the Home tab, and a click on it is refused. Only `#afterReply` opens a new round.
+   */
+  async #closeAsk(id: string, note?: string): Promise<void> {
+    this.#d.store.setJiraState(`askQs:${id}`, "");
+    await this.#retire(`ask:${id}`, note);
   }
 
   /** No more buttons for a ticket the owner stopped following (closed, label off, or Stop following). */
@@ -891,7 +901,8 @@ export class JiraBridge {
         const [id, seq] = ev.ref.split(":");
         const row = store.get(id!);
         if (!row?.jiraKey) return;
-        if (row.status !== "needs_input" || Number(seq) !== Number(store.jiraState(`askSeq:${row.id}`))) {
+        // Only the open round's form: not one already answered, replaced, or closed by a later turn.
+        if (row.status !== "needs_input" || !store.jiraState(`askQs:${row.id}`) || Number(seq) !== Number(store.jiraState(`askSeq:${row.id}`))) {
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.staleAsk);
           return;
         }
@@ -1024,12 +1035,14 @@ export class JiraBridge {
       }
       if (row.status === "needs_input") {
         let asked: { questions?: string[]; options?: string[][] } = {};
+        const open = store.jiraState(`askQs:${row.id}`);
         try {
-          asked = JSON.parse(store.jiraState(`askQs:${row.id}`) || "{}") as typeof asked;
+          asked = JSON.parse(open || "{}") as typeof asked;
         } catch {
           // shown without the form
         }
-        const seq = store.jiraState(`askSeq:${row.id}`);
+        // The form only for an open round (a private-value ask, for one, has none).
+        const seq = open ? store.jiraState(`askSeq:${row.id}`) : undefined;
         waiting.push(item(row, jiraLines.homeWaitingAsk(asked.questions?.length || 1), seq ? answerWidget(`${row.id}:${seq}`, asked.questions ?? [], asked.options) : undefined));
         seen.add(row.id);
         continue;
