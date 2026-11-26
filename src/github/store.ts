@@ -66,6 +66,11 @@ export interface Origin {
   major?: number;
   /** 1 for a review started because the owner's review was requested: its answer opens with a notice. */
   auto?: number;
+  /** A trigger turn's "working on it" comment on GitHub, edited with progress and then the answer. */
+  progressId?: number | null;
+  progressKind?: "issue" | "review" | null;
+  /** When that comment was last written (0: write the next update straight away). */
+  progressAt?: number;
 }
 
 /**
@@ -78,7 +83,8 @@ export interface Origin {
 export interface OutboxItem {
   id: number;
   requestId: string;
-  kind: "finding" | "reply" | "comment";
+  /** edit-issue / edit-review: replace the text of comment `commentId` (the "working on it" one). */
+  kind: "finding" | "reply" | "comment" | "edit-issue" | "edit-review";
   repo: string;
   number: number;
   commentId: number | null;
@@ -141,7 +147,8 @@ export class GithubStore {
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#table("gh_seen", `key TEXT PRIMARY KEY, at INTEGER NOT NULL`);
     this.#table("gh_origin", `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
-      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0, items TEXT, major INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 0`);
+      number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0, items TEXT, major INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 0,
+      progressId INTEGER, progressKind TEXT, progressAt INTEGER NOT NULL DEFAULT 0`);
     // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
     this.#table("gh_link", `target TEXT PRIMARY KEY, requestId TEXT NOT NULL`);
     // Read points. "feed": when the owner's activity feed was first read (no backlog before it).
@@ -211,8 +218,15 @@ export class GithubStore {
 
   setOrigin(o: Origin): void {
     this.#db
-      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined, items, major, auto) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind, o.joined ?? 0, o.items ?? null, o.major ?? 0, o.auto ?? 0);
+      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined, items, major, auto, progressId, progressKind, progressAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind, o.joined ?? 0, o.items ?? null, o.major ?? 0, o.auto ?? 0, o.progressId ?? null, o.progressKind ?? null, o.progressAt ?? 0);
+  }
+
+  /** Records the "working on it" comment, or when it was last written. */
+  setProgress(requestId: string, p: { progressId?: number; progressKind?: "issue" | "review"; progressAt: number }): void {
+    if (p.progressId !== undefined) {
+      this.#db.prepare(`UPDATE gh_origin SET progressId = ?, progressKind = ?, progressAt = ? WHERE requestId = ?`).run(p.progressId, p.progressKind ?? "issue", p.progressAt, requestId);
+    } else this.#db.prepare(`UPDATE gh_origin SET progressAt = ? WHERE requestId = ?`).run(p.progressAt, requestId);
   }
 
   joinOrigin(requestId: string): void {

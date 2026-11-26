@@ -103,8 +103,19 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      the link ("Can you please check this GitHub issue <link>?") and `For you:` with your comment; the agent reads the rest
      with `gh`. The `github-issue-support` skill has it check the issue is valid first, then fix it in
      a draft PR that says `Closes #N` (which gets the card and review handling), or say why not.
-   - The answer is posted as a GitHub comment (or as a reply in the review thread you wrote in) as
-     well as in Slack.
+   - **"Working on it" on GitHub.** When the turn is queued, the worker posts a comment there (or a
+     reply in the review thread you wrote in): "🍪 Working on it". Every 2 minutes at most, it's
+     edited to show the agent's steps so far, the same ones as the Slack status line, which is
+     masked like every other post. This happens in a channel conversation too, where Slack has no
+     status line.
+   - The answer then replaces that comment, so a `/cook` leaves one comment. Slack gets it too.
+     - If the turn fails or you stop it, the comment says so. `retry` edits the same comment again.
+     - If the agent asks you something, the question replaces the comment. Your answer and the
+       next reply are new comments.
+     - If the answer looks like it holds a token, the comment says it stayed in Slack.
+     - If you joined in Slack, the comment says "Answered in Slack". For a requested review, it
+       says the review continues in Slack instead.
+     - If the comment was deleted, or couldn't be posted, the answer is a new comment, as before.
 6. **Commands in the Slack thread** of a conversation with a PR. Each is a reply on its own, written
    exactly as the one word (in a channel thread, `@cook pause`), and Cookie confirms each one in one
    line:
@@ -127,12 +138,15 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    - The review is posted on the PR. It opens with a fixed notice, added by the worker and not the
      agent, saying it's an automatic AI review written on your behalf, and that its findings need
      validating before anyone acts on them.
+   - Like a `/cook`, it starts with a "working on it" comment on the PR (with the notice), which
+     shows progress and then becomes the review.
    - Only new requests: the ones already in your notifications when it's first turned on are left
      alone. Each PR is reviewed once; after that, ask again with `/cook` (the same conversation
      continues, and its answers have no notice).
    - Skipped: your own PRs, closed or merged ones, and PRs that already have a conversation.
    - If the agent asks you something, or you write in its Slack thread while it runs, it carries on
-     in Slack. Nothing goes on the PR until you `/cook` there.
+     in Slack. The "working on it" comment says so, and nothing else goes on the PR until you
+     `/cook` there.
 
 ## Posting as Cookie (a GitHub App)
 
@@ -295,6 +309,10 @@ relay, and there's no public endpoint.
   - If a `/cook` turn never finishes and you then write in Slack, the later reply stays in Slack.
   - If a `/cook` turn asks you something, your next Slack message is the answer: it's copied to
     GitHub, and the reply goes to both places (in a channel, GitHub plus a link).
+- **The "working on it" comment** is saved with the turn's destination (`gh_origin.progressId`).
+  The supervisor hands every poll's steps to GitHub support, for quiet turns too; the edit is
+  skipped when the last one was under 2 minutes ago. Progress edits are best effort. The answer,
+  and "failed" or "stopped", go through the outbox like any other post.
 - **GitHub posts are kept until delivered** (`gh_outbox`).
   - A failed post is retried with growing waits, from 1 minute up to an hour.
   - A finding's reply is posted once; if resolving its thread fails, only the resolve is retried.

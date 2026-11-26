@@ -302,6 +302,16 @@ export function openList(snap: PrSnapshot, outcomes: FindingOutcome[]): { text: 
   return { text: shown.join("\n"), unanswered: unanswered.length };
 }
 
+/** The "working on it" comment on GitHub: GitHub Markdown, before githubBody adds the signature. */
+export const progressLines = {
+  start: "🍪 **Working on it.** I'll update this comment every 2 minutes, then replace it with the answer.",
+  update: (minutes: number, steps: string) => `🍪 **Working on it** (${minutes} min)\n\n${steps}\n\nI'll replace this comment with the answer.`,
+  failed: "⚠️ I couldn't finish this. Its owner can reply `retry` in Slack, or write a new `/cook` here.",
+  stopped: "⏹️ Stopped by its owner. A new `/cook` here starts it again.",
+  inSlack: "⏸️ This continues with its owner in Slack. Nothing more is posted here unless they ask for it with `/cook`.",
+  secret: "⚠️ The answer stayed in Slack: it looked like it held a token or key, so it isn't posted here.",
+};
+
 export const ghLines = {
   ready: (who: string, url: string, open: string, draft: boolean, unanswered = 0) =>
     `${who} <${url}|your PR> is ready for you: CI is green (or there is none) and the AI reviews are handled${unanswered ? `, except ${unanswered} the agent didn't answer` : ""}.${draft ? " It's still a draft: reply `ready` to mark it ready for review." : ""}${open ? `\nStill open, for you to decide:\n${open}` : ""}`,

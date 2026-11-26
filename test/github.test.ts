@@ -245,11 +245,27 @@ describe("GhCli", () => {
     const calls: Array<{ args: string[]; stdin?: string }> = [];
     const gh = new GhCli("gh", async (_bin, args, stdin) => {
       calls.push({ args, stdin });
-      return { stdout: "", stderr: "", code: 0 };
+      return { stdout: "4242\n", stderr: "", code: 0 };
     });
-    await gh.comment("o/r", 5, "hello `$(rm -rf ~)`");
-    expect(calls[0]!.args).toEqual(["api", "-X", "POST", "repos/o/r/issues/5/comments", "--input", "-"]);
+    expect(await gh.comment("o/r", 5, "hello `$(rm -rf ~)`")).toBe(4242);
+    expect(calls[0]!.args).toEqual(["api", "-X", "POST", "repos/o/r/issues/5/comments", "--input", "-", "--jq", ".id"]);
     expect(JSON.parse(calls[0]!.stdin!)).toEqual({ body: "hello `$(rm -rf ~)`" });
+  });
+  it("edits a comment it posted, in the conversation or a review thread", async () => {
+    const calls: Array<{ args: string[]; stdin?: string }> = [];
+    const gh = new GhCli("gh", async (_bin, args, stdin) => {
+      calls.push({ args, stdin });
+      return { stdout: "7\n", stderr: "", code: 0 };
+    });
+    expect(await gh.replyToReview("o/r", 5, 3, "on it")).toBe(7);
+    await gh.editComment("o/r", "issue", 11, "answer");
+    await gh.editComment("o/r", "review", 7, "answer");
+    expect(calls.map((c) => c.args.slice(0, 4))).toEqual([
+      ["api", "-X", "POST", "repos/o/r/pulls/5/comments/3/replies"],
+      ["api", "-X", "PATCH", "repos/o/r/issues/comments/11"],
+      ["api", "-X", "PATCH", "repos/o/r/pulls/comments/7"],
+    ]);
+    expect(JSON.parse(calls[2]!.stdin!)).toEqual({ body: "answer" });
   });
   it("uses the GITHUB_ACCOUNT login's token for every call, looked up once", async () => {
     const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
@@ -420,9 +436,29 @@ class FakeGh implements GhPort {
       throw new Error("HTTP 502");
     }
     this.posted.push({ repo, number, body });
+    return 9000 + this.posted.length;
   }
   async replyToReview(_r: string, _n: number, commentId: number, body: string) {
     this.replies.push({ commentId, body });
+    return 8000 + this.replies.length;
+  }
+  edits: Array<{ repo: string; kind: string; id: number; body: string }> = [];
+  /** Conversation comments as they read now: posted, then edited (the "working on it" one becomes the answer). */
+  get postedNow() {
+    return this.posted.map((p, i) => ({ ...p, body: this.edits.filter((e) => e.kind === "issue" && e.id === 9001 + i).at(-1)?.body ?? p.body }));
+  }
+  /** Review-thread replies as they read now. */
+  get repliesNow() {
+    return this.replies.map((r, i) => ({ ...r, body: this.edits.filter((e) => e.kind === "review" && e.id === 8001 + i).at(-1)?.body ?? r.body }));
+  }
+  failEdits = 0;
+  editError = "HTTP 502";
+  async editComment(repo: string, kind: string, id: number, body: string) {
+    if (this.failEdits > 0) {
+      this.failEdits--;
+      throw new Error(this.editError);
+    }
+    this.edits.push({ repo, kind, id, body });
   }
   async react(_r: string, c: { id: number }) {
     this.reactions.push(c.id);
@@ -1303,16 +1339,17 @@ describe("GithubWatcher", () => {
     const c = { id: 501, kind: "issue" as const, author: "owner-gh", authorType: "User", body: "/cook hi", url: "https://github.com/acme/app/issues/3#issuecomment-501", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "IC_501" };
     gh.comments_ = [c];
     await w.poll();
-    gh.failPosts = 1;
+    // The answer replaces the "working on it" comment: that edit is what fails here.
+    gh.failEdits = 1;
     await w.afterReply(store.get("new1")!, { reply: "Answer one", result: { status: "answered" } });
-    expect(gh.posted).toHaveLength(0);
+    expect(gh.edits).toHaveLength(0);
     await w.poll(); // backing off: not yet
-    expect(gh.posted).toHaveLength(0);
+    expect(gh.edits).toHaveLength(0);
     minutes(2);
     await w.poll();
-    expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Answer one")]);
+    expect(gh.edits.map((x) => x.body)).toEqual([expect.stringContaining("Answer one")]);
 
-    gh.failPosts = 99;
+    gh.failEdits = 99;
     store.update("new1", { status: "done" });
     gh.comments_.push({ ...c, id: 502, body: "/cook again" });
     await w.poll();
@@ -1511,10 +1548,13 @@ describe("GithubWatcher", () => {
       gh.issueOver = prOf(2);
       gh.reviewRequests_ = [req(2)];
       await w.poll();
-      await w.afterReply(store.get("new1")!, { reply: "*Verdict:* needs work", result: { status: "answered" } });
+      // "Working on it" is on the PR straight away, with the notice; the review replaces it.
       expect(gh.posted).toEqual([{ repo: "acme/api", number: 2, body: expect.stringContaining("> [!NOTE]") }]);
-      expect(gh.posted[0]!.body).toContain("**Verdict:** needs work");
-      expect(gh.posted[0]!.body).toContain("on behalf of Owner Name ([owner-gh]");
+      expect(gh.posted[0]!.body).toContain("Working on it.");
+      await w.afterReply(store.get("new1")!, { reply: "*Verdict:* needs work", result: { status: "answered" } });
+      expect(gh.postedNow).toEqual([{ repo: "acme/api", number: 2, body: expect.stringContaining("> [!NOTE]") }]);
+      expect(gh.postedNow[0]!.body).toContain("**Verdict:** needs work");
+      expect(gh.postedNow[0]!.body).toContain("on behalf of Owner Name ([owner-gh]");
     });
 
     it("a later /cook on that PR continues the conversation, and its answer has no notice", async () => {
@@ -1542,7 +1582,9 @@ describe("GithubWatcher", () => {
       await w.afterReply(store.get("new1")!, { reply: "Which environment should I check?", result: { status: "needs_input" } });
       w.ownerJoined("new2");
       await w.afterReply(store.get("new2")!, { reply: "Here's the review you asked about", result: { status: "answered" } });
-      expect(gh.posted).toEqual([]);
+      // Only the "working on it" comments, which now say it carries on in Slack.
+      expect(gh.postedNow.map((p) => p.body)).toEqual([expect.stringContaining("continues with its owner in Slack"), expect.stringContaining("continues with its owner in Slack")]);
+      expect(gh.postedNow.map((p) => p.body).join()).not.toMatch(/Which environment|Here's the review/);
     });
 
     it("skips the owner's own PRs, closed ones, and PRs that already have a conversation", async () => {
@@ -1612,10 +1654,11 @@ describe("GithubWatcher", () => {
       // The answer goes back on GitHub, marked, formatted for GitHub.
       const created = store.get("new1")!;
       await w.afterReply(created, { reply: "*Cause:* the cookie is `SameSite=None`.", result: { status: "answered" } });
+      // The "working on it" comment became the answer: one comment.
       expect(gh.posted).toHaveLength(1);
-      expect(gh.posted[0]!.body).toContain("**Cause:**");
-      expect(gh.posted[0]!.body).toContain(MARKER);
-      expect(gh.posted[0]!.body).toContain("on behalf of Owner Name ([owner-gh](https://github.com/owner-gh))");
+      expect(gh.postedNow[0]!.body).toContain("**Cause:**");
+      expect(gh.postedNow[0]!.body).toContain(MARKER);
+      expect(gh.postedNow[0]!.body).toContain("on behalf of Owner Name ([owner-gh](https://github.com/owner-gh))");
       // The next /cook on the same issue continues that conversation.
       store.update("new1", { status: "done" });
       gh.comments_.push(comment({ id: 502, body: "/cook and on Firefox?" }));
@@ -1641,10 +1684,12 @@ describe("GithubWatcher", () => {
       await w.poll();
       store.update("new1", { status: "needs_input" });
       await w.afterReply(store.get("new1")!, { reply: "Which browser version?", result: { status: "needs_input" } });
-      expect(gh.posted.at(-1)!.body).toContain("Which browser version?");
+      expect(gh.postedNow.at(-1)!.body).toContain("Which browser version?");
       // Answered in Slack: copied to the issue (masked), and the next turn's reply goes there as well.
+      // Both are new comments: the question stays as it was.
       w.ownerJoined("new1", ["Safari 17, ask jane@example.com"]);
       await new Promise((r) => setTimeout(r, 0));
+      expect(gh.postedNow[0]!.body).toContain("Which browser version?");
       const copied = gh.posted.at(-1)!.body;
       expect(copied).toContain("Answered in Slack:\n\n> Safari 17, ask [email]");
       expect(copied).not.toContain("jane@example.com");
@@ -1674,7 +1719,7 @@ describe("GithubWatcher", () => {
       gh.comments_ = [comment({ kind: "review", onPr: true, number: 8, id: 77 })];
       await w.poll();
       await w.afterReply(store.get("new1")!, { reply: "Fixed in abc123.", result: { status: "done" } });
-      expect(gh.replies).toEqual([{ commentId: 77, body: expect.stringContaining("Fixed in abc123.") }]);
+      expect(gh.repliesNow).toEqual([{ commentId: 77, body: expect.stringContaining("Fixed in abc123.") }]);
     });
 
     it("ignores other people, bots, its own comments, quotes and old ones", async () => {
@@ -1814,10 +1859,11 @@ describe("GithubWatcher", () => {
       gh.comments_ = [comment({ number: 7, onPr: true })];
       await w.poll();
       expect(runs.followUps).toHaveLength(1);
-      // That turn failed (no afterReply); then the owner writes in Slack.
+      // That turn failed (no afterReply, but `ended`); then the owner writes in Slack.
+      await w.ended(store.get("r1")!, "failed");
       w.ownerJoined("r1");
       await w.afterReply(store.get("r1")!, { reply: "private Slack answer", result: { status: "answered" } });
-      expect(gh.posted).toHaveLength(0);
+      expect(gh.postedNow.map((x) => x.body)).toEqual([expect.stringContaining("couldn't finish this")]);
     });
 
     it("ignores a comment someone else edited, but not one from a submitted review or edited by the owner", async () => {
@@ -1843,8 +1889,8 @@ describe("GithubWatcher", () => {
       store.update("r1", { status: "running" });
       w.ownerJoined("r1"); // the owner adds something in Slack; it joins the running turn
       await w.afterReply(store.get("r1")!, { reply: "Answer using what you said in Slack", result: { status: "answered" } });
-      expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Answered in Slack")]);
-      expect(gh.posted[0]!.body).not.toContain("what you said");
+      expect(gh.postedNow.map((x) => x.body)).toEqual([expect.stringContaining("Answered in Slack")]);
+      expect(gh.postedNow[0]!.body).not.toContain("what you said");
     });
 
     it("keeps a /cook for later when GitHub can't say who edited it", async () => {
@@ -1895,7 +1941,7 @@ describe("GithubWatcher", () => {
       };
       await w.poll();
       await w.afterReply(store.get("new1")!, { reply: "uses the Slack note", result: { status: "answered" } });
-      expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Answered in Slack")]);
+      expect(gh.postedNow.map((x) => x.body)).toEqual([expect.stringContaining("Answered in Slack")]);
     });
 
     it("in a channel conversation, a /cook answer goes to GitHub and the thread gets a link", async () => {
@@ -1906,7 +1952,7 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(w.isQuiet("r1")).toBe(true);
       await w.afterReply(store.get("r1")!, { reply: "Private detail about the repo", result: { status: "answered" }, quiet: true });
-      expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("Private detail")]);
+      expect(gh.postedNow.map((x) => x.body)).toEqual([expect.stringContaining("Private detail")]);
       const last = slack.posts.at(-1)!.text;
       expect(last).toContain("Answered on GitHub");
       expect(last).not.toContain("Private detail");
@@ -1929,8 +1975,112 @@ describe("GithubWatcher", () => {
       gh.comments_ = [comment()];
       await w.poll();
       await w.afterReply(store.get("new1")!, { reply: `use ghp_${"b".repeat(36)}`, result: { status: "answered" } });
-      expect(gh.posted).toHaveLength(0);
+      // Only the "working on it" comment, which now says the answer stayed in Slack.
+      expect(gh.postedNow.map((x) => x.body)).toEqual([expect.stringContaining("The answer stayed in Slack")]);
+      expect(JSON.stringify(gh.edits)).not.toContain("ghp_");
       expect(slack.posts.at(-1)!.text).toContain("looked like it contained a token");
+    });
+
+    describe("the \"working on it\" comment", () => {
+      it("is posted straight away, shows the steps at most every 2 minutes, then becomes the answer", async () => {
+        w = make(["acme/app"]);
+        gh.comments_ = [comment()];
+        await w.poll();
+        expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("Working on it.")]);
+        const row = store.get("new1")!;
+        minutes(1);
+        await w.progress(row, { steps: ["Reading the issue"], elapsedMs: 60_000 });
+        expect(gh.edits).toHaveLength(0); // under 2 minutes since it was posted
+        minutes(1);
+        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code"], elapsedMs: 120_000 });
+        expect(gh.edits).toHaveLength(1);
+        expect(gh.edits[0]).toMatchObject({ repo: "acme/app", kind: "issue", id: 9001 });
+        expect(gh.edits[0]!.body).toContain("**Working on it** (2 min)\n\n✅ Reading the issue\n⏳ _Checking the cookie code_");
+        expect(gh.edits[0]!.body).toContain(MARKER);
+        minutes(1);
+        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code", "Writing it up"], elapsedMs: 180_000 });
+        expect(gh.edits).toHaveLength(1);
+        minutes(1);
+        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code", "Writing it up"], elapsedMs: 240_000 });
+        expect(gh.edits).toHaveLength(2);
+        await w.afterReply(store.get("new1")!, { reply: "The cookie is SameSite=None.", result: { status: "answered" } });
+        expect(gh.posted).toHaveLength(1);
+        expect(gh.postedNow[0]!.body).toContain("The cookie is SameSite=None.");
+        expect(gh.postedNow[0]!.body).not.toContain("Working on it");
+      });
+
+      it("shows only the latest steps, and nothing once the owner joined in Slack", async () => {
+        w = make(["acme/app"]);
+        gh.comments_ = [comment()];
+        await w.poll();
+        minutes(2);
+        await w.progress(store.get("new1")!, { steps: ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"], elapsedMs: 120_000 });
+        expect(gh.edits[0]!.body).not.toContain("s2");
+        expect(gh.edits[0]!.body).toContain("✅ s3");
+        expect(gh.edits[0]!.body).toContain("⏳ _s8_");
+        store.update("new1", { status: "running" });
+        w.ownerJoined("new1");
+        minutes(5);
+        await w.progress(store.get("new1")!, { steps: ["s9"], elapsedMs: 420_000 });
+        expect(gh.edits).toHaveLength(1);
+      });
+
+      it("says when the owner stopped it or it failed, and a retry updates it straight away", async () => {
+        w = make(["acme/app"]);
+        gh.comments_ = [comment()];
+        await w.poll();
+        await w.ended(store.get("new1")!, "stopped");
+        expect(gh.postedNow[0]!.body).toContain("Stopped by its owner.");
+        // `retry`: the same comment, no 2-minute wait for the first update.
+        await w.progress(store.get("new1")!, { steps: ["Trying again"], elapsedMs: 10_000 });
+        expect(gh.postedNow[0]!.body).toContain("⏳ _Trying again_");
+        minutes(1);
+        await w.afterReply(store.get("new1")!, { reply: "Gave up", result: { status: "failed" } });
+        expect(gh.postedNow[0]!.body).toContain("couldn't finish this");
+        await w.ended(store.get("new1")!, "failed");
+        expect(gh.edits.filter((e) => e.body.includes("couldn't finish this"))).toHaveLength(2);
+      });
+
+      it("a requested review's comment carries the AI notice from the start", async () => {
+        // Covered with the answer in "posts the review on the PR"; here, the progress edit keeps it.
+        w = make(["acme/app"]);
+        gh.comments_ = [comment()];
+        await w.poll();
+        gstore.setOrigin({ ...gstore.origin("new1")!, auto: 1 });
+        minutes(2);
+        await w.progress(store.get("new1")!, { steps: ["Reading the diff"], elapsedMs: 120_000 });
+        expect(gh.edits[0]!.body).toMatch(/^> \[!NOTE\]/);
+      });
+
+      it("posts the answer as a new comment when the \"working on it\" one was deleted or never posted", async () => {
+        w = make(["acme/app"]);
+        gh.comments_ = [comment()];
+        await w.poll();
+        gh.failEdits = 1;
+        gh.editError = "gh: Not Found (HTTP 404)";
+        await w.afterReply(store.get("new1")!, { reply: "Answer after delete", result: { status: "answered" } });
+        expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("Working on it."), expect.stringContaining("Answer after delete")]);
+
+        // Posting it failed: the answer is a new comment, as before.
+        store.update("new1", { status: "done" });
+        gh.failPosts = 1;
+        gh.comments_.push(comment({ id: 502, body: "/cook again" }));
+        await w.poll();
+        expect(runs.followUps).toHaveLength(1);
+        await w.afterReply(store.get("new1")!, { reply: "Second answer", result: { status: "answered" } });
+        expect(gh.posted.at(-1)!.body).toContain("Second answer");
+        expect(gh.edits).toHaveLength(0);
+      });
+
+      it("is a reply in the review thread for an inline /cook, edited there", async () => {
+        w = make(["acme/app"]);
+        gh.comments_ = [comment({ kind: "review", onPr: true, number: 8, id: 77 })];
+        await w.poll();
+        expect(gh.replies).toEqual([{ commentId: 77, body: expect.stringContaining("Working on it.") }]);
+        minutes(2);
+        await w.progress(store.get("new1")!, { steps: ["Looking"], elapsedMs: 120_000 });
+        expect(gh.edits[0]).toMatchObject({ kind: "review", id: 8001 });
+      });
     });
 
     it("doesn't answer on GitHub for turns Slack started", async () => {
@@ -2040,6 +2190,8 @@ describe("Supervisor with GitHub support", () => {
         ownerJoined: (id) => watcher.ownerJoined(id),
         afterReply: (r, e) => watcher.afterReply(r, e),
         announcePr: (r, u) => watcher.announcePr(r, u),
+        progress: (r, p) => watcher.progress(r, p),
+        ended: (r, how) => watcher.ended(r, how),
       }),
     });
     const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
@@ -2064,7 +2216,57 @@ describe("Supervisor with GitHub support", () => {
     const after = slack.posts.slice(before).map((p) => p.text);
     expect(after.some((t) => t.includes("secret plan is X"))).toBe(false);
     expect(after.some((t) => t.includes("Answered on GitHub"))).toBe(true);
-    expect(gh.posted.map((x) => x.body)).toEqual([expect.stringContaining("The secret plan is X.")]);
+    // One comment on GitHub: "working on it", then "couldn't finish", then the retry's answer.
+    expect(gh.edits.map((e) => e.body)).toEqual([expect.stringContaining("couldn't finish this"), expect.stringContaining("The secret plan is X.")]);
+    expect(gh.postedNow.map((x) => x.body)).toEqual([expect.stringContaining("The secret plan is X.")]);
+  });
+
+  it("a channel /cook's \"working on it\" comment shows the agent's notes, and says when the owner stops it", async () => {
+    let now = 5_000_000;
+    const store = new Store(":memory:", () => now);
+    const gstore = new GithubStore(":memory:", () => now);
+    const gh = new FakeGh();
+    const slack = new SupSlack();
+    const t3 = new SupT3();
+    let watcher: GithubWatcher;
+    const sup = new Supervisor({
+      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup6-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      store,
+      t3,
+      slack,
+      usage: () => null,
+      now: () => now,
+      log: () => {},
+      hooks: combineHooks({
+        isQuiet: (id) => watcher.isQuiet(id),
+        isAuto: (id) => watcher.isAuto(id),
+        ownerJoined: (id) => watcher.ownerJoined(id),
+        afterReply: (r, e) => watcher.afterReply(r, e),
+        progress: (r, p) => watcher.progress(r, p),
+        ended: (r, how) => watcher.ended(r, how),
+      }),
+    });
+    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    await sup.submitNew({ channel: "C1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "channel", messages: ["look at #3"] });
+    t3.finish("run:1", `Looked.\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered" })}\n\`\`\``);
+    now += 1000;
+    await sup.tick();
+    const id = store.listByStatus("done")[0]!.id;
+    gstore.link("acme/app#3", id);
+    gh.comments_ = [{ id: 9, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook why?", url: "https://github.com/acme/app/issues/3#issuecomment-9", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "N9" }];
+    await watcher.poll();
+    expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("Working on it.")]);
+    expect(watcher.isQuiet(id)).toBe(true); // no Slack status line, but GitHub still shows progress
+    t3.view = { ...t3.view, status: "running", activeRunId: "run:2", messages: [{ role: "assistant", runId: "run:2", text: "Reading the login code" }] };
+    now += 30_000;
+    await sup.tick();
+    expect(gh.edits).toHaveLength(0);
+    now += 2 * 60_000;
+    await sup.tick();
+    expect(gh.edits.map((e) => e.body)).toEqual([expect.stringContaining("⏳ _Reading the login code_")]);
+    await sup.stop(store.get(id)!);
+    expect(gh.postedNow.map((p) => p.body)).toEqual([expect.stringContaining("Stopped by its owner.")]);
   });
 
   it("a check-in while a turn runs doesn't count as the owner joining it", async () => {
