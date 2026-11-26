@@ -225,17 +225,6 @@ export class JiraBridge {
             await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.followingAgain(ev.key));
             return;
           }
-          // Handed to a test job again: a re-test, the same as `test` in Slack.
-          if (known(existing) === "test") {
-            await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || "someone", this.#clean(ev.raw ?? ev.text), this.#commentUrl(ev.key, ev.id)));
-            const blocked = this.#testBlocked(ev.key, existing);
-            if (blocked) {
-              await this.#d.slack.post(existing.channel, existing.threadTs, blocked);
-              return;
-            }
-            await this.#retest(existing, ev.text);
-            return;
-          }
           const requester = await this.#requester();
           const note = ev.text || "(handed over again, with no note)";
           await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)));
@@ -648,7 +637,7 @@ export class JiraBridge {
     if (row.jiraPost) this.#d.store.update(row.id, { jiraPost: 0 });
     // What this turn was, as the agent judged it; failing that, the job's own mode, or what the turn
     // did (a new PR is a build, a verdict a test). A job started without a mode takes the first one.
-    const job = info.result.job ?? known(row) ?? (info.prOpened ? "build" : info.result.qa ? "test" : undefined);
+    const job = info.result.job ?? known(row) ?? (info.result.qa ? "test" : info.prOpened ? "build" : undefined);
     if (!row.jiraMode && job) {
       this.#d.store.update(row.id, { jiraMode: job });
       row = this.#d.store.get(row.id)!;

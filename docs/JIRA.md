@@ -60,7 +60,7 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 | Add the `cookie` label (Jira) | Starts a job on the ticket |
 | Comment `@cookie …`, `/cookie …`, `/cook …` (as on GitHub) or `cookie: …` (Jira) | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
 | `@cookie take BUG-123 …` / `@cookie test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked. Only for a key in a watched project, written in capitals; anything else ("test utf-8 handling") is an ordinary request |
-| `test` in a job's thread (Slack) | In a build thread: starts the test job, or has it test again against the current PR. In an idle test thread: tests again. Also `@cookie test` on the ticket |
+| `test` in a job's thread (Slack) | In a build thread: starts the test job, or has it test again against the current PR. In an idle test thread: tests again |
 | Remove the `cookie` label | Stops every job on the ticket and stops following it. Putting the label back follows it again (no new turn unless you add a note) |
 
 - **Only the owner's own actions count.** A label added or a trigger comment written by anyone
@@ -167,11 +167,11 @@ announced or watched again.
 `retry`, `stop`, "how's it going?" and ordinary Slack chat in the thread aren't copied to Jira.
 
 **Command words in Slack threads:** while a job waits on its questions, every reply is an answer,
-even "approve". Otherwise `approve` / `send back` sign off only in a test job's thread (in a build
-thread they point there), and `test` works as above. Every way of asking for a test (`test` in a thread, `test BUG-123`,
-`@cookie test`) waits while a test is running or the build job is still making its fix, and says so. On Jira, `@cookie test`
-is an explicit command, so it re-tests even when the test job is waiting on a question (a reply in
-the Slack thread would be an answer there). ✅ is added only when a command worked; when it
+even "approve". Otherwise `approve` / `send back` sign off only in the thread of the job holding the
+result (elsewhere they point there), and `test` works as above. `test` in a thread, `test BUG-123` and
+the Test button wait while a test is running or the build job is still making its fix, and say so. On
+Jira, `@cookie …` is never parsed for "test": it's the next message to the ticket's latest job, and
+that job's agent decides whether to test. ✅ is added only when a command worked; when it
 can't run, the reason is posted in the thread you typed in.
 
 ### Answers to questions: copy-paste, not AI

@@ -622,8 +622,9 @@ export class Supervisor {
     const remaining = Math.max(0, row.pendingTurns - 1 - earlier.length);
     const t3Failed = FAILED_STATUSES.has(view.status);
     const result: AgentResult | null = parsed.result ? mergeEarlier(parsed.result, earlier) : null;
-    // A Jira test job tests someone's PR; it never opens one. A PR it names isn't announced or watched.
-    if (result && row.jiraMode === "test") delete result.prUrl;
+    // A Jira test turn tests someone's PR; it never opens one. A PR it names isn't announced or watched.
+    // A test turn is a test job's, or one the agent reports as a test (or, saying nothing, gives a verdict).
+    if (result && (row.jiraMode === "test" || result.job === "test" || (!result.job && !!result.qa))) delete result.prUrl;
     this.#recordMetrics(row, view, result);
 
     if (t3Failed && !parsed.reply) {

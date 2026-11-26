@@ -1055,7 +1055,7 @@ describe("JiraBridge", () => {
     expect(store.get(row.id)!.jiraQa).toBeNull();
   });
 
-  it("`@cookie test` on Jira re-tests the same way, with the note", async () => {
+  it("a comment to a test job is its next message, as written; a new result replaces the old one", async () => {
     const build = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
     await bridge.slackCommand(store.get(build.id)!, "test");
@@ -1064,11 +1064,23 @@ describe("JiraBridge", () => {
     jira.say("BUG-1", OWNER, "@cookie test check the iPad too");
     await bridge.poll();
     const test = store.findByJira("BUG-1", "test")!;
-    expect(test.jiraQa).toBeNull();
     expect(t3.sent.at(-1)).toMatchObject({ threadId: "t2" });
-    expect(t3.sent.at(-1)!.prompt).toContain("PR: https://github.com/org/app/pull/7 (its latest commits)");
-    expect(t3.sent.at(-1)!.prompt).toContain("For you:\ntest check the iPad too");
+    expect(t3.sent.at(-1)!.prompt).toContain("For you (on the Jira ticket BUG-1):\ntest check the iPad too");
+    // The old result can't be signed off while the agent works on it.
+    expect(await bridge.slackCommand(store.get(test.id)!, "approve")).toBe("refused");
+    await agentSays("t2", "run:2", `- iPad: pass${result({ status: "done", job: "test", qa: "pass" })}`);
+    expect(store.get(test.id)!.jiraQa).toBe("pass");
   });
+
+  for (const job of [undefined, "test"] as const) {
+    it(`a new job that reports a verdict${job ? " and job: test" : ", saying nothing else,"} is a test: the PR it names isn't adopted or moved`, async () => {
+      jira.issues.get("BUG-1")!.status = "Ready for QA";
+      const row = await handOver();
+      await agentSays("t1", "run:1", `- Login: pass${result({ status: "done", ...(job ? { job } : {}), qa: "pass", prUrl: "https://github.com/org/app/pull/7" })}`);
+      expect(store.get(row.id)!).toMatchObject({ jiraMode: "test", jiraQa: "pass", prUrl: null });
+      expect(jira.moves).toEqual([]);
+    });
+  }
 
   it("a ticket that can't be read 3 times is skipped, once, with a DM", async () => {
     jira.failComments.add("BUG-1");
