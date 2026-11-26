@@ -215,6 +215,40 @@ describe("Worker", () => {
     expect(await worker.receiveSecret({ id: "s4", requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
   });
 
+  it("settle waits for requests picked up while it waits, up to its cap", async () => {
+    const { worker } = setup();
+    const gates: Array<() => void> = [];
+    const slow = new Worker({
+      slack: new SlackAdapter(new FakeTransport()),
+      supervisor: { submitNew: () => new Promise<void>((r) => gates.push(r)) } as unknown as Supervisor,
+      store: new Store(":memory:"),
+      workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")),
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: () => {},
+    });
+    const req = (id: string, ts: string) => ({ id, trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi", ts }] });
+    void slow.handle(req("a", "1700000000.000001"));
+    let settled = false;
+    const waiting = slow.settle(5000).then(() => (settled = true));
+    await new Promise((r) => setTimeout(r, 20));
+    // A second request starts while the first is still being picked up.
+    void slow.handle(req("b", "1700000000.000002"));
+    await new Promise((r) => setTimeout(r, 20));
+    gates.shift()!();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled).toBe(false);
+    gates.shift()!();
+    await waiting;
+    expect(slow.inFlight.size).toBe(0);
+    // Nothing in flight: returns at once. Something stuck: gives up at the cap.
+    await worker.settle(5000);
+    void slow.handle(req("c", "1700000000.000003"));
+    const t0 = Date.now();
+    await slow.settle(50);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
   it("says so in Slack when picking up a request fails", async () => {
     const { t } = setup();
     const broken = new Worker({

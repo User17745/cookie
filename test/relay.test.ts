@@ -332,6 +332,18 @@ describe("relay", () => {
       expect(w.got.requests[0]!.messages[0]!.text).toBe(`<@${BOT}> check the build`);
     });
 
+    it("a worker shutting down doesn't take new requests, so the relay resends them to the next one", async () => {
+      const w = await pairPriya();
+      w.client.drain();
+      await dm(PRIYA, DM_PRIYA, "arrived during shutdown.");
+      await new Promise((r) => setTimeout(r, 100));
+      expect(w.got.requests).toEqual([]);
+      w.client.stop();
+      const next = connect(KEY_A);
+      await waitFor(() => next.got.requests.length === 1);
+      expect(next.got.requests[0]!.messages[0]!.text).toBe("arrived during shutdown.");
+    });
+
     it("holds requests while the worker is offline, delivers on reconnect, and drops them after 2 minutes", async () => {
       const w = await pairPriya();
       w.client.stop();

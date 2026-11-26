@@ -84,6 +84,8 @@ export class RelayClient implements SlackTransport {
   readonly #keys: SealKeys = generateSealKeys();
   #stopped = false;
   #ready = false;
+  /** Shutting down: new requests are left unacknowledged, so the relay resends them after we go. */
+  #draining = false;
 
   constructor(opts: RelayClientOptions) {
     this.#o = { log: (m) => console.log(`${brand.tag} ${m}`), onFatal: () => {}, onSecret: async () => false, onAction: () => {}, onHomeOpened: () => {}, deadAfterMs: DEAD_AFTER_MS, ...opts };
@@ -104,6 +106,15 @@ export class RelayClient implements SlackTransport {
         ws.terminate();
       }
     }, Math.max(50, Math.round(this.#o.deadAfterMs / 5)));
+  }
+
+  /**
+   * Stops taking requests but stays connected, so work already being picked up can finish its
+   * Slack calls. A request that arrives now isn't acknowledged or handled: when the connection
+   * closes, the relay queues it again for the next worker run.
+   */
+  drain(): void {
+    this.#draining = true;
   }
 
   stop(): void {
@@ -172,6 +183,7 @@ export class RelayClient implements SlackTransport {
           .then((ok) => this.#send({ type: "secretAck", id: msg.id, ok }));
         return;
       case "request":
+        if (this.#draining) return;
         this.#send({ type: "ack", id: msg.id });
         if (this.#seen.includes(msg.id)) return; // resent after a reconnect; already handled
         this.#seen.push(msg.id);

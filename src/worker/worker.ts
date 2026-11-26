@@ -69,6 +69,19 @@ export class Worker {
     };
   }
 
+  /**
+   * Waits until no request is being picked up, including ones that start while it waits, for at
+   * most `maxMs`. Shutdown uses it so none is dropped halfway.
+   */
+  async settle(maxMs: number): Promise<void> {
+    const end = Date.now() + maxMs;
+    while (this.inFlight.size && Date.now() < end) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.allSettled([...this.inFlight]), new Promise((r) => (timer = setTimeout(r, end - Date.now())))]);
+      clearTimeout(timer);
+    }
+  }
+
   /** Picks up a request without blocking the caller; failures are reported in Slack. */
   handle(req: WorkerRequest): Promise<void> {
     const p = this.#handle(req).catch(async (err) => {

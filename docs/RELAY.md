@@ -310,7 +310,9 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 
 Workers reconnect with backoff (1 s doubling to 30 s, with jitter). Pings run every 30 s. The relay
 keeps a 2-minute queue per worker, and requests sent but not acknowledged go back in it when a
-connection drops, so a reconnect doesn't lose messages.
+connection drops, so a reconnect doesn't lose messages. A worker that is shutting down (or was
+unpaired) first finishes picking up the requests it has acknowledged (up to 75 s), and stops
+acknowledging new ones, which the relay resends to its next run.
 
 ## Rate limits
 
