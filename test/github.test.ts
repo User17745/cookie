@@ -388,7 +388,9 @@ class FakeGh implements GhPort {
   }
   /** Runs while a PR is being read (to test what happens meanwhile). */
   duringPr: (() => Promise<void>) | null = null;
+  prReads = 0;
   async pr() {
+    this.prReads++;
     const run = this.duringPr;
     this.duringPr = null;
     if (run) await run();
@@ -1592,6 +1594,40 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(runs.autos).toHaveLength(3);
     });
+  });
+
+  it("watches a closed PR again when it's reopened, and the conversation hears its merge again", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.state = "CLOSED";
+    await w.poll();
+    expect(gstore.watch("r1")!.state).toBe("CLOSED");
+    store.update("r1", { prState: "CLOSED" }); // what the supervisor's PR check records
+    await w.poll();
+    const reads = gh.prReads;
+    await w.poll();
+    expect(gh.prReads).toBe(reads); // read again now and then, not every poll
+    gh.snap.state = "OPEN";
+    gh.snap.findings = [finding()];
+    minutes(15);
+    await w.poll();
+    expect(gstore.watch("r1")!.state).toBe("OPEN");
+    expect(store.get("r1")!.prState).toBe("OPEN");
+    expect(store.openPrRequests().map((r) => r.id)).toEqual(["r1"]);
+    expect(runs.autos).toHaveLength(1);
+  });
+
+  it("stops looking for a reopen a week after a PR closed, and never for a merged one", async () => {
+    await w.announcePr(row, PR);
+    gh.snap.state = "CLOSED";
+    await w.poll();
+    minutes(7 * 24 * 60 + 1);
+    const reads = gh.prReads;
+    await w.poll();
+    expect(gh.prReads).toBe(reads);
+    gstore.updateWatch("r1", { state: "MERGED" });
+    minutes(60);
+    await w.poll();
+    expect(gh.prReads).toBe(reads);
   });
 
   it("with the round budget used up and CI red on the base branch, says each once", async () => {

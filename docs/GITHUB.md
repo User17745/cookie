@@ -189,6 +189,9 @@ relay, and there's no public endpoint.
 
 - **What's watched:** every conversation whose agent opened a PR (`prUrl`, as today), plus your own
   activity feed for `/cook`.
+- **A reopened PR is watched again.** A closed PR (not a merged one) is read again every 15 minutes
+  for a week after it closed. Once it's open again, its card, automatic fixes and the merged/closed
+  message (and Jira) carry on as before.
 - **Every minute** (`GITHUB_POLL_MS`), on its own timer, so slow `gh` calls never hold up Slack:
   - One GraphQL call per open PR. It returns the PR's state, author, head commit, the CI rollup (and
     the base branch's), reviews, and review threads.

@@ -73,6 +73,10 @@ const READY_MIN_MS = 3 * 60_000;
 const READY_MAX_WAIT_MS = 20 * 60_000;
 /** …and this long when no AI reviewer has reviewed the PR at all yet. */
 const READY_NO_REVIEW_MS = 10 * 60_000;
+/** A closed (not merged) PR is read again this often, in case it's reopened… */
+const REOPEN_CHECK_MS = 15 * 60_000;
+/** …for this long after it closed. */
+const REOPEN_WINDOW_MS = 7 * 24 * 3600_000;
 /** After rerunning failed jobs, wait this long before reading CI again. */
 const RERUN_WAIT_MS = 3 * 60_000;
 /** A /cook older than this when first seen (e.g. written while the laptop slept for a day) is skipped. */
@@ -98,6 +102,8 @@ export class GithubWatcher implements SupervisorHooks {
   readonly #lanes = new Map<string, Promise<void>>();
   /** Pings with buttons, by message ts: their text, to rewrite with what a press did. */
   readonly #pings = new Map<string, string>();
+  /** When each closed PR was last read for a reopen, by conversation (in memory: a restart reads each once). */
+  readonly #reopenChecks = new Map<string, number>();
 
   constructor(deps: WatcherDeps) {
     this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), widgets: () => false, ...deps };
@@ -419,7 +425,7 @@ export class GithubWatcher implements SupervisorHooks {
         }
       }
       for (const w of gstore.watches()) {
-        if (w.state && w.state !== "OPEN") continue;
+        if (w.state && w.state !== "OPEN" && !this.#mayReopen(w)) continue;
         const row = store.get(w.requestId);
         if (!row) continue;
         try {
@@ -433,6 +439,18 @@ export class GithubWatcher implements SupervisorHooks {
     } finally {
       this.#polling = false;
     }
+  }
+
+  /**
+   * A closed PR can be reopened (a merged one can't): read again now and then, for a while after it
+   * closed (`updatedAt` stays at its close, as nothing is written while it stays closed).
+   */
+  #mayReopen(w: Watch): boolean {
+    const now = this.#d.now();
+    if (w.state !== "CLOSED" || now - w.updatedAt > REOPEN_WINDOW_MS) return false;
+    if (now - (this.#reopenChecks.get(w.requestId) ?? 0) < REOPEN_CHECK_MS) return false;
+    this.#reopenChecks.set(w.requestId, now);
+    return true;
   }
 
   async #checkPr(row: RequestRow, watch: Watch): Promise<void> {
@@ -464,7 +482,16 @@ export class GithubWatcher implements SupervisorHooks {
 
     const mine = this.#mine(row, w, snap, viewer);
 
+    if (w.state === "CLOSED" && snap.state === "OPEN") {
+      // Reopened: watched again, and the conversation's own PR check reports its merge or close again.
+      this.#reopenChecks.delete(row.id);
+      if (row.prUrl === w.prUrl && row.prState !== "OPEN") this.#d.store.update(row.id, { prState: "OPEN", prCheckedAt: now });
+      this.#d.log(`${w.prUrl} was reopened: watching it again`);
+    }
+
     if (snap.state !== "OPEN") {
+      // Still closed, as already known (a look for a reopen): nothing to write.
+      if (w.state === snap.state && head === w.headSha && !firstLook) return;
       await this.#card(row, { ...w, ...patch }, snap, mine, false, firstLook);
       gstore.updateWatch(row.id, patch);
       return;
