@@ -298,6 +298,13 @@ describe("events", () => {
     expect(isQaStatus("In QA", ["Ready for QA"])).toBe(false);
   });
 
+  it("gives each item of one changelog entry its own id; an entry handled under the old shared id is skipped", () => {
+    const h = { id: "7", author: OWNER, created: iso(T0 + 5), items: [{ field: "labels", from: "", to: "cookie" }, { field: "status", from: "To Do", to: "In Progress" }] };
+    expect(eventsFor(issue({ histories: [h] }), [], opts).map((e) => e.id)).toEqual(["history:7:0", "history:7:1"]);
+    expect(eventsFor(issue({ histories: [h] }), [], { ...opts, seen: (id) => id === "history:7:0" }).map((e) => e.kind)).toEqual(["status"]);
+    expect(eventsFor(issue({ histories: [h] }), [], { ...opts, seen: (id) => id === "history:7" })).toEqual([]);
+  });
+
   it("reads a REST issue, never taking Object's own toString as a value", () => {
     const i = toIssue({ key: "BUG-2", fields: { summary: "x", status: { name: "Done", statusCategory: { key: "done" } } }, changelog: { histories: [{ id: 1, created: iso(T0), items: [{ field: "labels" }] }] } });
     expect(i.statusCategory).toBe("done");
@@ -507,6 +514,27 @@ describe("JiraBridge", () => {
     await bridge.poll();
     expect(t3.started).toHaveLength(1);
     expect(slack.posts.some((p) => p.text.includes("was moved to"))).toBe(false);
+  });
+
+  it("a label and a move in one changelog entry: a failed trigger is retried though the move was handled", async () => {
+    jira.issues.get("BUG-1")!.histories.push({
+      id: "5000",
+      author: OWNER,
+      created: iso(now),
+      items: [{ field: "labels", from: "", to: "cookie" }, { field: "status", from: "To Do-Bugs and Development", to: "In Progress" }],
+    });
+    const openDm = slack.openDm.bind(slack);
+    // The trigger fails: no DM to start the job in.
+    slack.openDm = async () => {
+      throw new Error("Slack is down");
+    };
+    await bridge.poll();
+    expect(store.findByJira("BUG-1")).toBeUndefined();
+    slack.openDm = openDm;
+    now += 60_000;
+    await bridge.poll();
+    expect(store.findByJira("BUG-1")).toBeDefined();
+    expect(t3.started).toHaveLength(1);
   });
 
   it("ignores someone else's label, and a bare 'cookie' in a comment", async () => {
@@ -787,6 +815,21 @@ describe("JiraBridge", () => {
     await bridge.slackCommand(store.get(row.id)!, "approve");
     expect(jira.moves.length).toBe(moves);
     expect(slack.last()).toContain("already signed off");
+  });
+
+  it("a sign-off whose comment can't be posted can be tried again", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `ok${result({ status: "done", qa: "pass" })}`);
+    const comment = jira.comment.bind(jira);
+    jira.comment = async () => {
+      throw new Error("503 from Jira");
+    };
+    expect(await bridge.slackCommand(store.get(row.id)!, "approve")).toBe("refused");
+    expect(store.get(row.id)!.jiraSigned).toBe(0);
+    jira.comment = comment;
+    expect(await bridge.slackCommand(store.get(row.id)!, "approve")).toBe("done");
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Tested and Closed" });
   });
 
   it("two moves in a row aren't announced either", async () => {
@@ -1174,6 +1217,19 @@ describe("JiraBridge", () => {
     expect(t3.started).toHaveLength(2);
   });
 
+  it("`test BUG-1` with a busy build job and no test job waits, from Slack and from the link prompt", async () => {
+    widgetsOn = true;
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Draft ready.${result({ status: "done", job: "build", draft: true })}`);
+    await sup.submitFollowUp(store.get(build.id)!, owner, ["also the footer"]); // the build job is working again
+    expect(await bridge.startFromSlack("test BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" })).toBe(true);
+    expect(slack.last()).toContain("still working");
+    await bridge.onAction({ action: "jira_take", ref: "test:BUG-1:C0TEAM01:1700000000.000001" });
+    expect(slack.posts.filter((p) => p.channel === "C0TEAM01" && p.text.includes("still working"))).toHaveLength(2);
+    expect(store.findByJira("BUG-1", "test")).toBeUndefined();
+    expect(t3.started).toHaveLength(1);
+  });
+
   it("a `take` note to an existing job goes on the ticket, and the agent knows it's from Slack", async () => {
     await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done" })}`);
@@ -1231,6 +1287,17 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("Jira is reachable again");
   });
 
+  it("a restart during a Jira outage doesn't say it again, and still says when it's back", async () => {
+    jira.down = new Error("401 Unauthorized");
+    await bridge.poll();
+    make(); // a restart: a new bridge with the same database
+    await bridge.poll();
+    expect(slack.posts.filter((p) => p.text.includes("can't reach Jira"))).toHaveLength(1);
+    jira.down = null;
+    await bridge.poll();
+    expect(slack.last()).toContain("Jira is reachable again");
+  });
+
   it("masks personal details in Jira text, both ways, in relay mode", async () => {
     make(true);
     jira.issues.get("BUG-1")!.description = toAdf("Customer priya@example.com can't log in");
@@ -1276,6 +1343,39 @@ describe("JiraBridge", () => {
       await Promise.all([bridge.onAction({ action: "jira_approve", ref }), bridge.onAction({ action: "jira_approve", ref })]);
       expect(jira.posted.filter((c) => adfToText(c.body).includes("QA approved")).length).toBe(1);
       expect(jira.moves.filter((m) => m.to === "Tested and Closed")).toHaveLength(1);
+    });
+
+    it("a button and a typed reply at the same time: exactly one sign-off wins", async () => {
+      const { test } = await tested("pass");
+      const ref = slack.withWidget()!.widget!.buttons![0]!.ref;
+      const sent = t3.sent.length;
+      await Promise.all([bridge.onAction({ action: "jira_approve", ref }), bridge.slackCommand(store.get(test.id)!, "send back")]);
+      const verdicts = jira.posted.filter((c) => /QA approved|QA: sent back/.test(adfToText(c.body)));
+      expect(verdicts).toHaveLength(1);
+      expect(jira.moves.filter((m) => m.to === "Tested and Closed" || m.to === "To Do-Bugs and Development")).toHaveLength(1);
+      // The build job gets the send-back report only if send back is the one that won.
+      const sentBack = adfToText(verdicts[0]!.body).includes("sent back");
+      expect(t3.sent.length).toBe(sent + (sentBack ? 1 : 0));
+      expect(store.get(test.id)!.jiraSigned).toBe(1);
+    });
+
+    it("an old result can't be signed off while its re-test waits on a question", async () => {
+      const { test } = await tested("pass");
+      const ref = slack.withWidget()!.widget!.buttons![0]!.ref;
+      now += 60_000;
+      jira.say("BUG-1", OWNER, "@cookie please test again");
+      await bridge.poll();
+      await agentSays("t2", "run:2", `Which staging URL?${result({ status: "needs_input", questions: ["Which staging URL?"] })}`);
+      expect(store.get(test.id)!.status).toBe("needs_input");
+      const moves = jira.moves.length;
+      await bridge.onAction({ action: "jira_approve", ref });
+      expect(slack.last()).toContain("waiting on an answer");
+      now += 60_000;
+      jira.say("BUG-1", OWNER, "@cookie approve");
+      await bridge.poll();
+      expect(jira.moves.length).toBe(moves);
+      expect(jira.posted.some((c) => adfToText(c.body).includes("QA approved"))).toBe(false);
+      expect(store.get(test.id)!.jiraSigned).toBe(0);
     });
 
     it("Send back… starts with the failed checks, and the reason from the form goes everywhere", async () => {
@@ -1337,6 +1437,38 @@ describe("JiraBridge", () => {
       expect(slack.current(again.ts)!.text).toContain("Testing started");
     });
 
+    it("starting a test cancels a pending reminder, so a finished result isn't offered for testing again", async () => {
+      const build = await handOver();
+      await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+      prState = "MERGED";
+      now += 10 * 60_000;
+      await sup.tick();
+      await bridge.onAction({ action: "jira_remind", ref: "BUG-1" });
+      expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
+      const test = store.findByJira("BUG-1", "test")!;
+      await agentSays("t2", "run:1", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
+      now += 61 * 60_000;
+      await bridge.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(0);
+      expect(store.get(test.id)!.jiraQa).toBe("pass");
+    });
+
+    it("a new test result cancels a pending reminder, however the test was asked for", async () => {
+      const { test } = await tested("fail");
+      now += 60_000;
+      jira.move("BUG-1", "Ready for QA", OTHER);
+      await bridge.poll();
+      await bridge.onAction({ action: "jira_remind", ref: "BUG-1" });
+      now += 60_000;
+      jira.say("BUG-1", OWNER, "@cookie please test again");
+      await bridge.poll();
+      await agentSays("t2", "run:2", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
+      now += 61 * 60_000;
+      await bridge.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(0);
+      expect(store.get(test.id)!.jiraQa).toBe("pass");
+    });
+
     it("questions get one Answer form; its answer goes on the ticket, in the thread and to the agent", async () => {
       const row = await handOver();
       await agentSays("t1", "run:1", `Two questions.${result({ status: "needs_input", questions: ["Which colour?", "Which page?"], options: [["Blue", "Red"], []] })}`);
@@ -1371,6 +1503,45 @@ describe("JiraBridge", () => {
       const before = slack.posts.filter((p) => p.widget).length;
       await agentSays("t1", "run:2", `I need the API key.${result({ status: "needs_input", secret: { label: "Stripe test key" } })}`);
       expect(slack.posts.filter((p) => p.widget).length).toBe(before);
+    });
+
+    it("an answered round's form is closed: not on the Home tab, and refused during a private-value ask", async () => {
+      await bridge.homeOpened();
+      const row = await handOver();
+      await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input", questions: ["Which version?"] })}`);
+      const oldRef = slack.withWidget()!.widget!.buttons![0]!.ref;
+      now += 60_000;
+      jira.say("BUG-1", REPORTER, "4.2");
+      await bridge.poll();
+      await agentSays("t1", "run:2", `I need the API key.${result({ status: "needs_input", secret: { label: "Stripe test key" } })}`);
+      expect(store.get(row.id)!.status).toBe("needs_input");
+      const waiting = slack.homes.at(-1)!.sections[0]!.items;
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0]!.widget).toBeUndefined();
+      const sent = t3.sent.length;
+      await bridge.onAction({ action: "jira_answer", ref: oldRef, values: { q0: "sk_test_123" } });
+      expect(t3.sent.length).toBe(sent);
+      expect(jira.posted.some((c) => adfToText(c.body).includes("sk_test_123"))).toBe(false);
+      expect(slack.last()).toContain("already answered");
+    });
+
+    it("a round whose questions couldn't go on the ticket doesn't reopen the old form", async () => {
+      await handOver();
+      await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input", questions: ["Which version?"] })}`);
+      const oldRef = slack.withWidget()!.widget!.buttons![0]!.ref;
+      now += 60_000;
+      jira.say("BUG-1", REPORTER, "4.2");
+      await bridge.poll();
+      const comment = jira.comment.bind(jira);
+      jira.comment = async () => {
+        throw new Error("503 from Jira");
+      };
+      await agentSays("t1", "run:2", `Which OS?${result({ status: "needs_input", questions: ["Which OS?"] })}`);
+      jira.comment = comment;
+      const sent = t3.sent.length;
+      await bridge.onAction({ action: "jira_answer", ref: oldRef, values: { q0: "4.3" } });
+      expect(t3.sent.length).toBe(sent);
+      expect(slack.last()).toContain("already answered");
     });
 
     it("the job's first message becomes a live card: status, steps, PR with CI, and controls", async () => {

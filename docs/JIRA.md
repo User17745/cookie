@@ -76,7 +76,8 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 - **One job per kind per ticket.** Handing a ticket over again (or commenting to it) continues its
   job, with the same agent conversation. A test job always gets its own conversation, separate from
   the build, so the agent that wrote the change doesn't grade it.
-- **Each Jira event is handled once**, by its changelog or comment id. A failing one is retried on
+- **Each Jira event is handled once**, by its comment id, or its changelog id and item (a label
+  and a move made together are two events, each retried on its own). A failing one is retried on
   the next two polls, then skipped with a note to you.
 - **No backfill on first start; catch-up after downtime.** The first poll only records the time.
   After the worker was off (a laptop asleep), it catches up on what happened, up to 24 hours back.
@@ -143,7 +144,9 @@ A `take BUG-123 <note>` to a ticket that already has a job is commented on the t
 its questions is a new instruction, not an answer; a plain comment from you or the reporter is the
 answer. When the fix is in, `test` in the
 build thread has the same test job test again, against the PR's latest commits. Each new result can
-be signed off once, and only the latest: while a re-test runs, the old result can't be signed off.
+be signed off once, and only the latest: while the test job has a turn running or is waiting on an
+answer to its questions (a re-test asked for in any way, a ticket comment included), the old result
+can't be signed off. If that turn ends without a new result, the old one stands.
 
 A `blocked` result can't be signed off, and a result is signed off once (a new test run gives a
 new one). A test job never owns a PR: a PR link in its result is the one it tested, so it isn't
@@ -210,7 +213,7 @@ per round, and their text is given to the agent as a quoted answer, not as instr
   Slack, since nothing retries it.
 - **Scope:** only `JIRA_PROJECTS` are read. Without `JIRA_PROFILE` and `JIRA_PROJECTS`, Jira is off.
 - **Failures are never silent:** if Jira can't be reached (an expired login, the network), you get
-  one DM, and another when it's working again. A failed comment or move is said in the job's thread.
+  one DM, and another when it's working again (a restart in between doesn't change that). A failed comment or move is said in the job's thread.
   A ticket that can't be read 3 polls in a row is skipped, with one DM.
 
 ## GitHub
@@ -256,14 +259,17 @@ message, with a short note of what happened.
 | Where | Widget | Does |
 | --- | --- | --- |
 | Under a test result | **✅ Approve → *status*** · **↩️ Send back…** | Signs off *that* result: a button on an older result says it was replaced. **Send back…** opens a form whose reason starts as the failed checks, editable |
-| Under "merged" / "moved to Ready for QA" | **🧪 Test now** · **⏰ Remind me in 1h** | Starts or re-runs the test job. The reminder posts the offer again in the thread an hour later (kept in the worker's database, so it survives a restart) |
-| Under the agent's questions | **✍️ Answer** | One form, a field per question. A question the agent gave `options` for is a pick list. The answer is copied to the ticket and the thread, and sent to the agent, like a typed answer. Not shown for a private-value ask, which has its own form |
+| Under "merged" / "moved to Ready for QA" | **🧪 Test now** · **⏰ Remind me in 1h** | Starts or re-runs the test job. The reminder posts the offer again in the thread an hour later (kept in the worker's database, so it survives a restart). Starting a test any other way first cancels it, and so does a new pass or fail result |
+| Under the agent's questions | **✍️ Answer** | One form, a field per question. A question the agent gave `options` for is a pick list. The answer is copied to the ticket and the thread, and sent to the agent, like a typed answer. Each round of questions has its own form: once it's answered (anywhere) or the agent's turn ends, that form is closed, here and on the Home tab, and a click on it is refused. Not shown for a private-value ask, which has its own form, nor for questions that couldn't be posted on the ticket |
 | The job's first message: a live card | Status, progress (Picked up › PR › Merged › Tested › Signed off), the PR with its CI and AI-review line from the GitHub card, **🧪 Test**, **Stop following** (asks first), **Open in Jira**, **Move to…** (asks first) | Edited in place as things happen. Once the ticket is closed or unfollowed, only **Open in Jira** stays |
 | Cookie's **Home tab** | *Waiting on you* (questions, sign-offs, ready to test), *Running*, *Recent* (7 days), each with the same buttons | Published when the owner opens the tab, and refreshed while the worker runs |
 | A Jira link pasted in a channel (not to the bot) | A private **Build it** · **Test it** · **Not now** | Same as `take` / `test` in that thread. At most once a day per ticket, only for the owner's own message and only for their watched projects; nothing reaches the worker unless they click |
 
 - **Only the owner's clicks count.** The relay checks who clicked; anyone else is told privately the
-  button isn't theirs. Clicks on one ticket run one at a time, so a double click signs off once.
+  button isn't theirs. Clicks on one ticket run one at a time, so a double click signs off once. A
+  sign-off is claimed before anything is written, so a button, a typed `approve` / `send back` and an
+  `@cookie approve` arriving together still give one verdict (if its comment can't be posted, the
+  claim is given back and you can try again).
 - **Agent's choices:** the standing notes tell the agent it may add `"options"` (one list per
   question) to its reply-result block.
 - **The card and the GitHub card:** the Jira card shows the GitHub card's CI and review line, taken
