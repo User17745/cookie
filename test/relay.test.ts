@@ -169,6 +169,13 @@ describe("relay", () => {
       expect(db.ownerOf((await import("../src/relay/db.ts")).hashKey(KEY_A))).toBe(PRIYA);
     });
 
+    it("forgets a paired socket once it closes", async () => {
+      const w = await pairPriya();
+      expect(relay.openSockets).toBe(1);
+      w.client.stop();
+      await waitFor(() => relay.openSockets === 0);
+    });
+
     it("refuses people the admin hasn't allowed", async () => {
       const w = connect(KEY_A);
       await waitFor(() => w.got.codes.length);

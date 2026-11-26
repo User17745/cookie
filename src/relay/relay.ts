@@ -143,6 +143,8 @@ export class Relay {
   readonly #conns = new Map<string, Conn>();
   /** Connections waiting for their owner to DM the pairing code, by key hash. */
   readonly #pairing = new Map<string, WebSocket>();
+  /** For each waiting socket: stops its pairing wait (timer and close listener) once it's paired. */
+  readonly #pairingDone = new WeakMap<WebSocket, () => void>();
   /** Requests waiting for a worker to connect, by owner. */
   readonly #queue = new Map<string, Held[]>();
   readonly #members = new Map<string, { ids: Set<string>; at: number }>();
@@ -228,6 +230,11 @@ export class Relay {
     this.#wss.close();
   }
 
+  /** Worker sockets the WebSocket server still tracks (for tests: closed ones must not stay). */
+  get openSockets(): number {
+    return this.#wss.clients.size;
+  }
+
   /** The bearer key from a request, or null. */
   #keyOf(req: IncomingMessage): string | null {
     const m = /^Bearer\s+(\S{32,200})$/.exec(req.headers.authorization ?? "");
@@ -282,9 +289,16 @@ export class Relay {
         ws.close(CLOSE.unpaired, "pairing code expired");
       }
     }, expiresAt - now);
-    ws.on("close", () => {
+    const onClose = () => {
       clearTimeout(expiry);
       if (this.#pairing.get(keyHash) === ws) this.#pairing.delete(keyHash);
+    };
+    ws.on("close", onClose);
+    // Once paired, the socket stops waiting. Only this listener goes: `ws` has its own close
+    // listener that drops the socket from the server's client list.
+    this.#pairingDone.set(ws, () => {
+      clearTimeout(expiry);
+      ws.off("close", onClose);
     });
   }
 
@@ -970,7 +984,7 @@ export class Relay {
     this.#o.log(`paired ${user}`);
     await this.#reply(m, relayLines.paired);
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.removeAllListeners("close");
+      this.#pairingDone.get(ws)?.();
       await this.#connectOwner(ws, r.keyHash, user);
     }
   }
