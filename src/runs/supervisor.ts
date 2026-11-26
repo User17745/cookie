@@ -104,6 +104,13 @@ export interface SupervisorHooks {
    * instead of text from a private repo, in a channel); undefined keeps the reply.
    */
   slackReplacement?(requestId: string, failed: boolean): string | undefined;
+  /**
+   * The turn's progress steps so far (maybe none yet; quiet turns too), on every poll: GitHub shows
+   * them in its "working on it" comment, throttling as it likes.
+   */
+  progress?(row: RequestRow, info: { steps: readonly string[]; elapsedMs: number }): Promise<void>;
+  /** The turn ended without a reply: the owner stopped it, or it failed (any turn, not just quiet ones). */
+  ended?(row: RequestRow, how: "stopped" | "failed"): Promise<void>;
 }
 
 /**
@@ -121,6 +128,12 @@ export function combineHooks(...all: SupervisorHooks[]): SupervisorHooks {
     },
     afterReply: async (row, info) => {
       for (const h of all) await h.afterReply?.(row, info);
+    },
+    progress: async (row, info) => {
+      for (const h of all) await h.progress?.(row, info);
+    },
+    ended: async (row, how) => {
+      for (const h of all) await h.ended?.(row, how);
     },
     isQuiet: (id) => all.some((h) => h.isQuiet?.(id) ?? false),
     isAuto: (id) => all.some((h) => h.isAuto?.(id) ?? false),
@@ -419,6 +432,7 @@ export class Supervisor {
     const link = row.t3ThreadId ? (await t3.show(row.t3ThreadId, 1).catch(() => null))?.link : undefined;
     await slack.post(row.channel, anchorOf(row), lines.stopped(link ?? undefined));
     this.#d.log(`stopped ${row.id} at the owner's request`);
+    await this.#hook("ended", row, () => this.#d.hooks.ended?.(store.get(row.id)!, "stopped"));
     // An automatic turn stopped by the owner ends without a reply: GitHub support undoes what it booked.
     if (this.#isQuiet(row.id)) {
       await this.#hook("afterReply", row, () =>
@@ -584,11 +598,14 @@ export class Supervisor {
   async #progressStatus(row: RequestRow, view: ThreadView, now: number): Promise<void> {
     const { config, store } = this.#d;
     if (view.link) this.#links.set(row.id, view.link);
-    if (!row.turnStartedAt || this.#isQuiet(row.id)) return;
+    if (!row.turnStartedAt) return;
     const elapsed = now - row.turnStartedAt;
     // Every new note becomes a step, even when the edit below is throttled, so none are missed.
     const note = latestNote(view, row.baselineRunId);
     const items = note ? this.#recordStep(row, note) : this.#steps(row);
+    // GitHub's "working on it" comment, for quiet turns too (a /cook answered in a channel).
+    await this.#hook("progress", row, () => this.#d.hooks.progress?.(row, { steps: items, elapsedMs: elapsed }));
+    if (this.#isQuiet(row.id)) return;
     // Compacting a long conversation can take a minute or two: say so straight away.
     if (row.t3ThreadId && (await this.#d.compacting(row.t3ThreadId))) {
       const text = items.length ? renderTimeline(items, undefined, lines.compacting) : lines.compacting;
@@ -949,6 +966,7 @@ export class Supervisor {
       .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`)
       .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
     this.#d.log(`request ${row.id} failed (${kind})`, raw);
+    await this.#hook("ended", row, () => this.#d.hooks.ended?.(this.#d.store.get(row.id)!, "failed"));
     // An automatic turn that failed before it produced a reply (it couldn't start, or the worker
     // restarted): GitHub support still needs to hear it ended, to undo what it booked.
     if (this.#isQuiet(row.id)) {

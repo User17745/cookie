@@ -14,7 +14,7 @@ import type { GhComment, GhPort, GhReviewRequest } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
 import type { GithubStore, Origin, Watch } from "./store.ts";
-import { AUTO_REVIEW_ASK, autoReviewHead, cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
+import { AUTO_REVIEW_ASK, autoReviewHead, cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, progressLines, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
 import type { PromptContext } from "../agent/prompt.ts";
 import { GH_BUTTONS, type GhCommand, type Signer } from "./text.ts";
 import type { Widget, WidgetAction, WidgetEvent } from "../slack/widgets.ts";
@@ -65,6 +65,10 @@ export interface WatcherDeps {
 
 /** A GitHub post is retried with growing waits (1, 2, 4… up to 60 min) for this long, then the owner is told. */
 const OUTBOX_GIVE_UP_MS = 6 * 3600_000;
+/** How often the "working on it" comment on GitHub is edited with the agent's progress. */
+export const PROGRESS_EVERY_MS = 2 * 60_000;
+/** Steps shown in it (the latest ones). */
+const PROGRESS_STEPS_SHOWN = 6;
 /** Turns for minor findings only (not counted as review rounds). */
 const MAX_POLISH = 2;
 /** Ready waits this long after a new head commit, for the AI reviewers to start. */
@@ -236,24 +240,58 @@ export class GithubWatcher implements SupervisorHooks {
     if (origin.kind === "trigger" && (!info.result || info.result.status === "failed")) {
       // A /cook turn that failed or was stopped: kept, so `retry` answers on GitHub (and, in a channel,
       // stays a link there). Anything else the owner writes first is a turn of its own (ownerJoined).
-      gstore.setOrigin(origin);
+      // Its "working on it" comment says so, unless `ended` already did (a stop or crash: it zeroes
+      // progressAt), and `retry` writes its progress there again straight away.
+      gstore.setOrigin({ ...origin, progressAt: 0 });
+      if (origin.progressAt) await this.#editProgress(row, origin, progressLines.failed);
       return;
     }
     if (origin.auto && info.result && (info.result.status === "needs_input" || origin.joined)) {
       // An automatic review that asks the owner something, or that the owner joined in Slack, carries
       // on in Slack: nobody asked for it on GitHub, so no question (or "answered in Slack") goes on
       // someone else's PR. The owner's own `/cook` there posts an answer.
+      await this.#editProgress(row, origin, progressLines.inSlack);
       return;
     }
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) {
       // A question asked on GitHub stays tied to it, so an answer from Slack is copied there (ownerJoined).
-      if (info.result.status === "needs_input" && !origin.joined) gstore.setOrigin(origin);
+      // The question replaces the "working on it" comment, so a later answer is a new comment.
+      if (info.result.status === "needs_input" && !origin.joined) gstore.setOrigin({ ...origin, progressId: null, progressKind: null });
       await this.#postAnswer(row, origin, origin.joined ? ghLines.answeredInSlack : info.reply);
       if (info.quiet) {
         const where = origin.commentKind === "review" ? `https://github.com/${origin.repo}/pull/${origin.number}` : `https://github.com/${origin.repo}/issues/${origin.number}`;
         await this.#d.slack.post(row.channel, anchorOf(row), ghLines.answeredOnGithub(where, `${origin.repo}#${origin.number}`)).catch(() => {});
       }
     }
+  }
+
+  /**
+   * The agent's progress on a /cook (or requested review) turn: its "working on it" comment on
+   * GitHub shows the steps so far, edited at most every PROGRESS_EVERY_MS.
+   */
+  async progress(row: RequestRow, info: { steps: readonly string[]; elapsedMs: number }): Promise<void> {
+    const { gh, gstore } = this.#d;
+    const o = gstore.origin(row.id);
+    if (!o || o.kind !== "trigger" || o.joined || !o.progressId) return;
+    const now = this.#d.now();
+    if (now - (o.progressAt ?? 0) < PROGRESS_EVERY_MS) return;
+    const steps = info.steps.slice(-PROGRESS_STEPS_SHOWN);
+    // No notes from the agent yet: just the minutes, like Slack's "still working".
+    const text = progressLines.update(Math.max(1, Math.round(info.elapsedMs / 60_000)), steps.map((s, i) => (i === steps.length - 1 ? `⏳ _${s}_` : `✅ ${s}`)).join("\n"));
+    const body = githubBody(text, await this.#sign(), { autoReview: !!o.auto });
+    // Booked first: a slow or failing edit isn't tried again on every poll.
+    gstore.setProgress(row.id, { progressAt: now });
+    if (!body) return;
+    await gh.editComment(o.repo, o.progressKind ?? "issue", o.progressId, body).catch((err) => this.#d.log(`progress on ${o.repo}#${o.number} not updated`, err));
+  }
+
+  /** A turn was stopped or failed before it replied: the "working on it" comment says so. */
+  async ended(row: RequestRow, how: "stopped" | "failed"): Promise<void> {
+    const o = this.#d.gstore.origin(row.id);
+    if (!o || o.kind !== "trigger") return;
+    // A `retry` writes its progress there again straight away.
+    this.#d.gstore.setProgress(row.id, { progressAt: 0 });
+    await this.#editProgress(row, o, how === "stopped" ? progressLines.stopped : progressLines.failed);
   }
 
   /**
@@ -659,11 +697,45 @@ export class GithubWatcher implements SupervisorHooks {
     if (!body) {
       const where = `https://github.com/${origin.repo}/issues/${origin.number}`;
       await this.#d.slack.post(row.channel, anchorOf(row), ghLines.secretBlocked(`<@${row.requesterId}>`, where)).catch(() => {});
+      await this.#editProgress(row, origin, progressLines.secret);
+      return;
+    }
+    // The answer replaces the "working on it" comment.
+    if (origin.progressId) {
+      this.#d.gstore.enqueue({ requestId: row.id, kind: origin.progressKind === "review" ? "edit-review" : "edit-issue", repo: origin.repo, number: origin.number, commentId: origin.progressId, url: null, outcome: null, body });
+      await this.#flush();
       return;
     }
     const inThread = origin.commentKind === "review" && !!origin.commentId;
     this.#d.gstore.enqueue({ requestId: row.id, kind: inThread ? "reply" : "comment", repo: origin.repo, number: origin.number, commentId: inThread ? origin.commentId : null, url: null, outcome: null, body });
     await this.#flush();
+  }
+
+  /** Replaces the "working on it" comment's text (no-op when there's none). */
+  async #editProgress(row: RequestRow, origin: Origin, text: string): Promise<void> {
+    if (!origin.progressId) return;
+    const body = githubBody(text, await this.#sign(), { autoReview: !!origin.auto && !origin.joined });
+    if (!body) return;
+    this.#d.gstore.enqueue({ requestId: row.id, kind: origin.progressKind === "review" ? "edit-review" : "edit-issue", repo: origin.repo, number: origin.number, commentId: origin.progressId, url: null, outcome: null, body });
+    await this.#flush();
+  }
+
+  /**
+   * Posts the "working on it" comment where a /cook was written (its review thread, or the
+   * conversation), or on the PR for a requested review. Null when it couldn't be posted: the
+   * answer is then a new comment, as before.
+   */
+  async #startProgress(origin: Pick<Origin, "repo" | "number" | "commentId" | "commentKind" | "auto">): Promise<Pick<Origin, "progressId" | "progressKind" | "progressAt">> {
+    const body = githubBody(progressLines.start, await this.#sign(), { autoReview: !!origin.auto });
+    if (!body) return {};
+    const inThread = origin.commentKind === "review" && !!origin.commentId;
+    try {
+      const id = inThread ? await this.#d.gh.replyToReview(origin.repo, origin.number, origin.commentId!, body) : await this.#d.gh.comment(origin.repo, origin.number, body);
+      return id ? { progressId: id, progressKind: inThread ? "review" : "issue", progressAt: this.#d.now() } : {};
+    } catch (err) {
+      this.#d.log(`"working on it" not posted on ${origin.repo}#${origin.number}`, err);
+      return {};
+    }
   }
 
   /** Sends what's waiting for GitHub. A post that keeps failing is given up after a few polls, and the owner told. */
@@ -684,7 +756,15 @@ export class GithubWatcher implements SupervisorHooks {
     for (const item of gstore.outbox()) {
       try {
         if (item.kind === "comment") await gh.comment(item.repo, item.number, item.body);
-        else if (item.kind === "reply") await gh.replyToReview(item.repo, item.number, item.commentId!, item.body);
+        else if (item.kind === "edit-issue" || item.kind === "edit-review") {
+          try {
+            await gh.editComment(item.repo, item.kind === "edit-review" ? "review" : "issue", item.commentId!, item.body);
+          } catch (err) {
+            // The "working on it" comment was deleted: a new comment instead.
+            if (!/\b404\b|Not Found/i.test(String(err))) throw err;
+            await gh.comment(item.repo, item.number, item.body);
+          }
+        } else if (item.kind === "reply") await gh.replyToReview(item.repo, item.number, item.commentId!, item.body);
         else {
           const prUrl = `https://github.com/${item.repo}/pull/${item.number}`;
           if (!snaps.has(prUrl)) snaps.set(prUrl, await gh.pr(prUrl, settings.bots));
@@ -900,7 +980,8 @@ export class GithubWatcher implements SupervisorHooks {
     if (!threadTs) return false;
     // At most once from here (the DM thread exists): a failure is said there, never a second review.
     gstore.markSeen(reviewKey(r.repo, r.number));
-    const origin = { kind: "trigger" as const, repo: r.repo, number: r.number, commentId: null, commentKind: null, auto: 1 };
+    const base = { kind: "trigger" as const, repo: r.repo, number: r.number, commentId: null, commentKind: null, auto: 1 };
+    const origin = { ...base, ...(await this.#startProgress(base)) };
     try {
       const created = await runs.submitNew({
         channel,
@@ -919,6 +1000,7 @@ export class GithubWatcher implements SupervisorHooks {
       this.#d.log(`review requested on ${pr.url}: started ${created.id}`);
     } catch (err) {
       await slack.post(channel, threadTs, ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
+      await this.#failedStart(origin);
       throw err;
     }
     return true;
@@ -960,8 +1042,17 @@ export class GithubWatcher implements SupervisorHooks {
       if (row.status === "running" || row.status === "queued") return false;
       // The origin is set before the turn is queued, so a Slack message that arrives while it starts
       // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
-      gstore.setOrigin({ requestId: row.id, ...origin });
-      await runs.submitFollowUp(row, requester, [text], undefined, undefined, "github", (ctx) => triggerFollowUp({ url: c.url, onPr: c.onPr, text }, ctx));
+      // Tried before and the turn couldn't be queued: its "working on it" comment is reused.
+      const prev = gstore.origin(row.id);
+      const reuse = prev?.commentId === c.id && prev.commentKind === c.kind && prev.progressId ? { progressId: prev.progressId, progressKind: prev.progressKind, progressAt: 0 } : null;
+      const started = { ...origin, ...(reuse ?? (await this.#startProgress(origin))) };
+      gstore.setOrigin({ requestId: row.id, ...started });
+      try {
+        await runs.submitFollowUp(row, requester, [text], undefined, undefined, "github", (ctx) => triggerFollowUp({ url: c.url, onPr: c.onPr, text }, ctx));
+      } catch (err) {
+        await this.#failedStart(started);
+        throw err;
+      }
       // Handled from here, whatever happens next: never queued twice.
       gstore.markSeen(`comment:${c.kind}:${c.id}`);
       if (c.onPr && !gstore.watch(row.id)) await this.#enroll(row.id, c, viewer);
@@ -976,6 +1067,7 @@ export class GithubWatcher implements SupervisorHooks {
     if (!threadTs) throw new Error("couldn't post in the owner's DM");
     // At most once from here (the DM thread exists): a failure is said there, never a second conversation.
     gstore.markSeen(`comment:${c.kind}:${c.id}`);
+    const started = { ...origin, ...(await this.#startProgress(origin)) };
     let created: RequestRow;
     try {
       created = await runs.submitNew({
@@ -989,11 +1081,12 @@ export class GithubWatcher implements SupervisorHooks {
         // Tied before its turn starts: a Slack reply in the new thread then joins it, not GitHub.
         onCreated: (r) => {
           gstore.link(`${c.repo}#${c.number}`.toLowerCase(), r.id);
-          gstore.setOrigin({ requestId: r.id, ...origin });
+          gstore.setOrigin({ requestId: r.id, ...started });
         },
       });
     } catch (err) {
       await slack.post(channel, threadTs, ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
+      await this.#failedStart(started);
       throw err;
     }
     // 👀 only once it's really queued.
@@ -1001,5 +1094,12 @@ export class GithubWatcher implements SupervisorHooks {
     if (issue.isPr && issue.author.toLowerCase() === viewer.toLowerCase()) await this.#enroll(created.id, c, viewer, issue.author);
     this.#d.log(`/cook on ${c.url} started ${created.id}`);
     return true;
+  }
+
+  /** The turn couldn't be queued: its "working on it" comment says so, best effort. */
+  async #failedStart(origin: Pick<Origin, "repo" | "progressId" | "progressKind" | "auto">): Promise<void> {
+    if (!origin.progressId) return;
+    const body = githubBody(progressLines.failed, await this.#sign(), { autoReview: !!origin.auto });
+    if (body) await this.#d.gh.editComment(origin.repo, origin.progressKind ?? "issue", origin.progressId, body).catch(() => {});
   }
 }
