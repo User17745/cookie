@@ -935,6 +935,23 @@ describe("Supervisor", () => {
     expect(store.get(a.id)!.prState).toBe("MERGED");
   });
 
+  it("never lets a poll reject, even when the database read fails", async () => {
+    const row = await sup.submitNew(input());
+    const realList = store.listByStatus.bind(store);
+    let fail = true;
+    store.listByStatus = (...s) => {
+      if (fail) {
+        fail = false;
+        throw new Error("database is locked");
+      }
+      return realList(...s);
+    };
+    await expect(sup.tick()).resolves.toBeUndefined();
+    t3.finish("run:1", "Done." + result({ status: "done" }));
+    await sup.tick(); // the next poll works as usual
+    expect(store.get(row.id)!.status).toBe("done");
+  });
+
   it("doesn't fail a run while T3 is still creating its thread", async () => {
     let releaseStart!: () => void;
     const gate = new Promise<void>((r) => (releaseStart = r));

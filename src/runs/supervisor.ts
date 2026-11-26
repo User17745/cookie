@@ -504,15 +504,18 @@ export class Supervisor {
   /** Polls every running request once. Safe to call on an interval. */
   async tick(): Promise<void> {
     if (this.#ticking) return;
-    this.#ticking = this.#poll().finally(() => {
-      this.#ticking = null;
-    });
+    // Never rejects: callers run it as `void supervisor.tick()` on a timer.
+    this.#ticking = this.#poll()
+      .catch((err) => this.#d.log("poll failed", err))
+      .finally(() => {
+        this.#ticking = null;
+      });
     return this.#ticking;
   }
 
-  /** Resolves once the poll in progress, if any, has finished (for a clean shutdown). Never rejects. */
+  /** Resolves once the poll in progress, if any, has finished (for a clean shutdown). */
   async idle(): Promise<void> {
-    await this.#ticking?.catch(() => {});
+    await this.#ticking;
   }
 
   async #poll(): Promise<void> {
