@@ -287,9 +287,10 @@ export class GithubWatcher implements SupervisorHooks {
       return ghLines.paused;
     }
     if (word === "resume") {
-      // A failed review turn's findings go to a fresh turn.
+      // A failed review turn's findings go to a fresh turn. A failed /cook kept for `retry` is dropped
+      // too, so automatic fixes really are back on (a later `retry` of it answers in Slack only).
       const o = gstore.origin(row.id);
-      if (o?.kind === "review" && row.status !== "running" && row.status !== "queued") gstore.clearOrigin(row.id);
+      if (o && row.status !== "running" && row.status !== "queued") gstore.clearOrigin(row.id);
       gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null, ciStuck: null });
       return ghLines.resumed(settings.maxRounds);
     }
@@ -487,8 +488,10 @@ export class GithubWatcher implements SupervisorHooks {
     let cur = w;
 
     // A failed review turn holds every automatic fix on the PR until `retry` or `resume`, so nothing
-    // replaces the turn `retry` would run.
-    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed") {
+    // replaces the turn `retry` would run. So does a failed /cook (its origin is kept for `retry`),
+    // until it's retried, the owner writes, or `resume`.
+    const heldCook = row.status === "failed" && gstore.origin(row.id)?.kind === "trigger";
+    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed" && !heldCook) {
       if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
@@ -952,6 +955,9 @@ export class GithubWatcher implements SupervisorHooks {
         gstore.markSeen(ackKey);
       }
       if (row.status === "running" || row.status === "queued") return false;
+      // A failed review turn kept for `retry`: the owner's /cook moves on from it, as a Slack message
+      // does (ownerJoined), so the card offers no Retry and its findings go to a fresh turn later.
+      if (gstore.origin(row.id)?.kind === "review" && gstore.watch(row.id)?.stuck === "failed") gstore.updateWatch(row.id, { stuck: null });
       // The origin is set before the turn is queued, so a Slack message that arrives while it starts
       // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
       gstore.setOrigin({ requestId: row.id, ...origin });

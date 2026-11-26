@@ -1484,6 +1484,75 @@ describe("GithubWatcher", () => {
     expect(slack.updates.find((u) => u.ts === firstCard)!.text).toContain("No longer watched");
   });
 
+  describe("a kept origin waiting for retry", () => {
+    let n = 600;
+    const cookOnPr = (body = "/cook look at this") => {
+      const id = ++n;
+      gh.comments_.push({ id, kind: "issue", author: "owner-gh", authorType: "User", body, url: `${PR}#issuecomment-${id}`, repo: "acme/app", number: 7, onPr: true, createdAt: now, updatedAt: now, nodeId: `IC_${id}` });
+    };
+
+    it("a /cook after a failed review turn moves on from it: no dead Retry, and its findings go to a fresh turn", async () => {
+      await w.announcePr(row, PR);
+      gh.snap.findings = [finding()];
+      await w.poll();
+      store.update("r1", { status: "failed" });
+      await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+      expect(gstore.watch("r1")!.stuck).toBe("failed");
+      cookOnPr();
+      await w.poll();
+      expect(runs.followUps).toHaveLength(1);
+      expect(gstore.origin("r1")!.kind).toBe("trigger");
+      expect(gstore.watch("r1")!.stuck).toBeNull(); // the card offers no Retry that would find nothing
+      await w.afterReply(store.get("r1")!, { reply: "Here's what I found.", result: { status: "answered" } });
+      expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("Here's what I found.")]);
+      idle();
+      await w.poll();
+      expect(runs.autos).toHaveLength(2);
+    });
+
+    it("a failed /cook keeps its place: automatic turns wait until it's retried, the owner writes, or resume", async () => {
+      await w.announcePr(row, PR);
+      cookOnPr();
+      await w.poll();
+      store.update("r1", { status: "failed" });
+      await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+      gh.snap.findings = [finding()];
+      await w.poll();
+      expect(runs.autos).toHaveLength(0);
+      expect(gstore.origin("r1")!.kind).toBe("trigger");
+      // retry: the answer still goes to GitHub, then automatic fixes carry on.
+      await w.afterReply(store.get("r1")!, { reply: "The answer.", result: { status: "answered" } });
+      expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("The answer.")]);
+      idle();
+      await w.poll();
+      expect(runs.autos).toHaveLength(1);
+
+      // Another failed /cook, then the owner writes in Slack: it's dropped and fixes carry on.
+      await w.afterReply(store.get("r1")!, { reply: "ok", result: { status: "done" } });
+      idle();
+      cookOnPr("/cook and this");
+      await w.poll();
+      store.update("r1", { status: "failed" });
+      await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+      gh.snap.findings.push(finding());
+      w.ownerJoined("r1");
+      await w.poll();
+      expect(runs.autos).toHaveLength(2);
+
+      // And a third, then `resume`.
+      await w.afterReply(store.get("r1")!, { reply: "ok", result: { status: "done" } });
+      idle();
+      cookOnPr("/cook one more");
+      await w.poll();
+      store.update("r1", { status: "failed" });
+      await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
+      gh.snap.findings.push(finding());
+      expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
+      await w.poll();
+      expect(runs.autos).toHaveLength(3);
+    });
+  });
+
   it("with the round budget used up and CI red on the base branch, says each once", async () => {
     await w.announcePr(row, PR);
     gstore.updateWatch("r1", { rounds: 2 });
