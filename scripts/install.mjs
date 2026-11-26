@@ -182,7 +182,7 @@ function envValue(v) {
 
 /**
  * Contents of the worker's .env. Never contains a key or token.
- * @param {{ relayUrl: string, model: string, workspace: string, t3Bin: string }} prefs
+ * @param {{ relayUrl: string, model: string, workspace: string, t3Bin: string, githubAccount?: string }} prefs
  */
 export function envFileContent(prefs) {
   return [
@@ -191,8 +191,20 @@ export function envFileContent(prefs) {
     `AGENT_MODEL=${envValue(prefs.model)}`,
     `WORKER_WORKSPACE=${envValue(prefs.workspace)}`,
     `T3_BIN=${envValue(prefs.t3Bin)}`,
+    // The gh login the worker uses on GitHub. Change it here, or re-run the installer.
+    ...(prefs.githubAccount ? [`GITHUB_ACCOUNT=${prefs.githubAccount}`] : []),
     "",
   ].join("\n");
+}
+
+/**
+ * The account gh is signed in with as the active one, from `gh auth status --active` output
+ * ("Logged in to github.com account octocat (keyring)").
+ * @param {string} output
+ * @returns {string | undefined}
+ */
+export function activeGhAccount(output) {
+  return /account ([A-Za-z0-9-]+)/.exec(output)?.[1];
 }
 
 /**
@@ -437,6 +449,8 @@ export async function install(opts) {
   rows.push({ name: "Node 24+", status: node.ok ? "found" : "too old", note: node.ok ? nodeVersion : hint(NODE_HINT) });
   if (!node.ok) problems.push(`${node.message}. Get it: ${hint(NODE_HINT)}`);
 
+  /** @type {string | undefined} */
+  let ghActive;
   if (!(await onPath("gh"))) {
     rows.push({ name: "gh", status: "missing", note: hint(GH_HINT) });
     problems.push(`GitHub CLI (gh) is missing. Get it: ${hint(GH_HINT)}`);
@@ -445,6 +459,9 @@ export async function install(opts) {
     problems.push("gh is not signed in. Run: gh auth login");
   } else {
     rows.push({ name: "gh", status: "found", note: "signed in" });
+    // gh prints the status on stdout or stderr depending on its version.
+    const active = await exec("gh", ["auth", "status", "--active", "--hostname", "github.com"], { stdio: "pipe" });
+    ghActive = activeGhAccount(`${active.stdout}\n${active.stderr}`);
   }
 
   const t3Bin = t3Path(platform, home);
@@ -508,13 +525,18 @@ export async function install(opts) {
   const defaultWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env")) ?? `~/.${SLUG}/workspace`;
   const workspaceRaw = (ask ? await ask("Workspace folder", defaultWorkspace) : defaultWorkspace).trim() || defaultWorkspace;
   const workspace = expandHome(workspaceRaw, home);
+  // Re-running keeps an account already set (the owner may have changed it); else gh's active one.
+  const defaultAccount = currentSetting(envFile, "GITHUB_ACCOUNT") ?? ghActive ?? "";
+  const accountRaw = (ask ? await ask("GitHub account", defaultAccount) : defaultAccount).trim();
+  const githubAccount = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(accountRaw) ? accountRaw : undefined;
   log(`  relay:     ${relayUrl}`);
   log(`  model:     ${model}`);
   log(`  workspace: ${workspace}`);
+  log(`  GitHub:    ${githubAccount ?? "(gh's active account)"}`);
 
   // 5. Env file ---------------------------------------------------------------------------------
   log("\n5. Writing settings");
-  const content = envFileContent({ relayUrl, model, workspace, t3Bin });
+  const content = envFileContent({ relayUrl, model, workspace, t3Bin, githubAccount });
   if (dry) {
     log(`  [dry-run] would create ${workerDir} (mode 700) and ${workspace}`);
     if (fs.existsSync(envFile)) log(`  [dry-run] would back up ${envFile} to ${path.join(workerDir, backupName(now()))}`);
@@ -607,6 +629,18 @@ export async function install(opts) {
 export function currentWorkspace(envFile) {
   if (!fs.existsSync(envFile)) return undefined;
   const m = fs.readFileSync(envFile, "utf8").match(/^(?:WORKER|SLACKO)_WORKSPACE=(.*)$/m);
+  return m?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2") || undefined;
+}
+
+/**
+ * One setting's value in an existing env file, unquoted, or undefined when it's missing or empty.
+ * @param {string} envFile
+ * @param {string} key
+ * @returns {string | undefined}
+ */
+export function currentSetting(envFile, key) {
+  if (!fs.existsSync(envFile)) return undefined;
+  const m = fs.readFileSync(envFile, "utf8").match(new RegExp(`^${key}=(.*)$`, "m"));
   return m?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2") || undefined;
 }
 

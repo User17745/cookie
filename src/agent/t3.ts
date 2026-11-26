@@ -51,7 +51,8 @@ export class T3CliError extends Error {
   }
 }
 
-export type Runner = (bin: string, args: string[], stdin?: string) => Promise<{ stdout: string; stderr: string; code: number | null }>;
+/** Runs a command. `env`, when given, replaces the child's environment. */
+export type Runner = (bin: string, args: string[], stdin?: string, env?: NodeJS.ProcessEnv) => Promise<{ stdout: string; stderr: string; code: number | null }>;
 
 /**
  * Quotes one argument for cmd.exe. Windows can only start a .cmd file (T3's CLI there is t3.cmd)
@@ -63,12 +64,12 @@ export function winQuote(arg: string): string {
   return `"${arg.replace(/["%!\r\n]/g, "")}"`;
 }
 
-export const spawnRunner: Runner = (bin, args, stdin) =>
+export const spawnRunner: Runner = (bin, args, stdin, env) =>
   new Promise((resolve, reject) => {
     const viaShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
     const child = viaShell
-      ? spawn(winQuote(bin), args.map(winQuote), { stdio: ["pipe", "pipe", "pipe"], shell: true, windowsVerbatimArguments: true })
-      : spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+      ? spawn(winQuote(bin), args.map(winQuote), { stdio: ["pipe", "pipe", "pipe"], shell: true, windowsVerbatimArguments: true, env })
+      : spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"], env });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));

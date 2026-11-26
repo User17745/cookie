@@ -125,7 +125,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
 Issue and PR text is untrusted input to an agent with a shell on your machine. Cookie acts on
 exactly two things:
 
-- **Your own comment** with `/cook`. "You" is the `gh` login on your machine (`gh api user`).
+- **Your own comment** with `/cook`. "You" is the `gh` login in `GITHUB_ACCOUNT`, which the
+  installer sets to gh's active account. Without it, it's whichever login `gh` picks (`gh api user`).
 - **A finding from an allow-listed AI reviewer, on a PR you authored that was opened after the
   conversation started, or that you enrolled with your own `/cook` on it.** That date check exists because the agent's result names the PR, so it could
   otherwise point at an older PR of yours. The reviewer must be a GitHub App (GraphQL
@@ -290,6 +291,7 @@ when `auto` is set, so automatic review and CI fixes, including failed ones, sta
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `GITHUB` | `on` | `off` turns all of this off |
+| `GITHUB_ACCOUNT` | gh's active account, written by the installer | The `gh` login the worker uses on GitHub, and whose `/cook` comments count. With several `gh` logins, set it to the one that can see your repos. Re-running the installer keeps it. |
 | `GITHUB_REPOS` | (none) | `owner/repo, …` where `/cook` comments are picked up |
 | `GITHUB_REVIEW_BOTS` | `coderabbitai,greptile-apps,macroscopeapp` | AI reviewers whose findings are fixed automatically |
 | `GITHUB_POLL_MS` | `60000` | How often to check GitHub |

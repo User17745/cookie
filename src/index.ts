@@ -65,14 +65,19 @@ function checkSkill(): void {
 
 // gh may live outside the service's PATH; used to tell the owner when their PR is merged.
 const ghBin = process.env.GH_BIN || [path.join(os.homedir(), ".local/bin/gh"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh"].find((p) => existsSync(p)) || "gh";
-const prState = (prUrl: string) =>
-  new Promise<string | null>((resolve) =>
-    execFile(ghBin, ["pr", "view", prUrl, "--json", "state", "-q", ".state"], { timeout: 30_000 }, (err, out) => resolve(err ? null : out.trim() || null)),
+/** A PR's state ("MERGED", …) through `gh`, as the GITHUB_ACCOUNT login when one is set. */
+const prStateVia = (gh: GhCli) => async (prUrl: string) => {
+  const env = await gh.env().catch(() => undefined);
+  return new Promise<string | null>((resolve) =>
+    execFile(ghBin, ["pr", "view", prUrl, "--json", "state", "-q", ".state"], { timeout: 30_000, env }, (err, out) => resolve(err ? null : out.trim() || null)),
   );
+};
 
 /** Wires the parts that are the same in both modes. */
 function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false, widgets = false) {
   const store = new Store(cfg.dbPath);
+  const gh = new GhCli(ghBin, undefined, cfg.github.account);
+  const prState = prStateVia(gh);
   const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji, reactionDelayMs: () => reactionDelayMs() });
   // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
@@ -99,7 +104,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   const gstore = cfg.github.enabled ? new GithubStore(cfg.dbPath) : null;
   if (cfg.github.enabled) {
     github = new GithubWatcher({
-      gh: new GhCli(ghBin),
+      gh,
       gstore: gstore!,
       store,
       runs: supervisor,
