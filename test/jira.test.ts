@@ -1320,6 +1320,25 @@ describe("JiraBridge", () => {
       expect(store.get(test.id)!.jiraSigned).toBe(1);
     });
 
+    it("an old result can't be signed off while its re-test waits on a question", async () => {
+      const { test } = await tested("pass");
+      const ref = slack.withWidget()!.widget!.buttons![0]!.ref;
+      now += 60_000;
+      jira.say("BUG-1", OWNER, "@cookie please test again");
+      await bridge.poll();
+      await agentSays("t2", "run:2", `Which staging URL?${result({ status: "needs_input", questions: ["Which staging URL?"] })}`);
+      expect(store.get(test.id)!.status).toBe("needs_input");
+      const moves = jira.moves.length;
+      await bridge.onAction({ action: "jira_approve", ref });
+      expect(slack.last()).toContain("waiting on an answer");
+      now += 60_000;
+      jira.say("BUG-1", OWNER, "@cookie approve");
+      await bridge.poll();
+      expect(jira.moves.length).toBe(moves);
+      expect(jira.posted.some((c) => adfToText(c.body).includes("QA approved"))).toBe(false);
+      expect(store.get(test.id)!.jiraSigned).toBe(0);
+    });
+
     it("Send back… starts with the failed checks, and the reason from the form goes everywhere", async () => {
       const { build } = await tested("fail", "| Check | Result |\n|---|---|\n| Login on iPad | Fail: button hidden |\n| Login on web | Pass |");
       const back = slack.withWidget()!.widget!.buttons![1]!;

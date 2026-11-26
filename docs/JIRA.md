@@ -143,7 +143,9 @@ A `take BUG-123 <note>` to a ticket that already has a job is commented on the t
 its questions is a new instruction, not an answer; a plain comment from you or the reporter is the
 answer. When the fix is in, `test` in the
 build thread has the same test job test again, against the PR's latest commits. Each new result can
-be signed off once, and only the latest: while a re-test runs, the old result can't be signed off.
+be signed off once, and only the latest: while the test job has a turn running or is waiting on an
+answer to its questions (a re-test asked for in any way, a ticket comment included), the old result
+can't be signed off. If that turn ends without a new result, the old one stands.
 
 A `blocked` result can't be signed off, and a result is signed off once (a new test run gives a
 new one). A test job never owns a PR: a PR link in its result is the one it tested, so it isn't

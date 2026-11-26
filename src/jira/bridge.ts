@@ -591,6 +591,11 @@ export class JiraBridge {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.testRunning);
       return false;
     }
+    // Nor while it waits on its questions: the turn asked for (a re-test, say) hasn't ended yet.
+    if (row.status === "needs_input") {
+      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.testWaiting);
+      return false;
+    }
     if (!row.jiraQa || row.jiraQa === "blocked") {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.nothingToSignOff);
       return false;
