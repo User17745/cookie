@@ -344,7 +344,9 @@ acknowledging new ones, which the relay resends to its next run.
 
 Every worker's calls share one app's Slack quota. `conversations.history` is Tier 3 (about 50 a
 minute). That's fine for 5–6 people, and forwarding only the sender's own triggered messages keeps
-traffic low. Bolt's client already retries on `ratelimited`. At about 80 people the relay will
+traffic low. Bolt's client already retries on `ratelimited`. While it waits it holds back every
+Slack call, so the log says when that starts (which call, how long) and when it ends
+(`logRateLimits` in `src/slack/transport.ts`); otherwise a long wait looks like a broken bot. At about 80 people the relay will
 probably need to cache history and members; that stays inside the relay, with no worker changes.
 
 ## Config

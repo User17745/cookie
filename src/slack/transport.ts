@@ -39,6 +39,34 @@ export function retryable(err: unknown): boolean {
   return RETRYABLE.has(slackErrorCode(err) ?? "");
 }
 
+/**
+ * Logs when Slack rate-limits the app, and when the wait ends. On a 429 Slack's client pauses its
+ * whole request queue for the wait Slack asked for, so every Slack call (every worker's, behind a
+ * relay) stops at once. Without these lines that looks exactly like a broken bot. A 429 during a
+ * wait extends it; the end is logged once, when the last wait runs out.
+ */
+export function logRateLimits(
+  client: { on(event: "rate_limited", fn: (retrySec: number, req: { url?: string }) => void): unknown },
+  log: (msg: string) => void,
+  now: () => number = Date.now,
+): void {
+  let until = 0;
+  let timer: NodeJS.Timeout | null = null;
+  client.on("rate_limited", (retrySec, req) => {
+    const method = (req.url ?? "").split("/").pop() || "a call";
+    log(`Slack rate-limited ${method}: every Slack call waits ${retrySec} s`);
+    const end = now() + retrySec * 1000;
+    if (end <= until) return;
+    until = end;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      log("Slack calls are going through again after the rate limit");
+    }, end - now());
+    timer.unref();
+  });
+}
+
 export class BoltTransport implements SlackTransport {
   readonly #client: WebClient;
   /** Name/icon on messages. Needs chat:write.customize; dropped if Slack refuses it. */

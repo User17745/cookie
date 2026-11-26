@@ -18,6 +18,7 @@ import bolt from "@slack/bolt";
 import { RelayDb } from "./db.ts";
 import { FOLLOW_UP_ACTIONS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
 import { WIDGET_ACTION_ID, WIDGET_VIEW } from "../slack/widgets.ts";
+import { logRateLimits } from "../slack/transport.ts";
 import { expandHome } from "../config.ts";
 import { OLD_SLUG, brand, relayHome } from "../brand.ts";
 
@@ -44,6 +45,7 @@ function need(key: string): string {
 async function start(): Promise<void> {
   const adminId = need("RELAY_ADMIN_SLACK_ID");
   const app = new bolt.App({ token: need("SLACK_BOT_TOKEN"), appToken: need("SLACK_APP_TOKEN"), socketMode: true, logLevel: bolt.LogLevel.INFO });
+  logRateLimits(app.client, (m) => console.log(`[relay] ${m}`));
   const auth = await app.client.auth.test();
   // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).
   if (auth.user && !env.BOT_HANDLE) env.BOT_HANDLE = auth.user;

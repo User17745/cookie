@@ -17,7 +17,7 @@ import { T3Activity } from "./agent/t3-activity.ts";
 import { Store } from "./store/db.ts";
 import { Supervisor } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
-import { BoltTransport } from "./slack/transport.ts";
+import { BoltTransport, logRateLimits } from "./slack/transport.ts";
 import { Worker } from "./worker/worker.ts";
 import { GithubWatcher } from "./github/watcher.ts";
 import { GhCli } from "./github/gh.ts";
@@ -254,6 +254,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
 
 async function runStandalone(cfg: Config): Promise<void> {
   const app = new bolt.App({ token: cfg.slackBotToken, appToken: cfg.slackAppToken, socketMode: true, logLevel: bolt.LogLevel.INFO });
+  logRateLimits(app.client, (m) => log(m));
   const transport = new BoltTransport(app.client, { username: cfg.displayName, iconUrl: cfg.iconUrl });
   const auth = await app.client.auth.test();
   const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };

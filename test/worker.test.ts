@@ -1,10 +1,11 @@
 import { existsSync, mkdtempSync, statSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BARE_TAG, Worker } from "../src/worker/worker.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
-import type { SlackTransport } from "../src/slack/transport.ts";
+import { logRateLimits, type SlackTransport } from "../src/slack/transport.ts";
+import { EventEmitter } from "node:events";
 import { Store } from "../src/store/db.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
 import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
@@ -635,5 +636,35 @@ describe("SlackAdapter.conversation", () => {
     const thread = await slack.conversation("C1", "1700000009.000000", "1700000000.000000", "Slacko");
     expect(thread.history).toBe("partial");
     expect(pages).toBe(5);
+  });
+});
+
+describe("logRateLimits", () => {
+  it("logs when Slack rate-limits a call and once when the longest wait ends", () => {
+    vi.useFakeTimers();
+    try {
+      const client = new EventEmitter();
+      const logs: string[] = [];
+      logRateLimits(client as never, (m) => logs.push(m), () => Date.now());
+      client.emit("rate_limited", 30, { url: "https://slack.com/api/conversations.history" });
+      vi.advanceTimersByTime(10_000);
+      // A second limit during the wait, ending later: the end moves, and is logged once.
+      client.emit("rate_limited", 40, { url: "https://slack.com/api/chat.postMessage" });
+      // One ending sooner doesn't move it back.
+      client.emit("rate_limited", 5, { url: "https://slack.com/api/reactions.add" });
+      expect(logs).toEqual([
+        "Slack rate-limited conversations.history: every Slack call waits 30 s",
+        "Slack rate-limited chat.postMessage: every Slack call waits 40 s",
+        "Slack rate-limited reactions.add: every Slack call waits 5 s",
+      ]);
+      vi.advanceTimersByTime(39_000);
+      expect(logs).toHaveLength(3);
+      vi.advanceTimersByTime(1_000);
+      expect(logs.at(-1)).toBe("Slack calls are going through again after the rate limit");
+      vi.advanceTimersByTime(60_000);
+      expect(logs).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
