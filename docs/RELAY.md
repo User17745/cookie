@@ -62,6 +62,10 @@ Deterministic rules, checked by the relay:
   same thread, A's request runs on A's machine and B's on B's, and each reply says whose it is.
   B's agent can't see A's local work (worktrees, drafts), only what's in Slack.
 - Everything else is ignored, including messages that say the bot's name without the @.
+- **Repeats are dropped.** Slack sometimes delivers one event twice (a retry, a Socket Mode
+  reconnect). Each event's `event_id` is remembered for an hour and a repeat is ignored, so it
+  can't become a second request. It's the event that counts, not the message: editing a message
+  to add the tag is a new event and still counts.
 
 ### Follow-ups without a tag
 

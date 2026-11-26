@@ -257,6 +257,25 @@ describe("relay", () => {
       expect(["eyes", "saluting_face", "ok_hand", "writing_hand", "handshake"]).toContain(slack.of("reactions.add")[0]!.args.name);
     });
 
+    it("drops an event Slack delivers twice, but keeps an edit of the same message", async () => {
+      const w = await pairPriya();
+      const msg = { channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> check the build.`, ts: "1700000200.000001" };
+      await relay.onSlackMessage(msg, "Ev01");
+      await relay.onSlackMessage({ ...msg }, "Ev01"); // Slack's retry of the same event
+      await waitFor(() => w.got.requests.length === 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(w.got.requests).toHaveLength(1);
+      expect(w.got.requests[0]!.messages.map((m) => m.text)).toEqual([`<@${BOT}> check the build.`]);
+      expect(slack.of("reactions.add")).toHaveLength(1);
+
+      // A different event about the same message (a tag added by editing) still counts.
+      await relay.onSlackMessage(
+        { channel: CHAN, channel_type: "channel", subtype: "message_changed", message: { user: PRIYA, text: `<@${BOT}> also lint.`, ts: "1700000200.000002", edited: { user: PRIYA } }, previous_message: { user: PRIYA, text: "also lint.", ts: "1700000200.000002" }, ts: ts() },
+        "Ev02",
+      );
+      await waitFor(() => w.got.requests.length === 2);
+    });
+
     it("reacts after a short pause, and falls back to :+1: when Slacko's emoji isn't in the workspace", async () => {
       const logs: string[] = [];
       const slow = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: (m) => void logs.push(m), signatureEmoji: "cookie", reactionDelayMs: () => 60 });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { Batcher, batchKey, decide, mentionAddedByEdit, type DecideContext } from "../src/shared/router.ts";
+import { Batcher, batchKey, decide, mentionAddedByEdit, SeenEvents, type DecideContext } from "../src/shared/router.ts";
 import type { SlackMessage } from "../src/shared/protocol.ts";
 
 const BOT = "UBOT";
@@ -114,5 +114,19 @@ describe("Batcher", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("SeenEvents", () => {
+  it("lets each Slack event ID through once, forgets it after an hour, and always lets ID-less events through", () => {
+    let now = 0;
+    const seen = new SeenEvents(() => now);
+    expect(seen.first("Ev1")).toBe(true);
+    expect(seen.first("Ev1")).toBe(false);
+    expect(seen.first("Ev2")).toBe(true);
+    expect(seen.first(undefined)).toBe(true);
+    expect(seen.first(undefined)).toBe(true);
+    now += 60 * 60_000;
+    expect(seen.first("Ev1")).toBe(true); // long gone from memory; Slack never retries this late
   });
 });

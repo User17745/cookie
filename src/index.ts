@@ -25,7 +25,7 @@ import { GithubApp } from "./github/app.ts";
 import { GithubStore } from "./github/store.ts";
 import { combineHooks } from "./runs/supervisor.ts";
 import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
-import { Batcher, decide, mentionAddedByEdit } from "./shared/router.ts";
+import { Batcher, decide, mentionAddedByEdit, SeenEvents } from "./shared/router.ts";
 import { pickMessage } from "./shared/protocol.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.ts";
 import { stripMention } from "./shared/router.ts";
@@ -273,7 +273,10 @@ async function runStandalone(cfg: Config): Promise<void> {
   let n = 0;
   const batcher = new Batcher(cfg.burstQuietMs, (_owner, trigger, messages) => void worker.handle({ id: `local-${++n}`, trigger, messages }));
 
-  app.event("message", async ({ event }) => {
+  const events = new SeenEvents();
+  app.event("message", async ({ event, body }) => {
+    // Slack can deliver one event twice (a retry, a reconnect); a repeat is dropped.
+    if (!events.first((body as { event_id?: string }).event_id)) return;
     const raw = event as unknown as Record<string, unknown>;
     // A tag added by editing counts as sent now (see the relay for the same rule).
     const edited = mentionAddedByEdit(raw, identity.botUserId);

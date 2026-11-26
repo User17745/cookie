@@ -121,3 +121,34 @@ export class Batcher {
     this.#bursts.flushAll();
   }
 }
+
+/** How long a Slack event ID is remembered. Slack's retries of an unanswered event come within minutes. */
+const EVENT_MEMORY_MS = 60 * 60_000;
+
+/**
+ * Slack event IDs already handled, so an event Slack delivers twice (a retry, a Socket Mode
+ * reconnect) doesn't become a second request. Keyed by `event_id`, not by message timestamp: an
+ * edit that adds the tag is a new event about the same message, and must still count.
+ */
+export class SeenEvents {
+  /** Event ID → when it arrived. A Map keeps arrival order, so the oldest are at the front. */
+  readonly #seen = new Map<string, number>();
+  readonly #now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
+
+  /** True the first time an event ID arrives; false for a repeat. An event without an ID always counts. */
+  first(eventId: string | undefined): boolean {
+    const now = this.#now();
+    for (const [id, at] of this.#seen) {
+      if (now - at < EVENT_MEMORY_MS) break;
+      this.#seen.delete(id);
+    }
+    if (!eventId) return true;
+    if (this.#seen.has(eventId)) return false;
+    this.#seen.set(eventId, now);
+    return true;
+  }
+}

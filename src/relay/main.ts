@@ -67,7 +67,7 @@ async function start(): Promise<void> {
       fetchFile: (url) => fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) }),
     },
   });
-  app.event("message", async ({ event }) => relay.onSlackMessage(event as unknown as Record<string, unknown>));
+  app.event("message", async ({ event, body }) => relay.onSlackMessage(event as unknown as Record<string, unknown>, (body as { event_id?: string }).event_id));
   // Yes / No on a follow-up ask. Always acknowledged, so Slack never shows an error on the button.
   app.action(new RegExp(`^(${FOLLOW_UP_ACTIONS.yes}|${FOLLOW_UP_ACTIONS.no})$`), async ({ ack, action, body, respond }) => {
     await ack();

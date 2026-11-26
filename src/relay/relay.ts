@@ -9,7 +9,7 @@ import { RelayDb, hashKey } from "./db.ts";
 import { PolicyError, vetCall } from "./policy.ts";
 import { redactDeep, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
-import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, stripMention } from "../shared/router.ts";
+import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
 import { CLOSE, pickMessage, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
 import { footerOf, withFooter, withWidget } from "../slack/blocks.ts";
@@ -176,6 +176,8 @@ export class Relay {
   readonly #linkWatch = new Map<string, { site: string; projects: string[] }>();
   /** Link prompts already shown: `${owner}:${key}:${day}`, so one ticket prompts once a day. */
   readonly #linkPrompted = new Set<string>();
+  /** Slack event IDs already handled (Slack can deliver one event more than once). */
+  readonly #events: SeenEvents;
   #timers: NodeJS.Timeout[] = [];
   #persona: { username?: string; icon_url?: string } | null;
   /** The bot's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
@@ -184,6 +186,7 @@ export class Relay {
   constructor(opts: RelayOptions) {
     this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), followUpAsk: true, secretForm: true, widgets: true, ...opts };
     this.#kit = new WidgetKit(this.#o.now);
+    this.#events = new SeenEvents(this.#o.now);
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
     this.#signatureEmoji = opts.signatureEmoji;
     this.#o.db.allow(opts.adminId);
@@ -522,8 +525,12 @@ export class Relay {
 
   // ---- Slack events -----------------------------------------------------------------------------
 
-  /** Every message event from Slack comes through here. */
-  async onSlackMessage(event: Record<string, unknown>): Promise<void> {
+  /**
+   * Every message event from Slack comes through here. `eventId` is Slack's `event_id` from the
+   * envelope; a repeat of one already handled is dropped.
+   */
+  async onSlackMessage(event: Record<string, unknown>, eventId?: string): Promise<void> {
+    if (!this.#events.first(eventId)) return this.#o.log("duplicate Slack event dropped", eventId);
     // A tag added by editing counts as sent now, except where every message already reached
     // the bot when first sent (DMs and channels where the sender is the only human).
     const edited = mentionAddedByEdit(event, this.#o.botUserId);
