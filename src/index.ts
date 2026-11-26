@@ -167,6 +167,12 @@ function startJira(jira: JiraBridge | null, cfg: Config): void {
 
 let shutdownHooks: Array<() => Promise<void> | void> = [];
 
+/** The supervisor's poll timer, so shutdown can stop it and let a poll in progress finish. */
+let polling: { timer: NodeJS.Timeout; supervisor: Supervisor } | null = null;
+function startPolling(supervisor: Supervisor, ms: number): void {
+  polling = { timer: setInterval(() => void supervisor.tick(), ms), supervisor };
+}
+
 async function runRelayMode(cfg: Config): Promise<void> {
   const key = loadOrCreateKey(cfg.keyFile);
   let identity = { botUserId: "", ownerId: "" };
@@ -193,7 +199,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       started = true;
       parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, !!hello.features.widgets);
       await parts.supervisor.recover();
-      setInterval(() => void parts!.supervisor.tick(), cfg.pollIntervalMs);
+      startPolling(parts.supervisor, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
       startJira(parts.jira, cfg);
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
@@ -260,7 +266,7 @@ async function runStandalone(cfg: Config): Promise<void> {
 
   await app.start();
   await supervisor.recover();
-  setInterval(() => void supervisor.tick(), cfg.pollIntervalMs);
+  startPolling(supervisor, cfg.pollIntervalMs);
   startGithub(cfg, github);
   startJira(jira, cfg);
   log(`${brand.name} is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
@@ -274,6 +280,12 @@ async function runStandalone(cfg: Config): Promise<void> {
 
 async function shutdown(signal: string): Promise<void> {
   log(`${signal}: finishing what's being picked up, then stopping`);
+  // No new polls; one in progress (it may be posting a reply) gets up to 15 s to finish.
+  if (polling) {
+    clearInterval(polling.timer);
+    await Promise.race([polling.supervisor.idle(), new Promise((r) => setTimeout(r, 15_000))]);
+    polling = null;
+  }
   for (const hook of shutdownHooks) await hook();
   shutdownHooks = [];
   process.exit(0);

@@ -185,7 +185,8 @@ const MAX_MEDIA = 10;
 
 export class Supervisor {
   readonly #d: Required<Omit<SupervisorDeps, "config">> & { config: SupervisorDeps["config"] };
-  #ticking = false;
+  /** The poll in progress, if any. */
+  #ticking: Promise<void> | null = null;
   /** Each running request's T3 thread link, for the status line's "Open in T3" (seen on each poll). */
   readonly #links = new Map<string, string>();
   /** Requests whose turn is being handed to T3 right now (start or send), settled once it's done. */
@@ -397,9 +398,13 @@ export class Supervisor {
       await slack.post(row.channel, anchorOf(row), lines.nothingToRetry);
       return;
     }
-    const prompt = row.t3ThreadId
-      ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.`
-      : row.lastPrompt;
+    // A prompt that never reached T3 (it couldn't be sent, or the worker restarted first) is sent
+    // as it was; otherwise the agent is asked to pick up where it stopped.
+    const prompt =
+      row.pendingPrompt ??
+      (row.t3ThreadId
+        ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.`
+        : row.lastPrompt);
     // An automatic turn (GitHub) is retried quietly too: no queue notice or status line.
     const quiet = this.#isQuiet(row.id);
     const updated = store.update(row.id, { status: "queued", pendingPrompt: prompt, statusMsgTs: null, pendingStatus: quiet ? null : lines.retrying, error: null });
@@ -499,21 +504,28 @@ export class Supervisor {
   /** Polls every running request once. Safe to call on an interval. */
   async tick(): Promise<void> {
     if (this.#ticking) return;
-    this.#ticking = true;
-    try {
-      for (const row of this.#d.store.listByStatus("running")) {
-        try {
-          await this.#check(row);
-        } catch (err) {
-          this.#d.log(`check failed for ${row.id}`, err);
-        }
+    this.#ticking = this.#poll().finally(() => {
+      this.#ticking = null;
+    });
+    return this.#ticking;
+  }
+
+  /** Resolves once the poll in progress, if any, has finished (for a clean shutdown). Never rejects. */
+  async idle(): Promise<void> {
+    await this.#ticking?.catch(() => {});
+  }
+
+  async #poll(): Promise<void> {
+    for (const row of this.#d.store.listByStatus("running")) {
+      try {
+        await this.#check(row);
+      } catch (err) {
+        this.#d.log(`check failed for ${row.id}`, err);
       }
-      await this.#checkPrs();
-      await this.#checkDrafts();
-      await this.pump();
-    } finally {
-      this.#ticking = false;
     }
+    await this.#checkPrs();
+    await this.#checkDrafts();
+    await this.pump();
   }
 
   async #check(row: RequestRow): Promise<void> {
@@ -990,7 +1002,8 @@ export class Supervisor {
   /** After a restart: fails runs that never reached T3, keeps polling the rest, refills free slots. */
   async recover(): Promise<void> {
     for (const row of this.#d.store.listByStatus("running")) {
-      if (!row.t3ThreadId) await this.#fail(row, "restart", "The worker restarted before the run reached T3.");
+      // #startTurn clears pendingPrompt as soon as T3 has it: still set means it was never sent.
+      if (!row.t3ThreadId || row.pendingPrompt) await this.#fail(row, "restart", "The worker restarted before the run reached T3.");
     }
     await this.pump();
   }

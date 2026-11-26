@@ -1071,6 +1071,78 @@ describe("Supervisor", () => {
     expect(store.get("orphan")!.status).toBe("failed");
     expect(slack.last()).toContain("restarted");
   });
+
+  it("recovers after a restart: a follow-up that never reached its T3 thread fails visibly, and retry sends it", async () => {
+    // The worker stopped after the follow-up's turn was marked running but before `t3 send`.
+    store.create({
+      id: "unsent",
+      channel: "C1",
+      threadTs: "9.9",
+      requesterId: "U1",
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "running",
+      t3ThreadId: "t1",
+      baselineRunId: "run:1",
+      turns: 1,
+      pendingTurns: 1,
+      turnStartedAt: now,
+      pendingPrompt: "For you: also fix the footer",
+    });
+    t3.finish("run:1", "CTA is green." + result({ status: "done" }));
+    await sup.recover();
+    expect(store.get("unsent")!.status).toBe("failed");
+    expect(slack.last()).toContain("restarted");
+
+    await sup.retry(store.get("unsent")!);
+    expect(t3.sent.at(-1)).toEqual({ threadId: "t1", prompt: "For you: also fix the footer" });
+    expect(store.get("unsent")!).toMatchObject({ status: "running", pendingPrompt: null });
+  });
+
+  it("lets shutdown wait for a poll in progress", async () => {
+    await sup.submitNew(input());
+    let releaseShow!: () => void;
+    const gate = new Promise<void>((r) => (releaseShow = r));
+    const realShow = t3.show.bind(t3);
+    t3.show = async () => {
+      await gate;
+      return realShow();
+    };
+    await sup.idle(); // nothing in progress
+    const ticking = sup.tick();
+    let idle = false;
+    const waiting = sup.idle().then(() => (idle = true));
+    await new Promise((r) => setImmediate(r));
+    expect(idle).toBe(false);
+    releaseShow();
+    await ticking;
+    await waiting;
+    expect(idle).toBe(true);
+  });
+
+  it("recovers after a restart: keeps following a turn that reached T3", async () => {
+    store.create({
+      id: "sent",
+      channel: "C1",
+      threadTs: "9.9",
+      requesterId: "U1",
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "running",
+      t3ThreadId: "t1",
+      pendingTurns: 1,
+      turnStartedAt: now,
+    });
+    await sup.recover();
+    expect(store.get("sent")!.status).toBe("running");
+    t3.finish("run:1", "All done." + result({ status: "done" }));
+    await sup.tick();
+    expect(store.get("sent")!.status).toBe("done");
+  });
 });
 
 describe("splitBubbles", () => {
