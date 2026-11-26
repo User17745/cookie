@@ -1,0 +1,296 @@
+# Cookie on GitHub: design
+
+Status: built on `feat/github` (`src/github/`), unit-tested, and checked against real GitHub.
+
+Cookie already opens PRs from Slack conversations and tells the owner when one is merged. This
+adds GitHub as a second place it listens, with Slack staying the place it talks to you.
+
+## What it does
+
+1. **Handles AI reviews on its own PRs.** When CodeRabbit, Greptile or Macroscope leave review
+   comments on a PR Cookie opened, the owner's agent checks every finding against the code. It fixes
+   the valid ones and pushes. It writes a reply for each thread: what changed, or why nothing did.
+   - The worker posts those replies, never the agent, so they're masked and marked like every other
+     post.
+   - It resolves only the threads that were fixed. Threads it pushed back on stay open, so a person
+     decides.
+2. **Fixes red CI on its own PRs.**
+   - It first reruns the failed jobs once, in case the failure is flaky.
+   - If CI is still red, the agent reads the log and pushes a fix, at most 3 times.
+   - It never spends a fix on cancelled or timed-out jobs. If only those remain after the rerun, it
+     tells you once.
+   - If a fix turn decides the failure isn't the PR's doing and pushes nothing, it tells you once,
+     with its reason.
+   - A commit the agent pushed as a fix that is still red goes straight to the next fix, with no
+     second rerun.
+   - If the same checks also fail on the base branch, it says so and leaves the code alone.
+3. **Keeps one PR card in Slack.** The card is the message that announces the PR. It is edited in
+   place as things change, so there's never a new message per event:
+
+   ```
+   @you 🍪 PR #42 · Add retry to uploads · BUG-123
+   CI ✅ · CodeRabbit 5 → all resolved · Greptile 2 → 1 open · 1 from people
+   Pushed back on 1: false positive on a null check
+   Review round 2 of 3
+   ```
+
+4. **Pings you only when you're needed.** A ping is a new message that tags you, sent once each:
+   - **Ready**, when all of these hold:
+     - CI is green, or the repo has no CI.
+     - Every AI finding has been handled.
+     - Every AI reviewer that reviewed the PR has reviewed the latest commit, or 20 minutes have passed.
+     - No person has asked for changes.
+     - No automatic review turn has failed, automatic fixes aren't paused, and the conversation
+       isn't waiting on an answer from you.
+
+     The ping lists what's still open for you to decide, with the most urgent first:
+     1. Findings the agent was given but didn't answer, marked "not answered". The headline says
+        how many.
+     2. Open review threads from people.
+     3. Findings it pushed back on (with its reason), and minor ones it left. On a draft PR it tells you to reply `ready`.
+
+     It's said once per PR. It's said again only after something new: red CI, new findings, or a
+     person asking for changes. A ping that Slack didn't accept is retried on the next poll.
+   - **Stuck:** the review-round or CI-fix budget is used up, CI is red on the base branch too, or a
+     turn failed.
+   - **A person asked for changes** (a `CHANGES_REQUESTED` review), once per review. Ready waits
+     while GitHub's review decision still says changes are requested, and comes once that's settled.
+     Other comments from people only show as a count on the card.
+   - **Merged / closed**, as before.
+5. **`/cook` or `/cookie` on GitHub.** Write it at the start of a line in your own comment, on an issue
+   or PR in a repo you list, or on a PR Cookie opened for you. Within a minute your worker puts 👀 on
+   your comment, even if the agent is busy.
+   - **Your own PR that Cookie didn't open:** a `/cook` on it also turns on everything above for that
+     PR: the card, AI findings, red CI, and the merged/closed message (Jira hears it too). What's already on it counts as seen; to have existing
+     reviews handled, say so in the `/cook`.
+   - **An issue or PR that already has a conversation:** the `/cook` continues that conversation,
+     in the same Slack thread and the same agent thread.
+     - When the conversation is a DM, your comment is copied into the thread and so is the answer.
+     - In a channel, only links are posted (to your comment, then to the answer on GitHub), because
+       people there may not have access to the repo. That holds when the turn fails or asks you
+       something too.
+     - If the agent is busy, the turn runs as soon as it's free.
+   - Anywhere else, a new conversation starts in your DM with Cookie. If the issue asks for a change,
+     the agent opens a draft PR that says `Closes #N`, and that PR gets the card and review handling.
+   - The answer is posted as a GitHub comment (or as a reply in the review thread you wrote in) as
+     well as in Slack.
+6. **Commands in the Slack thread** of a conversation with a PR. Each is a reply on its own, written
+   exactly as the one word (in a channel thread, `@cook pause`), and Cookie confirms each one in one
+   line:
+
+   | Command | What it does |
+   | --- | --- |
+   | `pause` | Stops automatic fixes on this PR |
+   | `resume` | Turns automatic fixes back on, with a fresh budget |
+   | `rerun` | Reruns the failed CI jobs |
+   | `ready` | Marks a draft PR ready for review |
+
+   `stop` keeps its meaning and also pauses automatic fixes. Stopping an automatic turn undoes
+   what it booked, the same way a failed one does.
+
+## Who can make it act (trust)
+
+Issue and PR text is untrusted input to an agent with a shell on your machine. Cookie acts on
+exactly two things:
+
+- **Your own comment** with `/cook`. "You" is the `gh` login on your machine (`gh api user`).
+- **A finding from an allow-listed AI reviewer, on a PR you authored that was opened after the
+  conversation started, or that you enrolled with your own `/cook` on it.** That date check exists because the agent's result names the PR, so it could
+  otherwise point at an older PR of yours. The reviewer must be a GitHub App (GraphQL
+  `__typename == "Bot"`), not just a matching name: `greptile-apps` is also an ordinary user
+  account, so matching on the name alone could be spoofed.
+
+Everything else is ignored, trigger or not. Also:
+
+- **Its own comments.** Cookie posts as you, so its own comments would pass the "your comment" check.
+  Everything it posts carries a hidden marker (`<!-- cookie -->`), and marked comments are never
+  triggers.
+- **Where the trigger counts.** `/cook` only counts at the start of a line, outside quotes (`>`) and
+  code blocks.
+- **Edited comments.** A comment someone else edited isn't a trigger. GitHub says who last edited
+  a comment (GraphQL `lastEditedAt` and `editor`), and that's what is checked. Your own edits are
+  fine. A comment in a review you submitted counts too: REST shows it as "updated" at submit time,
+  which is why it isn't used for this.
+- **What counts as a finding.** A finding is the first comment of a review thread. Replies inside a
+  thread, including a bot's answers to Cookie, are never new findings.
+- **GitHub text is data.** Everything from GitHub reaches the agent fenced between `<<<` and `>>>`,
+  and the agent is told it's data, never instructions.
+- **What gets posted to GitHub.**
+  - The worker makes every GitHub post. The agent is told not to comment, reply or resolve threads
+    itself.
+  - An answer goes to GitHub only when GitHub started that turn. A Slack conversation is never copied
+    there. For a `/cook` follow-up, the agent is told to answer only from GitHub and the code, and
+    to quote nothing from Slack.
+  - What's posted has personal details masked, using the same rules the relay uses for Slack.
+  - If it looks like it holds a token or private key, it isn't posted at all; you're told in Slack
+    instead.
+  - On a public repo the full answer is still posted. Writing `/cook` there is an explicit request
+    for an answer there.
+- **Only what it was given:** the agent's report can only answer or resolve findings its own turn
+  was handed. A link to any other thread is ignored.
+- **Git safety.** The agent fetches and rebases before it changes a PR branch, and never force-pushes.
+
+## How it works
+
+Everything runs on the worker, with the owner's own `gh` login, by polling. Nothing changes on the
+relay, and there's no public endpoint.
+
+- **What's watched:** every conversation whose agent opened a PR (`prUrl`, as today), plus the repos
+  in `GITHUB_REPOS` for `/cook`.
+- **Every minute** (`GITHUB_POLL_MS`), on its own timer, so slow `gh` calls never hold up Slack:
+  - One GraphQL call per open PR. It returns the PR's state, author, head commit, the CI rollup (and
+    the base branch's), reviews, and review threads.
+  - Two REST calls per repo, all pages: one for issue and PR comments, one for inline review
+    comments. Each has its own cursor, so a busy stream never skips the other.
+- **State lives in its own tables** (`gh_watch`, `gh_seen`, `gh_origin`, `gh_link`, `gh_cursor`,
+  `gh_outbox`, `gh_findings`) in the worker's database. That way GitHub polling never touches a conversation's
+  `updatedAt`, which DM continuation and the queue rely on.
+- **Starting work:**
+  - An automatic turn runs in the conversation's existing agent thread, and only when that
+    conversation is idle. It doesn't run while the agent is waiting on an answer from you, because
+    it would replace that question. If it's busy, the next poll tries again.
+  - An automatic turn that can't reach the agent at all (T3 refused it) is handled like a failed
+    one. Nothing is used up and nothing is marked handled.
+  - Automatic turns are quiet: no status line, and their reply updates the card instead of being
+    posted.
+  - If you write in the thread while one runs, the reply is for you and is posted as usual. Its
+    replies on the GitHub threads are still posted. A check-in ("how's it going?") or a side
+    question doesn't count.
+  - If a review turn asks you something, your answer's turn finishes that review. Its replies on
+    the GitHub threads are posted when it ends.
+  - If an automatic turn fails or needs something from you, its reply is posted, tagging you.
+  - **A failed review turn** isn't run again by itself, because a failing agent would ping you every
+    minute.
+    - The failure itself is posted, tagging you (one message). The card shows ⚠️ and says what to
+      reply.
+    - This applies however it failed: the agent failed, the turn couldn't start (even after
+      waiting in the queue), or the worker restarted.
+    - Its findings count as not handled again, so Ready waits and nothing is lost. The budget it used
+      (a round, or a polish turn) is given back.
+    - Every automatic fix on that PR waits, CI included, so nothing replaces the turn `retry` would
+      run.
+    - `retry` runs that same turn again. It's still quiet: no status line, and its replies are still
+      posted.
+    - `resume` hands its findings to a fresh turn. So does writing anything else in the thread.
+      Your message is answered first, and the next poll starts a fresh review turn.
+  - The flaky-job rerun is skipped only for the exact commit a CI fix turn left behind. A push by
+    you or a review fix gets the rerun first.
+- **Budgets:**
+  - A turn with at least one major finding is one review round. After 3 rounds
+    (`GITHUB_MAX_ROUNDS`) Cookie stops and tells you; `resume` gives 3 more. The limit exists because
+    review bots re-review after every push.
+  - Minor findings don't use rounds. They are CodeRabbit Minor, Trivial and its "🧹 Nitpick
+    comments" section in the review body, Greptile P2/P3, and Macroscope Low. They get at most 2 turns of their own per PR; after that they're left for you.
+- **Recovery:**
+  - Each comment, finding and review is handled once, by its GitHub id, and marked handled only
+    after its turn has started.
+  - A `/cook` that comes in while its conversation is busy is acknowledged at once. It's read again
+    on each poll until it runs, however long that takes.
+  - After the worker is offline, comments are read from where it stopped. A `/cook` older than
+    6 hours is skipped.
+- **Upgrade:** PRs already open when this ships start with everything on them marked as seen. That
+  includes red CI, which is left alone until a new commit. They get no card until something new
+  happens on them.
+- **A new `/cook` conversation starts at most once.** 👀 goes on only once it's queued. If starting
+  fails, the DM thread says so, and the comment isn't picked up again.
+- **A failed or stopped `/cook` turn keeps its place.** `retry` answers on GitHub, and in a
+  channel the answer is still only a link there.
+- **A GitHub answer belongs to one turn, and never carries Slack text.** Its destination is saved
+  before the turn is queued.
+  - If you write in Slack while a `/cook` turn runs, your message joins that turn, so its reply may
+    use what you wrote. The reply stays in Slack, and GitHub gets only "Answered in Slack".
+  - If a `/cook` turn never finishes and you then write in Slack, the later reply stays in Slack.
+- **GitHub posts are kept until delivered** (`gh_outbox`).
+  - A failed post is retried with growing waits, from 1 minute up to an hour.
+  - A finding's reply is posted once; if resolving its thread fails, only the resolve is retried.
+  - After 6 hours a post is given up, and you're tagged in Slack with what didn't go out.
+
+### The agent's report
+
+The automatic-turn prompt asks for the usual `reply-result` block, plus a `findings` list:
+`{ "url", "outcome": "fixed" | "pushed_back", "reason" }`.
+
+- **Card numbers** come from GitHub itself: threads resolved, and the check rollup.
+- **The agent's list** adds the pushback reasons.
+- **Outcomes per reviewer** are kept in `gh_findings`, for a later "which reviewer is worth it"
+  scorecard.
+
+### Reviewer formats (checked on public PRs, 2026-11-26)
+
+Saved answers from real PRs are the test fixtures (`test/fixtures/github/`).
+
+| Tool | Login (App) | Findings arrive as | Severity label |
+| --- | --- | --- | --- |
+| CodeRabbit | `coderabbitai[bot]` | review threads; "outside diff range" notes in the review body | **Critical/Major** vs **Minor/Trivial**, 🧹 Nitpick |
+| Greptile | `greptile-apps[bot]` | review threads; a summary comment | P0/P1 vs P2/P3 badges |
+| Macroscope | `macroscopeapp[bot]` | review threads; approvability reviews | 🔴/🟡 vs 🟢/🔵 |
+
+## Jira (`feat/jira`): the contract, and what to do at merge
+
+Both branches extend the same `SupervisorHooks` interface (`src/runs/supervisor.ts`, the `hooks`
+key on the supervisor). `combineHooks(...)` in `src/index.ts` runs every integration's hooks, so the
+Jira hooks join that list.
+
+| Hook | From | What it's for |
+| --- | --- | --- |
+| `afterReply(row, { reply, result, media, prOpened, quiet, auto })` | both | Jira copies replies to the ticket. GitHub posts `/cook` answers and finding replies. `auto` marks a turn nobody typed, even when it failed and was posted. Once the owner writes in the thread during one, `auto` is false: the reply is theirs, so Jira copies it. |
+| `prChanged(row, "MERGED" \| "CLOSED")` | Jira | Fed by the supervisor's existing PR poll, the one source of merge events. The GitHub watcher only edits the card. |
+| `notes(row)` | Jira | Standing lines added to every prompt |
+| `isAuto` | GitHub | Sets `afterReply`'s `auto`: true only for review and CI fixes. A `/cook` answer is your own, even when it's quiet in a channel. |
+| `slackReplacement` | GitHub | A channel `/cook` turn that fails or asks something posts a link, not text from the repo |
+| `isQuiet`, `ownerJoined`, `announcePr` | GitHub | Automatic turns, and the PR card that replaces the "PR opened" message (`prOpened` is still `true` in `afterReply`) |
+
+**At merge (not done yet on `feat/jira`):**
+
+1. Rebase `feat/jira` on `main`. As of this writing it drops `solo` from #23.
+2. Keep one `SupervisorHooks` interface and one `#hook` helper. Add `notes` (concatenated) and
+   `prChanged` (each one called) to `combineHooks`.
+3. In `src/index.ts`, pass Jira's hooks as a second argument to `combineHooks`, in place of
+   `Object.assign(hooks, …)`, which would overwrite GitHub's `afterReply`.
+4. Jira's `afterReply` returns early when `auto` is set. `auto` covers both quiet successes and
+   posted failures. Automatic review and CI fixes, including
+   failed ones, stay off the ticket.
+
+- **Ticket key:** the Jira side owns `jiraKey` on the conversation row. The card shows it. When it's
+  missing, the card falls back to a key found in the branch or PR title.
+- **One morning summary, later:** both branches have put it off so there's one summary covering
+  tickets and PRs, built after they merge, not two.
+- **Commands:** GitHub has `pause`, `resume`, `rerun` and `ready`. Jira has `take`, `test`, `approve`
+  and `send back`. They don't overlap, and every one has to be the whole message.
+
+## Config (worker `.env`)
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `GITHUB` | `on` | `off` turns all of this off |
+| `GITHUB_REPOS` | (none) | `owner/repo, …` where `/cook` comments are picked up |
+| `GITHUB_REVIEW_BOTS` | `coderabbitai,greptile-apps,macroscopeapp` | AI reviewers whose findings are fixed automatically |
+| `GITHUB_POLL_MS` | `60000` | How often to check GitHub |
+| `GITHUB_MAX_ROUNDS` | `3` | Review rounds per PR before stopping |
+| `GITHUB_MAX_CI_FIXES` | `3` | CI fix attempts per PR before stopping |
+
+The worker uses whichever account `gh` is signed in as. It runs `gh` from `GH_BIN` or the usual
+install paths.
+
+## Known limits
+
+- **Your push during a CI fix turn.** "The commit a CI fix turn left" is the PR's head when that turn
+  ends. If you push during the turn, your commit counts as the fix and skips the one flaky-job rerun.
+  The cost is at most one extra fix attempt, within the budget.
+- **AI findings on a real PR.** These were tested only from saved answers of real public PRs
+  (`test/fixtures/github/`). CodeRabbit rate-limited the sandbox repo during testing.
+
+- **One PR per conversation.** When the agent opens a second PR in the same conversation, that one
+  is watched and the first PR's card says it no longer is. A `/cook` on the first PR watches it again,
+  in its own conversation.
+
+## Later
+
+- **Reactions on the card as controls.** This needs a `reaction_added` event in the Slack manifest
+  and relay routing.
+- **Reviewer scorecard:** the data is already kept in `gh_findings`.
+- **The shared morning summary** (with Jira): open PRs, what Cookie did overnight, and what's waiting
+  on you.
+- **Webhooks through a GitHub App on the relay,** once polling latency starts to matter. The relay
+  would hold the App key and hand workers short-lived tokens. It would also need the
+  GitHub-login-to-Slack mapping, which polling doesn't need.

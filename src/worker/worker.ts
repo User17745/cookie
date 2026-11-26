@@ -7,8 +7,8 @@ import { chmodSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } fr
 import { open as openSealed, sealAad, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
-import { isStatusQuestion } from "../runs/supervisor.ts";
-import type { Store } from "../store/db.ts";
+import { anchorOf, isStatusQuestion } from "../runs/supervisor.ts";
+import type { RequestRow, Store } from "../store/db.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
 import { stripMention } from "../shared/router.ts";
 import { channelKindOf } from "../agent/prompt.ts";
@@ -34,6 +34,10 @@ export interface WorkerDeps {
   identity: () => { botUserId: string; ownerId: string };
   /** A new top-level DM within this long of the last one continues the same agent thread. 0: never. */
   dmSessionMs?: number;
+  /** A one-word GitHub command in a conversation with a PR (pause, resume, rerun, ready): the reply, or null. */
+  command?: (row: RequestRow, text: string) => Promise<string | null>;
+  /** `stop` was said in a conversation (GitHub support pauses its automatic fixes). */
+  onStop?: (row: RequestRow) => void;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -50,7 +54,14 @@ export class Worker {
   readonly inFlight = new Set<Promise<void>>();
 
   constructor(deps: WorkerDeps) {
-    this.#d = { log: (msg, extra) => console.log(`${brand.tag} ${msg}`, extra ?? ""), dmSessionMs: 0, now: Date.now, ...deps };
+    this.#d = {
+      log: (msg, extra) => console.log(`${brand.tag} ${msg}`, extra ?? ""),
+      dmSessionMs: 0,
+      now: Date.now,
+      command: async () => null,
+      onStop: () => {},
+      ...deps,
+    };
   }
 
   /** Picks up a request without blocking the caller; failures are reported in Slack. */
@@ -99,7 +110,17 @@ export class Worker {
       const target = existing ?? (!inThread ? store.runningFor(ownerId, first.channel) : undefined);
       if (target) {
         await slack.react(last.channel, last.ts, "octagonal_sign");
+        this.#d.onStop(target);
         await supervisor.stop(target);
+        return;
+      }
+    }
+
+    // pause / resume / rerun / ready, said on its own in a conversation that has a PR.
+    if (existing && texts.length === 1 && !attachments.length) {
+      const reply = await this.#d.command(existing, texts[0]!);
+      if (reply) {
+        await slack.post(first.channel, anchorOf(existing), reply);
         return;
       }
     }
