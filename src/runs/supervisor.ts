@@ -49,21 +49,40 @@ export interface NewRequestInput {
   transcript?: Array<{ who: string; text: string }>;
   /** Local paths of files attached to the message(s). */
   attachments?: string[];
+  /** A ready-made first prompt (Jira jobs), built once the request id and outputs folder exist. */
+  prompt?: (ctx: PromptContext) => string;
+  /** Jira jobs: the ticket and the kind of job. */
+  jiraKey?: string;
+  jiraMode?: string;
   /** Called as soon as the request exists, before its turn starts (GitHub ties its origin to it). */
   onCreated?: (row: RequestRow) => void;
 }
 
 /**
- * Optional extras run around each conversation (GitHub support uses them; see docs/GITHUB.md).
- * A hook that throws is logged and never stops the Slack reply.
+ * What afterReply gets. `media` are the uploaded files. `auto`: a turn nobody typed (GitHub fixing
+ * review comments or CI). `quiet`: an automatic turn whose reply wasn't posted (it goes on the PR
+ * card instead); one that failed or needs the owner is posted.
+ */
+export interface AfterReplyInfo {
+  reply: string;
+  result: AgentResult | null;
+  media: string[];
+  prOpened: boolean;
+  quiet: boolean;
+  auto: boolean;
+}
+
+/**
+ * Optional extras run around each conversation (GitHub support and Jira use them; see
+ * docs/GITHUB.md and docs/JIRA.md). A hook that throws is logged and never stops the Slack reply.
  */
 export interface SupervisorHooks {
-  /**
-   * After a turn's reply was posted in Slack. `media` are the uploaded files. `auto`: a turn nobody
-   * typed (GitHub fixing review comments or CI). `quiet`: an automatic turn whose reply wasn't
-   * posted (it goes on the PR card instead); one that failed or needs the owner is posted.
-   */
-  afterReply?(row: RequestRow, info: { reply: string; result: AgentResult | null; media: string[]; prOpened: boolean; quiet: boolean; auto: boolean }): Promise<void>;
+  /** Standing lines added to every prompt of this conversation (Jira's ticket rules). */
+  notes?(row: RequestRow): string[] | undefined;
+  /** After a turn's reply was posted in Slack (or held back, when `quiet`). */
+  afterReply?(row: RequestRow, info: AfterReplyInfo): Promise<void>;
+  /** A conversation's PR was merged or closed. */
+  prChanged?(row: RequestRow, state: "MERGED" | "CLOSED"): Promise<void>;
   /**
    * True while an automatic turn runs (GitHub fixing AI review comments or CI): no status line, and
    * its reply isn't posted unless it failed or needs the owner.
@@ -83,11 +102,18 @@ export interface SupervisorHooks {
 }
 
 /**
- * Several integrations' hooks as one (GitHub today, Jira next): every afterReply and ownerJoined
- * runs; a turn is quiet if any says so; the first integration that announces a PR wins.
+ * Several integrations' hooks as one (GitHub and Jira): every notes, afterReply, prChanged and
+ * ownerJoined runs; a turn is quiet if any says so; the first integration that announces a PR wins.
  */
 export function combineHooks(...all: SupervisorHooks[]): SupervisorHooks {
   return {
+    notes: (row) => {
+      const out = all.flatMap((h) => h.notes?.(row) ?? []);
+      return out.length ? out : undefined;
+    },
+    prChanged: async (row, state) => {
+      for (const h of all) await h.prChanged?.(row, state);
+    },
     afterReply: async (row, info) => {
       for (const h of all) await h.afterReply?.(row, info);
     },
@@ -131,7 +157,7 @@ export interface SupervisorDeps {
   waitingSecret?: (threadId: string) => Promise<string | null>;
   /** True when the relay offers the private-value form (told in its hello). */
   secretForm?: () => boolean;
-  /** GitHub support's part in turns (none when it's off). */
+  /** The integrations' part in turns (GitHub, Jira; none when they're off). */
   hooks?: SupervisorHooks;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
@@ -188,8 +214,26 @@ export class Supervisor {
       messages,
       redacted: !!this.#d.config.relayUrl,
       secretForm: this.#d.secretForm(),
+      notes: this.#hookNotes(row),
       ...extra,
     };
+  }
+
+  #hookNotes(row: RequestRow): string[] | undefined {
+    try {
+      return this.#d.hooks.notes?.(row);
+    } catch (err) {
+      this.#d.log(`notes hook failed for ${row.id}`, err);
+      return undefined;
+    }
+  }
+
+  async #hook(name: string, row: RequestRow, run: () => Promise<void> | undefined): Promise<void> {
+    try {
+      await run();
+    } catch (err) {
+      this.#d.log(`${name} hook failed for ${row.id}`, err);
+    }
   }
 
   /**
@@ -210,12 +254,14 @@ export class Supervisor {
       permalink: input.permalink ?? null,
       topLevel: input.topLevel ? 1 : 0,
       solo: input.solo ? 1 : 0,
+      jiraKey: input.jiraKey ?? null,
+      jiraMode: input.jiraMode ?? null,
+      jiraPost: input.jiraKey ? 1 : 0,
     });
     input.onCreated?.(row);
     mkdirSync(this.outputsDir(id), { recursive: true });
-    const prompt = buildInitialPrompt(
-      this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, attachments: input.attachments }),
-    );
+    const ctx = this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, attachments: input.attachments });
+    const prompt = input.prompt ? input.prompt(ctx) : buildInitialPrompt(ctx);
     row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.messages.join("\n") });
     await this.#queueNotice(row);
     await this.pump();
@@ -233,28 +279,31 @@ export class Supervisor {
     messages: string[],
     attachments?: string[],
     since?: Array<{ who: string; text: string }>,
-    /** "github": a /cook comment, not the owner writing in Slack. */
-    source: "slack" | "github" = "slack",
+    /** "github": a /cook comment; "jira": a Jira message (the owner, so it still joins the turn). */
+    source: "slack" | "github" | "jira" = "slack",
+    /** A ready-made prompt (Jira messages); also skips the status-question and btw shortcuts. */
+    custom?: (ctx: PromptContext) => string,
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
-      if (source === "slack") this.#d.hooks.ownerJoined?.(row.id);
+      if (source !== "github") this.#d.hooks.ownerJoined?.(row.id);
     };
-    const prompt = buildFollowUpPrompt(this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs }));
+    const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs });
+    const prompt = custom ? custom(ctx) : buildFollowUpPrompt(ctx);
 
     if (row.status === "running" && row.t3ThreadId) {
       // A pure check-in ("how's it going?") gets the progress line and goes no further.
-      if (!attachments?.length && isStatusQuestion(messages)) {
+      if (!custom && !attachments?.length && isStatusQuestion(messages)) {
         await slack.post(row.channel, anchorOf(row), await this.#progressLine(row));
         return;
       }
       // A question while the agent is busy gets a quick answer from a side agent ("btw"); anything
       // that changes the work, or comes with files, waits for the busy agent.
-      if (!attachments?.length && (await this.#btw(row, messages, since))) return;
+      if (!custom && !attachments?.length && (await this.#btw(row, messages, since))) return;
       const current = store.get(row.id)!;
-      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source);
+      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source, custom);
       joined();
       try {
         await t3.send(row.t3ThreadId, prompt);
@@ -565,6 +614,8 @@ export class Supervisor {
     const remaining = Math.max(0, row.pendingTurns - 1 - earlier.length);
     const t3Failed = FAILED_STATUSES.has(view.status);
     const result: AgentResult | null = parsed.result ? mergeEarlier(parsed.result, earlier) : null;
+    // A Jira test job tests someone's PR; it never opens one. A PR it names isn't announced or watched.
+    if (result && row.jiraMode === "test") delete result.prUrl;
     this.#recordMetrics(row, view, result);
 
     if (t3Failed && !parsed.reply) {
@@ -766,6 +817,7 @@ export class Supervisor {
         await this.#d.slack.react?.(row.channel, row.threadTs, SIGNATURE_REACTION);
       }
       if (state === "CLOSED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
+      if (state === "MERGED" || state === "CLOSED") await this.#hook("prChanged", row, () => this.#d.hooks.prChanged?.(this.#d.store.get(row.id)!, state));
     }
   }
 
@@ -813,14 +865,6 @@ export class Supervisor {
       return this.#d.hooks.isQuiet?.(requestId) ?? false;
     } catch {
       return false;
-    }
-  }
-
-  async #hook(name: string, row: RequestRow, run: () => Promise<void> | undefined): Promise<void> {
-    try {
-      await run();
-    } catch (err) {
-      this.#d.log(`${name} hook failed for ${row.id}`, err);
     }
   }
 

@@ -2,7 +2,8 @@
 
 A drop-in replacement for copying a Slack conversation into T3 Code, running the agent, and pasting
 its answer back, on a loop, with a few conveniences. Slack is the first source. GitHub is the second
-([docs/GITHUB.md](docs/GITHUB.md)), and Jira support is coming. The agent gets no identity or persona: it's your own coding agent, reached from
+([docs/GITHUB.md](docs/GITHUB.md)). Jira works too: label a ticket or comment `@cookie` on it, and your
+agent builds or tests it and reports on the ticket and in Slack ([docs/JIRA.md](docs/JIRA.md)). The agent gets no identity or persona: it's your own coding agent, reached from
 Slack.
 
 One Slack app for the whole team. People tag it by the app's bot name (`@<bot>` below). Each
@@ -128,6 +129,9 @@ Node 24+ runs the TypeScript directly, so there's no build step.
 | `src/slack/adapter.ts` | The Slack calls a worker makes |
 | `src/runs/supervisor.ts` | Request lifecycle: queue, start, poll, progress, deliver, fail, recover |
 | `src/agent/t3.ts` | The only module that calls the `t3` CLI |
+| `src/jira/bridge.ts` | Jira jobs: polling, starting jobs, copying between the ticket and Slack, moves |
+| `src/jira/cli.ts` | The only module that calls the `jira` CLI |
+| `src/jira/events.ts`, `adf.ts`, `prompt.ts` | What counts as a Jira event; Jira's document format; the Jira prompt |
 | `src/agent/prompt.ts`, `result.ts` | The fixed prompt, and parsing of the agent's `reply-result` block |
 | `src/copy/` | Everything the bot says |
 | `scripts/install.mjs` | The teammate installer (macOS, Linux, Windows) |

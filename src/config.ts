@@ -13,6 +13,53 @@ export interface AgentModel {
   model: string;
 }
 
+/** Jira (docs/JIRA.md). Present only when JIRA_PROFILE and JIRA_PROJECTS are set. */
+export interface JiraConfig {
+  /** The `jira` CLI profile (the owner's own login). */
+  profile: string;
+  bin: string;
+  /** Watched projects, each with an optional repository and QA URL. */
+  projects: Map<string, { repo?: string; qaUrl?: string }>;
+  /** Label and comment prefix that hand a ticket over (`@cookie`, `/cookie`, `cookie:`). */
+  trigger: string;
+  /** Statuses that make a job a test job. */
+  qaStatuses: string[];
+  /** Moves made by the worker (a transition or status name each), when set and available. */
+  moves: { start?: string; pr?: string; merge?: string; pass?: string; fail?: string };
+  pollMs: number;
+}
+
+/** "BUG=org/app@https://staging.example.com, RD" → BUG (repo, QA URL) and RD. */
+export function parseJiraProjects(raw: string): Map<string, { repo?: string; qaUrl?: string }> {
+  const out = new Map<string, { repo?: string; qaUrl?: string }>();
+  for (const part of raw.split(",").map((p) => p.trim()).filter(Boolean)) {
+    const [key, rest = ""] = part.split(/=(.*)/s);
+    if (!/^[A-Z][A-Z0-9_]+$/.test(key!.trim())) throw new Error(`JIRA_PROJECTS: "${key}" isn't a project key (e.g. BUG)`);
+    const at = rest.search(/@https?:\/\//);
+    const repo = (at >= 0 ? rest.slice(0, at) : rest).trim() || undefined;
+    const qaUrl = at >= 0 ? rest.slice(at + 1).trim() : undefined;
+    out.set(key!.trim(), { ...(repo ? { repo } : {}), ...(qaUrl ? { qaUrl } : {}) });
+  }
+  return out;
+}
+
+function loadJira(env: NodeJS.ProcessEnv): JiraConfig | undefined {
+  const profile = env.JIRA_PROFILE?.trim();
+  const projects = env.JIRA_PROJECTS?.trim();
+  if (!profile && !projects) return undefined;
+  if (!profile || !projects) throw new Error("Jira needs both JIRA_PROFILE and JIRA_PROJECTS (or neither, to turn it off)");
+  const opt = (k: string) => env[k]?.trim() || undefined;
+  return {
+    profile,
+    bin: expandHome(env.JIRA_BIN?.trim() || "jira"),
+    projects: parseJiraProjects(projects),
+    trigger: (env.JIRA_TRIGGER?.trim() || brand.name.toLowerCase()).replace(/^[@/]/, ""),
+    qaStatuses: (env.JIRA_QA_STATUSES ?? "Ready for QA").split(",").map((s) => s.trim()).filter(Boolean),
+    moves: { start: opt("JIRA_ON_START"), pr: opt("JIRA_ON_PR"), merge: opt("JIRA_ON_MERGE"), pass: opt("JIRA_QA_PASS"), fail: opt("JIRA_QA_FAIL") },
+    pollMs: intEnv(env, "JIRA_POLL_MS", 60_000),
+  };
+}
+
 export interface Config {
   /** Shown in T3 thread titles and as the author name in transcripts (brand.name). */
   botName: string;
@@ -50,6 +97,7 @@ export interface Config {
    */
   longRunNoticeMs: number;
   dbPath: string;
+  jira?: JiraConfig;
   /** GitHub support (docs/GITHUB.md). */
   github: GithubConfig;
 }
@@ -152,5 +200,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       maxCiFixes: intEnv(env, "GITHUB_MAX_CI_FIXES", 3),
     },
     dbPath: path.resolve(expandHome(setting(env, "WORKER_DB", "SLACKO_DB") || orOld(path.join(workspace, `${SLUG}.db`), path.join(workspace, `${OLD_SLUG}.db`)))),
+    jira: loadJira(env),
   };
 }

@@ -28,6 +28,8 @@ import { Batcher, decide, mentionAddedByEdit } from "./shared/router.ts";
 import { pickMessage } from "./shared/protocol.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.ts";
 import { stripMention } from "./shared/router.ts";
+import { JiraBridge } from "./jira/bridge.ts";
+import { JiraCli } from "./jira/cli.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The old home (before the rename) is read last, so an install the installer hasn't moved yet still starts.
@@ -76,15 +78,23 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
   // GitHub support (docs/GITHUB.md): its own tables in the same database, polled on its own timer.
   let github: GithubWatcher | null = null;
-  // Each integration's hooks; Jira's join this list when it lands.
-  const hooks = combineHooks({
+  let jira: JiraBridge | null = null;
+  // Each integration's hooks (GitHub's, then Jira's), so both see every turn.
+  const hooks = combineHooks(
+    {
     isQuiet: (id) => github?.isQuiet(id) ?? false,
     isAuto: (id) => github?.isAuto(id) ?? false,
     slackReplacement: (id, failed) => github?.slackReplacement(id, failed),
     ownerJoined: (id) => github?.ownerJoined(id),
     afterReply: async (row, info) => github?.afterReply(row, info),
     announcePr: async (row, url) => (github ? github.announcePr(row, url) : false),
-  });
+    },
+    {
+      notes: (row) => jira?.hooks().notes?.(row),
+      afterReply: async (row, info) => jira?.hooks().afterReply?.(row, info),
+      prChanged: async (row, state) => jira?.hooks().prChanged?.(row, state),
+    },
+  );
   const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, hooks });
   if (cfg.github.enabled) {
     github = new GithubWatcher({
@@ -97,6 +107,19 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       ownerId: () => identity().ownerId,
     });
   }
+  // Jira (docs/JIRA.md): on when JIRA_PROFILE and JIRA_PROJECTS are set.
+  if (cfg.jira) {
+    jira = new JiraBridge({
+      config: cfg.jira,
+      jira: new JiraCli({ bin: cfg.jira.bin, profile: cfg.jira.profile }),
+      store,
+      supervisor,
+      slack,
+      workspace: cfg.workspace,
+      ownerId: () => identity().ownerId,
+      redact: !!cfg.relayUrl,
+    });
+  }
   const worker = new Worker({
     slack,
     supervisor,
@@ -107,8 +130,9 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
     dmSessionMs: cfg.dmSessionMs,
     command: async (row, text) => (github ? github.command(row, text) : null),
     onStop: (row) => github?.pause(row.id),
+    jira,
   });
-  return { store, slack, supervisor, worker, github };
+  return { store, slack, supervisor, worker, github, jira };
 }
 
 /** Polls GitHub on its own timer, so slow `gh` calls never hold up Slack replies. */
@@ -116,6 +140,14 @@ function startGithub(cfg: Config, github: GithubWatcher | null): void {
   if (!github) return;
   void github.viewer().then((login) => log(login ? `GitHub: watching as ${login}` : "GitHub: gh isn't signed in; GitHub support is idle"));
   setInterval(() => void github.poll(), cfg.github.pollMs);
+}
+
+/** Polls Jira on its own timer, so a slow Jira never holds up Slack replies. */
+function startJira(jira: JiraBridge | null, cfg: Config): void {
+  if (!jira || !cfg.jira) return;
+  void jira.poll();
+  setInterval(() => void jira.poll(), cfg.jira.pollMs);
+  log(`jira on · ${[...cfg.jira.projects.keys()].join(", ")} · profile ${cfg.jira.profile}`);
 }
 
 let shutdownHooks: Array<() => Promise<void> | void> = [];
@@ -148,6 +180,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       await parts.supervisor.recover();
       setInterval(() => void parts!.supervisor.tick(), cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
+      startJira(parts.jira, cfg);
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
     },
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
@@ -176,7 +209,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   const auth = await app.client.auth.test();
   const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };
   if (auth.user && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = auth.user;
-  const { store, slack, supervisor, worker, github } = buildWorker(cfg, transport, () => identity);
+  const { store, slack, supervisor, worker, github, jira } = buildWorker(cfg, transport, () => identity);
 
   // Channels where the owner is the only human count as DMs (re-checked every 10 minutes).
   const solo = new Map<string, { value: boolean; at: number }>();
@@ -209,6 +242,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   await supervisor.recover();
   setInterval(() => void supervisor.tick(), cfg.pollIntervalMs);
   startGithub(cfg, github);
+  startJira(jira, cfg);
   log(`${brand.name} is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
   shutdownHooks.push(async () => {
     batcher.flushAll();

@@ -9,6 +9,7 @@ import type { SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
 import { anchorOf, isStatusQuestion } from "../runs/supervisor.ts";
 import type { RequestRow, Store } from "../store/db.ts";
+import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
 import { stripMention } from "../shared/router.ts";
 import { channelKindOf } from "../agent/prompt.ts";
@@ -34,6 +35,8 @@ export interface WorkerDeps {
   identity: () => { botUserId: string; ownerId: string };
   /** A new top-level DM within this long of the last one continues the same agent thread. 0: never. */
   dmSessionMs?: number;
+  /** The Jira integration, when it's turned on (docs/JIRA.md). */
+  jira?: JiraBridge | null;
   /** A one-word GitHub command in a conversation with a PR (pause, resume, rerun, ready): the reply, or null. */
   command?: (row: RequestRow, text: string) => Promise<string | null>;
   /** `stop` was said in a conversation (GitHub support pauses its automatic fixes). */
@@ -58,6 +61,7 @@ export class Worker {
       log: (msg, extra) => console.log(`${brand.tag} ${msg}`, extra ?? ""),
       dmSessionMs: 0,
       now: Date.now,
+      jira: null,
       command: async () => null,
       onStop: () => {},
       ...deps,
@@ -116,6 +120,13 @@ export class Worker {
       }
     }
 
+    // `approve`, `send back` or `test` in a Jira job's thread.
+    if (existing?.jiraKey && this.#d.jira && texts.length === 1) {
+      const done = await this.#d.jira.slackCommand(existing, texts[0]!);
+      if (done === "done") await slack.react(last.channel, last.ts, "white_check_mark");
+      if (done) return;
+    }
+
     // pause / resume / rerun / ready, said on its own in a conversation that has a PR.
     if (existing && texts.length === 1 && !attachments.length) {
       const reply = await this.#d.command(existing, texts[0]!);
@@ -140,13 +151,19 @@ export class Worker {
       const sinceTs = new Set(since.map((c) => c.ts));
       const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs) && (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
       attachments.push(...(await slack.downloadFiles(sinceFiles, inbox("-thread"))));
-      await supervisor.submitFollowUp(existing, requester, texts, attachments, since);
+      // A Jira job waiting on its questions: the reply is an answer, copied to the ticket too.
+      const custom = existing.jiraKey && this.#d.jira ? await this.#d.jira.fromSlack(existing, requester, texts) : undefined;
+      if (custom === "held") return;
+      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", custom);
       return;
     }
 
     // A new request's thread hangs off the last message of the batch when it came at the top
     // level: that's where the person stopped typing.
     const threadTs = inThread ? anchor : last.ts;
+
+    // `take BUG-123` / `test BUG-123`: a Jira job, worked on in the owner's DM.
+    if (this.#d.jira && texts.length === 1 && (await this.#d.jira.startFromSlack(texts[0]!, { channel: first.channel, threadTs }))) return;
 
     // "Are you on it?" at the top level while their work is running: answer with progress
     // instead of starting a new request.

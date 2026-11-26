@@ -185,6 +185,18 @@ describe("combineHooks", () => {
     expect(h.isQuiet!("x")).toBe(true);
     expect(await h.announcePr!({} as RequestRow, PR)).toBe(true);
   });
+
+  it("joins notes and calls every prChanged (GitHub's hooks, then Jira's)", async () => {
+    const seen: string[] = [];
+    const h = combineHooks(
+      { notes: () => undefined, prChanged: async (_r, s) => void seen.push(`github ${s}`) },
+      { notes: () => ["This conversation is about Jira ticket BUG-1."], prChanged: async (_r, s) => void seen.push(`jira ${s}`) },
+    );
+    expect(h.notes!({} as RequestRow)).toEqual(["This conversation is about Jira ticket BUG-1."]);
+    expect(combineHooks({}, {}).notes!({} as RequestRow)).toBeUndefined();
+    await h.prChanged!({} as RequestRow, "MERGED");
+    expect(seen).toEqual(["github MERGED", "jira MERGED"]);
+  });
 });
 
 describe("GitHub settings", () => {
@@ -1605,6 +1617,28 @@ describe("Supervisor with GitHub support", () => {
     expect(joined).toEqual([]);
     await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Owner" }, ["also handle the empty case"]);
     expect(joined).toEqual([row.id]);
+  });
+
+  it("a Jira message joins the running turn like a Slack one; a /cook comment doesn't", async () => {
+    const joined: string[] = [];
+    const t3 = new SupT3();
+    const store = new Store(":memory:");
+    const sup = new Supervisor({
+      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup6-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      store,
+      t3,
+      slack: new SupSlack(),
+      usage: () => null,
+      log: () => {},
+      hooks: { ownerJoined: (id) => void joined.push(id) },
+    });
+    const owner = { id: "U1", name: "Owner" };
+    const row = await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: owner, channelKind: "dm", messages: ["go"] });
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["/cook look again"], undefined, undefined, "github");
+    expect(joined).toEqual([]);
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["Blue."], undefined, undefined, "jira", () => "Answers to your questions: Blue.");
+    expect(joined).toEqual([row.id]);
+    expect(t3.sent.at(-1)).toBe("Answers to your questions: Blue.");
   });
 
   it("opens a PR with a card, then fixes AI findings without posting in the thread", async () => {

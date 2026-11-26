@@ -225,7 +225,7 @@ Saved answers from real PRs are the test fixtures (`test/fixtures/github/`).
 | Greptile | `greptile-apps[bot]` | review threads; a summary comment | P0/P1 vs P2/P3 badges |
 | Macroscope | `macroscopeapp[bot]` | review threads; approvability reviews | 🔴/🟡 vs 🟢/🔵 |
 
-## Jira (`feat/jira`): the contract, and what to do at merge
+## Jira: the contract
 
 Both branches extend the same `SupervisorHooks` interface (`src/runs/supervisor.ts`, the `hooks`
 key on the supervisor). `combineHooks(...)` in `src/index.ts` runs every integration's hooks, so the
@@ -240,16 +240,9 @@ Jira hooks join that list.
 | `slackReplacement` | GitHub | A channel `/cook` turn that fails or asks something posts a link, not text from the repo |
 | `isQuiet`, `ownerJoined`, `announcePr` | GitHub | Automatic turns, and the PR card that replaces the "PR opened" message (`prOpened` is still `true` in `afterReply`) |
 
-**At merge (not done yet on `feat/jira`):**
-
-1. Rebase `feat/jira` on `main`. As of this writing it drops `solo` from #23.
-2. Keep one `SupervisorHooks` interface and one `#hook` helper. Add `notes` (concatenated) and
-   `prChanged` (each one called) to `combineHooks`.
-3. In `src/index.ts`, pass Jira's hooks as a second argument to `combineHooks`, in place of
-   `Object.assign(hooks, …)`, which would overwrite GitHub's `afterReply`.
-4. Jira's `afterReply` returns early when `auto` is set. `auto` covers both quiet successes and
-   posted failures. Automatic review and CI fixes, including
-   failed ones, stay off the ticket.
+**Wiring (v0.16.0):** `src/index.ts` passes GitHub's hooks, then Jira's, to `combineHooks`, which
+concatenates `notes` and calls every `afterReply` and `prChanged`. Jira's `afterReply` returns early
+when `auto` is set, so automatic review and CI fixes, including failed ones, stay off the ticket.
 
 - **Ticket key:** the Jira side owns `jiraKey` on the conversation row. The card shows it. When it's
   missing, the card falls back to a key found in the branch or PR title.
