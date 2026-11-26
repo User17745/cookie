@@ -39,9 +39,10 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
 - **Several messages, one request:** after the @mention, the sender's next messages in the same
   place join the request until they pause. The wait adapts to how the last message ends: "go"
   sends now, `.` `?` `!` waits 7.5 s, `:` `,` `…` or "and" waits 30 s, anything else 15 s.
-- **The agent gets a fixed prompt:** the conversation so far, the request, attachments, and where it
-  came from, and is told to use the `slack-reply` skill (installed with the team skills). That
-  skill decides how to work and how to reply. Opus 5.5 by default (`AGENT_MODEL`).
+- **The agent gets a short prompt, as you'd type it:** the conversation so far, the request,
+  attachments and pointers (links, keys, the request ID). It's told to use the `slack-reply` skill,
+  plus the Jira or GitHub skill for those requests (installed with the team skills). The skills
+  decide how to work and how to reply. Opus 5.5 by default (`AGENT_MODEL`).
 - **Progress:** a 👀 (or topic emoji) when a message is picked up; for slow runs, a `⏳` line with
   the agent's own latest note, replaced by the answer. A mid-run "how's it going?" gets that line
   back; anything else mid-run is passed to the agent.
@@ -114,7 +115,8 @@ Without `RELAY_URL`, a worker runs **standalone** with its own Slack app (`SLACK
 ## Skills (agent-skills)
 
 How the agent works and replies is set by skills, not by Cookie's prompts. A prompt says which
-skill to use: `slack-reply` today, with Jira and GitHub skills to follow. The skills live in the
+skill to use: `slack-reply`, plus `jira-build-support` / `jira-test-support` for Jira and
+`github-issue-support` / `github-pr-support` for GitHub. The skills live in the
 private [agent-skills](https://github.com/User17745/agent-skills) repo, not here:
 
 - **On your machine:** agent-skills' `install.sh` links its skills into Claude Code, Codex,

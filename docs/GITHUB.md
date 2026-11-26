@@ -99,8 +99,10 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
        people there may not have access to the repo. That holds when the turn fails or asks you
        something too.
      - If the agent is busy, the turn runs as soon as it's free.
-   - Anywhere else, a new conversation starts in your DM with Cookie. If the issue asks for a change,
-     the agent opens a draft PR that says `Closes #N`, and that PR gets the card and review handling.
+   - Anywhere else, a new conversation starts in your DM with Cookie. The prompt is a short ask with
+     the link ("Can you please check this GitHub issue …?") and your comment; the agent reads the rest
+     with `gh`. The `github-issue-support` skill has it check the issue is valid first, then fix it in
+     a draft PR that says `Closes #N` (which gets the card and review handling), or say why not.
    - The answer is posted as a GitHub comment (or as a reply in the review thread you wrote in) as
      well as in Slack.
 6. **Commands in the Slack thread** of a conversation with a PR. Each is a reply on its own, written
@@ -237,8 +239,10 @@ relay, and there's no public endpoint.
 
 ### The agent's report
 
-The automatic-turn prompt asks for the usual `reply-result` block, plus a `findings` list:
-`{ "url", "outcome": "fixed" | "pushed_back", "reason" }`.
+The automatic-turn prompts are pointers only: the PR, and each finding's bot, severity, place and
+link (or the failing checks). The agent reads the findings and logs itself with `gh`. The
+`github-pr-support` skill says how to judge them, and asks for the usual `reply-result` block plus a
+`findings` list: `{ "url", "outcome": "fixed" | "pushed_back", "reason", "reply" }`.
 
 - **Card numbers** come from GitHub itself: threads resolved, and the check rollup.
 - **The agent's list** adds the pushback reasons.

@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { adfToText, toAdf, type AdfDoc } from "../src/jira/adf.ts";
 import { afterTrigger, eventsFor, isQaStatus, parseInstruction } from "../src/jira/events.ts";
 import { JiraBridge } from "../src/jira/bridge.ts";
-import { buildTicketPrompt } from "../src/jira/prompt.ts";
+import { buildTicketPrompt, jiraRules } from "../src/jira/prompt.ts";
 import type { JiraComment, JiraIssue, JiraPort, JiraTransition, JiraUser } from "../src/jira/cli.ts";
 import { JiraCli, toIssue } from "../src/jira/cli.ts";
 import { loadConfig, parseJiraProjects, type JiraConfig } from "../src/config.ts";
@@ -117,9 +117,6 @@ class FakeJira implements JiraPort {
   }
   async upload(key: string, files: string[]) {
     this.uploads.push({ key, files });
-  }
-  async download() {
-    return true;
   }
 }
 
@@ -259,9 +256,9 @@ describe("events", () => {
     expect(afterTrigger("cook: dinner plans", ["cookie", "cook"])).toBe("dinner plans");
   });
 
-  it("reads modes and exact verdicts", () => {
-    expect(parseInstruction("test the login flow")).toEqual({ mode: "test", text: "the login flow" });
-    expect(parseInstruction("build: add a retry")).toEqual({ mode: "build", text: "add a retry" });
+  it("reads exact verdicts; anything else is a note for the agent, mode words included", () => {
+    expect(parseInstruction("test the login flow")).toEqual({ text: "test the login flow" });
+    expect(parseInstruction("please re-test; the tab title counts")).toEqual({ text: "please re-test; the tab title counts" });
     expect(parseInstruction("approve")).toEqual({ verdict: true, text: "approve" });
     expect(parseInstruction("send back")).toEqual({ verdict: false, text: "send back" });
     expect(parseInstruction("send back: button hidden on iPad")).toEqual({ verdict: false, reason: "button hidden on iPad", text: "send back: button hidden on iPad" });
@@ -281,7 +278,8 @@ describe("events", () => {
   it("turns comments into triggers, verdicts and plain comments; others' triggers are plain", () => {
     const ev = eventsFor(issue(), [c("1", OWNER, "@cookie test"), c("2", OWNER, "cookie: approve"), c("3", OTHER, "@cookie build it"), c("4", REPORTER, "Answer: yes")], opts);
     expect(ev.map((e) => e.kind)).toEqual(["trigger", "verdict", "comment", "comment"]);
-    expect(ev[0]).toMatchObject({ kind: "trigger", via: "comment", mode: "test", text: "" });
+    expect(ev[0]).toMatchObject({ kind: "trigger", via: "comment", text: "test" });
+    expect(ev[0]).not.toHaveProperty("mode");
   });
 
   it("skips old, seen and own comments", () => {
@@ -344,21 +342,40 @@ describe("jira config", () => {
 
 describe("ticket prompt", () => {
   const ctx = { requestId: "r1", ownerId: "U1", ownerName: "Abhishek", channelKind: "dm" as const, outputsDir: "/out", messages: [] };
-  const base = { key: "BUG-1", url: "https://x/browse/BUG-1", summary: "s", issueType: "Bug", status: "To Do", description: "d", comments: [], attachments: [], instruction: "", via: "Jira" as const };
+  const base = { key: "BUG-1", url: "https://x/browse/BUG-1", instruction: "" };
 
-  it("never names the bot", () => {
-    for (const mode of ["build", "test"] as const) {
-      const p = buildTicketPrompt({ ...base, mode }, ctx);
+  it("never names the bot or the owner", () => {
+    for (const mode of ["build", "test", undefined] as const) {
+      const p = buildTicketPrompt({ ...base, mode, instruction: "please re-test" }, ctx);
       expect(p.toLowerCase()).not.toContain(brand.name.toLowerCase());
+      expect(p).not.toContain("Abhishek");
+      expect(p).not.toContain("U1");
       expect(p).toContain("Request: r1");
     }
   });
 
-  it("tells a test job where to test, or to ask", () => {
-    expect(buildTicketPrompt({ ...base, mode: "test" }, ctx)).toMatch(/needs_input.*ask where/);
-    expect(buildTicketPrompt({ ...base, mode: "test", qaUrl: "https://staging" }, ctx)).toContain("Test it on https://staging");
-    expect(buildTicketPrompt({ ...base, mode: "test", prUrl: "https://github.com/o/r/pull/3" }, ctx)).toContain("check out its branch");
-    expect(buildTicketPrompt({ ...base, mode: "build" }, ctx)).toContain('PR title with "BUG-1: "');
+  it("is a short ask with pointers, not the ticket's content", () => {
+    const p = buildTicketPrompt({ ...base, instruction: "please re-test; the tab title counts" }, ctx);
+    expect(p.split("\n").slice(0, 5)).toEqual([
+      "Can you please check the Jira ticket BUG-1 from the BUG project?",
+      "https://x/browse/BUG-1",
+      "",
+      "For you:",
+      "please re-test; the tab title counts",
+    ]);
+    expect(p).toContain("Use the 'slack-reply' skill");
+    expect(buildTicketPrompt({ ...base, mode: "test" }, ctx)).toContain("Can you please test the Jira ticket BUG-1");
+    expect(buildTicketPrompt({ ...base, mode: "build" }, ctx)).toContain("Can you please work on the Jira ticket BUG-1");
+    expect(buildTicketPrompt({ ...base }, ctx)).not.toContain("For you:");
+  });
+
+  it("passes the settings' repo and QA URL, and the build's PR, as pointers", () => {
+    const p = buildTicketPrompt({ ...base, mode: "test", repo: "org/app", qaUrl: "https://staging", prUrl: "https://github.com/o/r/pull/3" }, ctx);
+    expect(p).toContain("Repository: org/app\nQA URL: https://staging\nPR: https://github.com/o/r/pull/3");
+  });
+
+  it("names both Jira skills on every turn, so the agent picks the job", () => {
+    expect(jiraRules("BUG-1")).toEqual(["This conversation is about the Jira ticket BUG-1. Use the 'jira-build-support' or 'jira-test-support' skill, whichever fits the request."]);
   });
 
   it("reads a QA verdict from the result block", () => {
@@ -406,7 +423,7 @@ describe("JiraBridge", () => {
       hooks,
       log: () => {},
     });
-    bridge = new JiraBridge({ config, jira, store, supervisor: sup, slack, workspace: mkdtempSync(path.join(os.tmpdir(), "jira-in-")), ownerId: () => "U0OWNER1", redact, now: () => now, log: () => {}, widgets: () => widgetsOn, prLine: () => prLine });
+    bridge = new JiraBridge({ config, jira, store, supervisor: sup, slack, ownerId: () => "U0OWNER1", redact, now: () => now, log: () => {}, widgets: () => widgetsOn, prLine: () => prLine });
     Object.assign(hooks, bridge.hooks());
   };
 
@@ -458,23 +475,32 @@ describe("JiraBridge", () => {
     expect(slack.posts).toEqual([]);
   });
 
-  it("starts a build job from the label: DM thread, prompt and receipt; the start move waits for work", async () => {
+  it("starts a job from the label: DM thread, a pointer prompt and receipt; the agent picks build, then the start move", async () => {
     const row = await handOver();
-    expect(row).toMatchObject({ jiraKey: "BUG-1", jiraMode: "build", channel: "D0OWNER1", status: "running" });
+    // No mode yet: the agent decides from the request.
+    expect(row).toMatchObject({ jiraKey: "BUG-1", jiraMode: null, channel: "D0OWNER1", status: "running" });
     expect(slack.posts[0]).toMatchObject({ channel: "D0OWNER1", threadTs: null });
     expect(slack.posts[0]!.text).toContain("BUG-1");
-    expect(t3.started[0]!.prompt).toContain("Login button does nothing");
-    expect(t3.started[0]!.prompt).toContain("Repository for this project (from settings): org/app");
-    expect(t3.started[0]!.prompt).toContain("This conversation is about Jira ticket BUG-1");
+    const prompt = t3.started[0]!.prompt;
+    expect(prompt).toContain("Can you please check the Jira ticket BUG-1 from the BUG project?");
+    expect(prompt).toContain("Repository: org/app");
+    expect(prompt).toContain("This conversation is about the Jira ticket BUG-1");
+    // Pointers, not content: the agent reads the ticket itself.
+    expect(prompt).not.toContain("Login button does nothing");
+    expect(prompt).not.toContain("Abhishek");
     expect(jira.text()).toContain("Picked up.");
     expect(jira.text()).toContain(`coding agent (${brand.name})`);
     expect(jira.moves).toEqual([]);
-    // Questions first: still not moved. The answer starts the work, and the move.
+    // Questions first: still not moved, and an answer alone doesn't say what kind of job it is.
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     expect(jira.moves).toEqual([]);
     now += 60_000;
     jira.say("BUG-1", REPORTER, "4.2");
     await bridge.poll();
+    expect(jira.moves).toEqual([]);
+    // The agent says it's a build: the start move.
+    await agentSays("t1", "run:2", `Working on it.${result({ status: "done", job: "build", draft: true })}`);
+    expect(store.get(row.id)!.jiraMode).toBe("build");
     expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }]);
     // The worker's own move isn't announced back, and polling again starts nothing new.
     now += 60_000;
@@ -490,17 +516,17 @@ describe("JiraBridge", () => {
     expect(t3.started).toEqual([]);
   });
 
-  it("asks first on a closed ticket, unless the mode is said explicitly", async () => {
+  it("asks first when the label goes on a closed ticket; a comment there is deliberate", async () => {
     jira.add("BUG-2", { status: "Tested and Closed", statusCategory: "done" });
     jira.label("BUG-2", OWNER);
     await bridge.poll();
     expect(t3.started).toEqual([]);
     expect(slack.last()).toContain("is closed");
     now += 60_000;
-    jira.say("BUG-2", OWNER, "@cookie build reopen and fix the copy");
+    jira.say("BUG-2", OWNER, "@cookie reopen and fix the copy");
     await bridge.poll();
     expect(t3.started).toHaveLength(1);
-    expect(t3.started[0]!.prompt).toContain("Abhishek's note: reopen and fix the copy");
+    expect(t3.started[0]!.prompt).toContain("For you:\nreopen and fix the copy");
   });
 
   it("questions go on the ticket with the reporter mentioned; the reporter's answer goes to Slack and the agent", async () => {
@@ -516,7 +542,7 @@ describe("JiraBridge", () => {
     const said = slack.inThread(row.threadTs).join("\n");
     expect(said).toContain("Priya");
     expect(said).toContain("> Version 4.2 on Android");
-    expect(t3.sent.at(-1)!.prompt).toContain("Answers to your questions, received in Jira (already copied to the Slack thread");
+    expect(t3.sent.at(-1)!.prompt).toContain("Answers to your questions, from Jira (already copied to the Slack thread");
     expect(t3.sent.at(-1)!.prompt).toContain("Priya: Version 4.2 on Android");
   });
 
@@ -548,7 +574,8 @@ describe("JiraBridge", () => {
     expect(jira.text()).toContain("Answer from Abhishek (in Slack):");
     expect(jira.text()).toContain("4.2");
     await sup.submitFollowUp(store.get(row.id)!, owner, ["4.2"], undefined, undefined, "slack", custom as Exclude<typeof custom, "held">);
-    expect(t3.sent.at(-1)!.prompt).toContain("received in Slack (already copied to the Jira ticket");
+    expect(t3.sent.at(-1)!.prompt).toContain("Answers to your questions, from Slack (already copied to the Jira ticket):\n4.2");
+    expect(t3.sent.at(-1)!.prompt).not.toContain("Abhishek");
     // Ordinary chat (not waiting on questions) isn't copied.
     expect(await bridge.fromSlack({ ...store.get(row.id)!, status: "done" }, owner, ["thanks"])).toBeUndefined();
   });
@@ -615,8 +642,8 @@ describe("JiraBridge", () => {
     const test = store.findByJira("BUG-1", "test")!;
     expect(test.id).not.toBe(build.id);
     expect(t3.started).toHaveLength(2);
-    expect(t3.started[1]!.prompt).toContain("https://github.com/org/app/pull/7");
-    expect(t3.started[1]!.prompt).toContain('"qa": "pass", "fail" or "blocked"');
+    expect(t3.started[1]!.prompt).toContain("Can you please test the Jira ticket BUG-1");
+    expect(t3.started[1]!.prompt).toContain("PR: https://github.com/org/app/pull/7");
     const movesBefore = jira.moves.length;
     await agentSays("t2", "run:1", `- Login works: pass${result({ status: "done", qa: "pass", prUrl: "https://github.com/org/app/pull/7" })}`);
     // The PR it tested isn't announced again or tracked on the test job.
@@ -632,8 +659,9 @@ describe("JiraBridge", () => {
   it("a blocked test can't be signed off, and `send back` works from a Jira comment", async () => {
     jira.issues.get("BUG-1")!.status = "Ready for QA";
     const row = await handOver();
-    expect(row.jiraMode).toBe("test");
-    await agentSays("t1", "run:1", `Couldn't reach staging.${result({ status: "done", qa: "blocked" })}`);
+    expect(row.jiraMode).toBeNull();
+    await agentSays("t1", "run:1", `Couldn't reach staging.${result({ status: "done", job: "test", qa: "blocked" })}`);
+    expect(store.get(row.id)!.jiraMode).toBe("test");
     await bridge.slackCommand(store.get(row.id)!, "approve");
     expect(slack.last()).toContain("no test result here to sign off");
     await sup.submitFollowUp(store.get(row.id)!, owner, ["staging is up now"]);
@@ -676,18 +704,40 @@ describe("JiraBridge", () => {
     expect(t3.sent.at(-1)!.prompt).toContain("also handle the tablet layout");
   });
 
-  it("a comment without a mode carries on the latest job (a test job stays a test job)", async () => {
+  it("a comment carries on the latest job (a test job stays a test job)", async () => {
     jira.say("BUG-1", OWNER, "@cookie test");
     await bridge.poll();
     const test = store.findByJira("BUG-1")!;
-    expect(test.jiraMode).toBe("test");
-    await agentSays("t1", "run:1", `- a: fail${result({ status: "done", qa: "fail" })}`);
+    expect(t3.started[0]!.prompt).toContain("For you:\ntest");
+    await agentSays("t1", "run:1", `- a: fail${result({ status: "done", job: "test", qa: "fail" })}`);
+    expect(store.get(test.id)!.jiraMode).toBe("test");
     now += 60_000;
     jira.say("BUG-1", OWNER, "@cookie please re-test, the tab title counts");
     await bridge.poll();
     expect(t3.started).toHaveLength(1);
     expect(t3.sent.at(-1)!.threadId).toBe("t1");
     expect(t3.sent.at(-1)!.prompt).toContain("please re-test");
+  });
+
+  it("BUG-722: 'please re-test' to a build job is the agent's call; its test result can be signed off there", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", job: "build", prUrl: "https://github.com/org/app/pull/7" })}`);
+    const moves = jira.moves.length;
+    now += 60_000;
+    jira.say("BUG-1", OWNER, "@cookie please re-test; for criterion 2 the tab title counts as the heading");
+    await bridge.poll();
+    // No parser picked a mode: the note goes, as written, to the latest job.
+    expect(t3.started).toHaveLength(1);
+    expect(t3.sent.at(-1)).toMatchObject({ threadId: "t1" });
+    expect(t3.sent.at(-1)!.prompt).toContain("For you (on the Jira ticket BUG-1):\nplease re-test; for criterion 2");
+    expect(t3.sent.at(-1)!.prompt).not.toContain("open a PR");
+    // The agent tests: the result goes on the ticket with sign-off, and nothing moves as if it were a build.
+    await agentSays("t1", "run:2", `- Heading (tab title): pass${result({ status: "done", job: "test", qa: "pass" })}`);
+    expect(store.get(build.id)!.jiraQa).toBe("pass");
+    expect(jira.moves.length).toBe(moves);
+    expect(slack.last()).toContain("Passed. Reply `approve`");
+    expect(await bridge.slackCommand(store.get(build.id)!, "approve")).toBe("done");
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Tested and Closed" });
   });
 
   it("from Jira, an assignee who isn't the reporter can't answer", async () => {
@@ -813,11 +863,11 @@ describe("JiraBridge", () => {
     await agentSays("t2", "run:1", `- Login on iPad: fail, the button is hidden${result({ status: "done", qa: "fail" })}`);
     await bridge.slackCommand(store.get(test.id)!, "send back: also check the iPad layout");
     expect(jira.text()).toContain("Reason: also check the iPad layout");
-    expect(t3.sent.at(-1)!.prompt).toContain("Abhishek's reason: also check the iPad layout");
+    expect(t3.sent.at(-1)!.prompt).toContain("For you:\nalso check the iPad layout");
     // The build job got the report word for word, and the ticket was moved back.
     expect(t3.sent.at(-1)).toMatchObject({ threadId: "t1" });
     expect(t3.sent.at(-1)!.prompt).toContain("Login on iPad: fail, the button is hidden");
-    expect(t3.sent.at(-1)!.prompt).toContain("sent BUG-1 back from testing");
+    expect(t3.sent.at(-1)!.prompt).toContain("BUG-1 was sent back from testing");
     expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "To Do-Bugs and Development" });
     expect(slack.inThread(build.threadTs).join("\n")).toContain("was sent back from");
     // The fix lands; `test` in the build thread re-tests in the same test job.
@@ -827,7 +877,7 @@ describe("JiraBridge", () => {
     expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
     expect(t3.started).toHaveLength(2);
     expect(t3.sent.at(-1)).toMatchObject({ threadId: "t2" });
-    expect(t3.sent.at(-1)!.prompt).toContain("tested again, against the current state of https://github.com/org/app/pull/7");
+    expect(t3.sent.at(-1)!.prompt).toContain("PR: https://github.com/org/app/pull/7 (its latest commits)");
     // A new result can be signed off again.
     await agentSays("t2", "run:2", `- Login on iPad: pass${result({ status: "done", qa: "pass" })}`);
     await bridge.slackCommand(store.get(test.id)!, "approve");
@@ -1001,7 +1051,7 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("A test is running");
     await agentSays("t1", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
     expect(await bridge.slackCommand(store.get(row.id)!, "test")).toBe("done");
-    expect(t3.sent.at(-1)!.prompt).toContain("asked for BUG-1 to be tested again");
+    expect(t3.sent.at(-1)!.prompt).toContain("Can you please test the Jira ticket BUG-1 from the BUG project again?");
     expect(store.get(row.id)!.jiraQa).toBeNull();
   });
 
@@ -1016,8 +1066,8 @@ describe("JiraBridge", () => {
     const test = store.findByJira("BUG-1", "test")!;
     expect(test.jiraQa).toBeNull();
     expect(t3.sent.at(-1)).toMatchObject({ threadId: "t2" });
-    expect(t3.sent.at(-1)!.prompt).toContain("against the current state of https://github.com/org/app/pull/7");
-    expect(t3.sent.at(-1)!.prompt).toContain("Abhishek's note: check the iPad too");
+    expect(t3.sent.at(-1)!.prompt).toContain("PR: https://github.com/org/app/pull/7 (its latest commits)");
+    expect(t3.sent.at(-1)!.prompt).toContain("For you:\ntest check the iPad too");
   });
 
   it("a ticket that can't be read 3 times is skipped, once, with a DM", async () => {
@@ -1052,8 +1102,7 @@ describe("JiraBridge", () => {
     const test = store.findByJira("BUG-1", "test")!;
     await agentSays("t2", "run:1", `- staging: fail${result({ status: "done", qa: "fail" })}`);
     await bridge.slackCommand(store.get(test.id)!, "send back");
-    expect(t3.sent.at(-1)!.prompt).toContain("is already merged, so pushing to it ships nothing");
-    expect(t3.sent.at(-1)!.prompt).toContain('open a new PR titled "BUG-1: …"');
+    expect(t3.sent.at(-1)!.prompt).toContain("The earlier PR is already merged: https://github.com/org/app/pull/7");
     // A "fix" that names the old, merged PR doesn't move the ticket forward.
     const moves = jira.moves.length;
     await agentSays("t1", "run:2", `Pushed.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
@@ -1075,7 +1124,7 @@ describe("JiraBridge", () => {
     await agentSays("t1", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
     await bridge.startFromSlack("test BUG-1 try the dark theme", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
     expect(store.get(row.id)!.jiraQa).toBeNull();
-    expect(t3.sent.at(-1)!.prompt).toContain("Abhishek's note: try the dark theme");
+    expect(t3.sent.at(-1)!.prompt).toContain("For you:\ntry the dark theme");
     expect(slack.last()).toContain("Testing BUG-1 again");
   });
 
@@ -1089,6 +1138,8 @@ describe("JiraBridge", () => {
 
   it("`test` while the build job is still working is refused", async () => {
     const build = await handOver();
+    await agentSays("t1", "run:1", `Draft ready.${result({ status: "done", job: "build", draft: true })}`);
+    await sup.submitFollowUp(store.get(build.id)!, owner, ["also the footer"]);
     expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("refused");
     expect(slack.last()).toContain("still working");
   });
@@ -1102,11 +1153,13 @@ describe("JiraBridge", () => {
     const sent = t3.sent.length;
     await bridge.startFromSlack("test BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
     expect(slack.last()).toContain("still working");
+    expect(t3.sent.length).toBe(sent);
+    // A comment on the ticket isn't parsed for "test": it's the next message to the latest job, whose agent decides.
     now += 60_000;
     jira.say("BUG-1", OWNER, "@cookie test");
     await bridge.poll();
-    expect(slack.last()).toContain("still working");
-    expect(t3.sent.length).toBe(sent);
+    expect(store.findByJira("BUG-1")!.id).toBe(build.id);
+    expect(t3.started).toHaveLength(2);
   });
 
   it("a `take` note to an existing job goes on the ticket, and the agent knows it's from Slack", async () => {
@@ -1137,8 +1190,9 @@ describe("JiraBridge", () => {
     expect(await bridge.startFromSlack("take BUG-1 start with the iOS app", origin)).toBe(true);
     const row = store.findByJira("BUG-1")!;
     expect(row.channel).toBe("D0OWNER1");
-    expect(t3.started[0]!.prompt).toContain("handed to you by Abhishek in Slack");
-    expect(t3.started[0]!.prompt).toContain("start with the iOS app");
+    expect(t3.started[0]!.prompt).toContain("Can you please work on the Jira ticket BUG-1 from the BUG project?");
+    expect(t3.started[0]!.prompt).toContain("For you:\nstart with the iOS app");
+    expect(t3.started[0]!.prompt).not.toContain("Abhishek");
     expect(slack.posts.at(-1)).toMatchObject({ channel: "C0TEAM01" });
     expect(slack.last()).toContain("your DM with me");
     // Ordinary requests that start with take/test go to the agent.
@@ -1285,7 +1339,8 @@ describe("JiraBridge", () => {
       expect(slack.inThread(row.threadTs).join("\n")).toContain("answered (form)");
       expect(t3.sent.at(-1)!.prompt).toContain("Which page?\n→ The login page");
       expect(slack.current(ask.ts)!.widget).toBeUndefined();
-      expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }]);
+      // Not moved yet: the agent hasn't said it's a build.
+      expect(jira.moves).toEqual([]);
       // Sent once: the same form again is refused (the questions were answered).
       const sent = t3.sent.length;
       await bridge.onAction({ action: "jira_answer", ref: ask.widget!.buttons![0]!.ref, values: { q0: "Red" } });
@@ -1374,7 +1429,7 @@ describe("JiraBridge", () => {
     it("on the Home tab, a job that just asked questions waits on the owner, with the Answer form", async () => {
       await bridge.homeOpened();
       await handOver();
-      expect(slack.homes.at(-1)!.sections[1]!.items[0]!.text).toContain("Building.");
+      expect(slack.homes.at(-1)!.sections[1]!.items[0]!.text).toContain("Working.");
       await agentSays("t1", "run:1", `Which page?${result({ status: "needs_input", questions: ["Which page?"] })}`);
       const waiting = slack.homes.at(-1)!.sections[0]!.items;
       expect(waiting[0]!.text).toContain("a question before going ahead");
@@ -1394,9 +1449,9 @@ describe("JiraBridge", () => {
       expect(slack.watched.at(-1)).toEqual({ site: expect.any(String), projects: ["BUG"] });
     });
 
-    it("tells the agent it can offer choices", async () => {
+    it("points the agent at the Jira skills, which say how to offer choices", async () => {
       await handOver();
-      expect(t3.started[0]!.prompt).toContain('"options": [["Blue", "Red"], []]');
+      expect(t3.started[0]!.prompt).toContain("'jira-build-support' or 'jira-test-support'");
     });
 
     it("with widgets off, nothing changes: typed replies, no buttons, no card edits", async () => {

@@ -9,9 +9,9 @@ export const footerMark = () => `coding agent (${brand.name})`;
 
 export const jiraLines = {
   /** The top of a Jira job's thread in the owner's DM. */
-  header: (key: string, url: string, summary: string, m: string, via: string) =>
+  header: (key: string, url: string, summary: string, m: string | undefined, via: string) =>
     `${m === "test" ? "🧪" : "📋"} *${link(url, key)}* · ${summary}\n` +
-    `${m === "test" ? "Test" : "Build"} job, handed over in ${via}. Replies here go to the agent. Answers to its questions are copied to the ticket, and comments on the ticket are copied here.`,
+    `${m === "test" ? "Test job" : m === "build" ? "Build job" : "Handed over"} in ${via}. Replies here go to the agent. Answers to its questions are copied to the ticket, and comments on the ticket are copied here.`,
   /** In the Slack thread where `take` / `test` was typed. */
   startedElsewhere: (key: string, permalink: string | undefined) =>
     `On it: ${key} is being worked on in ${permalink ? `<${permalink}|your DM with me>` : "your DM with me"}, where the ticket's comments are copied.`,
@@ -19,7 +19,7 @@ export const jiraLines = {
     `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}.${noted ? " I've passed your note to it." : ""}`,
   notFound: (key: string, why: string) => `I couldn't open ${key} in Jira: ${why}`,
   closed: (key: string, url: string, status: string) =>
-    `${link(url, key)} is closed ("${status}"), so I didn't start. To work on it anyway, comment \`@${brand.handle} build\` or \`@${brand.handle} test\` on it, or say \`take ${key}\` / \`test ${key}\` here.`,
+    `${link(url, key)} is closed ("${status}"), so I didn't start. To work on it anyway, comment \`@${brand.handle}\` with what you need on it, or say \`take ${key}\` / \`test ${key}\` here.`,
   /** A comment on the ticket, copied into the job's thread. */
   comment: (who: string, text: string, url: string) => `💬 *Jira* · ${who} (<${url}|comment>):\n${quote(text)}`,
   restrictedComment: (who: string, url: string) => `💬 *Jira* · ${who} left a restricted comment. <${url}|Open it in Jira>.`,
@@ -106,7 +106,7 @@ export const jiraLines = {
     const pr = c.pr ? ` · *PR:* <${c.pr.url}|#${c.pr.url.split("/").pop()}>${c.pr.state && c.pr.state !== "OPEN" ? ` ${c.pr.state.toLowerCase()}` : ""}` : "";
     return [
       `${c.mode === "test" ? "🧪" : "📋"} *${link(c.url, c.key)}* · ${c.summary}`,
-      `${c.mode === "test" ? "Test" : "Build"} job, handed over in ${c.via}. Replies here go to the agent; the ticket's comments are copied here.`,
+      `${c.mode === "test" ? "Test job, handed over" : c.mode === "build" ? "Build job, handed over" : "Handed over"} in ${c.via}. Replies here go to the agent; the ticket's comments are copied here.`,
       `*Status:* ${c.status ?? "unknown"}${pr}${c.prLine ? ` · ${c.prLine}` : ""}`,
       c.steps.map(([label, done]) => `${done ? "✅" : "▫️"} ${label}`).join("  ›  "),
       ...(c.unwatched ? ["_Not followed: nothing more goes on the ticket._"] : []),
@@ -117,11 +117,11 @@ export const jiraLines = {
   homeWaitingAsk: (n: number) => `The agent has ${n === 1 ? "a question" : `${n} questions`} before going ahead.`,
   homeWaitingSignOff: (verdict: string) => `Test ${verdict === "pass" ? "passed" : "failed"}: waiting for your sign-off.`,
   homeReadyForQa: "Ready to be tested.",
-  homeRunning: (m: string) => (m === "test" ? "Testing." : "Building."),
+  homeRunning: (m: string | undefined) => (m === "test" ? "Testing." : m === "build" ? "Building." : "Working."),
   homeStatus: (status?: string) => (status ? `Status: ${status}.` : "Idle."),
 
   // On the ticket (posted as the owner, with the footer).
-  receipt: (m: string) =>
+  receipt: (m: string | undefined) =>
     m === "test" ? "Picked up for testing. The results will be posted here." : "Picked up. Questions, if any, and the result will be posted here.",
   questionsIntro: "has a few questions before going ahead:",
   slackAnswer: (who: string, text: string) => `Answer from ${who} (in Slack):\n\n${text}`,

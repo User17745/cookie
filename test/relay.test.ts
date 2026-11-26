@@ -804,7 +804,8 @@ describe("relay", () => {
     await dm(PRIYA, DM_PRIYA, "what's on the pricing page?");
     await waitFor(() => started.length === 1);
     expect(started[0]).toContain("For you:\nwhat's on the pricing page?");
-    expect(started[0]).toContain(`From: Priya (${PRIYA}) in DM`);
+    expect(started[0]).toContain("In: DM");
+    expect(started[0]).not.toContain(PRIYA);
     expect(started[0]).toContain("Use the 'slack-reply' skill");
 
     Object.assign(view, {
