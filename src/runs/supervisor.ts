@@ -321,9 +321,10 @@ export class Supervisor {
       const current = store.get(row.id)!;
       if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source, custom);
       joined();
+      // Counted before the send, so a poll that ends the current turn meanwhile keeps following it.
+      store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt });
       try {
         await t3.send(row.t3ThreadId, prompt);
-        store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt });
       } catch (err) {
         await this.#fail(store.get(row.id)!, err);
         return;
@@ -521,6 +522,9 @@ export class Supervisor {
       if (failures >= MAX_POLL_FAILURES) await this.#fail(row, err);
       return;
     }
+    // A follow-up sent (or a stop) during the show: this view may predate it, so judge it next poll.
+    const fresh = store.get(row.id);
+    if (fresh?.status !== "running" || fresh.pendingTurns !== row.pendingTurns) return;
 
     const isNewRun = !!view.latestRunId && view.latestRunId !== row.baselineRunId;
     if (isNewRun && (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status))) {
@@ -636,7 +640,7 @@ export class Supervisor {
     // Runs that finished between two checks (e.g. queued follow-ups): their replies are delivered
     // too, in order, and their PR link and media carry over to this result.
     const earlier = this.#earlierRuns(row, view);
-    const remaining = Math.max(0, row.pendingTurns - 1 - earlier.length);
+    let remaining = Math.max(0, row.pendingTurns - 1 - earlier.length);
     const t3Failed = FAILED_STATUSES.has(view.status);
     const result: AgentResult | null = parsed.result ? mergeEarlier(parsed.result, earlier) : null;
     // A Jira test turn tests someone's PR; it never opens one. A PR it names isn't announced or watched.
@@ -735,6 +739,8 @@ export class Supervisor {
 
     await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn }));
 
+    // Re-read: a follow-up may have been sent to T3 while this reply was being posted.
+    remaining = Math.max(0, store.get(row.id)!.pendingTurns - 1 - earlier.length);
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
       store.update(row.id, {

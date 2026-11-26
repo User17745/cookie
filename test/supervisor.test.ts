@@ -933,6 +933,82 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1", pendingTurns: 2 });
   });
 
+  it("keeps following a mid-run follow-up when the turn finishes while it's being sent", async () => {
+    const row = await sup.submitNew(input());
+    let releaseSend!: () => void;
+    const gate = new Promise<void>((r) => (releaseSend = r));
+    const realSend = t3.send.bind(t3);
+    t3.send = async (threadId, prompt) => {
+      await gate;
+      return realSend(threadId, prompt);
+    };
+    const followUp = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    await new Promise((r) => setImmediate(r)); // waiting on `t3 send`
+
+    t3.finish("run:1", "CTA is green." + result({ status: "done" }));
+    await sup.tick(); // the first turn finishes during the send
+    releaseSend();
+    await followUp;
+    expect(store.get(row.id)!).toMatchObject({ status: "running", pendingTurns: 1 });
+
+    t3.finish("run:2", "Footer fixed." + result({ status: "done" }));
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text === "Footer fixed.")).toBe(true);
+    expect(store.get(row.id)!).toMatchObject({ status: "done", pendingTurns: 0 });
+  });
+
+  it("keeps following a mid-run follow-up sent while the previous reply is being posted", async () => {
+    const row = await sup.submitNew(input());
+    let releasePost!: () => void;
+    const gate = new Promise<void>((r) => (releasePost = r));
+    const realPost = slack.post.bind(slack);
+    slack.post = async (channel, threadTs, text, opts) => {
+      if (text === "CTA is green.") await gate;
+      return realPost(channel, threadTs, text, opts);
+    };
+
+    t3.finish("run:1", "CTA is green." + result({ status: "done" }));
+    const ticking = sup.tick();
+    await new Promise((r) => setImmediate(r)); // the reply is being posted
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    expect(t3.sent.at(-1)!.prompt).toContain("also fix the footer");
+    releasePost();
+    await ticking;
+    expect(store.get(row.id)!).toMatchObject({ status: "running", pendingTurns: 1 });
+
+    t3.finish("run:2", "Footer fixed." + result({ status: "done" }));
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text === "Footer fixed.")).toBe(true);
+    expect(store.get(row.id)!).toMatchObject({ status: "done", pendingTurns: 0 });
+  });
+
+  it("doesn't close a folded-run request when a follow-up is sent while it's being polled", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    t3.finish("run:1", "Checked both." + result({ status: "answered" }));
+    await sup.tick();
+    expect(store.get(row.id)!).toMatchObject({ status: "running", pendingTurns: 1 });
+    now += 91_000;
+
+    let releaseShow!: () => void;
+    const gate = new Promise<void>((r) => (releaseShow = r));
+    const realShow = t3.show.bind(t3);
+    let gated = false;
+    t3.show = async () => {
+      if (!gated) {
+        gated = true;
+        await gate;
+      }
+      return realShow();
+    };
+    const ticking = sup.tick();
+    await new Promise((r) => setImmediate(r)); // the poll is waiting on `t3 show`
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["and the header"]);
+    releaseShow();
+    await ticking;
+    expect(store.get(row.id)!.status).toBe("running");
+  });
+
   it("recovers after a restart: fails runs that never reached T3", async () => {
     store.create({
       id: "orphan",
