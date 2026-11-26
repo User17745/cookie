@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +14,7 @@ const {
   winQuote,
   commandFor,
   envFileContent,
+  keptSettings,
   activeGhAccount,
   backupName,
   launchdPlist,
@@ -99,9 +101,10 @@ function listTree(dir: string): string[] {
 const APP = "/opt/cookiebot-app";
 const NODE = "/usr/local/bin/node";
 
-async function runInstall(platform: string, home: string, argv: string[], fake = fakeRunner()) {
+async function runInstall(platform: string, home: string, argv: string[], fake = fakeRunner(), fetchFn?: Parameters<typeof install>[0]["fetch"]) {
   const lines: string[] = [];
   const code: number = await install({
+    fetch: fetchFn,
     home,
     platform,
     argv,
@@ -393,14 +396,14 @@ describe("install() real run with a fake runner", () => {
       argv: ["--no-skills", "--no-service"],
       run: fake.run,
       log: () => {},
-      prompt: async (q: string) => (asked.push(q), q === "Model" ? "claude-sonnet-x" : q === "GitHub account" ? "work-login" : "~/work"),
+      prompt: async (q: string) => (asked.push(q), q === "Model" ? "claude-sonnet-x" : q === "GitHub account" ? "work-login" : q.startsWith("GitHub App ID") ? "" : "~/work"),
       interactive: true,
       nodePath: NODE,
       nodeVersion: "24.0.0",
       appDir: APP,
     });
     expect(code).toBe(0);
-    expect(asked).toEqual(["Model", "Workspace folder", "GitHub account"]);
+    expect(asked).toEqual(["Model", "Workspace folder", "GitHub account", "GitHub App ID (blank for none)"]);
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env).toContain("AGENT_MODEL=claude-sonnet-x");
     expect(env).toContain("GITHUB_ACCOUNT=work-login\n");
@@ -497,5 +500,105 @@ describe("GitHub account", () => {
     const home = tempHome("darwin");
     expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"])).code).toBe(0);
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain("GITHUB_ACCOUNT");
+  });
+});
+
+describe("settings kept on a re-run", () => {
+  it("keeps every setting the installer doesn't write, as it was, and drops its own old values", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kept-"));
+    homes.push(dir);
+    const env = path.join(dir, ".env");
+    fs.writeFileSync(env, "# Written by scripts/install.mjs\nRELAY_URL=x\nGITHUB_ACCOUNT=me\nGITHUB_AUTO_REVIEW=on\nJIRA_PROJECTS='BUG, OPS'\n# a note\nexport MAX_CONCURRENT_RUNS=2\n");
+    expect(keptSettings(env)).toEqual(["GITHUB_AUTO_REVIEW=on", "JIRA_PROJECTS='BUG, OPS'", "export MAX_CONCURRENT_RUNS=2"]);
+    expect(keptSettings(path.join(dir, "missing"))).toEqual([]);
+  });
+
+  it("a re-run writes them back, once", async () => {
+    const home = tempHome("darwin");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), "RELAY_URL=x\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=work\n");
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"])).code).toBe(0);
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"])).code).toBe(0);
+    const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
+    expect(env.match(/GITHUB_AUTO_REVIEW=on/g)).toHaveLength(1);
+    expect(env).toContain("# Kept from the previous file:\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=work\n");
+  });
+});
+
+describe("GitHub App", () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const PEM = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+  /** A fake api.github.com that answers GET /app. */
+  const github = (status: number) => async (url: string) => {
+    if (!url.endsWith("/app")) throw new Error(`unexpected ${url}`);
+    if (status === 0) throw new Error("getaddrinfo ENOTFOUND api.github.com");
+    return { status, json: async () => ({ name: "Cookie-o-BOT", slug: "cookie-o-bot" }) };
+  };
+  const downloaded = (home: string) => {
+    const file = path.join(home, "Downloads", "cookie-o-bot.private-key.pem");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, PEM);
+    return file;
+  };
+
+  it("checks a downloaded key with GitHub, files it away owner-only, and writes both settings", async () => {
+    const home = tempHome("darwin");
+    const key = downloaded(home);
+    const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--github-app-id", "5938906", "--github-app-key", key], fakeRunner(), github(200));
+    expect(code).toBe(0);
+    const target = path.join(home, ".cookiebot", "github-app.pem");
+    expect(fs.readFileSync(target, "utf8")).toBe(PEM);
+    expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
+    expect(env).toContain(`GITHUB_APP_ID=5938906\nGITHUB_APP_KEY_FILE=${target}\n`);
+    expect(output).toContain("GitHub App: Cookie-o-BOT (cookie-o-bot), key checked with GitHub");
+    // A re-run with nothing given keeps it.
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner(), github(200))).code).toBe(0);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("GITHUB_APP_ID=5938906\n");
+  });
+
+  it("keeps the previous key when a new one replaces it", async () => {
+    const home = tempHome("darwin");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", "github-app.pem"), "old key");
+    const key = downloaded(home);
+    await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--github-app-id", "1", "--github-app-key", key], fakeRunner(), github(200));
+    const files = fs.readdirSync(path.join(home, ".cookiebot"));
+    expect(files).toContain("github-app.pem.20261121-014905");
+    expect(fs.readFileSync(path.join(home, ".cookiebot", "github-app.pem"), "utf8")).toBe(PEM);
+  });
+
+  it("writes nothing for the App when GitHub rejects the key, or the key is missing or not a key", async () => {
+    for (const [args, fetchStatus, said] of [
+      [["--github-app-key", "KEY"], 401, "doesn't accept this key"],
+      [[], 200, "no private key at"],
+      [["--github-app-key", "BAD"], 200, "isn't a private key"],
+    ] as const) {
+      const home = tempHome("darwin");
+      const key = downloaded(home);
+      const bad = path.join(home, "bad.pem");
+      fs.writeFileSync(bad, "not a key");
+      const argv = ["--yes", "--no-skills", "--no-service", "--github-app-id", "7", ...args.map((a) => (a === "KEY" ? key : a === "BAD" ? bad : a))];
+      const { code, output } = await runInstall("darwin", home, argv, fakeRunner(), github(fetchStatus));
+      expect(code).toBe(0);
+      expect(output).toContain(said);
+      expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain("GITHUB_APP");
+    }
+  });
+
+  it("still writes it when GitHub can't be reached (the worker checks again at start)", async () => {
+    const home = tempHome("darwin");
+    const key = downloaded(home);
+    const { output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--github-app-id", "7", "--github-app-key", key], fakeRunner(), github(0));
+    expect(output).toContain("couldn't check the GitHub App with GitHub");
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("GITHUB_APP_ID=7\n");
+  });
+
+  it("a dry run copies nothing", async () => {
+    const home = tempHome("darwin");
+    const key = downloaded(home);
+    const { output } = await runInstall("darwin", home, ["--dry-run", "--yes", "--no-skills", "--no-service", "--github-app-id", "7", "--github-app-key", key], fakeRunner(), github(200));
+    expect(output).toContain("[dry-run] would copy");
+    expect(fs.existsSync(path.join(home, ".cookiebot", "github-app.pem"))).toBe(false);
   });
 });

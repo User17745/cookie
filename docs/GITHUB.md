@@ -158,8 +158,10 @@ still names you.
   2. On the App's page: upload `assets/cookie-avatar.png` as its logo, note the **App ID**, and
      generate a **private key** (`.pem`).
   3. Install it on the org (Install App). If you're not an org admin, an admin approves the request.
-  4. Put the key at `~/.cookiebot/github-app.pem` (`chmod 600`), set `GITHUB_APP_ID` and
-     `GITHUB_APP_KEY_FILE`, and restart the worker. The log says "posting as GitHub App …".
+  4. Run the installer with `--github-app-id <id> --github-app-key <downloaded .pem>` (INSTALL.md,
+     "Cookie's GitHub App"). It checks the key with GitHub, files it away as
+     `~/.cookiebot/github-app.pem` (owner-only) and writes both settings. When the worker starts, its
+     log says "posting as GitHub App …".
 - **How:** the worker signs a short JWT with the key, looks up the installation for the repo, and gets
   an installation token (valid for 1 hour, cached) to post with. "Not installed here" is asked about
   again after 10 minutes.
@@ -371,9 +373,6 @@ install paths.
 - **AI findings on a real PR.** These were tested only from saved answers of real public PRs
   (`test/fixtures/github/`). CodeRabbit rate-limited the sandbox repo during testing.
 
-- **The installer drops settings it doesn't write.** Re-running it keeps `GITHUB_ACCOUNT` but drops
-  `GITHUB_AUTO_REVIEW`, `GITHUB_APP_ID`, `GITHUB_APP_KEY_FILE` and the other GitHub settings. Copy them back from the `.env` backup it makes
-  (see INSTALL.md, "Settings the installer doesn't keep").
 - **One PR per conversation.** When the agent opens a second PR in the same conversation, that one
   is watched and the first PR's card says it no longer is. A `/cook` on the first PR watches it again,
   in its own conversation.
