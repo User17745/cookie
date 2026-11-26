@@ -124,6 +124,27 @@ describe("Slack blocks", () => {
     expect(chunks.join("").replace(/\s/g, "").length).toBe(4500);
   });
 
+  it("closes and reopens a code block split across sections, keeping its indentation", () => {
+    const code = Array.from({ length: 200 }, (_, i) => `  const line${i} = ${i};`);
+    const chunks = chunkText(`Here is the fix:\n\n\`\`\`ts\n${code.join("\n")}\n\`\`\`\n\nThat's it.`);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every((c) => c.length <= 2900)).toBe(true);
+    // Every section has balanced fences, and every one after the first reopens the same block.
+    for (const c of chunks) expect((c.match(/```/g) ?? []).length % 2).toBe(0);
+    for (const c of chunks.slice(1, -1)) expect(c.startsWith("```ts\n  const")).toBe(true);
+    // No code line is lost or loses its indentation.
+    const lines = chunks.join("\n").split("\n").filter((l) => l.includes("const line"));
+    expect(lines).toEqual(code);
+    expect(chunks.at(-1)!.endsWith("That's it.")).toBe(true);
+  });
+
+  it("splits text without code blocks as before", () => {
+    const words = Array.from({ length: 1200 }, (_, i) => `word${i}`).join(" ");
+    const chunks = chunkText(words);
+    expect(chunks.every((c) => c.length <= 2900 && !c.includes("```"))).toBe(true);
+    expect(chunks.join(" ")).toBe(words);
+  });
+
   it("reads a private-value ask", () => {
     const { result } = parseAgentReply('Need a key.\n\n```json reply-result\n{"status":"needs_input","secret":{"label":"Stripe test key"}}\n```');
     expect(result).toMatchObject({ status: "needs_input", secret: { label: "Stripe test key" } });

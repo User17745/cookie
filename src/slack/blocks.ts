@@ -3,18 +3,42 @@
 
 const SECTION_LIMIT = 2900; // Slack allows 3000 characters per section block.
 
-/** Splits text into chunks under the section limit, preferring paragraph, then line, breaks. */
+const FENCE = /^\s*```/;
+const CLOSE_FENCE = "\n```";
+
+/** The opening line of the code block `text` ends inside, or "" when every code block is closed. */
+function openFence(text: string): string {
+  let opener = "";
+  for (const line of text.split("\n")) if (FENCE.test(line)) opener = opener ? "" : line.trim();
+  return opener;
+}
+
+/**
+ * Splits text into chunks under the section limit, preferring paragraph, then line, breaks.
+ * A split inside a code block closes the block at the end of one chunk and reopens it (same
+ * opening line) at the start of the next, and keeps the code's indentation; otherwise everything
+ * after the split renders as broken text.
+ */
 export function chunkText(text: string, limit = SECTION_LIMIT): string[] {
   const chunks: string[] = [];
   let rest = text.trim();
   while (rest.length > limit) {
-    const window = rest.slice(0, limit);
+    const room = limit - CLOSE_FENCE.length; // space for closing a code block cut in two
+    const window = rest.slice(0, room);
     let cut = window.lastIndexOf("\n\n");
-    if (cut < limit / 2) cut = window.lastIndexOf("\n");
-    if (cut < limit / 2) cut = window.lastIndexOf(" ");
-    if (cut <= 0) cut = limit;
-    chunks.push(rest.slice(0, cut).trim());
-    rest = rest.slice(cut).trim();
+    if (cut < room / 2) cut = window.lastIndexOf("\n");
+    if (cut < room / 2) cut = window.lastIndexOf(" ");
+    if (cut <= 0) cut = room;
+    const head = rest.slice(0, cut);
+    const opener = openFence(head);
+    // An opener too long to repeat would stop the remainder from getting any shorter.
+    if (opener && opener.length < room / 2) {
+      chunks.push(head.trim() + CLOSE_FENCE);
+      rest = `${opener}\n${rest.slice(cut).replace(/^\n+/, "")}`;
+    } else {
+      chunks.push(head.trim());
+      rest = rest.slice(cut).trim();
+    }
   }
   if (rest) chunks.push(rest);
   return chunks;
