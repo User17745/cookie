@@ -97,6 +97,14 @@ describe("prompts", () => {
     expect(p).not.toContain("Attached files");
   });
 
+  it("doesn't call unreadable or cut-short history an empty conversation", () => {
+    const unread = buildInitialPrompt({ ...ctx, transcript: [], history: "unavailable" });
+    expect(unread).toContain("Here's my slack chat transcript:\n(I couldn't load the earlier messages from Slack. If they matter, ask me.)");
+    expect(unread).not.toContain("(no earlier messages)");
+    const cut = buildInitialPrompt({ ...ctx, transcript: [{ who: "Priya (U1)", text: "latest" }], history: "partial" });
+    expect(cut).toContain("Here's my slack chat transcript:\n(Only the latest messages are here; there are earlier ones. If they matter, ask me.)\nPriya (U1): latest");
+  });
+
   it("builds a follow-up with only the new messages and what others posted since", () => {
     const p = buildFollowUpPrompt({ ...ctx, messages: ["make it bigger"], attachments: [], transcript: [{ who: "Bhanu (U2)", text: "looks small" }] });
     expect(p.startsWith("Posted in the Slack thread since your last reply:\nBhanu (U2): looks small")).toBe(true);

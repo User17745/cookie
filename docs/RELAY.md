@@ -105,6 +105,11 @@ Use the 'slack-reply' skill to come up with the final response.
 
 - The line with request, place, permalink and outputs folder is needed: the agent can't work these
   out by itself.
+- **Missing history is said, not hidden.** The transcript is "(no earlier messages)" only when
+  there were none. If Slack couldn't be read, it says so instead; if there were more messages than
+  were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the
+  latest are shown. Either way the agent is told to ask if the rest matters. Follow-ups don't say
+  this yet: when the thread can't be read, the "posted since" part is just left out.
 - Follow-ups in the same Slack thread go to the same T3 thread, with only the new messages.
 - **DM conversations:** in a 1:1 DM, a new top-level message within 30 minutes of the last
   activity (`DM_SESSION_MIN`, 0 turns it off) continues the same T3 thread, so a chat

@@ -50,6 +50,8 @@ export interface NewRequestInput {
   solo?: boolean;
   /** The conversation before the request, oldest first. */
   transcript?: Array<{ who: string; text: string }>;
+  /** The transcript is cut short or couldn't be read (see PromptContext). */
+  history?: "partial" | "unavailable";
   /** Local paths of files attached to the message(s). */
   attachments?: string[];
   /** A ready-made first prompt (Jira jobs), built once the request id and outputs folder exist. */
@@ -287,7 +289,7 @@ export class Supervisor {
     });
     input.onCreated?.(row);
     mkdirSync(this.outputsDir(id), { recursive: true });
-    const ctx = this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, attachments: input.attachments });
+    const ctx = this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, history: input.history, attachments: input.attachments });
     const prompt = input.prompt ? input.prompt(ctx) : buildInitialPrompt(ctx);
     row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.messages.join("\n") });
     await this.#queueNotice(row);

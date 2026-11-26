@@ -610,5 +610,30 @@ describe("SlackAdapter.conversation", () => {
     // Inside a thread the replies are shown, so no marker.
     const inThread = await slack.conversation("D0000001", "1700000009.000000", "1700000002.000000", "Slacko");
     expect(inThread.chat[0]!.text).not.toContain("in its thread");
+    expect(top.history).toBeUndefined();
+    expect(inThread.history).toBeUndefined();
+  });
+
+  it("says when Slack couldn't be read, or had more than was read", async () => {
+    const t = new FakeTransport();
+    let mode: "fail" | "more" = "fail";
+    let pages = 0;
+    t.call = async (method: string): Promise<any> => {
+      if (method === "users.info") return { user: { profile: { display_name: "Priya" } } };
+      if (mode === "fail") throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+      if (method === "conversations.history") return { messages: [{ ts: "1700000001.000000", user: OWNER, text: "recent" }], has_more: true };
+      // A thread of over 1000 replies: every page says there's another.
+      pages++;
+      return { messages: Array.from({ length: 200 }, (_, i) => ({ ts: `1700000000.${String(pages * 1000 + i).padStart(6, "0")}`, user: OWNER, text: "x" })), response_metadata: { next_cursor: "more" } };
+    };
+    const slack = new SlackAdapter(t);
+    expect(await slack.conversation("C1", "1700000009.000000", null, "Slacko")).toEqual({ chat: [], files: [], history: "unavailable" });
+    mode = "more";
+    const channel = await slack.conversation("C1", "1700000009.000000", null, "Slacko");
+    expect(channel.history).toBe("partial");
+    expect(channel.chat).toHaveLength(1);
+    const thread = await slack.conversation("C1", "1700000009.000000", "1700000000.000000", "Slacko");
+    expect(thread.history).toBe("partial");
+    expect(pages).toBe(5);
   });
 });

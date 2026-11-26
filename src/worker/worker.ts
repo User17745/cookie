@@ -266,6 +266,7 @@ export class Worker {
       topLevel: !inThread,
       solo: !!req.solo,
       transcript: convo.chat,
+      history: convo.history,
       attachments,
     });
   }
