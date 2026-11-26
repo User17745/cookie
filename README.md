@@ -75,8 +75,8 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
   - The card has buttons that follow its state (Pause, Resume, Rerun failed CI, Mark ready, Retry
     the fix), and so do pings that ask for something. Only you can press them. Replying `pause`,
     `resume`, `rerun` or `ready` in the thread does the same; the card says so.
-  - Write `/cook` or `/cookie` at the start of a line in your own comment on GitHub to ask your agent
-    there. It answers there and in Slack, and an issue that asks for a change becomes a draft PR.
+  - Write `/cook` or `/cookie` at the start of a line in your own comment on GitHub, in any repo you
+    can see, to ask your agent there. It answers there and in Slack, and an issue that asks for a change becomes a draft PR.
 - **People without a worker** get a one-line pointer to the setup guide (once a day). If their
   worker is offline, the request waits 2 minutes for it to reconnect, then they're told.
 

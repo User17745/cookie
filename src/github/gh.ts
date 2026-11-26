@@ -40,8 +40,12 @@ export interface GhPort {
   /** The logged-in user's profile name ("" when not set), for the signature on GitHub comments. */
   viewerName?(): Promise<string>;
   pr(url: string, bots: ReadonlySet<string>): Promise<PrSnapshot>;
-  /** One kind of comment in a repo, created or edited since `since` (ISO time), all pages, oldest first. */
-  comments(repo: string, kind: GhComment["kind"], since: string): Promise<GhComment[]>;
+  /**
+   * The owner's own comments from their activity feed (every repo they can see, private ones
+   * included), created at or after `since` (ms), oldest first. Issue and PR comments, inline review
+   * comments, and the inline comments of a review they submitted.
+   */
+  myComments(login: string, since: number): Promise<GhComment[]>;
   issue(repo: string, number: number): Promise<GhIssue>;
   /** A new conversation comment on an issue or PR. */
   comment(repo: string, number: number, body: string): Promise<void>;
@@ -85,6 +89,9 @@ export const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){
 }`;
 
 const REPO = /^[\w.-]+\/[\w.-]+$/;
+
+/** Pages of the activity feed read at most (GitHub keeps 300 events). */
+const FEED_PAGES = 3;
 
 /** The environment without GitHub tokens, so gh reads its own logins. */
 function withoutTokens(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -149,18 +156,39 @@ export class GhCli implements GhPort {
     return parseSnapshot(raw, bots);
   }
 
-  async comments(repo: string, kind: GhComment["kind"], since: string): Promise<GhComment[]> {
-    if (!REPO.test(repo)) throw new Error(`bad repo: ${repo}`);
-    const q = `since=${encodeURIComponent(since)}&per_page=100&sort=updated&direction=asc`;
-    const path = kind === "issue" ? "issues/comments" : "pulls/comments";
-    const pages = (await this.#json(["api", "--paginate", "--slurp", `repos/${repo}/${path}?${q}`])) as Array<Array<Record<string, any>>>;
+  async myComments(login: string, since: number): Promise<GhComment[]> {
+    if (!/^[A-Za-z0-9-]+$/.test(login)) throw new Error(`bad login: ${login}`);
     const out: GhComment[] = [];
-    for (const c of pages.flat()) {
-      const n = kind === "issue" ? /\/issues\/(\d+)$/.exec(String(c.issue_url ?? "")) : /\/pulls\/(\d+)$/.exec(String(c.pull_request_url ?? ""));
-      if (!n) continue;
-      out.push(toComment(c, kind, Number(n[1]), kind === "review" || /\/pull\/\d+/.test(String(c.html_url))));
+    // Newest first, 100 a page; GitHub keeps at most 300 events (3 pages).
+    for (let page = 1; page <= FEED_PAGES; page++) {
+      const events = (await this.#json(["api", `users/${login}/events?per_page=100&page=${page}`])) as Array<Record<string, any>>;
+      for (const e of events) {
+        if (Date.parse(String(e.created_at ?? "")) < since) continue;
+        out.push(...(await this.#feedComments(e)));
+      }
+      const last = events.at(-1);
+      if (events.length < 100 || !last || Date.parse(String(last.created_at ?? "")) < since) break;
     }
-    return out.sort((a, b) => a.updatedAt - b.updatedAt);
+    return out.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** The comments in one feed event (none for other kinds of event). */
+  async #feedComments(e: Record<string, any>): Promise<GhComment[]> {
+    const p = e.payload ?? {};
+    const prNumber = (c: Record<string, any>) => Number(/\/pull\/(\d+)/.exec(String(c.html_url ?? ""))?.[1] ?? p.pull_request?.number ?? 0);
+    if (e.type === "IssueCommentEvent" && p.action === "created" && p.comment) {
+      return [toComment(p.comment, "issue", Number(p.issue?.number ?? 0), !!p.issue?.pull_request)];
+    }
+    if (e.type === "PullRequestReviewCommentEvent" && p.action === "created" && p.comment) {
+      return [toComment(p.comment, "review", prNumber(p.comment), true)];
+    }
+    // A submitted review: its inline comments may not each get an event of their own, so they're read.
+    if (e.type === "PullRequestReviewEvent" && p.review?.id && p.pull_request?.number && REPO.test(String(e.repo?.name ?? ""))) {
+      const n = Number(p.pull_request.number);
+      const list = (await this.#json(["api", `repos/${e.repo.name}/pulls/${n}/reviews/${Number(p.review.id)}/comments?per_page=100`])) as Array<Record<string, any>>;
+      return list.map((c) => toComment(c, "review", n, true));
+    }
+    return [];
   }
 
   async issue(repo: string, number: number): Promise<GhIssue> {

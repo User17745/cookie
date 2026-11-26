@@ -87,8 +87,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      Other comments from people only show as a count on the card.
    - **Merged / closed**, as before.
 5. **`/cook` or `/cookie` on GitHub.** Write it at the start of a line in your own comment, on an issue
-   or PR in a repo you list, or on a PR Cookie opened for you. Within a minute your worker puts 👀 on
-   your comment, even if the agent is busy.
+   or PR in any repo your `gh` login can see. There's no list of repos: the worker reads your own
+   GitHub activity. Within a minute your worker puts 👀 on your comment, even if the agent is busy.
    - **Your own PR that Cookie didn't open:** a `/cook` on it also turns on everything above for that
      PR: the card, AI findings, red CI, and the merged/closed message (Jira hears it too). What's already on it counts as seen; to have existing
      reviews handled, say so in the `/cook`.
@@ -173,15 +173,20 @@ Everything else is ignored, trigger or not. Also:
 Everything runs on the worker, with the owner's own `gh` login, by polling. Nothing changes on the
 relay, and there's no public endpoint.
 
-- **What's watched:** every conversation whose agent opened a PR (`prUrl`, as today), plus the repos
-  in `GITHUB_REPOS` for `/cook`.
+- **What's watched:** every conversation whose agent opened a PR (`prUrl`, as today), plus your own
+  activity feed for `/cook`.
 - **Every minute** (`GITHUB_POLL_MS`), on its own timer, so slow `gh` calls never hold up Slack:
   - One GraphQL call per open PR. It returns the PR's state, author, head commit, the CI rollup (and
     the base branch's), reviews, and review threads.
-  - Two REST calls per repo, all pages: one for issue and PR comments, one for inline review
-    comments. Each has its own cursor, so a busy stream never skips the other.
+  - One REST call for your activity feed (`users/<login>/events`, up to 3 pages until it reaches
+    the start point). It lists everything you do, in private repos too, including each comment's
+    text, so `/cook` works in any repo with one call. A review you submit is read for its inline
+    comments (one more call per review).
+  - The feed only lists new comments, so a `/cook` added by editing a comment isn't seen.
+  - GitHub says the feed can lag by 30 seconds to 6 hours. In practice it showed comments within
+    seconds. A `/cook` older than 6 hours is skipped anyway.
 - **State lives in its own tables** (`gh_watch`, `gh_seen`, `gh_origin`, `gh_link`, `gh_cursor`,
-  `gh_outbox`, `gh_findings`) in the worker's database. That way GitHub polling never touches a conversation's
+  `gh_pending`, `gh_outbox`, `gh_findings`) in the worker's database. That way GitHub polling never touches a conversation's
   `updatedAt`, which DM continuation and the queue rely on.
 - **Starting work:**
   - An automatic turn runs in the conversation's existing agent thread, and only when that
@@ -224,8 +229,10 @@ relay, and there's no public endpoint.
     after its turn has started.
   - A `/cook` that comes in while its conversation is busy is acknowledged at once. It's read again
     on each poll until it runs, however long that takes.
-  - After the worker is offline, comments are read from where it stopped. A `/cook` older than
-    6 hours is skipped.
+  - A `/cook` waiting for its turn is kept in `gh_pending`, so it's tried again even once it's gone
+    from the feed.
+  - After the worker is offline, the feed is read up to 6 hours back. A `/cook` older than that is
+    skipped. The first time, it's read from then on, with no backlog.
 - **Upgrade:** PRs already open when this ships start with everything on them marked as seen. That
   includes red CI, which is left alone until a new commit. They get no card until something new
   happens on them.
@@ -297,7 +304,6 @@ when `auto` is set, so automatic review and CI fixes, including failed ones, sta
 | --- | --- | --- |
 | `GITHUB` | `on` | `off` turns all of this off |
 | `GITHUB_ACCOUNT` | gh's active account, written by the installer | The `gh` login the worker uses on GitHub, and whose `/cook` comments count. With several `gh` logins, set it to the one that can see your repos. Re-running the installer keeps it. |
-| `GITHUB_REPOS` | (none) | `owner/repo, …` where `/cook` comments are picked up |
 | `GITHUB_REVIEW_BOTS` | `coderabbitai,greptile-apps,macroscopeapp` | AI reviewers whose findings are fixed automatically |
 | `GITHUB_POLL_MS` | `60000` | How often to check GitHub |
 | `GITHUB_MAX_ROUNDS` | `3` | Review rounds per PR before stopping |
