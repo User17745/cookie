@@ -76,7 +76,8 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 - **One job per kind per ticket.** Handing a ticket over again (or commenting to it) continues its
   job, with the same agent conversation. A test job always gets its own conversation, separate from
   the build, so the agent that wrote the change doesn't grade it.
-- **Each Jira event is handled once**, by its changelog or comment id. A failing one is retried on
+- **Each Jira event is handled once**, by its comment id, or its changelog id and item (a label
+  and a move made together are two events, each retried on its own). A failing one is retried on
   the next two polls, then skipped with a note to you.
 - **No backfill on first start; catch-up after downtime.** The first poll only records the time.
   After the worker was off (a laptop asleep), it catches up on what happened, up to 24 hours back.

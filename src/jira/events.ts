@@ -65,11 +65,15 @@ export function eventsFor(
   const label = (Array.isArray(opts.trigger) ? opts.trigger[0]! : opts.trigger).toLowerCase();
 
   for (const h of issue.histories) {
-    const id = `history:${h.id}`;
-    const at = fresh(id, h.created);
+    const entry = `history:${h.id}`;
+    // Each item of an entry is its own event (`history:<id>:<item>`), handled once on its own. An
+    // entry handled under the old shared id (`history:<id>`) is skipped whole, so nothing runs twice.
+    const at = fresh(entry, h.created);
     if (at === null) continue;
     const by = h.author ?? UNKNOWN;
-    for (const item of h.items) {
+    for (const [i, item] of h.items.entries()) {
+      const id = `${entry}:${i}`;
+      if (opts.seen(id)) continue;
       if (item.field === "labels" && by.accountId === opts.ownerId) {
         const before = words(item.from).includes(label);
         const after = words(item.to).includes(label);

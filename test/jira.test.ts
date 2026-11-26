@@ -298,6 +298,13 @@ describe("events", () => {
     expect(isQaStatus("In QA", ["Ready for QA"])).toBe(false);
   });
 
+  it("gives each item of one changelog entry its own id; an entry handled under the old shared id is skipped", () => {
+    const h = { id: "7", author: OWNER, created: iso(T0 + 5), items: [{ field: "labels", from: "", to: "cookie" }, { field: "status", from: "To Do", to: "In Progress" }] };
+    expect(eventsFor(issue({ histories: [h] }), [], opts).map((e) => e.id)).toEqual(["history:7:0", "history:7:1"]);
+    expect(eventsFor(issue({ histories: [h] }), [], { ...opts, seen: (id) => id === "history:7:0" }).map((e) => e.kind)).toEqual(["status"]);
+    expect(eventsFor(issue({ histories: [h] }), [], { ...opts, seen: (id) => id === "history:7" })).toEqual([]);
+  });
+
   it("reads a REST issue, never taking Object's own toString as a value", () => {
     const i = toIssue({ key: "BUG-2", fields: { summary: "x", status: { name: "Done", statusCategory: { key: "done" } } }, changelog: { histories: [{ id: 1, created: iso(T0), items: [{ field: "labels" }] }] } });
     expect(i.statusCategory).toBe("done");
@@ -507,6 +514,24 @@ describe("JiraBridge", () => {
     await bridge.poll();
     expect(t3.started).toHaveLength(1);
     expect(slack.posts.some((p) => p.text.includes("was moved to"))).toBe(false);
+  });
+
+  it("a label and a move in one changelog entry: a failed trigger is retried though the move was handled", async () => {
+    jira.issues.get("BUG-1")!.histories.push({
+      id: "5000",
+      author: OWNER,
+      created: iso(now),
+      items: [{ field: "labels", from: "", to: "cookie" }, { field: "status", from: "To Do-Bugs and Development", to: "In Progress" }],
+    });
+    const openDm = slack.openDm.bind(slack);
+    slack.openDm = async () => undefined; // the trigger fails: no DM to start the job in
+    await bridge.poll();
+    expect(store.findByJira("BUG-1")).toBeUndefined();
+    slack.openDm = openDm;
+    now += 60_000;
+    await bridge.poll();
+    expect(store.findByJira("BUG-1")).toBeDefined();
+    expect(t3.started).toHaveLength(1);
   });
 
   it("ignores someone else's label, and a bare 'cookie' in a comment", async () => {
