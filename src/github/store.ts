@@ -25,6 +25,8 @@ export interface Watch {
   paused: number;
   cardTs: string | null;
   cardText: string | null;
+  /** The card's text, footer and buttons as last sent: an update is sent only when one changed. */
+  cardKey: string | null;
   /** Head commit the owner was told is ready, so it's said once per commit. */
   readySha: string | null;
   /** The head commit, and when the worker first saw it (Ready waits from then, not the commit date). */
@@ -108,6 +110,7 @@ const WATCH_DEFAULTS: Omit<Watch, "requestId" | "prUrl" | "updatedAt"> = {
   paused: 0,
   cardTs: null,
   cardText: null,
+  cardKey: null,
   readySha: null,
   headSha: null,
   headSeenAt: null,
@@ -130,7 +133,7 @@ export class GithubStore {
     this.#db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`);
     this.#table("gh_watch", `requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
       rounds INTEGER NOT NULL DEFAULT 0, polish INTEGER NOT NULL DEFAULT 0, ciFixes INTEGER NOT NULL DEFAULT 0,
-      ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT,
+      ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT, cardKey TEXT,
       readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, ciFixSha TEXT, enrolled INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0`);
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#table("gh_seen", `key TEXT PRIMARY KEY, at INTEGER NOT NULL`);

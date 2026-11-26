@@ -32,7 +32,31 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    CI ✅ · CodeRabbit 5 → all resolved · Greptile 2 → 1 open · 1 from people
    Pushed back on 1: false positive on a null check
    Review round 2 of 3
+   [ 🚀 Mark ready ]  [ ⏸️ Pause auto-fix ]  [ Open on GitHub ↗ ]
+   I fix AI review comments and red CI here on my own · reply `pause`, `resume`, `rerun` or `ready` in this thread anytime
    ```
+
+   - **Buttons follow the state**, at most three, the likely next step first:
+
+     | State | Buttons |
+     | --- | --- |
+     | A fix is running | Pause |
+     | Red CI | Rerun failed CI, Pause |
+     | Green draft | Mark ready, Pause |
+     | Paused, or stopped after the round or CI-fix budget | Resume |
+     | The last review fix failed | Retry the fix, Resume |
+     | Otherwise | Pause |
+
+     Each comes with **Open on GitHub**. A merged, closed or someone else's PR has no buttons, and a
+     button on an older message does nothing once its PR is merged, closed or no longer watched.
+   - **The grey line under the card** names the reply commands, so they're known from the first
+     card. Replying works everywhere, including where the buttons don't (a standalone worker, an
+     older relay, or after a relay restart, when old buttons have expired until the card changes).
+   - **Only you can press them.** They're the relay's widgets (`docs/RELAY.md`, "Widgets"): the
+     relay checks who pressed and hands your worker a `gh_*` action. A press runs the same command
+     as replying the word, the card is redrawn at once, and the confirmation is posted in the thread
+     like a typed command's. Presses on one conversation run one at a time, so a double click acts
+     once.
 
 4. **Pings you only when you're needed.** A ping is a new message that tags you, sent once each:
    - **Ready**, when all of these hold:
@@ -42,6 +66,11 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      - No person has asked for changes.
      - No automatic review turn has failed, automatic fixes aren't paused, and the conversation
        isn't waiting on an answer from you.
+
+     Pings that ask for something carry the button for it: Ready on a draft has **Mark ready**,
+     stopped after the budget has **Resume**, and CI that didn't finish or wasn't fixed has **Rerun
+     failed CI**. Once you press one, its buttons are replaced with what happened ("→ 🚀 Marked
+     ready for review."), so an old ping can't be pressed twice.
 
      The ping lists what's still open for you to decide, with the most urgent first:
      1. Findings the agent was given but didn't answer, marked "not answered". The headline says
@@ -85,6 +114,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    | `rerun` | Reruns the failed CI jobs |
    | `ready` | Marks a draft PR ready for review |
 
+   The card's buttons run the same commands (and **Retry the fix**, the same as replying `retry`).
    `stop` keeps its meaning and also pauses automatic fixes. Stopping an automatic turn undoes
    what it booked, the same way a failed one does.
 
@@ -279,8 +309,6 @@ install paths.
 
 ## Later
 
-- **Reactions on the card as controls.** This needs a `reaction_added` event in the Slack manifest
-  and relay routing.
 - **Reviewer scorecard:** the data is already kept in `gh_findings`.
 - **The shared morning summary** (with Jira): open PRs, what Cookie did overnight, and what's waiting
   on you.

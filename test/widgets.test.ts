@@ -52,6 +52,18 @@ describe("WidgetKit tokens", () => {
     expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
   });
 
+  it("GitHub's card buttons pass the check and come back as the GitHub action", () => {
+    const kit = new WidgetKit();
+    const w = cleanWidget({
+      buttons: [{ action: "gh_ready", label: "🚀 Mark ready", ref: "gh:mf1x2-a1b2c3:42", style: "primary" }],
+      links: [{ label: "Open on GitHub ↗", url: "https://github.com/acme/app/pull/42" }],
+    });
+    const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ action_id: string; value?: string; url?: string }> }>;
+    expect(a!.elements.map((e) => e.url ?? e.action_id)).toEqual(["w:button:0", "https://github.com/acme/app/pull/42"]);
+    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1", channel: "C1", ts: "1.2" })).toEqual({ kind: "deliver", owner: "U1", event: { action: "gh_ready", ref: "gh:mf1x2-a1b2c3:42", channel: "C1", ts: "1.2" } });
+    expect(() => cleanWidget({ buttons: [{ action: "gh_deploy", label: "x", ref: "gh:r:1" }] })).toThrow("invalid widget action");
+  });
+
   it("a form's choices come back as the chosen text, never a forged one", () => {
     const kit = new WidgetKit();
     const w = cleanWidget(answerWidget("row1:1", ["Colour?"], [["Blue", "Red"]]));

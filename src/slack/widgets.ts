@@ -18,6 +18,12 @@ export const WIDGET_ACTIONS = [
   "jira_unfollow",
   "jira_move",
   "jira_take",
+  // GitHub's PR card and pings (src/github/watcher.ts): the thread commands, and retrying a failed fix.
+  "gh_pause",
+  "gh_resume",
+  "gh_rerun",
+  "gh_ready",
+  "gh_retry",
   "dismiss",
 ] as const;
 export type WidgetAction = (typeof WIDGET_ACTIONS)[number];

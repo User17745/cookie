@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { parseSnapshot, severityOf, bodyFindings, ticketKey, parsePrUrl, botsCaughtUp, isReviewBot, type PrSnapshot, type Finding } from "../src/github/snapshot.ts";
-import { parseTrigger, slackToMarkdown, githubBody, MARKER, renderCard, looksSecret } from "../src/github/text.ts";
+import { parseTrigger, slackToMarkdown, githubBody, MARKER, renderCard, looksSecret, CARD_FOOTER, ghLines } from "../src/github/text.ts";
+import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
 import { GithubWatcher, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";
 import type { GhComment, GhIssue, GhPort } from "../src/github/gh.ts";
@@ -307,7 +308,12 @@ class FakeGh implements GhPort {
   async viewer() {
     return this.login;
   }
+  /** Runs while a PR is being read (to test what happens meanwhile). */
+  duringPr: (() => Promise<void>) | null = null;
   async pr() {
+    const run = this.duringPr;
+    this.duringPr = null;
+    if (run) await run();
     return structuredClone(this.snap);
   }
   async comments(repo: string, kind: string) {
@@ -351,20 +357,27 @@ class FakeGh implements GhPort {
   }
   async ready(url: string) {
     this.readied.push(url);
+    this.snap.isDraft = false;
   }
 }
 
+type MsgOpts = { footer?: string; widget?: Widget; broadcast?: boolean };
 class FakeSlack implements GithubSlack {
-  posts: Array<{ channel: string; threadTs: string | null; text: string; ts: string }> = [];
-  updates: Array<{ ts: string; text: string }> = [];
+  posts: Array<{ channel: string; threadTs: string | null; text: string; ts: string; opts: MsgOpts }> = [];
+  updates: Array<{ ts: string; text: string; opts: MsgOpts }> = [];
   #n = 0;
-  async post(channel: string, threadTs: string | null, text: string): Promise<string | undefined> {
+  async post(channel: string, threadTs: string | null, text: string, opts: MsgOpts = {}): Promise<string | undefined> {
     const ts = `s${++this.#n}`;
-    this.posts.push({ channel, threadTs, text, ts });
+    this.posts.push({ channel, threadTs, text, ts, opts });
     return ts;
   }
-  async update(_c: string, ts: string, text: string) {
-    this.updates.push({ ts, text });
+  async update(_c: string, ts: string, text: string, widget?: Widget, footer?: string) {
+    this.updates.push({ ts, text, opts: { footer, widget } });
+  }
+  /** The card as last sent (posted, then edited). */
+  card() {
+    const ts = this.posts[0]!.ts;
+    return this.updates.filter((u) => u.ts === ts).at(-1) ?? this.posts[0]!;
   }
   async openDm() {
     return "D1";
@@ -401,6 +414,11 @@ class FakeRuns implements GithubRuns {
     this.sources.push(source);
   }
   failStart = false;
+  retried: string[] = [];
+  async retry(row: RequestRow) {
+    this.retried.push(row.id);
+    this.store.update(row.id, { status: "queued" });
+  }
   outputsDir(id: string) {
     return `/tmp/out/${id}`;
   }
@@ -714,6 +732,191 @@ describe("GithubWatcher", () => {
     expect(await w.command(row, "please pause the deploy")).toBeNull();
     const noPr = store.create({ id: "r2", channel: "C1", threadTs: "200.1", requesterId: "U1", requesterName: "O", channelKind: "dm", channelName: null, permalink: null });
     expect(await w.command(noPr, "pause")).toBeNull();
+  });
+
+  describe("buttons", () => {
+    const press = (command: string, ts?: string, pr = 7, ref = `gh:r1:${pr}`): WidgetEvent => ({ action: `gh_${command}` as WidgetEvent["action"], ref, channel: "C1", ...(ts ? { ts } : {}) });
+    const cmds = () => slack.card().opts.widget?.buttons?.map((b) => b.action.slice(3));
+    const withWidgets = () => (w = new GithubWatcher({ gh, gstore, store, runs, slack, settings: { bots: BOTS, repos: [], maxRounds: 2, maxCiFixes: 2 }, ownerId: () => "U1", now: () => now, log: () => {}, widgets: () => true }));
+    beforeEach(withWidgets);
+
+    it("the card names the reply commands and carries buttons that follow its state", async () => {
+      await w.announcePr(row, PR);
+      const first = slack.posts[0]!;
+      expect(first.opts.footer).toBe(CARD_FOOTER);
+      expect(first.opts.footer).toMatch(/`pause`, `resume`, `rerun` or `ready`/);
+      expect(first.opts.widget).toEqual({
+        buttons: [{ action: "gh_pause", label: "⏸️ Pause auto-fix", ref: "gh:r1:7" }],
+        links: [{ label: "Open on GitHub ↗", url: PR }],
+      });
+      // Red CI, after the automatic rerun: Rerun is offered.
+      gh.snap.ci = "FAILURE";
+      gh.snap.checks = [{ name: "t", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/4/job/2" }];
+      await w.poll();
+      expect(cmds()).toEqual(["rerun", "pause"]);
+      // Green draft: Mark ready.
+      gh.snap.ci = "SUCCESS";
+      gh.snap.checks = [{ name: "t", state: "SUCCESS", url: null }];
+      gh.snap.isDraft = true;
+      await w.poll();
+      expect(cmds()).toEqual(["ready", "pause"]);
+      // Working on review comments: only Pause.
+      gh.snap.findings = [finding()];
+      await w.poll();
+      expect(cmds()).toEqual(["pause"]);
+      // Merged: no buttons, no footer.
+      idle();
+      gh.snap.state = "MERGED";
+      await w.poll();
+      expect(slack.card().opts).toEqual({ footer: undefined, widget: undefined });
+    });
+
+    it("without the relay's widgets, the card keeps its footer and has no buttons", async () => {
+      w = make();
+      await w.announcePr(row, PR);
+      expect(slack.posts[0]!.opts.footer).toBe(CARD_FOOTER);
+      expect(slack.posts[0]!.opts.widget).toBeUndefined();
+    });
+
+    it("a typed command redraws the card, so its buttons match", async () => {
+      await w.announcePr(row, PR);
+      await w.poll();
+      await w.command(row, "pause");
+      expect(slack.card().text).toContain("Auto-fix paused");
+      expect(cmds()).toEqual(["resume"]);
+      await w.command(row, "resume");
+      expect(cmds()).toEqual(["pause"]);
+    });
+
+    it("doesn't edit the card when nothing on it changed", async () => {
+      await w.announcePr(row, PR);
+      await w.poll();
+      await w.poll();
+      expect(slack.updates).toHaveLength(0);
+    });
+
+    it("a press on the card runs the command, redraws it, and answers in the thread", async () => {
+      await w.announcePr(row, PR);
+      await w.poll();
+      await w.onAction(press("pause", slack.posts[0]!.ts));
+      expect(gstore.watch("r1")!.paused).toBe(1);
+      expect(cmds()).toEqual(["resume"]);
+      expect(slack.posts.at(-1)!).toMatchObject({ threadTs: "100.1", text: ghLines.paused });
+      // Mark ready on a draft goes to GitHub, and the card drops "draft" at once.
+      gh.snap.isDraft = true;
+      await w.onAction(press("ready", slack.posts[0]!.ts));
+      expect(gh.readied).toEqual([PR]);
+      expect(slack.card().text).not.toContain("draft");
+    });
+
+    it("a double click acts once", async () => {
+      await w.announcePr(row, PR);
+      gh.snap.isDraft = true;
+      await Promise.all([w.onAction(press("ready", slack.posts[0]!.ts)), w.onAction(press("ready", slack.posts[0]!.ts))]);
+      expect(gh.readied).toEqual([PR]);
+      expect(slack.posts.at(-1)!.text).toBe(ghLines.alreadyReady);
+    });
+
+    it("a press on a ping replaces its buttons with what happened", async () => {
+      await w.announcePr(row, PR);
+      for (let i = 0; i < 2; i++) {
+        gh.snap.findings.push(finding());
+        await w.poll();
+        idle();
+      }
+      gh.snap.findings.push(finding());
+      await w.poll();
+      const ping = slack.posts.find((p) => p.text.includes("keep finding things"))!;
+      expect(ping.opts.widget?.buttons?.map((b) => b.action)).toEqual(["gh_resume"]);
+      const before = slack.posts.length;
+      await w.onAction(press("resume", ping.ts));
+      const edited = slack.updates.find((u) => u.ts === ping.ts)!;
+      expect(edited.text).toBe(`${ping.text}\n→ ${ghLines.resumed(2)}`);
+      expect(edited.opts.widget).toBeUndefined();
+      expect(slack.posts).toHaveLength(before); // shown on the ping, not posted again
+    });
+
+    it("the ready ping offers Mark ready only on a draft", async () => {
+      await w.announcePr(row, PR);
+      gh.snap.ci = "SUCCESS";
+      gh.snap.isDraft = true;
+      minutes(25);
+      await w.poll();
+      const ready = slack.posts.find((p) => p.text.includes("ready for you"))!;
+      expect(ready.opts.widget?.buttons?.map((b) => b.action)).toEqual(["gh_ready"]);
+    });
+
+    it("a button for a PR the conversation no longer watches, or a merged one, does nothing", async () => {
+      await w.announcePr(row, PR);
+      await w.poll();
+      await w.onAction(press("pause", slack.posts[0]!.ts, 6));
+      expect(slack.posts.at(-1)!.text).toBe(ghLines.buttonStale);
+      expect(gstore.watch("r1")!.paused).toBe(0);
+      gh.snap.state = "MERGED";
+      await w.poll();
+      await w.onAction(press("rerun", "s9"));
+      expect(slack.posts.at(-1)!.text).toBe(ghLines.buttonStale);
+      expect(gh.reruns).toEqual([]);
+    });
+
+    it("ignores a press on someone else's conversation, an unknown one, or a forged ref", async () => {
+      await w.announcePr(row, PR);
+      store.create({ id: "theirs", channel: "C1", threadTs: "300.1", requesterId: "U9", requesterName: "B", channelKind: "channel", channelName: null, permalink: null });
+      const before = slack.posts.length;
+      await w.onAction(press("pause", undefined, 7, "gh:theirs:7"));
+      await w.onAction(press("pause", undefined, 7, "gh:nope:7"));
+      await w.onAction(press("pause", undefined, 7, "jira:r1"));
+      await w.onAction({ ...press("pause"), channel: "C2" });
+      await w.onAction({ ...press("deploy") });
+      expect(slack.posts).toHaveLength(before);
+      expect(gstore.watch("r1")!.paused).toBe(0);
+    });
+
+    it("someone else's PR gets no buttons, not even the link", async () => {
+      gh.snap.author = "someone-else";
+      await w.announcePr(row, PR);
+      expect(slack.posts[0]!.opts).toEqual({ footer: undefined, widget: undefined, broadcast: false });
+    });
+
+    it("a pause pressed while a poll reads GitHub isn't undone by that poll", async () => {
+      await w.announcePr(row, PR);
+      gh.snap.findings = [finding()];
+      gh.duringPr = async () => void (await w.command(row, "pause"));
+      await w.poll();
+      expect(runs.autos).toHaveLength(0);
+      expect(gstore.watch("r1")!.paused).toBe(1);
+      expect(cmds()).toEqual(["resume"]);
+    });
+
+    it("a card from before buttons existed gains them on the next poll, once", async () => {
+      await w.announcePr(row, PR);
+      gstore.updateWatch("r1", { cardKey: null });
+      await w.poll();
+      expect(slack.updates).toHaveLength(1);
+      expect(slack.updates[0]!.opts.widget?.buttons?.map((b) => b.action)).toEqual(["gh_pause"]);
+      await w.poll();
+      expect(slack.updates).toHaveLength(1);
+    });
+
+    it("Retry runs a failed fix again, and only a failed one", async () => {
+      await w.announcePr(row, PR);
+      await w.poll();
+      await w.onAction(press("retry", slack.posts[0]!.ts));
+      expect(slack.posts.at(-1)!.text).toBe(ghLines.nothingToRetry);
+      expect(runs.retried).toEqual([]);
+      store.update("r1", { status: "failed" });
+      gstore.updateWatch("r1", { stuck: "failed" });
+      await w.poll();
+      expect(cmds()).toEqual(["retry", "resume"]);
+      await w.onAction(press("retry", slack.posts[0]!.ts));
+      expect(slack.posts.at(-1)!.text).toBe(ghLines.retrying);
+      expect(runs.retried).toEqual(["r1"]);
+    });
+
+    it("routes only gh_ actions here", () => {
+      expect(GithubWatcher.handles("gh_pause")).toBe(true);
+      expect(GithubWatcher.handles("jira_approve")).toBe(false);
+    });
   });
 
   it("the owner writing in the thread makes a quiet turn's reply theirs", async () => {

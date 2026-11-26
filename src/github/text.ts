@@ -9,6 +9,17 @@ import { isFailing, isInfraFailure, parsePrUrl } from "./snapshot.ts";
 const parseRepo = (url: string) => parsePrUrl(url)?.repo ?? "<owner>/<repo>";
 import type { FindingOutcome, Watch } from "./store.ts";
 
+/** What the card's and pings' buttons do: the thread commands, plus `retry`. */
+export type GhCommand = "ready" | "rerun" | "retry" | "resume" | "pause";
+/** Button labels, and the likely next step's style. */
+export const GH_BUTTONS: Record<GhCommand, { label: string; style?: "primary" }> = {
+  ready: { label: "🚀 Mark ready", style: "primary" },
+  rerun: { label: "🔁 Rerun failed CI" },
+  retry: { label: "🔁 Retry the fix", style: "primary" },
+  resume: { label: "▶️ Resume auto-fix", style: "primary" },
+  pause: { label: "⏸️ Pause auto-fix" },
+};
+
 /** Hidden in everything the worker posts on GitHub, so its own comments are never read as triggers. */
 export const MARKER = "<!-- cookie -->";
 
@@ -224,6 +235,30 @@ export function renderCard(c: CardInput): string {
   return out.join("\n");
 }
 
+/**
+ * The card's buttons and its grey footer. The buttons follow the PR's state, at most three, the
+ * likely next step first. The footer names the reply commands, so they're known without buttons
+ * (an older relay or a standalone worker has no buttons; replying works everywhere).
+ */
+export function cardControls(c: CardInput): { commands: GhCommand[]; footer: string } {
+  const { snap, watch } = c;
+  if (snap.state !== "OPEN" || !c.mine) return { commands: [], footer: "" };
+  const commands: GhCommand[] = [];
+  const green = snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length);
+  if (c.working) commands.push("pause");
+  else {
+    if (watch.stuck === "failed") commands.push("retry");
+    if (watch.paused || watch.stuck === "failed" || watch.stuck === "rounds" || watch.stuck === "ci") commands.push("resume");
+    if (isFailing(snap.ci)) commands.push("rerun");
+    if (green && snap.isDraft) commands.push("ready");
+    if (!commands.includes("resume")) commands.push("pause");
+  }
+  return { commands: commands.slice(0, 3), footer: CARD_FOOTER };
+}
+
+/** Under the card. Never starts a part with "for ": the relay's "· for <name>" follows it. */
+export const CARD_FOOTER = "I fix AI review comments and red CI here on my own · reply `pause`, `resume`, `rerun` or `ready` in this thread anytime";
+
 /** Open findings worth listing in a ping: pushed back, or minor ones left alone. */
 /**
  * Open threads for the Ready ping: AI findings the agent never answered first, then people's
@@ -282,4 +317,9 @@ export const ghLines = {
   alreadyReady: "It's already marked ready for review.",
   noPr: "There's no open PR in this conversation yet.",
   commandFailed: (what: string) => `I couldn't ${what} on GitHub just now. Try again in a minute.`,
+  buttonStale: "That button is for a PR that's merged, closed or no longer watched here, so nothing happened.",
+  retrying: "🔁 Retrying the last fix.",
+  nothingToRetry: "Nothing to retry: the last fix didn't fail.",
+  /** A ping's buttons, replaced with what pressing one did. */
+  done: (text: string, outcome: string) => `${text}\n→ ${outcome}`,
 };
