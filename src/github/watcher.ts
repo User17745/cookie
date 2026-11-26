@@ -862,7 +862,7 @@ export class GithubWatcher implements SupervisorHooks {
         threadTs,
         requester,
         channelKind: "dm",
-        messages: [text],
+        messages: [text || `/cook on ${c.repo}#${c.number}`],
         prompt: (ctx) => triggerPrompt({ url: c.url, onPr: issue.isPr, text }, ctx),
         transcript: [],
         // Tied before its turn starts: a Slack reply in the new thread then joins it, not GitHub.
