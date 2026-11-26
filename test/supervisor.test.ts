@@ -1009,6 +1009,51 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.status).toBe("running");
   });
 
+  it("starts a retried turn with no nudges used, after stopping one that was nudged", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "Looking into it…");
+    await sup.tick();
+    for (let i = 0; i < 2; i++) {
+      now += 2 * 60_000;
+      await sup.tick();
+    }
+    expect(store.get(row.id)!.nudges).toBe(2);
+    await sup.stop(store.get(row.id)!);
+    await sup.retry(store.get(row.id)!);
+    expect(t3.sent.at(-1)!.prompt).toContain("Please retry");
+
+    now += 2 * 60_000;
+    await sup.tick(); // T3 hasn't picked up the retry yet
+    expect(store.get(row.id)!).toMatchObject({ status: "running", interimAt: null, nudges: 0 });
+
+    t3.finish("run:2", "Still digging…");
+    await sup.tick();
+    now += 2 * 60_000;
+    await sup.tick();
+    expect(t3.sent.at(-1)!.prompt).toContain("ended without the reply-result block");
+    expect(store.get(row.id)!).toMatchObject({ status: "running", nudges: 1 });
+  });
+
+  it("shows a retried turn's first status line even when it reads like the stopped turn's last one", async () => {
+    const row = await sup.submitNew(input());
+    const note = (runId: string) => {
+      t3.view = { ...t3.view, status: "running", latestRunId: runId, activeRunId: runId, messages: [{ role: "assistant", runId, text: "Reading the ticket." }] };
+    };
+    note("run:1");
+    now += 30_000;
+    await sup.tick();
+    expect(slack.last()).toBe("⏳ _Reading the ticket._");
+    await sup.stop(store.get(row.id)!);
+
+    t3.view = { ...t3.view, status: "completed", activeRunId: undefined };
+    await sup.retry(store.get(row.id)!);
+    const before = slack.said.length;
+    note("run:2");
+    now += 30_000;
+    await sup.tick();
+    expect(slack.said.slice(before)).toContain("⏳ _Reading the ticket._");
+  });
+
   it("recovers after a restart: fails runs that never reached T3", async () => {
     store.create({
       id: "orphan",

@@ -452,7 +452,18 @@ export class Supervisor {
     const { store, t3, config } = this.#d;
     const now = this.#d.now();
     const waitedInQueue = now - row.updatedAt > 5_000;
-    row = store.update(row.id, { status: "running", turnStartedAt: now, lastHeartbeatAt: now, pollFailures: 0, waitingNotified: 0, pendingTurns: 1 });
+    // A fresh turn: nothing carries over from the last one (nudges, the unfinished mark, the status text).
+    row = store.update(row.id, {
+      status: "running",
+      turnStartedAt: now,
+      lastHeartbeatAt: now,
+      pollFailures: 0,
+      waitingNotified: 0,
+      pendingTurns: 1,
+      interimAt: null,
+      nudges: 0,
+      lastStatusText: null,
+    });
     const prompt = row.pendingPrompt ?? row.lastPrompt ?? "";
     let handedOver!: () => void;
     this.#starting.set(row.id, new Promise<void>((r) => (handedOver = r)));
