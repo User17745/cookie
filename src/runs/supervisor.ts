@@ -323,7 +323,7 @@ export class Supervisor {
       if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source, custom);
       joined();
       // Counted before the send, so a poll that ends the current turn meanwhile keeps following it.
-      store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt });
+      store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt, followUpAt: this.#d.now() });
       try {
         await t3.send(row.t3ThreadId, prompt);
       } catch (err) {
@@ -573,7 +573,8 @@ export class Supervisor {
       row.turns > 0 &&
       row.baselineRunId === view.latestRunId &&
       row.turnStartedAt &&
-      now - row.turnStartedAt >= ABSORBED_AFTER_MS
+      // Counted from the latest follow-up too: T3 may not have registered one sent moments ago.
+      now - Math.max(row.turnStartedAt, row.followUpAt ?? 0) >= ABSORBED_AFTER_MS
     ) {
       store.update(row.id, { status: "done", pendingTurns: 0, pendingStatus: null, statusMsgTs: null });
       if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});

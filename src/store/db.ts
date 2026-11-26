@@ -65,6 +65,8 @@ export interface RequestRow {
   interimAt: number | null;
   /** Nudges sent to an unfinished turn. */
   nudges: number;
+  /** When a follow-up was last sent to the agent mid-turn (the "folded into one run" wait counts from it). */
+  followUpAt: number | null;
   /** Text of the live status line, to avoid re-posting the same thing. */
   lastStatusText: string | null;
   /** When the latest draft change was shared (no PR yet), what it is, and whether the bot followed up. */
@@ -118,6 +120,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["prCheckedAt", "INTEGER"],
   ["interimAt", "INTEGER"],
   ["nudges", "INTEGER NOT NULL DEFAULT 0"],
+  ["followUpAt", "INTEGER"],
   ["lastStatusText", "TEXT"],
   ["draftAt", "INTEGER"],
   ["draftLabel", "TEXT"],
@@ -281,6 +284,7 @@ export class Store {
       prCheckedAt: null,
       interimAt: null,
       nudges: 0,
+      followUpAt: null,
       lastStatusText: null,
       draftAt: null,
       draftLabel: null,

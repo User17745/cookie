@@ -1055,6 +1055,11 @@ describe("Supervisor", () => {
     releaseShow();
     await ticking;
     expect(store.get(row.id)!.status).toBe("running");
+    await sup.tick(); // T3 hasn't registered the new message yet
+    expect(store.get(row.id)!.status).toBe("running");
+    t3.finish("run:2", "Header done." + result({ status: "done" }));
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text === "Header done.")).toBe(true);
   });
 
   it("starts a retried turn with no nudges used, after stopping one that was nudged", async () => {
