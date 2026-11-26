@@ -110,6 +110,8 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
     slackReplacement: (id, failed) => github?.slackReplacement(id, failed),
     ownerJoined: (id, said) => github?.ownerJoined(id, said),
     afterReply: async (row, info) => github?.afterReply(row, info),
+    progress: async (row, info) => github?.progress(row, info),
+    ended: async (row, how) => github?.ended(row, how),
     announcePr: async (row, url) => (github ? github.announcePr(row, url) : false),
     },
     {

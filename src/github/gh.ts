@@ -63,10 +63,12 @@ export interface GhPort {
    * at or after `since` (ISO time), or all of them when it's null.
    */
   reviewRequests(since: string | null): Promise<GhReviewRequest[]>;
-  /** A new conversation comment on an issue or PR. */
-  comment(repo: string, number: number, body: string): Promise<void>;
-  /** A reply in an inline review comment's thread. */
-  replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<void>;
+  /** A new conversation comment on an issue or PR. Returns its id. */
+  comment(repo: string, number: number, body: string): Promise<number>;
+  /** A reply in an inline review comment's thread. Returns its id. */
+  replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<number>;
+  /** Replaces the text of a comment the worker posted (an issue/PR comment, or a review-thread reply). */
+  editComment(repo: string, kind: GhComment["kind"], id: number, body: string): Promise<void>;
   /**
    * Who last edited a comment: null when it was never edited, "" when GitHub doesn't say who.
    * (REST's updated_at can't tell: a comment in a submitted review is "updated" at submit time.)
@@ -156,18 +158,17 @@ export class GhCli implements GhPort {
   }
 
   /** Posts something visible on GitHub: as the App where it's installed, else as the owner. */
-  async #post(repo: string, args: string[], stdin?: string): Promise<void> {
+  async #post(repo: string, args: string[], stdin?: string): Promise<string> {
     const token = this.#app ? await this.#app.token(repo).catch((err) => (this.#log(`GitHub App: no token for ${repo}, posting as the owner`, err), null)) : null;
     if (token) {
       try {
-        await this.#gh(args, stdin, { ...withoutTokens(process.env), GH_TOKEN: token });
-        return;
+        return await this.#gh(args, stdin, { ...withoutTokens(process.env), GH_TOKEN: token });
       } catch (err) {
         // Not posted (e.g. a permission the App lacks): the owner's post goes out instead.
         this.#log(`GitHub App: posting in ${repo} failed, posting as the owner`, err);
       }
     }
-    await this.#gh(args, stdin);
+    return this.#gh(args, stdin);
   }
 
   async #gh(args: string[], stdin?: string, env?: NodeJS.ProcessEnv): Promise<string> {
@@ -247,12 +248,17 @@ export class GhCli implements GhPort {
     return out;
   }
 
-  async comment(repo: string, number: number, body: string): Promise<void> {
-    await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "--input", "-"], JSON.stringify({ body }));
+  async comment(repo: string, number: number, body: string): Promise<number> {
+    return idOf(await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "--input", "-", "--jq", ".id"], JSON.stringify({ body })));
   }
 
-  async replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<void> {
-    await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-"], JSON.stringify({ body }));
+  async replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<number> {
+    return idOf(await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-", "--jq", ".id"], JSON.stringify({ body })));
+  }
+
+  async editComment(repo: string, kind: GhComment["kind"], id: number, body: string): Promise<void> {
+    const path = kind === "issue" ? "issues/comments" : "pulls/comments";
+    await this.#post(repo, ["api", "-X", "PATCH", `repos/${repo}/${path}/${id}`, "--input", "-", "--jq", ".id"], JSON.stringify({ body }));
   }
 
   async editedBy(nodeId: string): Promise<string | null> {
@@ -279,6 +285,11 @@ export class GhCli implements GhPort {
   async ready(url: string): Promise<void> {
     await this.#gh(["pr", "ready", url]);
   }
+}
+
+/** The id `gh api … --jq .id` printed (0 when it printed nothing). */
+function idOf(stdout: string): number {
+  return Number(stdout.trim()) || 0;
 }
 
 function toComment(c: Record<string, any>, kind: GhComment["kind"], number: number, onPr: boolean): GhComment {
