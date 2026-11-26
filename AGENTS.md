@@ -35,8 +35,8 @@ Their agent has the same skills, tools and logins it would have if they were wor
      first answer that arrives.
    - Bad: guessing the URL from the ticket's title. (A default in Cookie's settings is fine to pass
      on as a pointer.)
-8. **Personal details: a known caveat.** Cookie masks Slack text, and any Jira text it copies over,
-   before the agent sees it. It doesn't mask text the agent fetches itself through the `jira` or
+8. **Personal details: a known caveat.** Cookie masks Slack text, and any Jira or GitHub text it
+   copies over (such as a `/cook` note), before the agent sees it. It doesn't mask text the agent fetches itself through the `jira` or
    `gh` CLI. This is accepted. Keep it documented, and mask anything Cookie posts back.
 
 Follow these rules in new work, and bring any older code into line when you touch it.
