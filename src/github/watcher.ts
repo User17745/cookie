@@ -14,7 +14,8 @@ import type { GhComment, GhPort } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
 import type { GithubStore, Origin, Watch } from "./store.ts";
-import { cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerMessage, triggerNote } from "./text.ts";
+import { cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
+import type { PromptContext } from "../agent/prompt.ts";
 import { GH_BUTTONS, type GhCommand } from "./text.ts";
 import type { Widget, WidgetAction, WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
@@ -43,7 +44,7 @@ export interface GithubRuns {
   /** Runs a failed turn again (the `retry` reply). */
   retry(row: RequestRow): Promise<void>;
   submitNew(input: NewRequestInput): Promise<RequestRow>;
-  submitFollowUp(row: RequestRow, requester: Requester, messages: string[], attachments?: string[], since?: Array<{ who: string; text: string }>, source?: "slack" | "github"): Promise<void>;
+  submitFollowUp(row: RequestRow, requester: Requester, messages: string[], attachments?: string[], since?: Array<{ who: string; text: string }>, source?: "slack" | "github", custom?: (ctx: PromptContext) => string): Promise<void>;
   outputsDir(requestId: string): string;
 }
 
@@ -839,7 +840,7 @@ export class GithubWatcher implements SupervisorHooks {
       // The origin is set before the turn is queued, so a Slack message that arrives while it starts
       // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
       gstore.setOrigin({ requestId: row.id, ...origin });
-      await runs.submitFollowUp(row, requester, [triggerFollowUp({ url: c.url, text })], undefined, undefined, "github");
+      await runs.submitFollowUp(row, requester, [text], undefined, undefined, "github", (ctx) => triggerFollowUp({ url: c.url, onPr: c.onPr, text }, ctx));
       // Handled from here, whatever happens next: never queued twice.
       gstore.markSeen(`comment:${c.kind}:${c.id}`);
       if (c.onPr && !gstore.watch(row.id)) await this.#enroll(row.id, c, viewer);
@@ -861,7 +862,8 @@ export class GithubWatcher implements SupervisorHooks {
         threadTs,
         requester,
         channelKind: "dm",
-        messages: [triggerMessage({ url: c.url, repo: c.repo, number: c.number, onPr: issue.isPr, title: issue.title, text })],
+        messages: [text],
+        prompt: (ctx) => triggerPrompt({ url: c.url, onPr: issue.isPr, text }, ctx),
         transcript: [],
         // Tied before its turn starts: a Slack reply in the new thread then joins it, not GitHub.
         onCreated: (r) => {
