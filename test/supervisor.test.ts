@@ -7,6 +7,7 @@ import { Store } from "../src/store/db.ts";
 import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
 import type { TurnUsage } from "../src/agent/usage.ts";
 import { isStatusQuestion, splitBubbles } from "../src/runs/supervisor.ts";
+import type { Widget } from "../src/slack/widgets.ts";
 
 interface Post {
   channel: string;
@@ -14,13 +15,15 @@ interface Post {
   text: string;
   broadcast?: boolean;
   footer?: string;
+  widget?: Widget;
   ts: string;
 }
 
 class FakeSlack implements SlackPort {
   posts: Post[] = [];
-  updates: Array<{ ts: string; text: string }> = [];
+  updates: Array<{ ts: string; text: string; widget?: Widget }> = [];
   removed: string[] = [];
+  failRemove = false;
   uploads: Array<Array<{ path: string; title: string }>> = [];
   reactions: Array<{ ts: string; name: string }> = [];
   async react(_c: string, ts: string, name: string) {
@@ -29,17 +32,18 @@ class FakeSlack implements SlackPort {
   /** Everything Slacko showed in threads, in order (posts and edits). */
   said: string[] = [];
   #n = 0;
-  async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string } = {}) {
+  async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string; widget?: Widget } = {}) {
     const ts = `m${++this.#n}`;
-    this.posts.push({ channel, threadTs, text, broadcast: opts.broadcast, footer: opts.footer, ts });
+    this.posts.push({ channel, threadTs, text, broadcast: opts.broadcast, footer: opts.footer, ts, ...(opts.widget ? { widget: opts.widget } : {}) });
     this.said.push(text);
     return ts;
   }
-  async update(_c: string, ts: string, text: string) {
-    this.updates.push({ ts, text });
+  async update(_c: string, ts: string, text: string, widget?: Widget) {
+    this.updates.push({ ts, text, ...(widget ? { widget } : {}) });
     this.said.push(text);
   }
   async remove(_c: string, ts: string) {
+    if (this.failRemove) throw new Error("cant_delete_message");
     this.removed.push(ts);
   }
   async upload(_c: string, _t: string, files: Array<{ path: string; title: string }>) {
@@ -118,7 +122,7 @@ describe("Supervisor", () => {
     ...over,
   });
 
-  function make(maxConcurrentRuns = 5) {
+  function make(maxConcurrentRuns = 5, widgets = false) {
     sup = new Supervisor({
       config: {
         botName: "Cookie",
@@ -140,6 +144,7 @@ describe("Supervisor", () => {
       sleep: async () => {},
       now: () => now,
       log: () => {},
+      widgets: () => widgets,
     });
   }
 
@@ -310,6 +315,55 @@ describe("Supervisor", () => {
     t3.showError = new Error("socket hang up");
     for (let i = 0; i < 5; i++) await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
+  });
+
+  describe("status line buttons", () => {
+    const stop = { action: "run_stop", label: "⏹️ Stop", ref: "", confirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" } };
+
+    it("a running request's status line has Stop (asks first) and Open in T3", async () => {
+      make(5, true);
+      const row = await sup.submitNew(input());
+      t3.view = { ...t3.view, link: "https://app.t3.codes/t1" };
+      now += 181_000;
+      await sup.tick();
+      const line = slack.posts.find((p) => p.text === "⏳ Still working (3 min)")!;
+      expect(line.widget).toEqual({ buttons: [{ ...stop, ref: `run:${row.id}` }], links: [{ label: "Open in T3 ↗", url: "https://app.t3.codes/t1" }] });
+      // Each edit keeps them.
+      now += 181_000;
+      await sup.tick();
+      expect(slack.updates.at(-1)).toMatchObject({ ts: line.ts, widget: { buttons: [{ action: "run_stop" }] } });
+    });
+
+    it("once the request is done, the status line goes, or loses its buttons if it can't", async () => {
+      make(5, true);
+      const row = await sup.submitNew(input());
+      now += 181_000;
+      await sup.tick();
+      slack.failRemove = true;
+      t3.finish("run:1", `Done.${result({ status: "done", summary: "ok" })}`);
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("done");
+      const done = slack.updates.at(-1)!;
+      expect(done.text).toBe("Done in 3 min. Answer below.");
+      expect(done.widget).toBeUndefined();
+    });
+
+    it("a T3 link that isn't https isn't offered", async () => {
+      make(5, true);
+      await sup.submitNew(input());
+      t3.view = { ...t3.view, link: "t3://thread/t1" };
+      now += 181_000;
+      await sup.tick();
+      expect(slack.posts.at(-1)!.widget).toEqual({ buttons: [expect.objectContaining({ action: "run_stop" })] });
+    });
+
+    it("without the relay's widgets, the status line is text only", async () => {
+      await sup.submitNew(input());
+      now += 181_000;
+      await sup.tick();
+      expect(slack.posts.at(-1)!.text).toBe("⏳ Still working (3 min)");
+      expect(slack.posts.at(-1)!.widget).toBeUndefined();
+    });
   });
 
   it("tells the owner about a failure in a new message that tags them, replacing the status line", async () => {

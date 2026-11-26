@@ -64,6 +64,14 @@ describe("WidgetKit tokens", () => {
     expect(() => cleanWidget({ buttons: [{ action: "gh_deploy", label: "x", ref: "gh:r:1" }] })).toThrow("invalid widget action");
   });
 
+  it("the status line's Stop asks first and comes back as run_stop", () => {
+    const kit = new WidgetKit();
+    const w = cleanWidget({ buttons: [{ action: "run_stop", label: "⏹️ Stop", ref: "run:mf1x2-a1b2c3", confirm: { title: "Stop this request?", text: "Sure?", yes: "Stop" } }] });
+    const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ value: string; confirm?: unknown }> }>;
+    expect(a!.elements[0]!.confirm).toBeTruthy();
+    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1" })).toMatchObject({ kind: "deliver", event: { action: "run_stop", ref: "run:mf1x2-a1b2c3" } });
+  });
+
   it("a form's choices come back as the chosen text, never a forged one", () => {
     const kit = new WidgetKit();
     const w = cleanWidget(answerWidget("row1:1", ["Colour?"], [["Blue", "Red"]]));
