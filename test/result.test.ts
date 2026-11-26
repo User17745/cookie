@@ -146,6 +146,27 @@ describe("Slack blocks", () => {
     expect(chunks.at(-1)!.endsWith("That's it.")).toBe(true);
   });
 
+  it("always finishes on code with one long unbroken line, an opener with a space, or a huge opener", { timeout: 2000 }, () => {
+    const inputs = [
+      "```ts\n  " + "x".repeat(4000) + "\n```", // a space, then nothing to break at
+      "``` ts\n" + "y".repeat(4000) + "\n```", // a space inside the opener line
+    ];
+    // An opener line longer than a whole section can't stay whole: it just has to finish and fit.
+    expect(chunkText("```" + "z".repeat(3000) + "\n" + "w ".repeat(2000) + "\n```").every((c) => c.length <= 2900)).toBe(true);
+    // Random mixes of fences, spaces, newlines and long runs.
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const bits = ["\n```\n", "\n```ts\n", "\n``` js\n", "\n", " ", "\n\n", "a".repeat(700), "b", "  indented"];
+    for (let n = 0; n < 200; n++) inputs.push(Array.from({ length: 40 }, () => bits[Math.floor(rnd() * bits.length)]).join(""));
+    for (const input of inputs) {
+      const chunks = chunkText(input);
+      expect(chunks.every((c) => c.length <= 2900)).toBe(true);
+      // Nothing but whitespace and fence lines is added or lost.
+      const content = (s: string) => s.split("\n").filter((l) => !/^\s*```/.test(l)).join("").replace(/\s/g, "");
+      expect(content(chunks.join("\n"))).toBe(content(input));
+    }
+  });
+
   it("splits text without code blocks as before", () => {
     const words = Array.from({ length: 1200 }, (_, i) => `word${i}`).join(" ");
     const chunks = chunkText(words);
