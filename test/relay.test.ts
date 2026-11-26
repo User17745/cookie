@@ -119,7 +119,7 @@ describe("relay", () => {
 
   afterEach(async () => {
     for (const c of clients.splice(0)) c.stop();
-    relay.stop();
+    await relay.stop();
     await new Promise((r) => server.close(r));
   });
 
@@ -264,7 +264,7 @@ describe("relay", () => {
       await slow.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "perfect", ts: ts() });
       await waitFor(() => slack.of("reactions.add").length === 3);
       expect(slack.of("reactions.add").at(-1)!.args.name).toBe("+1");
-      slow.stop();
+      await slow.stop();
     });
 
     it("never routes someone else's message to a worker, and tells them how to set up (once a day)", async () => {
@@ -321,6 +321,15 @@ describe("relay", () => {
       await edit(SOLO, "channel", "note", `<@${BOT}> note`, "1700000100.000004");
       await new Promise((r) => setTimeout(r, 100));
       expect(w.got.requests).toHaveLength(1);
+    });
+
+    it("sends a channel mention still waiting in its batch when the relay stops", async () => {
+      const w = await pairPriya();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> check the build`, ts: ts() });
+      // Stopped before the batch's quiet window ends: the batch is flushed and must still be sent.
+      await relay.stop();
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages[0]!.text).toBe(`<@${BOT}> check the build`);
     });
 
     it("holds requests while the worker is offline, delivers on reconnect, and drops them after 2 minutes", async () => {
@@ -490,7 +499,7 @@ describe("relay", () => {
     const THREAD = "1700000000.000500";
     /** Rebuilds the relay with the follow-up ask on (it's off by default). */
     async function withFollowUps() {
-      relay.stop();
+      await relay.stop();
       await new Promise((r) => server.close(r));
       relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, followUpAsk: true });
       server = createServer();
@@ -601,7 +610,7 @@ describe("relay", () => {
     });
 
     it("can be turned off", async () => {
-      relay.stop();
+      await relay.stop();
       await new Promise((r) => server.close(r));
       relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, followUpAsk: false });
       server = createServer();
@@ -648,7 +657,7 @@ describe("relay", () => {
     const THREAD = "1700000000.000700";
     /** Rebuilds the relay with the form on, and pairs Priya with a worker that opens what it's sent. */
     async function withForm(save: (v: string) => boolean = () => true) {
-      relay.stop();
+      await relay.stop();
       await new Promise((r) => server.close(r));
       relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, secretForm: true });
       server = createServer();
@@ -745,7 +754,7 @@ describe("relay", () => {
     });
 
     it("is refused, and off in hello, when the relay has the form off", async () => {
-      relay.stop();
+      await relay.stop();
       await new Promise((r) => server.close(r));
       relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, secretForm: false });
       server = createServer();

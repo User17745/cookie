@@ -126,7 +126,8 @@ async function start(): Promise<void> {
 
   const stop = async (signal: string) => {
     console.log(`[relay] ${signal}: stopping`);
-    relay.stop();
+    // Sends batches still being collected before anything closes (sending needs Slack and the db).
+    await relay.stop();
     server.close();
     await app.stop();
     db.close();

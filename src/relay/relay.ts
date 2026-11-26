@@ -83,6 +83,8 @@ const ADDRESSES_OTHERS = (botUserId: string) => new RegExp(`<@(?!${botUserId}>)[
 const MEMBERS_TTL_MS = 2 * 60_000;
 const SOLO_TTL_MS = 10 * 60_000;
 const PING_MS = 30_000;
+/** On shutdown, how long to wait for batches still being sent before closing worker connections. */
+const STOP_WAIT_MS = 10_000;
 const MAX_FILE = 50 * 1024 * 1024;
 /** A file posted this soon after its owner's labelled message in the same thread needs no label of its own. */
 const LABEL_COVERS_MS = 10 * 60_000;
@@ -153,6 +155,8 @@ export class Relay {
   readonly #noticed = new Set<string>();
   readonly #pairAttempts = new Map<string, number[]>();
   readonly #batcher: Batcher;
+  /** Closed batches on their way to a worker; `stop` waits for these. */
+  readonly #delivering = new Set<Promise<void>>();
   /** When each owner's worker last posted in a thread: `${channel}:${thread_ts}:${owner}` → time. */
   readonly #lastReply = new Map<string, number>();
   /** The thread each worker post sits in (`${channel}:${ts}` → thread_ts), so an update counts as a reply there. */
@@ -181,7 +185,12 @@ export class Relay {
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
     this.#signatureEmoji = opts.signatureEmoji;
     this.#o.db.allow(opts.adminId);
-    this.#batcher = new Batcher(opts.quietMs, (owner, trigger, messages) => void this.#deliver(owner, trigger, messages));
+    this.#batcher = new Batcher(opts.quietMs, (owner, trigger, messages) => {
+      const p = this.#deliver(owner, trigger, messages);
+      const done = () => void this.#delivering.delete(p);
+      this.#delivering.add(p);
+      p.then(done, done);
+    });
     this.#maybe = new BurstCollector<SlackMessage>(
       (m) => quietWindowFor(m.text ?? "", opts.quietMs),
       (key, messages) => void this.#askAbout(key, messages),
@@ -198,12 +207,22 @@ export class Relay {
     this.#timers.push(setInterval(() => void this.sweep(), 10_000));
   }
 
-  stop(): void {
+  /**
+   * Sends every batch still being collected, waits (up to `maxWaitMs`) for those sends to finish,
+   * then closes the worker connections. Safe to call twice.
+   */
+  async stop(maxWaitMs = STOP_WAIT_MS): Promise<void> {
     for (const t of this.#timers) clearInterval(t);
     this.#timers = [];
     this.#batcher.flushAll();
     // Untagged messages are only ever asked about, never sent; on shutdown they're dropped.
     this.#maybe.discardAll();
+    // A channel batch checks who's in the channel before it's sent, so it isn't sent yet: wait for it.
+    if (this.#delivering.size) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.allSettled([...this.#delivering]), new Promise((r) => (timer = setTimeout(r, maxWaitMs)))]);
+      clearTimeout(timer);
+    }
     for (const c of this.#conns.values()) c.ws.close(1001);
     for (const ws of this.#pairing.values()) ws.close(1001);
     this.#wss.close();
