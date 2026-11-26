@@ -106,6 +106,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       slack,
       settings: cfg.github,
       ownerId: () => identity().ownerId,
+      widgets: () => widgets,
     });
   }
   // Jira (docs/JIRA.md): on when JIRA_PROFILE and JIRA_PROJECTS are set.
@@ -193,8 +194,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
     },
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
-    // Buttons and the Home tab: only Jira uses them so far.
-    onAction: (event) => void parts?.jira?.onAction(event),
+    // Buttons: GitHub's (the PR card and pings) and Jira's; the Home tab is Jira's.
+    onAction: (event) => void (GithubWatcher.handles(event.action) ? parts?.github?.onAction(event) : parts?.jira?.onAction(event)),
     onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome()).catch(() => {})),
     onRequest: (req) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.

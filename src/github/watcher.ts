@@ -14,7 +14,9 @@ import type { GhComment, GhPort } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
 import type { GithubStore, Origin, Watch } from "./store.ts";
-import { ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerMessage, triggerNote } from "./text.ts";
+import { cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerMessage, triggerNote } from "./text.ts";
+import { GH_BUTTONS, type GhCommand } from "./text.ts";
+import type { Widget, WidgetAction, WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
 
 export interface GithubSettings {
@@ -28,8 +30,9 @@ export interface GithubSettings {
 
 /** What the watcher needs from Slack (the SlackAdapter has all of it). */
 export interface GithubSlack {
-  post(channel: string, threadTs: string | null, text: string, opts?: { broadcast?: boolean }): Promise<string | undefined>;
-  update(channel: string, ts: string, text: string): Promise<void>;
+  post(channel: string, threadTs: string | null, text: string, opts?: { broadcast?: boolean; footer?: string; widget?: Widget }): Promise<string | undefined>;
+  /** Without `widget`, buttons on the message are removed. */
+  update(channel: string, ts: string, text: string, widget?: Widget, footer?: string): Promise<void>;
   openDm(userId: string): Promise<string | undefined>;
   userName(userId: string): Promise<string>;
 }
@@ -37,6 +40,8 @@ export interface GithubSlack {
 /** What the watcher needs from the supervisor. */
 export interface GithubRuns {
   submitAuto(row: RequestRow, prompt: string): Promise<boolean>;
+  /** Runs a failed turn again (the `retry` reply). */
+  retry(row: RequestRow): Promise<void>;
   submitNew(input: NewRequestInput): Promise<RequestRow>;
   submitFollowUp(row: RequestRow, requester: Requester, messages: string[], attachments?: string[], since?: Array<{ who: string; text: string }>, source?: "slack" | "github"): Promise<void>;
   outputsDir(requestId: string): string;
@@ -51,6 +56,8 @@ export interface WatcherDeps {
   settings: GithubSettings;
   /** The owner's Slack user ID. */
   ownerId: () => string;
+  /** True when the relay renders buttons (src/slack/widgets.ts); otherwise typed replies only. */
+  widgets?: () => boolean;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -70,6 +77,8 @@ const RERUN_WAIT_MS = 3 * 60_000;
 /** A /cook older than this when first seen (e.g. written while the laptop slept for a day) is skipped. */
 const TRIGGER_MAX_AGE_MS = 6 * 3600_000;
 const COMMANDS = /^(pause|resume|rerun|ready)[.!]?$/i;
+/** Widget actions for GitHub buttons are "gh_" plus the command (see WIDGET_ACTIONS). */
+const ACTION_PREFIX = "gh_";
 
 export class GithubWatcher implements SupervisorHooks {
   readonly #d: Required<WatcherDeps>;
@@ -78,9 +87,13 @@ export class GithubWatcher implements SupervisorHooks {
   #flushing = false;
   /** Latest snapshot per PR (to know which reviewer wrote a finding when the agent reports on it). */
   readonly #snaps = new Map<string, PrSnapshot>();
+  /** Button presses in progress, per conversation (see onAction). */
+  readonly #lanes = new Map<string, Promise<void>>();
+  /** Pings with buttons, by message ts: their text, to rewrite with what a press did. */
+  readonly #pings = new Map<string, string>();
 
   constructor(deps: WatcherDeps) {
-    this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), ...deps };
+    this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), widgets: () => false, ...deps };
   }
 
   /** The owner's GitHub login (cached once known). */
@@ -231,13 +244,21 @@ export class GithubWatcher implements SupervisorHooks {
     if (this.#d.gstore.watch(requestId)) this.#d.gstore.updateWatch(requestId, { paused: 1 });
   }
 
-  /** A one-word command in a conversation with a PR. Returns the reply, or null if it isn't one. */
+  /**
+   * A one-word command in a conversation with a PR (typed, or a button). Returns the reply, or null
+   * if it isn't one. The card is redrawn, so its buttons match what's true now.
+   */
   async command(row: RequestRow, text: string): Promise<string | null> {
     const m = COMMANDS.exec(text.trim());
     const watch = this.#d.gstore.watch(row.id);
     if (!m || !watch) return null;
+    const reply = await this.#run(row, watch, m[1]!.toLowerCase());
+    await this.#redraw(row);
+    return reply;
+  }
+
+  async #run(row: RequestRow, watch: Watch, word: string): Promise<string> {
     const { gstore, gh, settings } = this.#d;
-    const word = m[1]!.toLowerCase();
     if (word === "pause") {
       gstore.updateWatch(row.id, { paused: 1 });
       return ghLines.paused;
@@ -251,18 +272,106 @@ export class GithubWatcher implements SupervisorHooks {
     }
     try {
       const snap = await gh.pr(watch.prUrl, settings.bots);
+      this.#snaps.set(watch.prUrl, snap);
       if (word === "rerun") {
         const ids = runIdsOf(snap.checks.filter((c) => isFailing(c.state)).map((c) => c.url));
-        if (ids.length) await gh.rerunFailed(parsePrUrl(watch.prUrl)!.repo, ids);
+        if (ids.length) {
+          await gh.rerunFailed(parsePrUrl(watch.prUrl)!.repo, ids);
+          this.#snaps.set(watch.prUrl, { ...snap, ci: "PENDING" });
+        }
         return ghLines.rerun(ids.length);
       }
       if (!snap.isDraft) return ghLines.alreadyReady;
       await gh.ready(watch.prUrl);
+      this.#snaps.set(watch.prUrl, { ...snap, isDraft: false });
       return ghLines.markedReady;
     } catch (err) {
       this.#d.log(`${word} on ${watch.prUrl} failed`, err);
       return ghLines.commandFailed(word === "rerun" ? "rerun CI" : "mark it ready");
     }
+  }
+
+  /** True for the widget actions this watcher handles (the rest are Jira's). */
+  static handles(action: string): boolean {
+    return action.startsWith(ACTION_PREFIX);
+  }
+
+  /**
+   * The owner pressed a button on the card or a ping. The relay checked who pressed it; the
+   * conversation is checked again here. Presses on one conversation run one at a time, so a double
+   * click acts once. The reply goes in the thread, as for a typed command; on a ping, the ping's
+   * buttons are replaced with it instead, so an old ping can't be pressed twice.
+   */
+  async onAction(ev: WidgetEvent): Promise<void> {
+    const m = /^gh:([\w-]{1,64}):(\d{1,9})$/.exec(ev.ref);
+    const command = ev.action.slice(ACTION_PREFIX.length) as GhCommand;
+    const row = m ? this.#d.store.get(m[1]!) : undefined;
+    if (!m || !row || !Object.hasOwn(GH_BUTTONS, command) || row.requesterId !== this.#d.ownerId() || (ev.channel && ev.channel !== row.channel)) {
+      this.#d.log(`ignored a button (${ev.action} ${ev.ref}): not one of this owner's conversations`);
+      return;
+    }
+    const prev = this.#lanes.get(row.id) ?? Promise.resolve();
+    const run = prev.then(() => this.#press(row, command, Number(m[2]), ev.ts)).catch((err) => this.#d.log(`button ${command} on ${row.id} failed`, err));
+    this.#lanes.set(row.id, run);
+    await run;
+    if (this.#lanes.get(row.id) === run) this.#lanes.delete(row.id);
+  }
+
+  async #press(row: RequestRow, command: GhCommand, pr: number, ts: string | undefined): Promise<void> {
+    const { gstore, slack } = this.#d;
+    const watch = gstore.watch(row.id);
+    const pingText = ts ? this.#pings.get(ts) : undefined;
+    let reply: string;
+    // A stale button: another PR is watched in this conversation now, or this one is merged or closed.
+    if (!watch || parsePrUrl(watch.prUrl)?.number !== pr || (watch.state && watch.state !== "OPEN")) reply = ghLines.buttonStale;
+    else if (command === "retry") {
+      const cur = this.#d.store.get(row.id) ?? row;
+      if (cur.status !== "failed") reply = ghLines.nothingToRetry;
+      else {
+        await this.#d.runs.retry(cur);
+        reply = ghLines.retrying;
+      }
+      await this.#redraw(row);
+    } else {
+      reply = (await this.command(row, command)) ?? ghLines.buttonStale;
+    }
+    if (ts && pingText) {
+      this.#pings.delete(ts);
+      const shown = await slack
+        .update(row.channel, ts, ghLines.done(pingText, reply))
+        .then(() => true)
+        .catch(() => false);
+      if (shown) return;
+    }
+    await slack.post(row.channel, anchorOf(row), reply).catch((err) => this.#d.log(`couldn't post a button's reply on ${row.id}`, err));
+  }
+
+  /** Redraws the card from the last snapshot (after a command), if there is one. */
+  async #redraw(row: RequestRow): Promise<void> {
+    const fresh = this.#d.store.get(row.id) ?? row;
+    const w = this.#d.gstore.watch(row.id);
+    const snap = w && this.#snaps.get(w.prUrl);
+    if (!w?.cardTs || !snap) return;
+    await this.#card(fresh, w, snap, this.#mine(fresh, w, snap, await this.viewer()), false, false);
+  }
+
+  /**
+   * Auto-fix only on the owner's own PR, opened during this conversation (the agent's result names
+   * the PR, so it could name anyone's), or enrolled (the owner asked with a /cook on their own PR).
+   */
+  #mine(row: RequestRow, w: Watch, snap: PrSnapshot, viewer: string | null): boolean {
+    return !!viewer && snap.author?.toLowerCase() === viewer.toLowerCase() && (!!w.enrolled || (snap.createdAt ?? 0) >= row.createdAt - 60_000);
+  }
+
+  /** Buttons for a message about this conversation's PR, when the relay renders them. */
+  #buttons(row: RequestRow, prUrl: string, commands: GhCommand[]): Widget | undefined {
+    const pr = parsePrUrl(prUrl);
+    if (!pr || !commands.length || !this.#d.widgets()) return undefined;
+    const ref = `gh:${row.id}:${pr.number}`;
+    return {
+      buttons: commands.map((c) => ({ action: `${ACTION_PREFIX}${c}` as WidgetAction, label: GH_BUTTONS[c].label, ref, ...(GH_BUTTONS[c].style ? { style: GH_BUTTONS[c].style } : {}) })),
+      links: [{ label: "Open on GitHub ↗", url: `https://github.com/${pr.repo}/pull/${pr.number}` }],
+    };
   }
 
   // ---- Polling --------------------------------------------------------------------------------
@@ -301,11 +410,14 @@ export class GithubWatcher implements SupervisorHooks {
     }
   }
 
-  async #checkPr(row: RequestRow, w: Watch): Promise<void> {
+  async #checkPr(row: RequestRow, watch: Watch): Promise<void> {
     const { gh, gstore, settings } = this.#d;
     const viewer = await this.viewer();
-    const snap = await gh.pr(w.prUrl, settings.bots);
-    this.#snaps.set(w.prUrl, snap);
+    const snap = await gh.pr(watch.prUrl, settings.bots);
+    this.#snaps.set(watch.prUrl, snap);
+    // Read again after waiting on GitHub: a command (typed or a button) may have changed it meanwhile,
+    // and acting on the old copy would undo it (a resumed PR stuck again, a paused one fixed anyway).
+    const w = gstore.watch(row.id) ?? watch;
     const now = this.#d.now();
     const head = snap.headSha;
     const patch: Partial<Watch> = { state: snap.state };
@@ -325,10 +437,7 @@ export class GithubWatcher implements SupervisorHooks {
       Object.assign(patch, { baseline: 0, readySha: head, ...(isFailing(snap.ci) ? { ciSha: head, ciRerun: 2, stuck: `nofix:${head}` } : {}) });
     }
 
-    // Auto-fix only on the owner's own PR, opened during this conversation (the agent's result
-    // names the PR, so it could name anyone's).
-    // (or enrolled: the owner asked for it with a /cook on their own PR).
-    const mine = !!viewer && snap.author?.toLowerCase() === viewer.toLowerCase() && (!!w.enrolled || (snap.createdAt ?? 0) >= row.createdAt - 60_000);
+    const mine = this.#mine(row, w, snap, viewer);
 
     if (snap.state !== "OPEN") {
       await this.#card(row, { ...w, ...patch }, snap, mine, false, firstLook);
@@ -358,7 +467,7 @@ export class GithubWatcher implements SupervisorHooks {
       if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
-          if (w.stuck === "rounds" || (await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds)))) patch.stuck = "rounds";
+          if (w.stuck === "rounds" || (await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds), this.#buttons(row, snap.url, ["resume"])))) patch.stuck = "rounds";
         } else if (!major && w.polish >= MAX_POLISH) {
           // Minor findings after the polish turns are used up: left for the owner (listed when ready).
           gstore.markSeen(...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`));
@@ -391,7 +500,7 @@ export class GithubWatcher implements SupervisorHooks {
     const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
     if (mine && idle && !started && !w.paused && w.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
       const open = openList(snap, gstore.findings(snap.url));
-      if (await this.#ping(row, ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered))) patch.readySha = head;
+      if (await this.#ping(row, ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered), this.#buttons(row, snap.url, snap.isDraft ? ["ready"] : []))) patch.readySha = head;
     }
 
     await this.#card(row, { ...w, ...patch }, snap, mine, started, firstLook);
@@ -434,11 +543,11 @@ export class GithubWatcher implements SupervisorHooks {
       // A fix turn on this commit couldn't start (the owner was told): not again every minute.
       if (w.stuck === `nofix:${snap.headSha}`) return false;
       if (failing.every((c) => isInfraFailure(c.state))) {
-        if (w.stuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name))))) patch.stuck = `infra:${snap.headSha}`;
+        if (w.stuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name)), this.#buttons(row, snap.url, ["rerun"])))) patch.stuck = `infra:${snap.headSha}`;
         return false;
       }
       if (w.ciFixes >= settings.maxCiFixes) {
-        if (w.stuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes)))) patch.stuck = "ci";
+        if (w.stuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes), this.#buttons(row, snap.url, ["resume"])))) patch.stuck = "ci";
         return false;
       }
       const prompt = ciPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap });
@@ -450,7 +559,7 @@ export class GithubWatcher implements SupervisorHooks {
       return true;
     }
     // Stage 2: a fix turn ran on this commit and pushed nothing (no new commit): say why, once.
-    if (w.stuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note)))) patch.stuck = `nofix:${snap.headSha}`;
+    if (w.stuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note), this.#buttons(row, snap.url, ["rerun"])))) patch.stuck = `nofix:${snap.headSha}`;
     return false;
   }
 
@@ -578,19 +687,25 @@ export class GithubWatcher implements SupervisorHooks {
     const working = origin && origin.kind !== "trigger" && (starting || row.status === "running" || row.status === "queued") ? origin.kind : null;
     // The Jira work puts the ticket on the conversation (jiraKey); without it, a key in the branch or title.
     const ticket = (row as RequestRow & { jiraKey?: string | null }).jiraKey ?? ticketKey(snap);
-    const text = `<@${row.requesterId}> ${renderCard({ snap, watch: w, outcomes: gstore.findings(snap.url), working, maxRounds: settings.maxRounds, ticket, mine })}`;
-    if (text === w.cardText) return;
+    const input = { snap, watch: w, outcomes: gstore.findings(snap.url), working, maxRounds: settings.maxRounds, ticket, mine };
+    const text = `<@${row.requesterId}> ${renderCard(input)}`;
+    const controls = cardControls(input);
+    // Someone else's PR (only watched) gets no buttons, not even the link: the card has the link.
+    const buttons = this.#buttons(row, snap.url, controls.commands);
+    const key = JSON.stringify([text, controls.footer, buttons ? controls.commands : null]);
+    if (key === w.cardKey || (!w.cardKey && text === w.cardText && !w.cardTs)) return;
     // A PR that was open before GitHub support: no card until something changes on it.
     if (!w.cardTs && firstLook) {
-      gstore.updateWatch(row.id, { cardText: text });
+      gstore.updateWatch(row.id, { cardText: text, cardKey: key });
       return;
     }
     try {
       let cardTs = w.cardTs;
-      if (cardTs) await slack.update(row.channel, cardTs, text);
+      const footer = controls.footer || undefined;
+      if (cardTs) await slack.update(row.channel, cardTs, text, buttons, footer);
       // The card announces the PR: in a channel it's also sent to the channel, as that message was.
-      else cardTs = (await slack.post(row.channel, anchorOf(row), text, { broadcast: row.channelKind !== "dm" })) ?? null;
-      gstore.updateWatch(row.id, { cardText: text, cardTs });
+      else cardTs = (await slack.post(row.channel, anchorOf(row), text, { footer, widget: buttons, broadcast: row.channelKind !== "dm" })) ?? null;
+      gstore.updateWatch(row.id, { cardText: text, cardKey: key, cardTs });
     } catch (err) {
       this.#d.log(`card update failed for ${row.id}`, err);
     }
@@ -603,9 +718,13 @@ export class GithubWatcher implements SupervisorHooks {
     await this.#d.slack.update(row.channel, old.cardTs, `${old.cardText}\n${ghLines.retired}`).catch(() => {});
   }
 
-  async #ping(row: RequestRow, text: string): Promise<boolean> {
+  async #ping(row: RequestRow, text: string, widget?: Widget): Promise<boolean> {
     try {
-      return !!(await this.#d.slack.post(row.channel, anchorOf(row), text));
+      const ts = await this.#d.slack.post(row.channel, anchorOf(row), text, widget ? { widget } : {});
+      // Kept so a press can rewrite the ping with what happened (in memory: after a restart, the
+      // relay's buttons have expired anyway).
+      if (ts && widget) this.#pings.set(ts, text);
+      return !!ts;
     } catch (err) {
       this.#d.log(`ping failed for ${row.id}`, err);
       return false;

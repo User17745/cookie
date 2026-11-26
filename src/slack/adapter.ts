@@ -76,9 +76,9 @@ export class SlackAdapter implements SlackPort {
     await this.#t.call("relay.askSecret", { channel, thread_ts: threadTs, label, requestId });
   }
 
-  /** Edits a message. Without `widget`, any buttons on it are removed. */
-  async update(channel: string, ts: string, text: string, widget?: Widget) {
-    await this.#t.call("chat.update", { channel, ts, text, ...(widget ? { widget } : {}) });
+  /** Edits a message. Without `widget`, any buttons on it are removed; without `footer`, its footer. */
+  async update(channel: string, ts: string, text: string, widget?: Widget, footer?: string) {
+    await this.#t.call("chat.update", { channel, ts, text, ...(widget ? { widget } : {}), ...(footer ? { footer } : {}) });
   }
 
   /** The owner's Home tab (published for the owner only). */
