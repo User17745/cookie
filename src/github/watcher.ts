@@ -16,6 +16,7 @@ import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, tick
 import type { GithubStore, Origin, Watch } from "./store.ts";
 import { AUTO_REVIEW_ASK, autoReviewHead, cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, progressLines, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
 import type { PromptContext } from "../agent/prompt.ts";
+import { lines, renderTimeline } from "../copy/lines.ts";
 import { GH_BUTTONS, type GhCommand, type Signer } from "./text.ts";
 import type { Widget, WidgetAction, WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
@@ -65,10 +66,10 @@ export interface WatcherDeps {
 
 /** A GitHub post is retried with growing waits (1, 2, 4… up to 60 min) for this long, then the owner is told. */
 const OUTBOX_GIVE_UP_MS = 6 * 3600_000;
+/** Slack errors that mean a conversation's thread can't be posted in any more. */
+const LOST_CHANNEL = /\b(?:not_in_channel|channel_not_found|is_archived)\b/;
 /** How often the "working on it" comment on GitHub is edited with the agent's progress. */
 export const PROGRESS_EVERY_MS = 2 * 60_000;
-/** Steps shown in it (the latest ones). */
-const PROGRESS_STEPS_SHOWN = 6;
 /** Turns for minor findings only (not counted as review rounds). */
 const MAX_POLISH = 2;
 /** Ready waits this long after a new head commit, for the AI reviewers to start. */
@@ -108,6 +109,8 @@ export class GithubWatcher implements SupervisorHooks {
   readonly #pings = new Map<string, string>();
   /** When each closed PR was last read for a reopen, by conversation (in memory: a restart reads each once). */
   readonly #reopenChecks = new Map<string, number>();
+  /** "Working on it" comments that show the agent's steps already (the first step is shown at once). */
+  readonly #stepsShown = new Set<number>();
 
   constructor(deps: WatcherDeps) {
     this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), widgets: () => false, ...deps };
@@ -273,20 +276,23 @@ export class GithubWatcher implements SupervisorHooks {
 
   /**
    * The agent's progress on a /cook (or requested review) turn: its "working on it" comment on
-   * GitHub shows the steps so far, edited at most every PROGRESS_EVERY_MS.
+   * GitHub shows the steps so far, as the Slack status line does. Edited as soon as the first step
+   * arrives, then at most every PROGRESS_EVERY_MS.
    */
   async progress(row: RequestRow, info: { steps: readonly string[]; elapsedMs: number }): Promise<void> {
     const { gh, gstore } = this.#d;
     const o = gstore.origin(row.id);
     if (!o || o.kind !== "trigger" || o.joined || !o.progressId) return;
     const now = this.#d.now();
-    if (now - (o.progressAt ?? 0) < PROGRESS_EVERY_MS) return;
-    const steps = info.steps.slice(-PROGRESS_STEPS_SHOWN);
-    // No notes from the agent yet: just the minutes, like Slack's "still working".
-    const text = progressLines.update(Math.max(1, Math.round(info.elapsedMs / 60_000)), steps.map((s, i) => (i === steps.length - 1 ? `⏳ _${s}_` : `✅ ${s}`)).join("\n"));
+    const firstStep = info.steps.length > 0 && !this.#stepsShown.has(o.progressId);
+    if (!firstStep && now - (o.progressAt ?? 0) < PROGRESS_EVERY_MS) return;
+    const minutes = Math.max(1, Math.round(info.elapsedMs / 60_000));
+    // The same text as the Slack status line; with no notes from the agent yet, "still working".
+    const text = progressLines.update(info.steps.length ? renderTimeline(info.steps, minutes) : lines.stillWorking(minutes));
     const body = githubBody(text, await this.#sign(), { autoReview: !!o.auto });
     // Booked first: a slow or failing edit isn't tried again on every poll.
     gstore.setProgress(row.id, { progressAt: now });
+    if (info.steps.length) this.#stepsShown.add(o.progressId);
     if (!body) return;
     await gh.editComment(o.repo, o.progressKind ?? "issue", o.progressId, body).catch((err) => this.#d.log(`progress on ${o.repo}#${o.number} not updated`, err));
   }
@@ -1067,18 +1073,27 @@ export class GithubWatcher implements SupervisorHooks {
     const { gh, gstore, store, runs, slack } = this.#d;
     const ownerId = this.#d.ownerId();
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
-    const row = requestId ? store.get(requestId) : undefined;
+    let row = requestId ? store.get(requestId) : undefined;
     const origin = { kind: "trigger" as const, repo: c.repo, number: c.number, commentId: c.id, commentKind: c.kind };
     const ackKey = `ack:comment:${c.kind}:${c.id}`;
 
-    if (row) {
+    if (row && !acked) {
       // Seen straight away (👀, and the comment copied into the Slack thread), even while busy.
-      if (!acked) {
-        await gh.react(c.repo, c, "eyes").catch(() => {});
-        const busy = row.status === "running" || row.status === "queued";
+      const busy = row.status === "running" || row.status === "queued";
+      try {
         await slack.post(row.channel, anchorOf(row), triggerNote({ url: c.url, repo: c.repo, number: c.number, text, busy, linkOnly: row.channelKind !== "dm" }));
+        await gh.react(c.repo, c, "eyes").catch(() => {});
         gstore.markSeen(ackKey);
+      } catch (err) {
+        if (!LOST_CHANNEL.test(String(err))) throw err;
+        // Its Slack thread can't be reached any more (the bot or the owner left that channel, or it
+        // was archived): a new conversation in the owner's DM takes over this issue or PR.
+        this.#d.log(`/cook on ${c.url}: ${row.id}'s Slack thread can't be reached (${String(err)}), starting a new conversation`);
+        if (gstore.watch(row.id)?.prUrl.toLowerCase() === `https://github.com/${c.repo}/pull/${c.number}`.toLowerCase()) gstore.dropWatch(row.id);
+        row = undefined;
       }
+    }
+    if (row) {
       if (row.status === "running" || row.status === "queued") return false;
       // A failed review turn kept for `retry`: the owner's /cook moves on from it, as a Slack message
       // does (ownerJoined), so the card offers no Retry and its findings go to a fresh turn later.

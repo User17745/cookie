@@ -99,14 +99,18 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
        people there may not have access to the repo. That holds when the turn fails or asks you
        something too.
      - If the agent is busy, the turn runs as soon as it's free.
+     - If that conversation's Slack thread can't be reached any more (you or the bot left the
+       channel, or it was archived), a new conversation starts in your DM instead, and the PR is
+       watched from there.
    - Anywhere else, a new conversation starts in your DM with Cookie. The prompt is a short ask with
      the link ("Can you please check this GitHub issue <link>?") and `For you:` with your comment; the agent reads the rest
      with `gh`. The `github-issue-support` skill has it check the issue is valid first, then fix it in
      a draft PR that says `Closes #N` (which gets the card and review handling), or say why not.
    - **"Working on it" on GitHub.** When the turn is queued, the worker posts a comment there (or a
-     reply in the review thread you wrote in): "🍪 Working on it". Every 2 minutes at most, it's
-     edited to show the agent's steps so far, the same ones as the Slack status line, which is
-     masked like every other post. This happens in a channel conversation too, where Slack has no
+     reply in the review thread you wrote in): "🍪 Working on it". It's edited to show the
+     same text as the Slack status line (the current step on top with the minutes, then the
+     finished ones, latest first), masked like every other post. The agent's first step shows
+     straight away; after that it's edited at most every 2 minutes. This happens in a channel conversation too, where Slack has no
      status line.
    - The answer then replaces that comment, so a `/cook` leaves one comment. Slack gets it too.
      - If the turn fails or you stop it, the comment says so. `retry` edits the same comment again.
