@@ -193,16 +193,16 @@ export class GithubWatcher implements SupervisorHooks {
     const watch = gstore.watch(row.id);
     // A CI turn that failed or asked the owner something already tagged them: no second "not fixed" ping.
     const toldOwner = origin.kind === "ci" && (!info.result || info.result.status === "failed" || info.result.status === "needs_input");
-    if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { stuck: `nofix:${watch.headSha}` } : {}) });
+    if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { ciStuck: `nofix:${watch.headSha}` } : {}) });
     if (origin.kind === "review") {
       const items = JSON.parse(origin.items ?? "[]") as string[];
       if (!info.result || info.result.status === "failed") {
         // A review turn that failed, crashed, or never started (the owner was tagged with why; the card
         // says what to reply). It isn't run
         // again by itself: a failing agent would ping every minute. Its findings count as not handled
-        // again (so nothing is lost, and Ready waits), the budget it used is given back, and automatic
-        // review fixes on this PR wait for `retry` (this turn again, still quiet) or `resume` (a
-        // fresh one). CI fixes carry on.
+        // again (so nothing is lost, and Ready waits), the budget it used is given back, and every
+        // automatic fix on this PR, CI included, waits for `retry` (this turn again, still quiet) or
+        // `resume` (a fresh one).
         gstore.unsee(...items);
         gstore.setOrigin(origin);
         if (watch) {
@@ -290,7 +290,7 @@ export class GithubWatcher implements SupervisorHooks {
       // A failed review turn's findings go to a fresh turn.
       const o = gstore.origin(row.id);
       if (o?.kind === "review" && row.status !== "running" && row.status !== "queued") gstore.clearOrigin(row.id);
-      gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null });
+      gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null, ciStuck: null });
       return ghLines.resumed(settings.maxRounds);
     }
     try {
@@ -458,7 +458,7 @@ export class GithubWatcher implements SupervisorHooks {
         ...snap.changesRequested.map((r) => `human:${r.id}`),
       );
       // Red CI from before: left alone, silently, until a new commit.
-      Object.assign(patch, { baseline: 0, readySha: head, ...(isFailing(snap.ci) ? { ciSha: head, ciRerun: 2, stuck: `nofix:${head}` } : {}) });
+      Object.assign(patch, { baseline: 0, readySha: head, ...(isFailing(snap.ci) ? { ciSha: head, ciRerun: 2, ciStuck: `nofix:${head}` } : {}) });
     }
 
     const mine = this.#mine(row, w, snap, viewer);
@@ -484,6 +484,7 @@ export class GithubWatcher implements SupervisorHooks {
     // Something new to look at, or CI went red: the next "ready" is worth saying again.
     if (fresh.length || bodyReviews.length || isFailing(snap.ci)) patch.readySha = null;
     let started = false;
+    let cur = w;
 
     // A failed review turn holds every automatic fix on the PR until `retry` or `resume`, so nothing
     // replaces the turn `retry` would run.
@@ -512,7 +513,10 @@ export class GithubWatcher implements SupervisorHooks {
           }
         }
       }
-      if (!started && isFailing(snap.ci)) started = await this.#handleCi(row, w, snap, patch, now);
+      // Read again: a review turn that failed to start just now already ended (afterReply set
+      // "failed"), and then CI waits too, as for any failed review turn.
+      cur = gstore.watch(row.id) ?? w;
+      if (!started && cur.stuck !== "failed" && isFailing(snap.ci)) started = await this.#handleCi(row, cur, snap, patch, now);
     }
 
     // Ready: green CI, every AI finding handled, the reviewers had their look at this commit. Said
@@ -521,13 +525,13 @@ export class GithubWatcher implements SupervisorHooks {
     // No AI review yet at all: give the reviewers longer to start.
     const caughtUp = !snap.botReviews.length ? waited >= READY_NO_REVIEW_MS : botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
     const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
-    const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
-    if (mine && idle && !started && !w.paused && w.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
+    const readySaid = patch.readySha !== undefined ? patch.readySha : cur.readySha;
+    if (mine && idle && !started && !cur.paused && cur.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
       const open = openList(snap, gstore.findings(snap.url));
       if (await this.#ping(row, ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered), this.#buttons(row, snap.url, snap.isDraft ? ["ready"] : []))) patch.readySha = head;
     }
 
-    await this.#card(row, { ...w, ...patch }, snap, mine, started, firstLook);
+    await this.#card(row, { ...cur, ...patch }, snap, mine, started, firstLook);
     gstore.updateWatch(row.id, patch);
   }
 
@@ -546,7 +550,7 @@ export class GithubWatcher implements SupervisorHooks {
 
     // Also failing on the base branch: not this PR's fault.
     if (failing.length && failing.every((c) => snap.baseFailing.includes(c.name))) {
-      if (w.stuck === `base:${snap.headSha}` || (await this.#ping(row, ghLines.baseRed(who, snap.url, failing.map((c) => c.name))))) patch.stuck = `base:${snap.headSha}`;
+      if (w.ciStuck === `base:${snap.headSha}` || (await this.#ping(row, ghLines.baseRed(who, snap.url, failing.map((c) => c.name))))) patch.ciStuck = `base:${snap.headSha}`;
       return false;
     }
     if (stage === 0) {
@@ -565,25 +569,25 @@ export class GithubWatcher implements SupervisorHooks {
     if (stage === 1) {
       if (now - (ciAt ?? 0) < RERUN_WAIT_MS) return false;
       // A fix turn on this commit couldn't start (the owner was told): not again every minute.
-      if (w.stuck === `nofix:${snap.headSha}`) return false;
+      if (w.ciStuck === `nofix:${snap.headSha}`) return false;
       if (failing.every((c) => isInfraFailure(c.state))) {
-        if (w.stuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name)), this.#buttons(row, snap.url, ["rerun"])))) patch.stuck = `infra:${snap.headSha}`;
+        if (w.ciStuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name)), this.#buttons(row, snap.url, ["rerun"])))) patch.ciStuck = `infra:${snap.headSha}`;
         return false;
       }
       if (w.ciFixes >= settings.maxCiFixes) {
-        if (w.stuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes), this.#buttons(row, snap.url, ["resume"])))) patch.stuck = "ci";
+        if (w.ciStuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes), this.#buttons(row, snap.url, ["resume"])))) patch.ciStuck = "ci";
         return false;
       }
       const prompt = ciPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap });
       const how = await this.#auto(row, "ci", snap, prompt);
       // Never reached the agent: the owner was tagged with why; don't try again on this commit.
-      if (how === "failed") patch.stuck = `nofix:${snap.headSha}`;
+      if (how === "failed") patch.ciStuck = `nofix:${snap.headSha}`;
       if (how !== "started") return false;
       Object.assign(patch, { ciRerun: 2, ciFixes: w.ciFixes + 1 });
       return true;
     }
     // Stage 2: a fix turn ran on this commit and pushed nothing (no new commit): say why, once.
-    if (w.stuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note), this.#buttons(row, snap.url, ["rerun"])))) patch.stuck = `nofix:${snap.headSha}`;
+    if (w.ciStuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note), this.#buttons(row, snap.url, ["rerun"])))) patch.ciStuck = `nofix:${snap.headSha}`;
     return false;
   }
 

@@ -190,6 +190,23 @@ describe("GithubStore", () => {
     g.addWatch("r", PR, false);
     expect(g.updateWatch("r", { lastAuto: "ci" }).lastAuto).toBe("ci");
   });
+
+  it("moves CI's stuck values from an older database to their own column, once", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "gh-store-")), "w.db");
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE gh_watch (requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, stuck TEXT, updatedAt INTEGER NOT NULL);`);
+    old.exec(`INSERT INTO gh_watch VALUES ('a', '${PR}', 'base:h1', 0), ('b', '${PR}', 'rounds', 0), ('c', '${PR}', 'failed', 0), ('d', '${PR}', 'ci', 0)`);
+    old.close();
+    new GithubStore(file).close();
+    const g = new GithubStore(file);
+    expect(["a", "b", "c", "d"].map((id) => [g.watch(id)!.stuck, g.watch(id)!.ciStuck])).toEqual([
+      [null, "base:h1"],
+      ["rounds", null],
+      ["failed", null],
+      [null, "ci"],
+    ]);
+  });
 });
 
 describe("combineHooks", () => {
@@ -721,7 +738,7 @@ describe("GithubWatcher", () => {
     expect(runs.autos).toHaveLength(0);
   });
 
-  it("says the PR is ready once per commit, after the reviewers had their look", async () => {
+  it("says the PR is ready once, after the reviewers had their look", async () => {
     await w.announcePr(row, PR);
     gh.snap.ci = "SUCCESS";
     gh.snap.botReviews = [{ id: 1, bot: "coderabbitai", state: "COMMENTED", body: "", commit: "h1" }];
@@ -1467,6 +1484,20 @@ describe("GithubWatcher", () => {
     expect(slack.updates.find((u) => u.ts === firstCard)!.text).toContain("No longer watched");
   });
 
+  it("with the round budget used up and CI red on the base branch, says each once", async () => {
+    await w.announcePr(row, PR);
+    gstore.updateWatch("r1", { rounds: 2 });
+    gh.snap.findings = [finding()];
+    gh.snap.ci = "FAILURE";
+    gh.snap.checks = [{ name: "lint", state: "FAILURE", url: null }];
+    gh.snap.baseFailing = ["lint"];
+    for (let i = 0; i < 3; i++) await w.poll();
+    expect(runs.autos).toHaveLength(0);
+    expect(slack.posts.filter((p) => p.text.includes("keep finding things"))).toHaveLength(1);
+    expect(slack.posts.filter((p) => p.text.includes("also fails on the base branch"))).toHaveLength(1);
+    expect(gstore.watch("r1")!.stuck).toBe("rounds");
+  });
+
   describe("review requests (GITHUB_AUTO_REVIEW)", () => {
     const auto = () =>
       new GithubWatcher({ gh, gstore, store, runs, slack, settings: { bots: BOTS, autoReview: true, maxRounds: 2, maxCiFixes: 2 }, ownerId: () => "U1", now: () => now, log: () => {} });
@@ -1942,7 +1973,60 @@ class SupT3 implements T3Port {
   }
 }
 
+/** A real Supervisor wired to a watcher, with an idle conversation that opened PR. */
+async function supWorld() {
+  let now = 5_000_000;
+  const store = new Store(":memory:", () => now);
+  const gstore = new GithubStore(":memory:", () => now);
+  const gh = new FakeGh();
+  gh.snap.createdAt = now;
+  const slack = new SupSlack();
+  const t3 = new SupT3();
+  let watcher: GithubWatcher;
+  const sup = new Supervisor({
+    config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-supw-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+    store,
+    t3,
+    slack,
+    usage: () => null,
+    now: () => now,
+    log: () => {},
+    hooks: { isQuiet: (id) => watcher.isQuiet(id), isAuto: (id) => watcher.isAuto(id), ownerJoined: (id) => watcher.ownerJoined(id), afterReply: (r, e) => watcher.afterReply(r, e), announcePr: (r, u) => watcher.announcePr(r, u) },
+  });
+  const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+  watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+  await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["add retry"] });
+  t3.finish("run:1", `Opened it.\n\`\`\`json reply-result\n${JSON.stringify({ status: "done", prUrl: PR })}\n\`\`\``);
+  now += 1000;
+  await sup.tick();
+  const id = store.listByStatus("done")[0]!.id;
+  return { store, gstore, gh, slack, t3, sup, watcher, id, advance: (ms: number) => (now += ms) };
+}
+
 describe("Supervisor with GitHub support", () => {
+  it("a review turn that fails with red CI: one try and one tag, and CI waits in that poll too", async () => {
+    // With the same checks red on the base branch (a ping each poll used to replace the failed state),
+    // and without (the flaky-job rerun used to start in the same poll).
+    for (const baseFailing of [["lint"], []]) {
+      const { gstore, gh, slack, t3, watcher, id } = await supWorld();
+      let sends = 0;
+      t3.send = async () => {
+        sends++;
+        throw new Error("T3 isn't running");
+      };
+      gh.snap.findings = [finding()];
+      gh.snap.ci = "FAILURE";
+      gh.snap.checks = [{ name: "lint", state: "FAILURE", url: "https://github.com/acme/app/actions/runs/9/job/1" }];
+      gh.snap.baseFailing = baseFailing;
+      for (let i = 0; i < 3; i++) await watcher.poll();
+      expect(sends).toBe(1);
+      expect(slack.posts.filter((p) => p.text.startsWith("<@U1> ⚠️"))).toHaveLength(1);
+      expect(gstore.watch(id)!.stuck).toBe("failed");
+      expect(gstore.origin(id)?.kind).toBe("review");
+      expect(gh.reruns).toEqual([]);
+    }
+  });
+
   it("stop during an automatic review turn undoes what it booked: findings back, no false Ready", async () => {
     let now = 5_000_000;
     const store = new Store(":memory:", () => now);
