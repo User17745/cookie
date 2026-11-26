@@ -477,7 +477,11 @@ class FakeSlack implements GithubSlack {
   posts: Array<{ channel: string; threadTs: string | null; text: string; ts: string; opts: MsgOpts }> = [];
   updates: Array<{ ts: string; text: string; opts: MsgOpts }> = [];
   #n = 0;
+  /** Channels it can't post in (Slack's error for each). */
+  lost = new Map<string, string>();
   async post(channel: string, threadTs: string | null, text: string, opts: MsgOpts = {}): Promise<string | undefined> {
+    const lost = this.lost.get(channel);
+    if (lost) throw new Error(lost);
     const ts = `s${++this.#n}`;
     this.posts.push({ channel, threadTs, text, ts, opts });
     return ts;
@@ -1917,6 +1921,40 @@ describe("GithubWatcher", () => {
       gh.snap.findings = [finding({ url: `${own}#discussion_r1` })];
       await w.poll();
       expect(runs.autos.map((a) => a.id)).toEqual(["new1"]);
+    });
+
+    it("starts a new DM conversation when the PR's conversation is in a channel it can't post in", async () => {
+      store.update("r1", { channel: "C9", channelKind: "private_channel" });
+      row = store.get("r1")!;
+      await w.announcePr(row, PR);
+      slack.lost.set("C9", "not_in_channel");
+      gh.issueOver = { isPr: true, author: "owner-gh", url: PR };
+      gh.comments_ = [comment({ number: 7, onPr: true, url: `${PR}#issuecomment-501` })];
+      await w.poll();
+      expect(runs.followUps).toHaveLength(0);
+      expect(runs.news).toHaveLength(1);
+      expect(runs.news[0]!.channel).toBe("D1");
+      expect(gstore.linked("acme/app#7")).toBe("new1");
+      // The PR is watched from the new conversation only.
+      expect(gstore.watch("r1")).toBeUndefined();
+      expect(gstore.watch("new1")).toMatchObject({ prUrl: PR });
+      expect(gh.reactions).toEqual([501]);
+      expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("Working on it.")]);
+      // Handled once.
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+    });
+
+    it("keeps trying a /cook when Slack fails for another reason", async () => {
+      await w.announcePr(row, PR);
+      slack.lost.set("C1", "ratelimited");
+      gh.comments_ = [comment({ number: 7, onPr: true })];
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+      expect(gh.reactions).toEqual([]);
+      slack.lost.clear();
+      await w.poll();
+      expect(runs.followUps).toHaveLength(1);
     });
 
     it("doesn't enroll someone else's PR", async () => {

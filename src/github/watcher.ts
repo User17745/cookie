@@ -65,6 +65,8 @@ export interface WatcherDeps {
 
 /** A GitHub post is retried with growing waits (1, 2, 4… up to 60 min) for this long, then the owner is told. */
 const OUTBOX_GIVE_UP_MS = 6 * 3600_000;
+/** Slack errors that mean a conversation's thread can't be posted in any more. */
+const LOST_CHANNEL = /\b(?:not_in_channel|channel_not_found|is_archived)\b/;
 /** How often the "working on it" comment on GitHub is edited with the agent's progress. */
 export const PROGRESS_EVERY_MS = 2 * 60_000;
 /** Steps shown in it (the latest ones). */
@@ -1027,18 +1029,27 @@ export class GithubWatcher implements SupervisorHooks {
     const { gh, gstore, store, runs, slack } = this.#d;
     const ownerId = this.#d.ownerId();
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
-    const row = requestId ? store.get(requestId) : undefined;
+    let row = requestId ? store.get(requestId) : undefined;
     const origin = { kind: "trigger" as const, repo: c.repo, number: c.number, commentId: c.id, commentKind: c.kind };
     const ackKey = `ack:comment:${c.kind}:${c.id}`;
 
-    if (row) {
+    if (row && !acked) {
       // Seen straight away (👀, and the comment copied into the Slack thread), even while busy.
-      if (!acked) {
-        await gh.react(c.repo, c, "eyes").catch(() => {});
-        const busy = row.status === "running" || row.status === "queued";
+      const busy = row.status === "running" || row.status === "queued";
+      try {
         await slack.post(row.channel, anchorOf(row), triggerNote({ url: c.url, repo: c.repo, number: c.number, text, busy, linkOnly: row.channelKind !== "dm" }));
+        await gh.react(c.repo, c, "eyes").catch(() => {});
         gstore.markSeen(ackKey);
+      } catch (err) {
+        if (!LOST_CHANNEL.test(String(err))) throw err;
+        // Its Slack thread can't be reached any more (the bot or the owner left that channel, or it
+        // was archived): a new conversation in the owner's DM takes over this issue or PR.
+        this.#d.log(`/cook on ${c.url}: ${row.id}'s Slack thread can't be reached (${String(err)}), starting a new conversation`);
+        if (gstore.watch(row.id)?.prUrl.toLowerCase() === `https://github.com/${c.repo}/pull/${c.number}`.toLowerCase()) gstore.dropWatch(row.id);
+        row = undefined;
       }
+    }
+    if (row) {
       if (row.status === "running" || row.status === "queued") return false;
       // The origin is set before the turn is queued, so a Slack message that arrives while it starts
       // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
