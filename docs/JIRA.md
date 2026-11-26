@@ -263,7 +263,10 @@ message, with a short note of what happened.
 | A Jira link pasted in a channel (not to the bot) | A private **Build it** · **Test it** · **Not now** | Same as `take` / `test` in that thread. At most once a day per ticket, only for the owner's own message and only for their watched projects; nothing reaches the worker unless they click |
 
 - **Only the owner's clicks count.** The relay checks who clicked; anyone else is told privately the
-  button isn't theirs. Clicks on one ticket run one at a time, so a double click signs off once.
+  button isn't theirs. Clicks on one ticket run one at a time, so a double click signs off once. A
+  sign-off is claimed before anything is written, so a button, a typed `approve` / `send back` and an
+  `@cookie approve` arriving together still give one verdict (if its comment can't be posted, the
+  claim is given back and you can try again).
 - **Agent's choices:** the standing notes tell the agent it may add `"options"` (one list per
   question) to its reply-result block.
 - **The card and the GitHub card:** the Jira card shows the GitHub card's CI and review line, taken

@@ -789,6 +789,21 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("already signed off");
   });
 
+  it("a sign-off whose comment can't be posted can be tried again", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `ok${result({ status: "done", qa: "pass" })}`);
+    const comment = jira.comment.bind(jira);
+    jira.comment = async () => {
+      throw new Error("503 from Jira");
+    };
+    expect(await bridge.slackCommand(store.get(row.id)!, "approve")).toBe("refused");
+    expect(store.get(row.id)!.jiraSigned).toBe(0);
+    jira.comment = comment;
+    expect(await bridge.slackCommand(store.get(row.id)!, "approve")).toBe("done");
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Tested and Closed" });
+  });
+
   it("two moves in a row aren't announced either", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
@@ -1289,6 +1304,20 @@ describe("JiraBridge", () => {
       await Promise.all([bridge.onAction({ action: "jira_approve", ref }), bridge.onAction({ action: "jira_approve", ref })]);
       expect(jira.posted.filter((c) => adfToText(c.body).includes("QA approved")).length).toBe(1);
       expect(jira.moves.filter((m) => m.to === "Tested and Closed")).toHaveLength(1);
+    });
+
+    it("a button and a typed reply at the same time: exactly one sign-off wins", async () => {
+      const { test } = await tested("pass");
+      const ref = slack.withWidget()!.widget!.buttons![0]!.ref;
+      const sent = t3.sent.length;
+      await Promise.all([bridge.onAction({ action: "jira_approve", ref }), bridge.slackCommand(store.get(test.id)!, "send back")]);
+      const verdicts = jira.posted.filter((c) => /QA approved|QA: sent back/.test(adfToText(c.body)));
+      expect(verdicts).toHaveLength(1);
+      expect(jira.moves.filter((m) => m.to === "Tested and Closed" || m.to === "To Do-Bugs and Development")).toHaveLength(1);
+      // The build job gets the send-back report only if send back is the one that won.
+      const sentBack = adfToText(verdicts[0]!.body).includes("sent back");
+      expect(t3.sent.length).toBe(sent + (sentBack ? 1 : 0));
+      expect(store.get(test.id)!.jiraSigned).toBe(1);
     });
 
     it("Send back… starts with the failed checks, and the reason from the form goes everywhere", async () => {

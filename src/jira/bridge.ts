@@ -573,6 +573,9 @@ export class JiraBridge {
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
   /** True when it was signed off; false when it couldn't be (the reason is posted). */
   async verdict(row: RequestRow, pass: boolean, reason?: string, seq?: number): Promise<boolean> {
+    // Buttons, typed replies and Jira comments can sign off at the same time: every check below runs
+    // on the stored row, and the sign-off is claimed before the first await, so exactly one wins.
+    row = this.#d.store.get(row.id) ?? row;
     const key = row.jiraKey!;
     // A button signs off the result it was shown under, never a newer one.
     if (seq !== undefined && seq !== Number(this.#d.store.jiraState(`qaSeq:${row.id}`))) {
@@ -596,16 +599,18 @@ export class JiraBridge {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.alreadySigned);
       return false;
     }
-    const requester = await this.#requester();
+    // Claimed now; given back if the comment can't be posted, so it can be tried again.
+    this.#d.store.update(row.id, { jiraSigned: 1 });
     const extra: string[] = [];
+    let requester: Requester;
     try {
+      requester = await this.#requester();
       await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass, reason && this.#clean(reason))), requester.name);
     } catch (err) {
+      this.#d.store.update(row.id, { jiraSigned: 0 });
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
       return false;
     }
-    // Signed off once the comment is on the ticket, so trying again never posts it twice.
-    this.#d.store.update(row.id, { jiraSigned: 1 });
     const target = pass ? this.#d.config.moves.pass : this.#d.config.moves.fail;
     if (target) {
       try {
