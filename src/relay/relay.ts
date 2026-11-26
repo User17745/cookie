@@ -411,6 +411,7 @@ export class Relay {
       const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
       const foot = footerOf(typeof footer === "string" ? footer : undefined, label);
       let res;
+      let shown = controls;
       try {
         res = await this.#post(vetted.method, { ...rest, blocks: withWidget(withFooter(String(rest.text), foot), controls) });
       } catch (err) {
@@ -418,7 +419,11 @@ export class Relay {
         if (!/invalid_blocks/.test(slackErrorCode(err) ?? "")) throw err;
         this.#o.log(`Slack rejected the message blocks (${slackErrorCode(err)}); sending without tables or buttons`);
         res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot, { tables: false }) });
+        shown = [];
       }
+      // The buttons this message showed before are now only reachable from a form left open.
+      const at = vetted.method === "chat.postMessage" ? res?.ts : rest.ts;
+      if (at) this.#kit.shown(`${rest.channel}:${at}`, shown);
       if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
       this.#noteReply(owner, String(rest.channel), vetted.method === "chat.postMessage" ? res?.ts : String(rest.ts), rest.thread_ts as string | undefined);
       if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
@@ -426,6 +431,8 @@ export class Relay {
     }
     const res = await this.#o.slack.call(vetted.method, vetted.args);
     if (vetted.method === "conversations.open" && res?.channel?.id) this.#o.db.recordDm(res.channel.id, owner);
+    // A deleted message (a finished run's status line) shows no buttons any more.
+    if (vetted.method === "chat.delete") this.#kit.shown(`${vetted.args.channel}:${vetted.args.ts}`, []);
     // What a worker reads from Slack has personal details masked; profiles are cut to name and bot flag.
     if (vetted.method === "users.info") return slimUser(res);
     return redactDeep(res);
@@ -833,7 +840,9 @@ export class Relay {
     } catch (err) {
       throw new PolicyError(`invalid_arguments: ${(err as Error).message}`);
     }
-    await this.#o.slack.call("views.publish", { user_id: owner, view: this.#kit.homeView(owner, home) });
+    const view = this.#kit.homeView(owner, home);
+    await this.#o.slack.call("views.publish", { user_id: owner, view });
+    this.#kit.shown(`home:${owner}`, view.blocks as unknown[]);
     return { ok: true };
   }
 

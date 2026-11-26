@@ -201,6 +201,9 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   `{type: "action", event: {action, ref, value?, values?, channel?, ts?}}`. A menu accepts only the
   options it was shown with. Form values are masked like messages. A form can be sent again if the
   worker was offline; the worker refuses a second sign-off or answer itself.
+- **Tokens of an older render** (a message edited with new buttons, or the Home tab published again)
+  stay live, so a form opened from it can still be sent. The relay keeps up to 20,000 tokens; when
+  it's full, those older renders' tokens go first, and only then the oldest tokens still on screen.
 - **After a relay restart** old buttons say they've expired, and typed replies still work.
 - **Who uses them:** Jira (`jira_*` actions), GitHub's PR card and pings (`gh_pause`, `gh_resume`,
   `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), and the ⏳ status line

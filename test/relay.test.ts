@@ -966,6 +966,23 @@ describe("relay", () => {
       await waitFor(() => again.got.actions.length === 1);
     });
 
+    it("a status line updated many times doesn't expire the buttons still on screen", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: CHAN, text: "Passed.", widget: WIDGET });
+      const [approve] = elements();
+      const status = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working" })) as { ts: string };
+      const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
+      // Each update makes new tokens; 20,000 of them fill the map.
+      for (let i = 0; i < 20_000; i++) await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: status.ts, text: `⏳ step ${i}`, widget: stop });
+      await relay.onWidgetClick({ actionId: approve!.action_id, value: approve!.value, userId: PRIYA, channel: CHAN, ts: "1.1" });
+      await waitFor(() => w.got.actions.length === 1);
+      expect(w.got.actions[0]).toMatchObject({ action: "jira_approve", ref: "r1:1" });
+      // The status line's current Stop button works too.
+      const current = elements(slack.of("chat.update").at(-1)!)[0]!;
+      await relay.onWidgetClick({ actionId: current.action_id, value: current.value, userId: PRIYA, channel: CHAN, ts: status.ts });
+      await waitFor(() => w.got.actions.length === 2);
+    }, 30_000);
+
     it("an edit without a widget takes the buttons off", async () => {
       const w = await pairPriya();
       const res = await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "Passed.", widget: WIDGET });
