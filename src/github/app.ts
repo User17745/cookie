@@ -40,6 +40,15 @@ export class GithubApp implements AppTokens {
     this.#jwt();
   }
 
+  /** The App's own name and slug, from GitHub: checks the key and App ID belong together. */
+  async describe(): Promise<{ name: string; slug: string }> {
+    const res = await this.#call("GET", "/app");
+    if (res.status === 401) throw new Error("GitHub doesn't accept this key for this App ID (HTTP 401)");
+    if (res.status !== 200) throw new Error(`GitHub App: can't read the App (HTTP ${res.status})`);
+    const body = await res.json();
+    return { name: String(body.name ?? ""), slug: String(body.slug ?? "") };
+  }
+
   async token(repo: string): Promise<string | null> {
     const id = await this.#installation(repo);
     if (id === null) return null;
