@@ -138,6 +138,16 @@ describe("posting on GitHub", () => {
     expect(body).toContain(MARKER);
   });
 
+  it("signs with the owner's name and a linked login, never an @mention", () => {
+    expect(githubBody("ok", { login: "ada-l", name: "Ada Lovelace" })).toContain("<sub>Cookie, on behalf of Ada Lovelace ([ada-l](https://github.com/ada-l))</sub>");
+    expect(githubBody("ok", { login: "ada-l" })).toContain("on behalf of [ada-l](https://github.com/ada-l)</sub>");
+    expect(githubBody("ok")).toContain("on behalf of its owner</sub>");
+    // A profile name is free text: no links, mentions or HTML get through.
+    const odd = githubBody("ok", { login: "ada-l", name: "Ada <img src=x> [click](https://evil) @team" })!;
+    expect(odd).toContain("on behalf of Ada img srcx clickhttpsevil team ([ada-l]");
+    expect(githubBody("ok", { login: "bad login" })).toContain("on behalf of its owner</sub>");
+  });
+
   it("refuses to post anything that looks like a token or key", () => {
     expect(githubBody(`token: ghp_${"a".repeat(36)}`)).toBeNull();
     expect(githubBody("-----BEGIN OPENSSH PRIVATE KEY-----")).toBeNull();
@@ -335,8 +345,12 @@ class FakeGh implements GhPort {
   reruns: number[][] = [];
   readied: string[] = [];
   login = "owner-gh";
+  name = "Owner Name";
   async viewer() {
     return this.login;
+  }
+  async viewerName() {
+    return this.name;
   }
   /** Runs while a PR is being read (to test what happens meanwhile). */
   duringPr: (() => Promise<void>) | null = null;
@@ -714,6 +728,7 @@ describe("GithubWatcher", () => {
     // The worker posted the agent's reply on the thread (marked), and left the thread open.
     expect(gh.replies).toEqual([{ commentId: f.commentId, body: expect.stringContaining("Not changed: false positive") }]);
     expect(gh.replies[0]!.body).toContain(MARKER);
+    expect(gh.replies[0]!.body).toContain("on behalf of Owner Name ([owner-gh]");
     expect(gh.resolved).toEqual([]);
     const ready = slack.posts.find((p) => p.text.includes("ready for you"))!;
     expect(ready.text).toContain("Still open, for you to decide");
@@ -1451,6 +1466,7 @@ describe("GithubWatcher", () => {
       expect(gh.posted).toHaveLength(1);
       expect(gh.posted[0]!.body).toContain("**Cause:**");
       expect(gh.posted[0]!.body).toContain(MARKER);
+      expect(gh.posted[0]!.body).toContain("on behalf of Owner Name ([owner-gh](https://github.com/owner-gh))");
       // The next /cook on the same issue continues that conversation.
       store.update("new1", { status: "done" });
       gh.comments_.push(comment({ id: 502, body: "/cook and on Firefox?" }));

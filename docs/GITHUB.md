@@ -155,6 +155,9 @@ Everything else is ignored, trigger or not. Also:
     there. For a `/cook` follow-up, the agent is told to answer only from GitHub and the code, and
     to quote nothing from Slack.
   - What's posted has personal details masked, using the same rules the relay uses for Slack.
+  - It ends with a small signature line: "Cookie, on behalf of Ada ([ada-l](https://github.com/ada-l))".
+    The name is your GitHub profile name, cut down to plain words, and the login is a link, not an
+    @mention. Without a profile name it shows just the login.
   - If it looks like it holds a token or private key, it isn't posted at all; you're told in Slack
     instead.
   - On a public repo the full answer is still posted. Writing `/cook` there is an explicit request

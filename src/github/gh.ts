@@ -37,6 +37,8 @@ export interface GhIssue {
 export interface GhPort {
   /** The logged-in user's login. */
   viewer(): Promise<string>;
+  /** The logged-in user's profile name ("" when not set), for the signature on GitHub comments. */
+  viewerName?(): Promise<string>;
   pr(url: string, bots: ReadonlySet<string>): Promise<PrSnapshot>;
   /** One kind of comment in a repo, created or edited since `since` (ISO time), all pages, oldest first. */
   comments(repo: string, kind: GhComment["kind"], since: string): Promise<GhComment[]>;
@@ -134,6 +136,10 @@ export class GhCli implements GhPort {
 
   async viewer(): Promise<string> {
     return (await this.#gh(["api", "user", "--jq", ".login"])).trim();
+  }
+
+  async viewerName(): Promise<string> {
+    return (await this.#gh(["api", "user", "--jq", '.name // ""'])).trim();
   }
 
   async pr(url: string, bots: ReadonlySet<string>): Promise<PrSnapshot> {
