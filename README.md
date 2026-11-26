@@ -77,6 +77,8 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
     `resume`, `rerun` or `ready` in the thread does the same; the card says so.
   - Write `/cook` or `/cookie` at the start of a line in your own comment on GitHub, in any repo you
     can see, to ask your agent there. It answers there and in Slack, and an issue that asks for a change becomes a draft PR.
+  - With `GITHUB_AUTO_REVIEW=on`, a PR where your review is requested is reviewed on its own, and the
+    review is posted there with a notice that it's an automatic AI review.
 - **People without a worker** get a one-line pointer to the setup guide (once a day). If their
   worker is offline, the request waits 2 minutes for it to reconnect, then they're told.
 

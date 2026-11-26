@@ -75,10 +75,31 @@ export interface Signer {
  * naming the owner, and Cookie's marker. The login is a link, not an @mention, so nobody is notified.
  * Null when it looks like it holds a secret (then nothing is posted and the owner is told).
  */
-export function githubBody(reply: string, signer?: Signer | null): string | null {
+export function githubBody(reply: string, signer?: Signer | null, opts: { autoReview?: boolean } = {}): string | null {
   const body = redactText(slackToMarkdown(reply));
   if (!body || looksSecret(body)) return null;
-  return `${body}\n\n<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>\n${MARKER}`;
+  const notice = opts.autoReview ? `${autoReviewNotice(signer)}\n\n` : "";
+  return `${notice}${body}\n\n<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>\n${MARKER}`;
+}
+
+/**
+ * Opens an automatic review (one nobody typed): written by the code, never by the agent, so it's
+ * always there and always says the same thing.
+ */
+export function autoReviewNotice(signer?: Signer | null): string {
+  return [
+    "> [!NOTE]",
+    `> This is an automatic AI review, written on behalf of ${signedBy(signer)} because their review was requested.`,
+    "> Its findings haven't been checked by a person yet: validate them before acting on them.",
+  ].join("\n");
+}
+
+/** What an automatic review asks: the same words the owner uses in a `/cook`. */
+export const AUTO_REVIEW_ASK = "share a triage of this PR and review it.";
+
+/** The DM post that starts an automatic review's thread. */
+export function autoReviewHead(url: string, repo: string, number: number, title: string): string {
+  return `🍪 Your review was requested on <${url}|${repo}#${number}> · ${title}\nI'm reviewing it, and I'll post the review on the PR with a note that it's an automatic AI review.`;
 }
 
 /** "Ada ([ada-l](https://github.com/ada-l))", "[ada-l](…)" without a name, "its owner" without a login. */
