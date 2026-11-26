@@ -14,12 +14,14 @@ import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 import { footerOf } from "../slack/blocks.ts";
 import { brand } from "../brand.ts";
+import type { Widget } from "../slack/widgets.ts";
 
 export interface SlackPort {
   /** Posts in a thread (or top-level when threadTs is null) and returns the new message's ts.
    * `footer` is shown as small grey text. */
-  post(channel: string, threadTs: string | null, text: string, opts?: { broadcast?: boolean; footer?: string }): Promise<string | undefined>;
-  update(channel: string, ts: string, text: string): Promise<void>;
+  post(channel: string, threadTs: string | null, text: string, opts?: { broadcast?: boolean; footer?: string; widget?: Widget }): Promise<string | undefined>;
+  /** Without `widget`, buttons on the message are removed. */
+  update(channel: string, ts: string, text: string, widget?: Widget): Promise<void>;
   remove(channel: string, ts: string): Promise<void>;
   upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void>;
   /** Adds an emoji reaction (SIGNATURE_REACTION for the bot's own). */
@@ -157,6 +159,8 @@ export interface SupervisorDeps {
   waitingSecret?: (threadId: string) => Promise<string | null>;
   /** True when the relay offers the private-value form (told in its hello). */
   secretForm?: () => boolean;
+  /** True when the relay renders buttons (src/slack/widgets.ts): the status line gets Stop and Open in T3. */
+  widgets?: () => boolean;
   /** The integrations' part in turns (GitHub, Jira; none when they're off). */
   hooks?: SupervisorHooks;
   now?: () => number;
@@ -182,12 +186,15 @@ const MAX_MEDIA = 10;
 export class Supervisor {
   readonly #d: Required<Omit<SupervisorDeps, "config">> & { config: SupervisorDeps["config"] };
   #ticking = false;
+  /** Each running request's T3 thread link, for the status line's "Open in T3" (seen on each poll). */
+  readonly #links = new Map<string, string>();
 
   constructor(deps: SupervisorDeps) {
     this.#d = {
       compacting: async () => false,
       waitingSecret: async () => null,
       secretForm: () => false,
+      widgets: () => false,
       hooks: {},
       now: Date.now,
       usage: latestTurnUsage,
@@ -570,6 +577,7 @@ export class Supervisor {
    */
   async #progressStatus(row: RequestRow, view: ThreadView, now: number): Promise<void> {
     const { config, store } = this.#d;
+    if (view.link) this.#links.set(row.id, view.link);
     if (!row.turnStartedAt || this.#isQuiet(row.id)) return;
     const elapsed = now - row.turnStartedAt;
     // Every new note becomes a step, even when the edit below is throttled, so none are missed.
@@ -670,7 +678,7 @@ export class Supervisor {
         await slack.remove(row.channel, row.statusMsgTs);
       } catch {
         const minutes = Math.max(1, Math.round((this.#d.now() - (row.turnStartedAt ?? this.#d.now())) / 60_000));
-        await this.#setStatus(row, lines.done(minutes));
+        await this.#setStatus(row, lines.done(minutes), { ended: true });
       }
     }
     row = store.update(row.id, {
@@ -888,17 +896,37 @@ export class Supervisor {
     return items;
   }
 
-  async #setStatus(row: RequestRow, text: string): Promise<void> {
+  /** `ended`: the turn is over (the row may still say running), so the line loses its buttons. */
+  async #setStatus(row: RequestRow, text: string, opts: { ended?: boolean } = {}): Promise<void> {
     const { slack } = this.#d;
+    if (opts.ended) this.#links.delete(row.id);
+    const widget = opts.ended ? undefined : this.#statusWidget(row);
     try {
-      if (row.statusMsgTs) await slack.update(row.channel, row.statusMsgTs, text);
+      if (row.statusMsgTs) await slack.update(row.channel, row.statusMsgTs, text, widget);
       else {
-        const ts = await slack.post(row.channel, anchorOf(row), text);
+        const ts = await slack.post(row.channel, anchorOf(row), text, widget ? { widget } : {});
         this.#d.store.update(row.id, { statusMsgTs: ts ?? null });
       }
     } catch (err) {
       this.#d.log(`status update failed for ${row.id}`, err);
     }
+  }
+
+  /**
+   * Stop (asks first), and the T3 thread to watch or steer the run, while the request is queued or
+   * running. None once it has ended (the line then says so), or when the relay has no buttons.
+   */
+  #statusWidget(row: RequestRow): Widget | undefined {
+    const status = this.#d.store.get(row.id)?.status ?? row.status;
+    if (!this.#d.widgets() || (status !== "running" && status !== "queued")) {
+      if (status !== "running" && status !== "queued") this.#links.delete(row.id);
+      return undefined;
+    }
+    const link = this.#links.get(row.id);
+    return {
+      buttons: [{ action: "run_stop", label: lines.stopButton, ref: `run:${row.id}`, confirm: lines.stopConfirm }],
+      ...(link && /^https:\/\//.test(link) ? { links: [{ label: lines.openInT3, url: link }] } : {}),
+    };
   }
 
   async #fail(row: RequestRow, errOrKind: unknown, detail?: string): Promise<void> {

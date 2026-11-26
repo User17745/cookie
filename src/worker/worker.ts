@@ -11,6 +11,7 @@ import { anchorOf, isStatusQuestion } from "../runs/supervisor.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
+import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
 import { channelKindOf } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
@@ -208,6 +209,21 @@ export class Worker {
       transcript: convo.chat,
       attachments,
     });
+  }
+
+  /**
+   * The owner pressed Stop on a status line: the same as replying `stop` in the thread. The relay
+   * checked who pressed it; the request is checked again here (the owner's, in that channel).
+   */
+  async onStopButton(ev: WidgetEvent): Promise<void> {
+    const id = /^run:([\w-]{1,64})$/.exec(ev.ref)?.[1];
+    const row = id ? this.#d.store.get(id) : undefined;
+    if (!row || row.requesterId !== this.#d.identity().ownerId || (ev.channel && ev.channel !== row.channel)) {
+      this.#d.log(`ignored a stop button (${ev.ref}): not one of this owner's requests`);
+      return;
+    }
+    this.#d.onStop(row);
+    await this.#d.supervisor.stop(row);
   }
 
   /**

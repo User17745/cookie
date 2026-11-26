@@ -61,6 +61,9 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
 - **Long runs are never cut off:** after 45 min (`LONG_RUN_NOTICE_MS`) the bot says once that it's
   still going. Reply `stop` to make the worker stop working on it and stop posting. T3 doesn't let
   the worker interrupt the agent itself, so the reply links to the T3 thread, where you can.
+- **The ⏳ status line has buttons** while a request is queued or running: **Stop** (asks first,
+  the same as replying `stop`) and **Open in T3**, to watch or steer the run. Only you can press
+  them; they go when the request ends.
 - **GitHub** ([docs/GITHUB.md](docs/GITHUB.md)), with your own `gh` login:
   - On PRs your agent opened, it handles AI review comments (CodeRabbit, Greptile, Macroscope). It
     checks each one against the code, fixes the valid ones, replies on every thread, and resolves only

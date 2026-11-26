@@ -151,6 +151,9 @@ export const lines = {
   stopped: (link?: string) =>
     `Stopped. I won't post any more on this. The agent may still finish the step it's on in T3 Code${link ? `; to cut it off now, press stop in <${link}|its T3 thread>` : ""}. Reply \`@${brand.handle} retry\` to pick it up again.`,
   nothingToStop: "Nothing to stop here: I'm not working on anything in this thread.",
+  stopButton: "⏹️ Stop",
+  stopConfirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" },
+  openInT3: "Open in T3 ↗",
 } as const;
 
 /** What the relay says. These come from the shared Slack app, not from anyone's worker. */

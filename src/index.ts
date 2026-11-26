@@ -95,7 +95,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       prChanged: async (row, state) => jira?.hooks().prChanged?.(row, state),
     },
   );
-  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, hooks });
+  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, widgets: () => widgets, hooks });
   const gstore = cfg.github.enabled ? new GithubStore(cfg.dbPath) : null;
   if (cfg.github.enabled) {
     github = new GithubWatcher({
@@ -195,7 +195,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
     },
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
     // Buttons: GitHub's (the PR card and pings) and Jira's; the Home tab is Jira's.
-    onAction: (event) => void (GithubWatcher.handles(event.action) ? parts?.github?.onAction(event) : parts?.jira?.onAction(event)),
+    onAction: (event) =>
+      void (event.action === "run_stop" ? parts?.worker.onStopButton(event) : GithubWatcher.handles(event.action) ? parts?.github?.onAction(event) : parts?.jira?.onAction(event)),
     onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome()).catch(() => {})),
     onRequest: (req) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.

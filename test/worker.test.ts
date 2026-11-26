@@ -31,7 +31,7 @@ class FakeTransport implements SlackTransport {
   async upload() {}
 }
 
-function setup(opts: { dmSessionMs?: number; now?: () => number; command?: never; onStop?: never } = {}) {
+function setup(opts: { dmSessionMs?: number; now?: () => number; command?: never; onStop?: (row: { id: string }) => void } = {}) {
   const t = new FakeTransport();
   const store = new Store(":memory:", opts.now);
   const calls: Array<{ kind: string; args: unknown[] }> = [];
@@ -319,6 +319,28 @@ describe("relay client connection handling", () => {
       client.stop();
       await new Promise((r) => wss.close(r));
     }
+  });
+});
+
+describe("Worker.onStopButton", () => {
+  it("stops the owner's own request, the same as replying stop", async () => {
+    const stopped: string[] = [];
+    const { worker, store, calls } = setup({ onStop: (row) => void stopped.push(row.id) });
+    const row = store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null });
+    await worker.onStopButton({ action: "run_stop", ref: `run:${row.id}`, channel: "C0000001", ts: "1.5" });
+    expect(stopped).toEqual(["r1"]);
+    expect(calls).toEqual([{ kind: "stop", args: [expect.objectContaining({ id: "r1" })] }]);
+  });
+
+  it("ignores someone else's request, another channel, or a bad ref", async () => {
+    const { worker, store, calls } = setup();
+    store.create({ id: "theirs", channel: "C0000001", threadTs: "1.0", requesterId: "U0000009", requesterName: "B", channelKind: "channel", channelName: null, permalink: null });
+    store.create({ id: "r1", channel: "C0000001", threadTs: "2.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null });
+    await worker.onStopButton({ action: "run_stop", ref: "run:theirs" });
+    await worker.onStopButton({ action: "run_stop", ref: "run:r1", channel: "C0000002" });
+    await worker.onStopButton({ action: "run_stop", ref: "gh:r1:7" });
+    await worker.onStopButton({ action: "run_stop", ref: "run:nope" });
+    expect(calls).toEqual([]);
   });
 });
 

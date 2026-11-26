@@ -201,9 +201,10 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   options it was shown with. Form values are masked like messages. A form can be sent again if the
   worker was offline; the worker refuses a second sign-off or answer itself.
 - **After a relay restart** old buttons say they've expired, and typed replies still work.
-- **Who uses them:** Jira (`jira_*` actions) and GitHub's PR card and pings (`gh_pause`, `gh_resume`,
-  `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`). The worker routes an
-  action by its prefix.
+- **Who uses them:** Jira (`jira_*` actions), GitHub's PR card and pings (`gh_pause`, `gh_resume`,
+  `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), and the ⏳ status line
+  of a queued or running request (`run_stop`, ref `run:<request id>`, which asks first and does what
+  replying `stop` does; plus an **Open in T3** link). The worker routes an action by its name.
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
   publishes for that owner only. If the worker is offline, the relay publishes a line saying so.
