@@ -296,7 +296,7 @@ export class GithubWatcher implements SupervisorHooks {
       // A failed review turn's findings go to a fresh turn. A failed /cook kept for `retry` is dropped
       // too, so automatic fixes really are back on (a later `retry` of it answers in Slack only).
       const o = gstore.origin(row.id);
-      if (o && row.status !== "running" && row.status !== "queued") gstore.clearOrigin(row.id);
+      if (o && row.status !== "running" && row.status !== "queued" && (o.kind !== "trigger" || row.status === "failed")) gstore.clearOrigin(row.id);
       gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null, ciStuck: null });
       return ghLines.resumed(settings.maxRounds);
     }
