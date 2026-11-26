@@ -524,7 +524,10 @@ describe("JiraBridge", () => {
       items: [{ field: "labels", from: "", to: "cookie" }, { field: "status", from: "To Do-Bugs and Development", to: "In Progress" }],
     });
     const openDm = slack.openDm.bind(slack);
-    slack.openDm = async () => undefined; // the trigger fails: no DM to start the job in
+    // The trigger fails: no DM to start the job in.
+    slack.openDm = async () => {
+      throw new Error("Slack is down");
+    };
     await bridge.poll();
     expect(store.findByJira("BUG-1")).toBeUndefined();
     slack.openDm = openDm;
