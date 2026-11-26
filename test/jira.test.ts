@@ -1225,7 +1225,7 @@ describe("JiraBridge", () => {
     expect(await bridge.startFromSlack("test BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" })).toBe(true);
     expect(slack.last()).toContain("still working");
     await bridge.onAction({ action: "jira_take", ref: "test:BUG-1:C0TEAM01:1700000000.000001" });
-    expect(slack.last()).toContain("still working");
+    expect(slack.posts.filter((p) => p.channel === "C0TEAM01" && p.text.includes("still working"))).toHaveLength(2);
     expect(store.findByJira("BUG-1", "test")).toBeUndefined();
     expect(t3.started).toHaveLength(1);
   });
@@ -1447,6 +1447,22 @@ describe("JiraBridge", () => {
       expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
       const test = store.findByJira("BUG-1", "test")!;
       await agentSays("t2", "run:1", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
+      now += 61 * 60_000;
+      await bridge.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(0);
+      expect(store.get(test.id)!.jiraQa).toBe("pass");
+    });
+
+    it("a new test result cancels a pending reminder, however the test was asked for", async () => {
+      const { test } = await tested("fail");
+      now += 60_000;
+      jira.move("BUG-1", "Ready for QA", OTHER);
+      await bridge.poll();
+      await bridge.onAction({ action: "jira_remind", ref: "BUG-1" });
+      now += 60_000;
+      jira.say("BUG-1", OWNER, "@cookie please test again");
+      await bridge.poll();
+      await agentSays("t2", "run:2", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
       now += 61 * 60_000;
       await bridge.poll();
       expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(0);

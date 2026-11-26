@@ -707,7 +707,9 @@ export class JiraBridge {
       await this.#retire(`signoff:${row.id}`, jiraLines.replaced);
       const qa = info.result.qa;
       if (qa !== "blocked") {
-        tail = `\n${this.#w() ? jiraLines.signOffButtons(qa) : jiraLines.signOff(qa, config.moves.pass, config.moves.fail)}`;
+        // Tested, however it was asked for: a snoozed offer would only re-test and void this result.
+        this.#cancelReminder(key);
+        tail =`\n${this.#w() ? jiraLines.signOffButtons(qa) : jiraLines.signOff(qa, config.moves.pass, config.moves.fail)}`;
         widget = signOffWidget(`${row.id}:${seq}`, qa, config.moves, qa === "fail" ? failedChecks(this.#clean(info.reply)) : "");
         remember = `signoff:${row.id}`;
       }
