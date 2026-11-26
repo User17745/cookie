@@ -257,7 +257,7 @@ export class Worker {
     }
     const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
     const note = `I entered "${msg.label}" in the private form. It's in this file: ${file}. Use it only inside commands, e.g. "$(cat '${file}')". Never print, log or post it. Carry on with the task.`;
-    await this.#d.supervisor.submitFollowUp(row, requester, [note]);
+    await this.#d.supervisor.submitFollowUp(row, requester, [note], undefined, undefined, "secret");
     return true;
   }
 

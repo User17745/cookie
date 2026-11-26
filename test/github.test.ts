@@ -1635,6 +1635,40 @@ describe("GithubWatcher", () => {
       expect(runs.prompts[1]).toMatch(/^Can you please check this GitHub issue\? \S+\n\nUse the 'github-issue-support' skill\./);
     });
 
+    it("copies the owner's Slack answer to a /cook question onto GitHub, and answers there too", async () => {
+      w = make(["acme/app"]);
+      gh.comments_ = [comment()];
+      await w.poll();
+      store.update("new1", { status: "needs_input" });
+      await w.afterReply(store.get("new1")!, { reply: "Which browser version?", result: { status: "needs_input" } });
+      expect(gh.posted.at(-1)!.body).toContain("Which browser version?");
+      // Answered in Slack: copied to the issue (masked), and the next turn's reply goes there as well.
+      w.ownerJoined("new1", ["Safari 17, ask jane@example.com"]);
+      await new Promise((r) => setTimeout(r, 0));
+      const copied = gh.posted.at(-1)!.body;
+      expect(copied).toContain("Answered in Slack:\n\n> Safari 17, ask [email]");
+      expect(copied).not.toContain("jane@example.com");
+      expect(copied).toContain(MARKER);
+      store.update("new1", { status: "running" });
+      await w.afterReply(store.get("new1")!, { reply: "Fixed for Safari 17.", result: { status: "answered" } });
+      expect(gh.posted.at(-1)!.body).toContain("Fixed for Safari 17.");
+    });
+
+    it("never copies a private-form value to GitHub, but still answers there", async () => {
+      w = make(["acme/app"]);
+      gh.comments_ = [comment()];
+      await w.poll();
+      store.update("new1", { status: "needs_input" });
+      await w.afterReply(store.get("new1")!, { reply: "I need the staging password.", result: { status: "needs_input" } });
+      const before = gh.posted.length;
+      w.ownerJoined("new1");
+      await new Promise((r) => setTimeout(r, 0));
+      expect(gh.posted).toHaveLength(before);
+      store.update("new1", { status: "running" });
+      await w.afterReply(store.get("new1")!, { reply: "Logged in; it works.", result: { status: "answered" } });
+      expect(gh.posted.at(-1)!.body).toContain("Logged in; it works.");
+    });
+
     it("replies in the review thread when the /cook was an inline comment", async () => {
       w = make(["acme/app"]);
       gh.comments_ = [comment({ kind: "review", onPr: true, number: 8, id: 77 })];

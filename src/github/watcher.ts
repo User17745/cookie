@@ -154,9 +154,17 @@ export class GithubWatcher implements SupervisorHooks {
    * The owner wrote in the thread while an automatic turn ran: its reply is for them now (posted in
    * Slack), and the replies on GitHub threads are still posted when it ends.
    */
-  ownerJoined(requestId: string): void {
+  ownerJoined(requestId: string, said?: string[]): void {
     const o = this.#d.gstore.origin(requestId);
     if (!o) return;
+    if (o.kind === "trigger" && !o.joined && this.#d.store.get(requestId)?.status === "needs_input") {
+      // The owner answering in Slack what a /cook turn asked (on GitHub too): their answer is copied
+      // there, and the turn it starts answers on GitHub as well. A private-form value is never copied.
+      const text = (said ?? []).join("\n\n").trim();
+      const row = this.#d.store.get(requestId)!;
+      if (text) void this.#postAnswer(row, o, ghLines.fromSlack(text)).catch((err) => this.#d.log(`copying ${requestId}'s Slack answer to GitHub failed`, err));
+      return;
+    }
     if (o.kind === "trigger") {
       // A /cook whose turn never finished (the conversation is idle again): the next turn is Slack's
       // own. While it runs, a check-in or note from the owner doesn't change where the answer goes.
@@ -238,6 +246,8 @@ export class GithubWatcher implements SupervisorHooks {
       return;
     }
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) {
+      // A question asked on GitHub stays tied to it, so an answer from Slack is copied there (ownerJoined).
+      if (info.result.status === "needs_input" && !origin.joined) gstore.setOrigin(origin);
       await this.#postAnswer(row, origin, origin.joined ? ghLines.answeredInSlack : info.reply);
       if (info.quiet) {
         const where = origin.commentKind === "review" ? `https://github.com/${origin.repo}/pull/${origin.number}` : `https://github.com/${origin.repo}/issues/${origin.number}`;
