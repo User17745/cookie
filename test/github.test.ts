@@ -458,7 +458,10 @@ class FakeSlack implements GithubSlack {
   posts: Array<{ channel: string; threadTs: string | null; text: string; ts: string; opts: MsgOpts }> = [];
   updates: Array<{ ts: string; text: string; opts: MsgOpts }> = [];
   #n = 0;
+  /** Messages Slack doesn't take (post returns no ts). */
+  refuse: (text: string) => boolean = () => false;
   async post(channel: string, threadTs: string | null, text: string, opts: MsgOpts = {}): Promise<string | undefined> {
+    if (this.refuse(text)) return undefined;
     const ts = `s${++this.#n}`;
     this.posts.push({ channel, threadTs, text, ts, opts });
     return ts;
@@ -1370,6 +1373,44 @@ describe("GithubWatcher", () => {
     await w.poll();
     expect(gh.replies).toHaveLength(1);
     expect(gh.resolved).toEqual([f.threadId]);
+  });
+
+  it("doesn't post a finding's reply again when its thread is gone by the time the resolve is retried", async () => {
+    await w.announcePr(row, PR);
+    const f = finding();
+    gh.snap.findings = [f];
+    await w.poll();
+    gh.failResolves = 1;
+    await w.afterReply(store.get("r1")!, { reply: "done", result: { status: "done", findings: [{ url: f.url, outcome: "fixed", reply: "Fixed." }] } });
+    expect(gh.replies).toHaveLength(1);
+    gh.snap.findings = []; // no longer in the PR's last 100 review threads
+    for (let i = 0; i < 3; i++) {
+      minutes(61);
+      await w.poll();
+    }
+    expect(gh.replies).toHaveLength(1);
+    expect(gh.posted).toEqual([]);
+  });
+
+  it("keeps a post it gave up on until the owner has been told", async () => {
+    const c = { id: 503, kind: "issue" as const, author: "owner-gh", authorType: "User", body: "/cook hi", url: "https://github.com/acme/app/issues/3#issuecomment-503", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "IC_503" };
+    gh.comments_ = [c];
+    await w.poll();
+    gh.failPosts = 99;
+    slack.refuse = (t) => t.includes("couldn't post my answer");
+    await w.afterReply(store.get("new1")!, { reply: "Answer", result: { status: "answered" } });
+    for (let i = 0; i < 7; i++) {
+      minutes(61);
+      await w.poll();
+    }
+    const told = () => slack.posts.filter((x) => x.text.includes("couldn't post my answer"));
+    expect(told()).toHaveLength(0); // given up, but Slack didn't take the ping
+    slack.refuse = () => false;
+    minutes(2);
+    await w.poll();
+    minutes(2);
+    await w.poll();
+    expect(told()).toHaveLength(1);
   });
 
   it("answers review-body findings it was given with a PR comment", async () => {

@@ -264,7 +264,9 @@ relay, and there's no public endpoint.
 - **GitHub posts are kept until delivered** (`gh_outbox`).
   - A failed post is retried with growing waits, from 1 minute up to an hour.
   - A finding's reply is posted once; if resolving its thread fails, only the resolve is retried.
-  - After 6 hours a post is given up, and you're tagged in Slack with what didn't go out.
+    If GitHub no longer lists the thread by then (only a PR's last 100 are read), it's left as is.
+  - After 6 hours a post is given up, and you're tagged in Slack with what didn't go out. The post
+    is kept until Slack takes that tag.
 
 ### The agent's report
 

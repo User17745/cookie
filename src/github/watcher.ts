@@ -686,8 +686,11 @@ export class GithubWatcher implements SupervisorHooks {
           const prUrl = `https://github.com/${item.repo}/pull/${item.number}`;
           if (!snaps.has(prUrl)) snaps.set(prUrl, await gh.pr(prUrl, settings.bots));
           const thread = snaps.get(prUrl)!.findings.find((t) => t.url === item.url);
+          // Its reply was posted, and the thread has since dropped out of what GitHub lists (the last
+          // 100): nothing is left to post, so the reply isn't posted again as a comment.
+          if (!thread && item.replied) this.#d.log(`not resolving ${item.url}: its thread is no longer listed`);
           // Not a thread (a note in a review's body): a PR comment that links it.
-          if (!thread) await gh.comment(item.repo, item.number, `About ${item.url}:\n\n${item.body}`);
+          else if (!thread) await gh.comment(item.repo, item.number, `About ${item.url}:\n\n${item.body}`);
           else {
             // The reply once only; if resolving fails, only that is tried again.
             if (!item.replied) {
@@ -704,10 +707,11 @@ export class GithubWatcher implements SupervisorHooks {
           gstore.failedTry(item.id, Math.min(60, 2 ** item.attempts) * 60_000);
           continue;
         }
-        gstore.delivered(item.id);
+        // Given up: dropped once the owner has been told (a ping Slack didn't take is tried again).
         const row = store.get(item.requestId);
         const where = `https://github.com/${item.repo}/${item.kind === "finding" ? "pull" : "issues"}/${item.number}`;
-        if (row) await this.#ping(row, ghLines.postFailed(`<@${row.requesterId}>`, where, item.kind === "finding" ? "finding" : "answer"));
+        if (!row || (await this.#ping(row, ghLines.postFailed(`<@${row.requesterId}>`, where, item.kind === "finding" ? "finding" : "answer")))) gstore.delivered(item.id);
+        else gstore.failedTry(item.id, 60_000);
       }
     }
   }
