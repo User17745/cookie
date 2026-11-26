@@ -66,7 +66,6 @@ export class JiraBridge {
   readonly #d: Required<JiraBridgeDeps>;
   #me: (JiraUser & { site: string }) | null = null;
   #polling = false;
-  #down = false;
   readonly #attempts = new Map<string, number>();
   /** Polls in a row a ticket's comments couldn't be read. */
   readonly #ticketFailures = new Map<string, number>();
@@ -172,14 +171,15 @@ export class JiraBridge {
         for (const ev of events) await this.#handleOnce(issue, ev);
       }
       if (!failed) store.setJiraState("lastPoll", String(now));
-      if (this.#down) {
-        this.#down = false;
+      // Kept in the database, so a restart during an outage neither says it again nor forgets "back".
+      if (store.jiraState("down") === "1") {
+        store.setJiraState("down", "");
         await this.#dmOwner(jiraLines.jiraBack);
       }
     } catch (err) {
       this.#d.log("poll failed", err);
-      if (!this.#down) {
-        this.#down = true;
+      if (store.jiraState("down") !== "1") {
+        store.setJiraState("down", "1");
         await this.#dmOwner(jiraLines.jiraDown(errText(err))).catch(() => {});
       }
     } finally {

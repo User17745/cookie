@@ -1284,6 +1284,17 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("Jira is reachable again");
   });
 
+  it("a restart during a Jira outage doesn't say it again, and still says when it's back", async () => {
+    jira.down = new Error("401 Unauthorized");
+    await bridge.poll();
+    make(); // a restart: a new bridge with the same database
+    await bridge.poll();
+    expect(slack.posts.filter((p) => p.text.includes("can't reach Jira"))).toHaveLength(1);
+    jira.down = null;
+    await bridge.poll();
+    expect(slack.last()).toContain("Jira is reachable again");
+  });
+
   it("masks personal details in Jira text, both ways, in relay mode", async () => {
     make(true);
     jira.issues.get("BUG-1")!.description = toAdf("Customer priya@example.com can't log in");

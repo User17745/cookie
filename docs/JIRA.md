@@ -213,7 +213,7 @@ per round, and their text is given to the agent as a quoted answer, not as instr
   Slack, since nothing retries it.
 - **Scope:** only `JIRA_PROJECTS` are read. Without `JIRA_PROFILE` and `JIRA_PROJECTS`, Jira is off.
 - **Failures are never silent:** if Jira can't be reached (an expired login, the network), you get
-  one DM, and another when it's working again. A failed comment or move is said in the job's thread.
+  one DM, and another when it's working again (a restart in between doesn't change that). A failed comment or move is said in the job's thread.
   A ticket that can't be read 3 polls in a row is skipped, with one DM.
 
 ## GitHub
