@@ -64,14 +64,30 @@ export function looksSecret(text: string): boolean {
   return SECRET.test(text);
 }
 
+/** Whose behalf a GitHub comment is posted on: the gh login, and its profile name when set. */
+export interface Signer {
+  login: string;
+  name?: string;
+}
+
 /**
- * What goes on GitHub for a reply: GitHub Markdown, personal details masked, Cookie's marker.
+ * What goes on GitHub for a reply: GitHub Markdown, personal details masked, a signature line
+ * naming the owner, and Cookie's marker. The login is a link, not an @mention, so nobody is notified.
  * Null when it looks like it holds a secret (then nothing is posted and the owner is told).
  */
-export function githubBody(reply: string): string | null {
+export function githubBody(reply: string, signer?: Signer | null): string | null {
   const body = redactText(slackToMarkdown(reply));
   if (!body || looksSecret(body)) return null;
-  return `${body}\n\n<sub>${brand.name}, on behalf of its owner</sub>\n${MARKER}`;
+  return `${body}\n\n<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>\n${MARKER}`;
+}
+
+/** "Ada ([ada-l](https://github.com/ada-l))", "[ada-l](…)" without a name, "its owner" without a login. */
+function signedBy(signer?: Signer | null): string {
+  if (!signer?.login || !/^[A-Za-z0-9-]+$/.test(signer.login)) return "its owner";
+  const link = `[${signer.login}](https://github.com/${signer.login})`;
+  // A profile name is free text: keep it to plain words so it can't add links, mentions or HTML.
+  const name = (signer.name ?? "").replace(/[^\p{L}\p{N} .'-]/gu, "").replace(/\s+/g, " ").trim().slice(0, 60);
+  return name ? `${name} (${link})` : link;
 }
 
 const BOT_NAMES: Record<string, string> = { coderabbitai: "CodeRabbit", "greptile-apps": "Greptile", macroscopeapp: "Macroscope" };

@@ -16,7 +16,7 @@ import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, tick
 import type { GithubStore, Origin, Watch } from "./store.ts";
 import { cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
 import type { PromptContext } from "../agent/prompt.ts";
-import { GH_BUTTONS, type GhCommand } from "./text.ts";
+import { GH_BUTTONS, type GhCommand, type Signer } from "./text.ts";
 import type { Widget, WidgetAction, WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
 
@@ -84,6 +84,7 @@ const ACTION_PREFIX = "gh_";
 export class GithubWatcher implements SupervisorHooks {
   readonly #d: Required<WatcherDeps>;
   #viewer: string | null = null;
+  #signer: Signer | null = null;
   #polling = false;
   #flushing = false;
   /** Latest snapshot per PR (to know which reviewer wrote a finding when the agent reports on it). */
@@ -106,6 +107,16 @@ export class GithubWatcher implements SupervisorHooks {
       this.#d.log("can't read the gh login; is gh signed in?", err);
     }
     return this.#viewer;
+  }
+
+  /** Who comments are posted on behalf of: the login and, if gh can read it, the profile name. */
+  async #sign(): Promise<Signer | null> {
+    if (this.#signer) return this.#signer;
+    const login = await this.viewer();
+    if (!login) return null;
+    const name = await this.#d.gh.viewerName?.().catch(() => "");
+    this.#signer = { login, ...(name ? { name } : {}) };
+    return this.#signer;
   }
 
   // ---- Supervisor hooks -----------------------------------------------------------------------
@@ -607,13 +618,14 @@ export class GithubWatcher implements SupervisorHooks {
       const review = /pullrequestreview-(\d+)/.exec(url)?.[1];
       return !!review && given.has(`review:${review}`);
     };
+    const signer = await this.#sign();
     for (const f of result.findings) {
       if (!wasGiven(f.url)) {
         this.#d.log(`ignoring a reply for ${f.url}: not one this turn was given`);
         continue;
       }
       gstore.recordFinding({ url: f.url, prUrl, bot: bots.get(f.url) ?? "unknown", outcome: f.outcome, reason: f.reason ?? null });
-      const body = githubBody(f.reply ?? (f.outcome === "fixed" ? "Fixed." : `Not changed: ${f.reason ?? "see the PR"}.`));
+      const body = githubBody(f.reply ?? (f.outcome === "fixed" ? "Fixed." : `Not changed: ${f.reason ?? "see the PR"}.`), signer);
       if (body) gstore.enqueue({ requestId: row.id, kind: "finding", repo: origin.repo, number: origin.number, commentId: null, url: f.url, outcome: f.outcome, body });
     }
     await this.#flush();
@@ -621,7 +633,7 @@ export class GithubWatcher implements SupervisorHooks {
 
   /** A /cook answer, queued for where it was asked. */
   async #postAnswer(row: RequestRow, origin: Origin, reply: string): Promise<void> {
-    const body = githubBody(reply);
+    const body = githubBody(reply, await this.#sign());
     if (!body) {
       const where = `https://github.com/${origin.repo}/issues/${origin.number}`;
       await this.#d.slack.post(row.channel, anchorOf(row), ghLines.secretBlocked(`<@${row.requesterId}>`, where)).catch(() => {});
