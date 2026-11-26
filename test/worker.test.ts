@@ -215,6 +215,35 @@ describe("Worker", () => {
     expect(await worker.receiveSecret({ id: "s4", requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
   });
 
+  it("takes two batches for the same thread one at a time, so the second is a follow-up", async () => {
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    const calls: string[] = [];
+    const supervisor = {
+      // Like the real one: the row is created, keyed by (channel, threadTs).
+      submitNew: async (input: { channel: string; threadTs: string }) => {
+        store.create({ id: `q${calls.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null });
+        calls.push("new");
+      },
+      submitFollowUp: async () => void calls.push("followUp"),
+    } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const msg = (text: string, ts: string, thread_ts?: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, ...(thread_ts ? { thread_ts } : {}) });
+    // Two tags in one thread at once.
+    await Promise.all([
+      worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> first", "1700000000.000002", "1700000000.000001")] }),
+      worker.handle({ id: "b", trigger: "mention", messages: [msg("<@U0BOT001> second", "1700000000.000003", "1700000000.000001")] }),
+    ]);
+    // A top-level batch, and a reply under its last message, at once.
+    await Promise.all([
+      worker.handle({ id: "c", trigger: "mention", messages: [msg("<@U0BOT001> one", "1700000001.000001"), msg("two", "1700000001.000002")] }),
+      worker.handle({ id: "d", trigger: "mention", messages: [msg("<@U0BOT001> three", "1700000001.000003", "1700000001.000002")] }),
+    ]);
+    expect(calls).toEqual(["new", "followUp", "new", "followUp"]);
+    expect(t.calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([]);
+    expect(worker.inFlight.size).toBe(0);
+  });
+
   it("settle waits for requests picked up while it waits, up to its cap", async () => {
     const { worker } = setup();
     const gates: Array<() => void> = [];
