@@ -188,6 +188,8 @@ export class Supervisor {
   #ticking = false;
   /** Each running request's T3 thread link, for the status line's "Open in T3" (seen on each poll). */
   readonly #links = new Map<string, string>();
+  /** Requests whose turn is being handed to T3 right now (start or send), settled once it's done. */
+  readonly #starting = new Map<string, Promise<void>>();
 
   constructor(deps: SupervisorDeps) {
     this.#d = {
@@ -292,6 +294,13 @@ export class Supervisor {
     custom?: (ctx: PromptContext) => string,
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
+    // The turn is still being handed to T3 (e.g. its thread is being created): wait, so this
+    // message goes to that same thread instead of starting a second one.
+    const starting = this.#starting.get(row.id);
+    if (starting) {
+      await starting;
+      return this.submitFollowUp(store.get(row.id)!, requester, messages, attachments, since, source, custom);
+    }
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
@@ -444,6 +453,12 @@ export class Supervisor {
     const waitedInQueue = now - row.updatedAt > 5_000;
     row = store.update(row.id, { status: "running", turnStartedAt: now, lastHeartbeatAt: now, pollFailures: 0, waitingNotified: 0, pendingTurns: 1 });
     const prompt = row.pendingPrompt ?? row.lastPrompt ?? "";
+    let handedOver!: () => void;
+    this.#starting.set(row.id, new Promise<void>((r) => (handedOver = r)));
+    const settle = () => {
+      this.#starting.delete(row.id);
+      handedOver();
+    };
     try {
       if (row.t3ThreadId) {
         const before = await t3.show(row.t3ThreadId, 1);
@@ -460,9 +475,11 @@ export class Supervisor {
         store.update(row.id, { t3ThreadId: threadId, baselineRunId: null });
       }
       row = store.update(row.id, { pendingPrompt: null });
+      settle();
       if (waitedInQueue) await this.#setStatus(row, lines.dequeued);
       this.#d.log(`started turn for ${row.id}`, { thread: row.t3ThreadId });
     } catch (err) {
+      settle();
       await this.#fail(store.get(row.id)!, err);
     }
   }

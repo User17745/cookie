@@ -909,6 +909,30 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1" });
   });
 
+  it("sends a follow-up that arrives while T3 is still creating the thread to that same thread", async () => {
+    let releaseStart!: () => void;
+    const gate = new Promise<void>((r) => (releaseStart = r));
+    const realStart = t3.start.bind(t3);
+    t3.start = async (dir, prompt) => {
+      await gate;
+      return realStart(dir, prompt);
+    };
+
+    const pending = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r)); // waiting on `t3 thread start`
+    const row = store.listByStatus("running")[0]!;
+    const followUp = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make it bigger"]);
+    await new Promise((r) => setImmediate(r));
+    releaseStart();
+    await pending;
+    await followUp;
+
+    expect(t3.started).toHaveLength(1);
+    expect(t3.started[0]!.prompt).toContain("make the CTA green");
+    expect(t3.sent).toEqual([expect.objectContaining({ threadId: "t1", prompt: expect.stringContaining("also make it bigger") })]);
+    expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1", pendingTurns: 2 });
+  });
+
   it("recovers after a restart: fails runs that never reached T3", async () => {
     store.create({
       id: "orphan",
