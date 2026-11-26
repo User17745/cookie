@@ -2020,27 +2020,33 @@ describe("GithubWatcher", () => {
     });
 
     describe("the \"working on it\" comment", () => {
-      it("is posted straight away, shows the steps at most every 2 minutes, then becomes the answer", async () => {
+      it("is posted straight away, shows the first step at once and then every 2 minutes, then becomes the answer", async () => {
         w = make(["acme/app"]);
         gh.comments_ = [comment()];
         await w.poll();
         expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("Working on it.")]);
         const row = store.get("new1")!;
-        minutes(1);
-        await w.progress(row, { steps: ["Reading the issue"], elapsedMs: 60_000 });
-        expect(gh.edits).toHaveLength(0); // under 2 minutes since it was posted
-        minutes(1);
-        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code"], elapsedMs: 120_000 });
-        expect(gh.edits).toHaveLength(1);
+        await w.progress(row, { steps: [], elapsedMs: 10_000 });
+        expect(gh.edits).toHaveLength(0); // no step yet, and under 2 minutes
+        await w.progress(row, { steps: ["Reading the issue"], elapsedMs: 20_000 });
+        expect(gh.edits).toHaveLength(1); // the first step: at once
         expect(gh.edits[0]).toMatchObject({ repo: "acme/app", kind: "issue", id: 9001 });
-        expect(gh.edits[0]!.body).toContain("**Working on it** (2 min)\n\n✅ Reading the issue\n⏳ _Checking the cookie code_");
+        expect(gh.edits[0]!.body).toContain("**Working on it**\n\n⏳ _Reading the issue_ (1 min)\n\nThe answer replaces this comment.");
         expect(gh.edits[0]!.body).toContain(MARKER);
         minutes(1);
-        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code", "Writing it up"], elapsedMs: 180_000 });
-        expect(gh.edits).toHaveLength(1);
+        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code"], elapsedMs: 80_000 });
+        expect(gh.edits).toHaveLength(1); // then at most every 2 minutes
         minutes(1);
-        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code", "Writing it up"], elapsedMs: 240_000 });
+        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code"], elapsedMs: 140_000 });
         expect(gh.edits).toHaveLength(2);
+        // The Slack status line's layout: the current step on top, then the finished ones, latest first.
+        expect(gh.edits[1]!.body).toContain("⏳ _Checking the cookie code_ (2 min)\n_Done so far, latest first:_\n✅ Reading the issue");
+        minutes(1);
+        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code", "Writing it up"], elapsedMs: 200_000 });
+        expect(gh.edits).toHaveLength(2);
+        minutes(1);
+        await w.progress(row, { steps: ["Reading the issue", "Checking the cookie code", "Writing it up"], elapsedMs: 260_000 });
+        expect(gh.edits).toHaveLength(3);
         await w.afterReply(store.get("new1")!, { reply: "The cookie is SameSite=None.", result: { status: "answered" } });
         expect(gh.posted).toHaveLength(1);
         expect(gh.postedNow[0]!.body).toContain("The cookie is SameSite=None.");
@@ -2053,7 +2059,7 @@ describe("GithubWatcher", () => {
         await w.poll();
         minutes(2);
         await w.progress(store.get("new1")!, { steps: ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"], elapsedMs: 120_000 });
-        expect(gh.edits[0]!.body).not.toContain("s2");
+        expect(gh.edits[0]!.body).not.toContain("✅ s2");
         expect(gh.edits[0]!.body).toContain("✅ s3");
         expect(gh.edits[0]!.body).toContain("⏳ _s8_");
         store.update("new1", { status: "running" });
@@ -2127,7 +2133,7 @@ describe("GithubWatcher", () => {
         // It said "couldn't finish" while failing; the next update replaces that straight away.
         expect(gh.postedNow[0]!.body).toContain("couldn't finish this");
         await w.progress(store.get("r1")!, { steps: [], elapsedMs: 5_000 });
-        expect(gh.postedNow[0]!.body).toContain("**Working on it** (1 min)\n\nI'll replace this comment");
+        expect(gh.postedNow[0]!.body).toContain("**Working on it**\n\n⏳ Still working (1 min)\n\nThe answer replaces this comment.");
       });
 
       it("shows the minutes when the agent hasn't written a step yet", async () => {
@@ -2136,7 +2142,7 @@ describe("GithubWatcher", () => {
         await w.poll();
         minutes(4);
         await w.progress(store.get("new1")!, { steps: [], elapsedMs: 240_000 });
-        expect(gh.edits.map((e) => e.body)).toEqual([expect.stringContaining("**Working on it** (4 min)\n\nI'll replace this comment with the answer.")]);
+        expect(gh.edits.map((e) => e.body)).toEqual([expect.stringContaining("**Working on it**\n\n⏳ Still working (4 min)\n\nThe answer replaces this comment.")]);
       });
 
       it("is a reply in the review thread for an inline /cook, edited there", async () => {
@@ -2328,10 +2334,15 @@ describe("Supervisor with GitHub support", () => {
     t3.view = { ...t3.view, status: "running", activeRunId: "run:2", messages: [{ role: "assistant", runId: "run:2", text: "Reading the login code" }] };
     now += 30_000;
     await sup.tick();
-    expect(gh.edits).toHaveLength(0);
+    // The agent's first note shows straight away; the next edit waits 2 minutes.
+    expect(gh.edits.map((e) => e.body)).toEqual([expect.stringContaining("⏳ _Reading the login code_")]);
+    t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:2", text: "Running the tests" }] };
+    now += 30_000;
+    await sup.tick();
+    expect(gh.edits).toHaveLength(1);
     now += 2 * 60_000;
     await sup.tick();
-    expect(gh.edits.map((e) => e.body)).toEqual([expect.stringContaining("⏳ _Reading the login code_")]);
+    expect(gh.edits.at(-1)!.body).toContain("⏳ _Running the tests_ (3 min)\n_Done so far, latest first:_\n✅ Reading the login code");
     await sup.stop(store.get(id)!);
     expect(gh.postedNow.map((p) => p.body)).toEqual([expect.stringContaining("Stopped by its owner.")]);
   });
