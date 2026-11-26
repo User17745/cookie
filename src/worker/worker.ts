@@ -296,9 +296,18 @@ export class Worker {
     } catch {
       // Windows has no Unix modes; the file sits in the user's own profile folder.
     }
-    const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
+    // Saved: confirm now. Telling the agent can take a while (it may start a turn), longer than the
+    // relay waits for the confirmation, so it runs on its own and its failures are said in the thread.
     const note = `I entered "${msg.label}" in the private form. It's in this file: ${file}. Use it only inside commands, e.g. "$(cat '${file}')". Never print, log or post it. Carry on with the task.`;
-    await this.#d.supervisor.submitFollowUp(row, requester, [note]);
+    const tell = (async () => {
+      const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
+      await this.#d.supervisor.submitFollowUp(row, requester, [note]);
+    })().catch(async (err) => {
+      this.#d.log(`passing a private value for ${msg.requestId} to the agent failed`, err);
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.pickupFailed).catch(() => {});
+    });
+    this.inFlight.add(tell);
+    void tell.finally(() => this.inFlight.delete(tell));
     return true;
   }
 

@@ -199,6 +199,7 @@ describe("Worker", () => {
     const keys = generateSealKeys();
     const sealed = seal(keys.publicKey, "sk_test_123", sealAad(OWNER, "q1"));
     expect(await worker.receiveSecret({ id: "s1", requestId: "q1", label: "Stripe test key", sealed }, keys)).toBe(true);
+    await worker.settle(1000); // the agent is told after the value is confirmed
     const followUp = calls.find((c) => c.kind === "followUp")!.args as [unknown, unknown, string[]];
     const note = followUp[2][0]!;
     const file = /in this file: (\S+)\./.exec(note)![1]!;
@@ -213,6 +214,33 @@ describe("Worker", () => {
     expect(await worker.receiveSecret({ id: "s3", requestId: "q1", label: "x", sealed: seal(other.publicKey, "v", sealAad(OWNER, "q1")) }, keys)).toBe(false);
     store.create({ id: "q9", channel: "C0000001", threadTs: "1.1", requesterId: "U0000009", requesterName: "Bhanu", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
     expect(await worker.receiveSecret({ id: "s4", requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
+  });
+
+  it("confirms a private value once it's saved, without waiting for the agent's turn", async () => {
+    const { generateSealKeys, seal, sealAad } = await import("../src/shared/seal.ts");
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    const logs: string[] = [];
+    let followUp: (v?: unknown) => void = () => {};
+    let fail: (e: Error) => void = () => {};
+    const supervisor = { submitFollowUp: () => new Promise((resolve, reject) => ((followUp = resolve), (fail = reject))) } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: (m) => void logs.push(m) });
+    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
+    const keys = generateSealKeys();
+    const send = (id: string) => worker.receiveSecret({ id, requestId: "q1", label: "Stripe test key", sealed: seal(keys.publicKey, "sk", sealAad(OWNER, "q1")) }, keys);
+    // The agent's turn hasn't started (it may take longer than the relay waits): still confirmed.
+    const ok = await Promise.race([send("s1"), new Promise((r) => setTimeout(() => r("timed out"), 500))]);
+    expect(ok).toBe(true);
+    expect(worker.inFlight.size).toBe(1);
+    followUp();
+    await worker.settle(1000);
+    // A follow-up that fails is logged and said in the thread, as a failed pickup is.
+    expect(await send("s2")).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    fail(new Error("boom"));
+    await worker.settle(1000);
+    expect(logs.some((l) => l.includes("private value"))).toBe(true);
+    expect(t.calls.filter((c) => c.method === "chat.postMessage").map((c) => [c.args.thread_ts, c.args.text])).toEqual([["1700000000.000001", expect.stringContaining("haven't started on it")]]);
   });
 
   it("takes two batches for the same thread one at a time, so the second is a follow-up", async () => {

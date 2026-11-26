@@ -171,8 +171,9 @@ picked by what the relay offers (it says so in `hello`):
      It is never stored, queued, logged or put in the form's metadata. If the worker isn't connected,
      the form shows an error and nothing is kept.
   5. The worker opens it, saves it to `<workspace>/secrets/<id>.txt` (mode 600, deleted
-     after a day) and tells the agent the file path, never the value. The ask then shows
-     "received privately"; if the worker can't save it, the button comes back.
+     after a day) and confirms at once; the ask then shows "received privately". If the worker
+     can't save it, the button comes back. After confirming, the worker tells the agent the file
+     path, never the value; if that fails, it says so in the thread.
   6. Limit: 3000 characters (Slack's). Longer values use T3's card.
 - **T3 card** (no form, standalone, or long values): the agent calls T3's `request_secret`. The value
   goes from the owner to their own machine and never touches Slack or the relay. Slack tags the
