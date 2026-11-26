@@ -24,15 +24,20 @@ class FakeSlack implements SlackPort {
   updates: Array<{ ts: string; text: string; widget?: Widget }> = [];
   removed: string[] = [];
   failRemove = false;
+  /** Posts whose text matches are rejected (e.g. the relay is disconnected). */
+  failPost: ((text: string) => boolean) | null = null;
+  failReact = false;
   uploads: Array<Array<{ path: string; title: string }>> = [];
   reactions: Array<{ ts: string; name: string }> = [];
   async react(_c: string, ts: string, name: string) {
+    if (this.failReact) throw new Error("not connected");
     this.reactions.push({ ts, name });
   }
   /** Everything Slacko showed in threads, in order (posts and edits). */
   said: string[] = [];
   #n = 0;
   async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string; widget?: Widget } = {}) {
+    if (this.failPost?.(text)) throw new Error("not connected");
     const ts = `m${++this.#n}`;
     this.posts.push({ channel, threadTs, text, broadcast: opts.broadcast, footer: opts.footer, ts, ...(opts.widget ? { widget: opts.widget } : {}) });
     this.said.push(text);
@@ -885,6 +890,49 @@ describe("Supervisor", () => {
     now += 5 * 60_000;
     await sup.tick(); // only once
     expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);
+  });
+
+  it("keeps a draft reminder whose post failed, and posts it once Slack is back", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "Draft ready." + result({ status: "done", draft: true }));
+    await sup.tick();
+    now += 4 * 3600_000;
+    slack.failPost = (text) => text.includes("still waiting");
+    await expect(sup.tick()).resolves.toBeUndefined();
+    expect(store.get(row.id)!.draftNudged).toBe(0);
+
+    slack.failPost = null;
+    await sup.tick();
+    await sup.tick();
+    expect(slack.posts.filter((p) => p.text.includes("still waiting"))).toHaveLength(1);
+    expect(store.get(row.id)!.draftNudged).toBe(1);
+  });
+
+  it("keeps a merged-PR notice whose post failed, without skipping the rest of the poll", async () => {
+    const a = await sup.submitNew(input({ threadTs: "1.1" }));
+    t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/3" }));
+    await sup.tick();
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    t3.finish("run:2", "Draft ready." + result({ status: "done", draft: true }));
+    await sup.tick();
+    expect(store.get(b.id)!.status).toBe("done");
+
+    prState = "MERGED";
+    now += 4 * 3600_000;
+    slack.failPost = (text) => text.includes("was merged");
+    await expect(sup.tick()).resolves.toBeUndefined();
+    expect(store.get(a.id)!.prState).toBe("OPEN"); // still to tell
+    expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(true); // the drafts step still ran
+
+    // Back: the notice is posted once, even though the reaction after it fails.
+    slack.failPost = null;
+    slack.failReact = true;
+    now += 5 * 60_000;
+    await expect(sup.tick()).resolves.toBeUndefined();
+    now += 5 * 60_000;
+    await sup.tick();
+    expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);
+    expect(store.get(a.id)!.prState).toBe("MERGED");
   });
 
   it("doesn't fail a run while T3 is still creating its thread", async () => {

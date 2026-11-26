@@ -523,9 +523,18 @@ export class Supervisor {
         this.#d.log(`check failed for ${row.id}`, err);
       }
     }
-    await this.#checkPrs();
-    await this.#checkDrafts();
-    await this.pump();
+    // Each step on its own: one that fails (e.g. Slack unreachable) is logged and doesn't skip the rest.
+    for (const [name, step] of [
+      ["PR check", () => this.#checkPrs()],
+      ["draft check", () => this.#checkDrafts()],
+      ["queue", () => this.pump()],
+    ] as const) {
+      try {
+        await step();
+      } catch (err) {
+        this.#d.log(`${name} failed`, err);
+      }
+    }
   }
 
   async #check(row: RequestRow): Promise<void> {
@@ -854,8 +863,13 @@ export class Supervisor {
   /** One follow-up on a draft that's been sitting unfinalized, then the bot leaves it be. */
   async #checkDrafts(): Promise<void> {
     for (const row of this.#d.store.draftsDue(this.#d.now() - this.#d.config.draftFollowUpMs)) {
-      this.#d.store.update(row.id, { draftNudged: 1 });
-      await this.#d.slack.post(row.channel, anchorOf(row), lines.draftFollowUp(`<@${row.requesterId}>`, row.draftLabel));
+      // Marked only once it's posted, so a failed post is tried again on the next poll.
+      try {
+        await this.#d.slack.post(row.channel, anchorOf(row), lines.draftFollowUp(`<@${row.requesterId}>`, row.draftLabel));
+        this.#d.store.update(row.id, { draftNudged: 1 });
+      } catch (err) {
+        this.#d.log(`draft follow-up failed for ${row.id}`, err);
+      }
     }
   }
 
@@ -865,14 +879,21 @@ export class Supervisor {
     for (const row of this.#d.store.openPrRequests()) {
       if (row.prCheckedAt && now - row.prCheckedAt < PR_CHECK_MS) continue;
       const state = await this.#d.prState(row.prUrl!).catch(() => null);
-      this.#d.store.update(row.id, { prCheckedAt: now, ...(state ? { prState: state } : {}) });
-      if (state === "MERGED") {
-        await this.#d.slack.post(row.channel, anchorOf(row), lines.prMerged(`<@${row.requesterId}>`, row.prUrl!));
-        // A good moment: the bot's own emoji on the message that started it all.
-        await this.#d.slack.react?.(row.channel, row.threadTs, SIGNATURE_REACTION);
+      const ended = state === "MERGED" || state === "CLOSED";
+      // A merge or close is recorded only once the owner has been told, so a failed post is tried again.
+      this.#d.store.update(row.id, { prCheckedAt: now, ...(state && !ended ? { prState: state } : {}) });
+      if (!ended) continue;
+      try {
+        const text = state === "MERGED" ? lines.prMerged(`<@${row.requesterId}>`, row.prUrl!) : lines.prClosed(`<@${row.requesterId}>`, row.prUrl!);
+        await this.#d.slack.post(row.channel, anchorOf(row), text);
+      } catch (err) {
+        this.#d.log(`PR ${state.toLowerCase()} notice failed for ${row.id}`, err);
+        continue;
       }
-      if (state === "CLOSED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
-      if (state === "MERGED" || state === "CLOSED") await this.#hook("prChanged", row, () => this.#d.hooks.prChanged?.(this.#d.store.get(row.id)!, state));
+      this.#d.store.update(row.id, { prState: state });
+      // A good moment: the bot's own emoji on the message that started it all.
+      if (state === "MERGED") await this.#d.slack.react?.(row.channel, row.threadTs, SIGNATURE_REACTION).catch(() => {});
+      await this.#hook("prChanged", row, () => this.#d.hooks.prChanged?.(this.#d.store.get(row.id)!, state));
     }
   }
 
