@@ -202,6 +202,11 @@ export class GithubStore {
     return this.watch(requestId)!;
   }
 
+  /** Stops watching a conversation's PR (its Slack thread can't be reached any more). */
+  dropWatch(requestId: string): void {
+    this.#db.prepare(`DELETE FROM gh_watch WHERE requestId = ?`).run(requestId);
+  }
+
   unsee(...keys: string[]): void {
     const stmt = this.#db.prepare(`DELETE FROM gh_seen WHERE key = ?`);
     for (const k of keys) stmt.run(k);
