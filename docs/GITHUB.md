@@ -118,7 +118,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
 
    The card's buttons run the same commands (and **Retry the fix**, the same as replying `retry`).
    `stop` keeps its meaning and also pauses automatic fixes. Stopping an automatic turn undoes
-   what it booked, the same way a failed one does.
+   what it booked, the same way a failed one does, even after you wrote in its thread.
 7. **Reviews when your review is requested** (`GITHUB_AUTO_REVIEW=on`, off by default). When someone
    asks you, or a team you're in, to review a PR, your agent reviews it on its own.
    - Found in your GitHub notifications, once a minute. They're only read, never marked as read.
@@ -191,6 +191,9 @@ relay, and there's no public endpoint.
 
 - **What's watched:** every conversation whose agent opened a PR (`prUrl`, as today), plus your own
   activity feed for `/cook`.
+- **A reopened PR is watched again.** A closed PR (not a merged one) is read again every 15 minutes
+  for a week after it closed. Once it's open again, its card, automatic fixes and the merged/closed
+  message (and Jira) carry on as before.
 - **Every minute** (`GITHUB_POLL_MS`), on its own timer, so slow `gh` calls never hold up Slack:
   - One GraphQL call per open PR. It returns the PR's state, author, head commit, the CI rollup (and
     the base branch's), reviews, and review threads.
@@ -230,8 +233,8 @@ relay, and there's no public endpoint.
       run.
     - `retry` runs that same turn again. It's still quiet: no status line, and its replies are still
       posted.
-    - `resume` hands its findings to a fresh turn. So does writing anything else in the thread.
-      Your message is answered first, and the next poll starts a fresh review turn.
+    - `resume` hands its findings to a fresh turn. So does writing anything else in the thread, or a
+      `/cook` on the PR. Your message is answered first, and the next poll starts a fresh review turn.
   - The flaky-job rerun is skipped only for the exact commit a CI fix turn left behind. A push by
     you or a review fix gets the rerun first.
 - **Budgets:**
@@ -255,7 +258,9 @@ relay, and there's no public endpoint.
 - **A new `/cook` conversation starts at most once.** 👀 goes on only once it's queued. If starting
   fails, the DM thread says so, and the comment isn't picked up again.
 - **A failed or stopped `/cook` turn keeps its place.** `retry` answers on GitHub, and in a
-  channel the answer is still only a link there.
+  channel the answer is still only a link there. Automatic fixes on the conversation's PR wait
+  meanwhile, so none replaces it. Writing anything else in the thread, or `resume`, drops it: fixes
+  carry on, and a later `retry` of it answers in Slack only.
 - **A GitHub answer belongs to one turn, and never carries Slack text.** Its destination is saved
   before the turn is queued.
   - If you write in Slack while a `/cook` turn runs, your message joins that turn, so its reply may
@@ -266,7 +271,9 @@ relay, and there's no public endpoint.
 - **GitHub posts are kept until delivered** (`gh_outbox`).
   - A failed post is retried with growing waits, from 1 minute up to an hour.
   - A finding's reply is posted once; if resolving its thread fails, only the resolve is retried.
-  - After 6 hours a post is given up, and you're tagged in Slack with what didn't go out.
+    If GitHub no longer lists the thread by then (only a PR's last 100 are read), it's left as is.
+  - After 6 hours a post is given up, and you're tagged in Slack with what didn't go out. The post
+    is kept until Slack takes that tag.
 
 ### The agent's report
 

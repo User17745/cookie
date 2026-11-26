@@ -434,12 +434,11 @@ export class Supervisor {
     const link = row.t3ThreadId ? (await t3.show(row.t3ThreadId, 1).catch(() => null))?.link : undefined;
     await slack.post(row.channel, anchorOf(row), lines.stopped(link ?? undefined));
     this.#d.log(`stopped ${row.id} at the owner's request`);
-    // An automatic turn stopped by the owner ends without a reply: GitHub support undoes what it booked.
-    if (this.#isQuiet(row.id)) {
-      await this.#hook("afterReply", row, () =>
-        this.#d.hooks.afterReply?.(store.get(row.id)!, { reply: "Stopped by you.", result: null, media: [], prOpened: false, quiet: false, auto: this.#isAuto(row.id) }),
-      );
-    }
+    // A turn stopped by the owner ends without a reply: GitHub support undoes what an automatic turn
+    // booked, even one the owner joined (no longer quiet). Jira ignores a turn without a result.
+    await this.#hook("afterReply", row, () =>
+      this.#d.hooks.afterReply?.(store.get(row.id)!, { reply: "Stopped by you.", result: null, media: [], prOpened: false, quiet: false, auto: this.#isAuto(row.id) }),
+    );
     await this.pump();
   }
 
@@ -1020,13 +1019,12 @@ export class Supervisor {
       .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`)
       .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
     this.#d.log(`request ${row.id} failed (${kind})`, raw);
-    // An automatic turn that failed before it produced a reply (it couldn't start, or the worker
-    // restarted): GitHub support still needs to hear it ended, to undo what it booked.
-    if (this.#isQuiet(row.id)) {
-      await this.#hook("afterReply", row, () =>
-        this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, { reply: raw, result: null, media: [], prOpened: false, quiet: false, auto: this.#isAuto(row.id) }),
-      );
-    }
+    // A turn that failed before it produced a reply (it couldn't start, or the worker restarted):
+    // GitHub support still needs to hear it ended, to undo what an automatic turn booked, even one the
+    // owner joined (no longer quiet). Jira ignores a turn without a result.
+    await this.#hook("afterReply", row, () =>
+      this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, { reply: raw, result: null, media: [], prOpened: false, quiet: false, auto: this.#isAuto(row.id) }),
+    );
     await this.pump();
   }
 

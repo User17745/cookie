@@ -73,6 +73,10 @@ const READY_MIN_MS = 3 * 60_000;
 const READY_MAX_WAIT_MS = 20 * 60_000;
 /** …and this long when no AI reviewer has reviewed the PR at all yet. */
 const READY_NO_REVIEW_MS = 10 * 60_000;
+/** A closed (not merged) PR is read again this often, in case it's reopened… */
+const REOPEN_CHECK_MS = 15 * 60_000;
+/** …for this long after it closed. */
+const REOPEN_WINDOW_MS = 7 * 24 * 3600_000;
 /** After rerunning failed jobs, wait this long before reading CI again. */
 const RERUN_WAIT_MS = 3 * 60_000;
 /** A /cook older than this when first seen (e.g. written while the laptop slept for a day) is skipped. */
@@ -98,6 +102,8 @@ export class GithubWatcher implements SupervisorHooks {
   readonly #lanes = new Map<string, Promise<void>>();
   /** Pings with buttons, by message ts: their text, to rewrite with what a press did. */
   readonly #pings = new Map<string, string>();
+  /** When each closed PR was last read for a reopen, by conversation (in memory: a restart reads each once). */
+  readonly #reopenChecks = new Map<string, number>();
 
   constructor(deps: WatcherDeps) {
     this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), widgets: () => false, ...deps };
@@ -201,16 +207,16 @@ export class GithubWatcher implements SupervisorHooks {
     const watch = gstore.watch(row.id);
     // A CI turn that failed or asked the owner something already tagged them: no second "not fixed" ping.
     const toldOwner = origin.kind === "ci" && (!info.result || info.result.status === "failed" || info.result.status === "needs_input");
-    if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { stuck: `nofix:${watch.headSha}` } : {}) });
+    if (watch) gstore.updateWatch(row.id, { note, ...(toldOwner && watch.headSha ? { ciStuck: `nofix:${watch.headSha}` } : {}) });
     if (origin.kind === "review") {
       const items = JSON.parse(origin.items ?? "[]") as string[];
       if (!info.result || info.result.status === "failed") {
         // A review turn that failed, crashed, or never started (the owner was tagged with why; the card
         // says what to reply). It isn't run
         // again by itself: a failing agent would ping every minute. Its findings count as not handled
-        // again (so nothing is lost, and Ready waits), the budget it used is given back, and automatic
-        // review fixes on this PR wait for `retry` (this turn again, still quiet) or `resume` (a
-        // fresh one). CI fixes carry on.
+        // again (so nothing is lost, and Ready waits), the budget it used is given back, and every
+        // automatic fix on this PR, CI included, waits for `retry` (this turn again, still quiet) or
+        // `resume` (a fresh one).
         gstore.unsee(...items);
         gstore.setOrigin(origin);
         if (watch) {
@@ -297,10 +303,11 @@ export class GithubWatcher implements SupervisorHooks {
       return ghLines.paused;
     }
     if (word === "resume") {
-      // A failed review turn's findings go to a fresh turn.
+      // A failed review turn's findings go to a fresh turn. A failed /cook kept for `retry` is dropped
+      // too, so automatic fixes really are back on (a later `retry` of it answers in Slack only).
       const o = gstore.origin(row.id);
-      if (o?.kind === "review" && row.status !== "running" && row.status !== "queued") gstore.clearOrigin(row.id);
-      gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null });
+      if (o && row.status !== "running" && row.status !== "queued" && (o.kind !== "trigger" || row.status === "failed")) gstore.clearOrigin(row.id);
+      gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null, ciStuck: null });
       return ghLines.resumed(settings.maxRounds);
     }
     try {
@@ -428,7 +435,7 @@ export class GithubWatcher implements SupervisorHooks {
         }
       }
       for (const w of gstore.watches()) {
-        if (w.state && w.state !== "OPEN") continue;
+        if (w.state && w.state !== "OPEN" && !this.#mayReopen(w)) continue;
         const row = store.get(w.requestId);
         if (!row) continue;
         try {
@@ -442,6 +449,18 @@ export class GithubWatcher implements SupervisorHooks {
     } finally {
       this.#polling = false;
     }
+  }
+
+  /**
+   * A closed PR can be reopened (a merged one can't): read again now and then, for a while after it
+   * closed (`updatedAt` stays at its close, as nothing is written while it stays closed).
+   */
+  #mayReopen(w: Watch): boolean {
+    const now = this.#d.now();
+    if (w.state !== "CLOSED" || now - w.updatedAt > REOPEN_WINDOW_MS) return false;
+    if (now - (this.#reopenChecks.get(w.requestId) ?? 0) < REOPEN_CHECK_MS) return false;
+    this.#reopenChecks.set(w.requestId, now);
+    return true;
   }
 
   async #checkPr(row: RequestRow, watch: Watch): Promise<void> {
@@ -468,12 +487,21 @@ export class GithubWatcher implements SupervisorHooks {
         ...snap.changesRequested.map((r) => `human:${r.id}`),
       );
       // Red CI from before: left alone, silently, until a new commit.
-      Object.assign(patch, { baseline: 0, readySha: head, ...(isFailing(snap.ci) ? { ciSha: head, ciRerun: 2, stuck: `nofix:${head}` } : {}) });
+      Object.assign(patch, { baseline: 0, readySha: head, ...(isFailing(snap.ci) ? { ciSha: head, ciRerun: 2, ciStuck: `nofix:${head}` } : {}) });
     }
 
     const mine = this.#mine(row, w, snap, viewer);
 
+    if (w.state === "CLOSED" && snap.state === "OPEN") {
+      // Reopened: watched again, and the conversation's own PR check reports its merge or close again.
+      this.#reopenChecks.delete(row.id);
+      if (row.prUrl === w.prUrl && row.prState !== "OPEN") this.#d.store.update(row.id, { prState: "OPEN", prCheckedAt: now });
+      this.#d.log(`${w.prUrl} was reopened: watching it again`);
+    }
+
     if (snap.state !== "OPEN") {
+      // Still closed, as already known (a look for a reopen): nothing to write.
+      if (w.state === snap.state && head === w.headSha && !firstLook) return;
       await this.#card(row, { ...w, ...patch }, snap, mine, false, firstLook);
       gstore.updateWatch(row.id, patch);
       return;
@@ -494,10 +522,13 @@ export class GithubWatcher implements SupervisorHooks {
     // Something new to look at, or CI went red: the next "ready" is worth saying again.
     if (fresh.length || bodyReviews.length || isFailing(snap.ci)) patch.readySha = null;
     let started = false;
+    let cur = w;
 
     // A failed review turn holds every automatic fix on the PR until `retry` or `resume`, so nothing
-    // replaces the turn `retry` would run.
-    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed") {
+    // replaces the turn `retry` would run. So does a failed /cook (its origin is kept for `retry`),
+    // until it's retried, the owner writes, or `resume`.
+    const heldCook = row.status === "failed" && gstore.origin(row.id)?.kind === "trigger";
+    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed" && !heldCook) {
       if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
@@ -522,7 +553,10 @@ export class GithubWatcher implements SupervisorHooks {
           }
         }
       }
-      if (!started && isFailing(snap.ci)) started = await this.#handleCi(row, w, snap, patch, now);
+      // Read again: a review turn that failed to start just now already ended (afterReply set
+      // "failed"), and then CI waits too, as for any failed review turn.
+      cur = gstore.watch(row.id) ?? w;
+      if (!started && cur.stuck !== "failed" && isFailing(snap.ci)) started = await this.#handleCi(row, cur, snap, patch, now);
     }
 
     // Ready: green CI, every AI finding handled, the reviewers had their look at this commit. Said
@@ -531,13 +565,13 @@ export class GithubWatcher implements SupervisorHooks {
     // No AI review yet at all: give the reviewers longer to start.
     const caughtUp = !snap.botReviews.length ? waited >= READY_NO_REVIEW_MS : botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
     const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
-    const readySaid = patch.readySha !== undefined ? patch.readySha : w.readySha;
-    if (mine && idle && !started && !w.paused && w.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
+    const readySaid = patch.readySha !== undefined ? patch.readySha : cur.readySha;
+    if (mine && idle && !started && !cur.paused && cur.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
       const open = openList(snap, gstore.findings(snap.url));
       if (await this.#ping(row, ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered), this.#buttons(row, snap.url, snap.isDraft ? ["ready"] : []))) patch.readySha = head;
     }
 
-    await this.#card(row, { ...w, ...patch }, snap, mine, started, firstLook);
+    await this.#card(row, { ...cur, ...patch }, snap, mine, started, firstLook);
     gstore.updateWatch(row.id, patch);
   }
 
@@ -556,7 +590,7 @@ export class GithubWatcher implements SupervisorHooks {
 
     // Also failing on the base branch: not this PR's fault.
     if (failing.length && failing.every((c) => snap.baseFailing.includes(c.name))) {
-      if (w.stuck === `base:${snap.headSha}` || (await this.#ping(row, ghLines.baseRed(who, snap.url, failing.map((c) => c.name))))) patch.stuck = `base:${snap.headSha}`;
+      if (w.ciStuck === `base:${snap.headSha}` || (await this.#ping(row, ghLines.baseRed(who, snap.url, failing.map((c) => c.name))))) patch.ciStuck = `base:${snap.headSha}`;
       return false;
     }
     if (stage === 0) {
@@ -575,25 +609,25 @@ export class GithubWatcher implements SupervisorHooks {
     if (stage === 1) {
       if (now - (ciAt ?? 0) < RERUN_WAIT_MS) return false;
       // A fix turn on this commit couldn't start (the owner was told): not again every minute.
-      if (w.stuck === `nofix:${snap.headSha}`) return false;
+      if (w.ciStuck === `nofix:${snap.headSha}`) return false;
       if (failing.every((c) => isInfraFailure(c.state))) {
-        if (w.stuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name)), this.#buttons(row, snap.url, ["rerun"])))) patch.stuck = `infra:${snap.headSha}`;
+        if (w.ciStuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name)), this.#buttons(row, snap.url, ["rerun"])))) patch.ciStuck = `infra:${snap.headSha}`;
         return false;
       }
       if (w.ciFixes >= settings.maxCiFixes) {
-        if (w.stuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes), this.#buttons(row, snap.url, ["resume"])))) patch.stuck = "ci";
+        if (w.ciStuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes), this.#buttons(row, snap.url, ["resume"])))) patch.ciStuck = "ci";
         return false;
       }
       const prompt = ciPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap });
       const how = await this.#auto(row, "ci", snap, prompt);
       // Never reached the agent: the owner was tagged with why; don't try again on this commit.
-      if (how === "failed") patch.stuck = `nofix:${snap.headSha}`;
+      if (how === "failed") patch.ciStuck = `nofix:${snap.headSha}`;
       if (how !== "started") return false;
       Object.assign(patch, { ciRerun: 2, ciFixes: w.ciFixes + 1 });
       return true;
     }
     // Stage 2: a fix turn ran on this commit and pushed nothing (no new commit): say why, once.
-    if (w.stuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note), this.#buttons(row, snap.url, ["rerun"])))) patch.stuck = `nofix:${snap.headSha}`;
+    if (w.ciStuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note), this.#buttons(row, snap.url, ["rerun"])))) patch.ciStuck = `nofix:${snap.headSha}`;
     return false;
   }
 
@@ -689,8 +723,11 @@ export class GithubWatcher implements SupervisorHooks {
           const prUrl = `https://github.com/${item.repo}/pull/${item.number}`;
           if (!snaps.has(prUrl)) snaps.set(prUrl, await gh.pr(prUrl, settings.bots));
           const thread = snaps.get(prUrl)!.findings.find((t) => t.url === item.url);
+          // Its reply was posted, and the thread has since dropped out of what GitHub lists (the last
+          // 100): nothing is left to post, so the reply isn't posted again as a comment.
+          if (!thread && item.replied) this.#d.log(`not resolving ${item.url}: its thread is no longer listed`);
           // Not a thread (a note in a review's body): a PR comment that links it.
-          if (!thread) await gh.comment(item.repo, item.number, `About ${item.url}:\n\n${item.body}`);
+          else if (!thread) await gh.comment(item.repo, item.number, `About ${item.url}:\n\n${item.body}`);
           else {
             // The reply once only; if resolving fails, only that is tried again.
             if (!item.replied) {
@@ -707,10 +744,11 @@ export class GithubWatcher implements SupervisorHooks {
           gstore.failedTry(item.id, Math.min(60, 2 ** item.attempts) * 60_000);
           continue;
         }
-        gstore.delivered(item.id);
+        // Given up: dropped once the owner has been told (a ping Slack didn't take is tried again).
         const row = store.get(item.requestId);
         const where = `https://github.com/${item.repo}/${item.kind === "finding" ? "pull" : "issues"}/${item.number}`;
-        if (row) await this.#ping(row, ghLines.postFailed(`<@${row.requesterId}>`, where, item.kind === "finding" ? "finding" : "answer"));
+        if (!row || (await this.#ping(row, ghLines.postFailed(`<@${row.requesterId}>`, where, item.kind === "finding" ? "finding" : "answer")))) gstore.delivered(item.id);
+        else gstore.failedTry(item.id, 60_000);
       }
     }
   }
@@ -958,6 +996,9 @@ export class GithubWatcher implements SupervisorHooks {
         gstore.markSeen(ackKey);
       }
       if (row.status === "running" || row.status === "queued") return false;
+      // A failed review turn kept for `retry`: the owner's /cook moves on from it, as a Slack message
+      // does (ownerJoined), so the card offers no Retry and its findings go to a fresh turn later.
+      if (gstore.origin(row.id)?.kind === "review" && gstore.watch(row.id)?.stuck === "failed") gstore.updateWatch(row.id, { stuck: null });
       // The origin is set before the turn is queued, so a Slack message that arrives while it starts
       // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
       gstore.setOrigin({ requestId: row.id, ...origin });
