@@ -272,6 +272,28 @@ describe("Worker", () => {
     expect(worker.inFlight.size).toBe(0);
   });
 
+  it("a lone stop in a thread acts at once, without waiting behind a slow pickup there", async () => {
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "running" });
+    const calls: string[] = [];
+    let release!: () => void;
+    const supervisor = {
+      // A side answer, or a T3 start, that takes a long while.
+      submitFollowUp: () => new Promise<void>((r) => (release = () => (calls.push("followUp"), r()))),
+      stop: async () => void calls.push("stop"),
+    } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const msg = (text: string, ts: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, thread_ts: "1700000000.000001" });
+    const slow = worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> what does the footer do?", "1700000000.000002")] });
+    await new Promise((r) => setTimeout(r, 20));
+    await worker.handle({ id: "b", trigger: "mention", messages: [msg("<@U0BOT001> stop", "1700000000.000003")] });
+    expect(calls).toEqual(["stop"]);
+    release();
+    await slow;
+    expect(calls).toEqual(["stop", "followUp"]);
+  });
+
   it("settle waits for requests picked up while it waits, up to its cap", async () => {
     const { worker } = setup();
     const gates: Array<() => void> = [];

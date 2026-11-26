@@ -998,6 +998,60 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1", pendingTurns: 2 });
   });
 
+  it("keeps the request when its thread fails to start while a follow-up waits on it", async () => {
+    let releaseStart!: () => void;
+    const gate = new Promise<void>((r) => (releaseStart = r));
+    const realStart = t3.start.bind(t3);
+    t3.start = async () => {
+      await gate;
+      throw new Error("t3 is down");
+    };
+
+    const pending = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r)); // waiting on `t3 thread start`
+    const row = store.listByStatus("running")[0]!;
+    const followUp = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make it bigger"]);
+    await new Promise((r) => setImmediate(r));
+    t3.start = realStart;
+    releaseStart();
+    await pending;
+    await followUp;
+
+    // The follow-up waited for the failure, then went out together with the request that never reached T3.
+    expect(t3.started).toHaveLength(1);
+    expect(t3.started[0]!.prompt).toContain("make the CTA green");
+    expect(t3.started[0]!.prompt).toContain("also make it bigger");
+    expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1" });
+  });
+
+  it("sends a follow-up to the thread a retry creates, after a stop during thread creation", async () => {
+    const gates: Array<() => void> = [];
+    const realStart = t3.start.bind(t3);
+    t3.start = async (dir, prompt) => {
+      await new Promise<void>((r) => gates.push(r));
+      return realStart(dir, prompt);
+    };
+
+    const first = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r));
+    const row = store.listByStatus("running")[0]!;
+    await sup.stop(store.get(row.id)!);
+    const retried = sup.retry(store.get(row.id)!);
+    await new Promise((r) => setImmediate(r));
+    expect(gates).toHaveLength(2);
+    // The stopped start finishes first; the retry's start is still on its way.
+    gates[0]!();
+    await first;
+    const followUp = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also make it bigger"]);
+    await new Promise((r) => setImmediate(r));
+    gates[1]!();
+    await retried;
+    await followUp;
+
+    const final = store.get(row.id)!;
+    expect(t3.sent).toEqual([expect.objectContaining({ threadId: final.t3ThreadId, prompt: expect.stringContaining("also make it bigger") })]);
+  });
+
   it("keeps following a mid-run follow-up when the turn finishes while it's being sent", async () => {
     const row = await sup.submitNew(input());
     let releaseSend!: () => void;

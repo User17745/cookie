@@ -340,6 +340,10 @@ export class Supervisor {
       return;
     }
 
+    // A prompt that never reached T3 (its turn failed to start) is still the owner's request: it goes
+    // along with this message rather than being lost. Not an automatic turn's prompt (GitHub review
+    // or CI): its findings come back on their own. Read before joined(), which ends that turn's origin.
+    const unsent = row.status === "failed" && row.pendingPrompt && !this.#isAuto(row.id) ? row.pendingPrompt : null;
     joined();
     if (row.status === "queued") {
       // Not started yet: fold the follow-up into the waiting prompt.
@@ -349,10 +353,11 @@ export class Supervisor {
       return;
     }
 
+    const next = unsent ? `${unsent}\n\n${prompt}` : prompt;
     const updated = store.update(row.id, {
       status: "queued",
-      pendingPrompt: prompt,
-      lastPrompt: prompt,
+      pendingPrompt: next,
+      lastPrompt: next,
       statusMsgTs: null,
       pendingStatus: lines.followUp,
       error: null,
@@ -476,9 +481,11 @@ export class Supervisor {
     });
     const prompt = row.pendingPrompt ?? row.lastPrompt ?? "";
     let handedOver!: () => void;
-    this.#starting.set(row.id, new Promise<void>((r) => (handedOver = r)));
+    const handover = new Promise<void>((r) => (handedOver = r));
+    this.#starting.set(row.id, handover);
+    // Only this start's entry: a retry after a stop may already have started another one.
     const settle = () => {
-      this.#starting.delete(row.id);
+      if (this.#starting.get(row.id) === handover) this.#starting.delete(row.id);
       handedOver();
     };
     try {
@@ -501,8 +508,12 @@ export class Supervisor {
       if (waitedInQueue) await this.#setStatus(row, lines.dequeued);
       this.#d.log(`started turn for ${row.id}`, { thread: row.t3ThreadId });
     } catch (err) {
-      settle();
-      await this.#fail(store.get(row.id)!, err);
+      // Failed first, then let waiting follow-ups through: they see a failed row, not a running one.
+      try {
+        await this.#fail(store.get(row.id)!, err);
+      } finally {
+        settle();
+      }
     }
   }
 

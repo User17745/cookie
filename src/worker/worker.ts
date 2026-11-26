@@ -96,7 +96,9 @@ export class Worker {
         const last = req.messages.at(-1);
         if (last) await this.#d.slack.post(last.channel, last.thread_ts ?? last.ts, lines.pickupFailed).catch(() => {});
       });
-    const key = this.#threadKey(req);
+    // A lone `stop` or `retry` acts now, not after the pickup in front of it (which may be a whole
+    // side answer, or a T3 start that hangs).
+    const key = this.#isControl(req) ? null : this.#threadKey(req);
     const before = key ? this.#threads.get(key) : undefined;
     // `run` never rejects, so the chain carries on after a failed request.
     const p = before ? before.then(run) : run();
@@ -113,6 +115,14 @@ export class Worker {
    * The thread a request would be saved under (`channel:threadTs`, as #handle picks it): a reply's
    * thread, or a top-level batch's last message, which is where its thread hangs.
    */
+  #isControl(req: WorkerRequest): boolean {
+    const { botUserId, ownerId } = this.#d.identity();
+    const messages = req.messages.filter((m) => m.user === ownerId);
+    if (messages.length !== 1 || messages[0]!.files?.length) return false;
+    const text = stripMention(messages[0]!.text ?? "", botUserId).trim();
+    return STOP.test(text) || RETRY.test(text);
+  }
+
   #threadKey(req: WorkerRequest): string | null {
     const { ownerId } = this.#d.identity();
     const messages = req.messages.filter((m) => m.user === ownerId);
