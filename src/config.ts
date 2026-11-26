@@ -108,6 +108,8 @@ export interface GithubConfig {
   account?: string;
   /** Review PRs where the owner's review is requested, and post the review on them (off by default). */
   autoReview: boolean;
+  /** Cookie's GitHub App, to post as "Cookie [bot]" (GITHUB_APP_ID + GITHUB_APP_KEY_FILE). */
+  app?: { id: string; keyFile: string };
   /** AI reviewers whose findings are handled automatically (logins without "[bot]"). */
   bots: Set<string>;
   pollMs: number;
@@ -194,6 +196,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       enabled: !/^(off|false|0|no)$/i.test(env.GITHUB?.trim() ?? ""),
       account: githubAccount(env.GITHUB_ACCOUNT),
       autoReview: /^(on|true|1|yes)$/i.test(env.GITHUB_AUTO_REVIEW?.trim() ?? ""),
+      app: githubApp(env),
       bots: new Set((env.GITHUB_REVIEW_BOTS?.trim() ? list(env.GITHUB_REVIEW_BOTS) : DEFAULT_REVIEW_BOTS).map((b) => b.replace(/\[bot\]$/i, "").toLowerCase())),
       pollMs: intEnv(env, "GITHUB_POLL_MS", 60_000),
       maxRounds: intEnv(env, "GITHUB_MAX_ROUNDS", 3),
@@ -210,4 +213,14 @@ function githubAccount(raw: string | undefined): string | undefined {
   if (!v) return undefined;
   if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(v)) throw new Error(`GITHUB_ACCOUNT must be a GitHub login, got "${v}"`);
   return v;
+}
+
+/** GITHUB_APP_ID and GITHUB_APP_KEY_FILE: both, or neither. */
+function githubApp(env: NodeJS.ProcessEnv): { id: string; keyFile: string } | undefined {
+  const id = env.GITHUB_APP_ID?.trim();
+  const keyFile = env.GITHUB_APP_KEY_FILE?.trim();
+  if (!id && !keyFile) return undefined;
+  if (!id || !/^\d+$/.test(id)) throw new Error(`GITHUB_APP_ID must be the App's number, got "${id ?? ""}"`);
+  if (!keyFile) throw new Error("GITHUB_APP_KEY_FILE must point at the App's private key (.pem)");
+  return { id, keyFile: path.resolve(expandHome(keyFile)) };
 }

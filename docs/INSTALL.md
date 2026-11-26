@@ -119,6 +119,7 @@ The installer writes `.env` from scratch with only the settings it knows: `RELAY
 **dropped** on every run, for example:
 
 - `GITHUB_AUTO_REVIEW=on` (automatic reviews when your review is requested)
+- `GITHUB_APP_ID` and `GITHUB_APP_KEY_FILE` (posting as Cookie's GitHub App)
 - `GITHUB=off`, `GITHUB_REVIEW_BOTS`, `GITHUB_MAX_ROUNDS` and the other GitHub settings
 - `JIRA_*` (Jira support)
 - tuning such as `MAX_CONCURRENT_RUNS`
