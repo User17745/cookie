@@ -188,9 +188,12 @@ const MAX_MEDIA = 10;
 
 export class Supervisor {
   readonly #d: Required<Omit<SupervisorDeps, "config">> & { config: SupervisorDeps["config"] };
-  #ticking = false;
+  /** The poll in progress, if any. */
+  #ticking: Promise<void> | null = null;
   /** Each running request's T3 thread link, for the status line's "Open in T3" (seen on each poll). */
   readonly #links = new Map<string, string>();
+  /** Requests whose turn is being handed to T3 right now (start or send), settled once it's done. */
+  readonly #starting = new Map<string, Promise<void>>();
 
   constructor(deps: SupervisorDeps) {
     this.#d = {
@@ -298,6 +301,13 @@ export class Supervisor {
     custom?: (ctx: PromptContext) => string,
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
+    // The turn is still being handed to T3 (e.g. its thread is being created): wait, so this
+    // message goes to that same thread instead of starting a second one.
+    const starting = this.#starting.get(row.id);
+    if (starting) {
+      await starting;
+      return this.submitFollowUp(store.get(row.id)!, requester, messages, attachments, since, source, custom);
+    }
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
@@ -318,9 +328,10 @@ export class Supervisor {
       const current = store.get(row.id)!;
       if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source, custom);
       joined();
+      // Counted before the send, so a poll that ends the current turn meanwhile keeps following it.
+      store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt, followUpAt: this.#d.now() });
       try {
         await t3.send(row.t3ThreadId, prompt);
-        store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt });
       } catch (err) {
         await this.#fail(store.get(row.id)!, err);
         return;
@@ -393,9 +404,13 @@ export class Supervisor {
       await slack.post(row.channel, anchorOf(row), lines.nothingToRetry);
       return;
     }
-    const prompt = row.t3ThreadId
-      ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.`
-      : row.lastPrompt;
+    // A prompt that never reached T3 (it couldn't be sent, or the worker restarted first) is sent
+    // as it was; otherwise the agent is asked to pick up where it stopped.
+    const prompt =
+      row.pendingPrompt ??
+      (row.t3ThreadId
+        ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.`
+        : row.lastPrompt);
     // An automatic turn (GitHub) is retried quietly too: no queue notice or status line.
     const quiet = this.#isQuiet(row.id);
     const updated = store.update(row.id, { status: "queued", pendingPrompt: prompt, statusMsgTs: null, pendingStatus: quiet ? null : lines.retrying, error: null });
@@ -448,8 +463,25 @@ export class Supervisor {
     const { store, t3, config } = this.#d;
     const now = this.#d.now();
     const waitedInQueue = now - row.updatedAt > 5_000;
-    row = store.update(row.id, { status: "running", turnStartedAt: now, lastHeartbeatAt: now, pollFailures: 0, waitingNotified: 0, pendingTurns: 1 });
+    // A fresh turn: nothing carries over from the last one (nudges, the unfinished mark, the status text).
+    row = store.update(row.id, {
+      status: "running",
+      turnStartedAt: now,
+      lastHeartbeatAt: now,
+      pollFailures: 0,
+      waitingNotified: 0,
+      pendingTurns: 1,
+      interimAt: null,
+      nudges: 0,
+      lastStatusText: null,
+    });
     const prompt = row.pendingPrompt ?? row.lastPrompt ?? "";
+    let handedOver!: () => void;
+    this.#starting.set(row.id, new Promise<void>((r) => (handedOver = r)));
+    const settle = () => {
+      this.#starting.delete(row.id);
+      handedOver();
+    };
     try {
       if (row.t3ThreadId) {
         const before = await t3.show(row.t3ThreadId, 1);
@@ -466,9 +498,11 @@ export class Supervisor {
         store.update(row.id, { t3ThreadId: threadId, baselineRunId: null });
       }
       row = store.update(row.id, { pendingPrompt: null });
+      settle();
       if (waitedInQueue) await this.#setStatus(row, lines.dequeued);
       this.#d.log(`started turn for ${row.id}`, { thread: row.t3ThreadId });
     } catch (err) {
+      settle();
       await this.#fail(store.get(row.id)!, err);
     }
   }
@@ -476,20 +510,39 @@ export class Supervisor {
   /** Polls every running request once. Safe to call on an interval. */
   async tick(): Promise<void> {
     if (this.#ticking) return;
-    this.#ticking = true;
-    try {
-      for (const row of this.#d.store.listByStatus("running")) {
-        try {
-          await this.#check(row);
-        } catch (err) {
-          this.#d.log(`check failed for ${row.id}`, err);
-        }
+    // Never rejects: callers run it as `void supervisor.tick()` on a timer.
+    this.#ticking = this.#poll()
+      .catch((err) => this.#d.log("poll failed", err))
+      .finally(() => {
+        this.#ticking = null;
+      });
+    return this.#ticking;
+  }
+
+  /** Resolves once the poll in progress, if any, has finished (for a clean shutdown). */
+  async idle(): Promise<void> {
+    await this.#ticking;
+  }
+
+  async #poll(): Promise<void> {
+    for (const row of this.#d.store.listByStatus("running")) {
+      try {
+        await this.#check(row);
+      } catch (err) {
+        this.#d.log(`check failed for ${row.id}`, err);
       }
-      await this.#checkPrs();
-      await this.#checkDrafts();
-      await this.pump();
-    } finally {
-      this.#ticking = false;
+    }
+    // Each step on its own: one that fails (e.g. Slack unreachable) is logged and doesn't skip the rest.
+    for (const [name, step] of [
+      ["PR check", () => this.#checkPrs()],
+      ["draft check", () => this.#checkDrafts()],
+      ["queue", () => this.pump()],
+    ] as const) {
+      try {
+        await step();
+      } catch (err) {
+        this.#d.log(`${name} failed`, err);
+      }
     }
   }
 
@@ -510,6 +563,9 @@ export class Supervisor {
       if (failures >= MAX_POLL_FAILURES) await this.#fail(row, err);
       return;
     }
+    // A follow-up sent (or a stop) during the show: this view may predate it, so judge it next poll.
+    const fresh = store.get(row.id);
+    if (fresh?.status !== "running" || fresh.pendingTurns !== row.pendingTurns) return;
 
     const isNewRun = !!view.latestRunId && view.latestRunId !== row.baselineRunId;
     if (isNewRun && (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status))) {
@@ -526,7 +582,8 @@ export class Supervisor {
       row.turns > 0 &&
       row.baselineRunId === view.latestRunId &&
       row.turnStartedAt &&
-      now - row.turnStartedAt >= ABSORBED_AFTER_MS
+      // Counted from the latest follow-up too: T3 may not have registered one sent moments ago.
+      now - Math.max(row.turnStartedAt, row.followUpAt ?? 0) >= ABSORBED_AFTER_MS
     ) {
       store.update(row.id, { status: "done", pendingTurns: 0, pendingStatus: null, statusMsgTs: null });
       if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
@@ -625,7 +682,7 @@ export class Supervisor {
     // Runs that finished between two checks (e.g. queued follow-ups): their replies are delivered
     // too, in order, and their PR link and media carry over to this result.
     const earlier = this.#earlierRuns(row, view);
-    const remaining = Math.max(0, row.pendingTurns - 1 - earlier.length);
+    let remaining = Math.max(0, row.pendingTurns - 1 - earlier.length);
     const t3Failed = FAILED_STATUSES.has(view.status);
     const result: AgentResult | null = parsed.result ? mergeEarlier(parsed.result, earlier) : null;
     // A Jira test turn tests someone's PR; it never opens one. A PR it names isn't announced or watched.
@@ -724,6 +781,8 @@ export class Supervisor {
 
     await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn }));
 
+    // Re-read: a follow-up may have been sent to T3 while this reply was being posted.
+    remaining = Math.max(0, store.get(row.id)!.pendingTurns - 1 - earlier.length);
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
       store.update(row.id, {
@@ -814,8 +873,13 @@ export class Supervisor {
   /** One follow-up on a draft that's been sitting unfinalized, then the bot leaves it be. */
   async #checkDrafts(): Promise<void> {
     for (const row of this.#d.store.draftsDue(this.#d.now() - this.#d.config.draftFollowUpMs)) {
-      this.#d.store.update(row.id, { draftNudged: 1 });
-      await this.#d.slack.post(row.channel, anchorOf(row), lines.draftFollowUp(`<@${row.requesterId}>`, row.draftLabel));
+      // Marked only once it's posted, so a failed post is tried again on the next poll.
+      try {
+        await this.#d.slack.post(row.channel, anchorOf(row), lines.draftFollowUp(`<@${row.requesterId}>`, row.draftLabel));
+        this.#d.store.update(row.id, { draftNudged: 1 });
+      } catch (err) {
+        this.#d.log(`draft follow-up failed for ${row.id}`, err);
+      }
     }
   }
 
@@ -825,14 +889,21 @@ export class Supervisor {
     for (const row of this.#d.store.openPrRequests()) {
       if (row.prCheckedAt && now - row.prCheckedAt < PR_CHECK_MS) continue;
       const state = await this.#d.prState(row.prUrl!).catch(() => null);
-      this.#d.store.update(row.id, { prCheckedAt: now, ...(state ? { prState: state } : {}) });
-      if (state === "MERGED") {
-        await this.#d.slack.post(row.channel, anchorOf(row), lines.prMerged(`<@${row.requesterId}>`, row.prUrl!));
-        // A good moment: the bot's own emoji on the message that started it all.
-        await this.#d.slack.react?.(row.channel, row.threadTs, SIGNATURE_REACTION);
+      const ended = state === "MERGED" || state === "CLOSED";
+      // A merge or close is recorded only once the owner has been told, so a failed post is tried again.
+      this.#d.store.update(row.id, { prCheckedAt: now, ...(state && !ended ? { prState: state } : {}) });
+      if (!ended) continue;
+      try {
+        const text = state === "MERGED" ? lines.prMerged(`<@${row.requesterId}>`, row.prUrl!) : lines.prClosed(`<@${row.requesterId}>`, row.prUrl!);
+        await this.#d.slack.post(row.channel, anchorOf(row), text);
+      } catch (err) {
+        this.#d.log(`PR ${state.toLowerCase()} notice failed for ${row.id}`, err);
+        continue;
       }
-      if (state === "CLOSED") await this.#d.slack.post(row.channel, anchorOf(row), lines.prClosed(`<@${row.requesterId}>`, row.prUrl!));
-      if (state === "MERGED" || state === "CLOSED") await this.#hook("prChanged", row, () => this.#d.hooks.prChanged?.(this.#d.store.get(row.id)!, state));
+      this.#d.store.update(row.id, { prState: state });
+      // A good moment: the bot's own emoji on the message that started it all.
+      if (state === "MERGED") await this.#d.slack.react?.(row.channel, row.threadTs, SIGNATURE_REACTION).catch(() => {});
+      await this.#hook("prChanged", row, () => this.#d.hooks.prChanged?.(this.#d.store.get(row.id)!, state));
     }
   }
 
@@ -962,7 +1033,8 @@ export class Supervisor {
   /** After a restart: fails runs that never reached T3, keeps polling the rest, refills free slots. */
   async recover(): Promise<void> {
     for (const row of this.#d.store.listByStatus("running")) {
-      if (!row.t3ThreadId) await this.#fail(row, "restart", "The worker restarted before the run reached T3.");
+      // #startTurn clears pendingPrompt as soon as T3 has it: still set means it was never sent.
+      if (!row.t3ThreadId || row.pendingPrompt) await this.#fail(row, "restart", "The worker restarted before the run reached T3.");
     }
     await this.pump();
   }
