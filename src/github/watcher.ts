@@ -744,10 +744,12 @@ export class GithubWatcher implements SupervisorHooks {
           gstore.failedTry(item.id, Math.min(60, 2 ** item.attempts) * 60_000);
           continue;
         }
-        // Given up: dropped once the owner has been told (a ping Slack didn't take is tried again).
+        // Given up: dropped once the owner has been told. A ping Slack didn't take is tried again, for
+        // a day at most (Slack may refuse it for good, e.g. an archived channel).
         const row = store.get(item.requestId);
         const where = `https://github.com/${item.repo}/${item.kind === "finding" ? "pull" : "issues"}/${item.number}`;
-        if (!row || (await this.#ping(row, ghLines.postFailed(`<@${row.requesterId}>`, where, item.kind === "finding" ? "finding" : "answer")))) gstore.delivered(item.id);
+        const told = !row || (await this.#ping(row, ghLines.postFailed(`<@${row.requesterId}>`, where, item.kind === "finding" ? "finding" : "answer")));
+        if (told || this.#d.now() - item.createdAt >= OUTBOX_GIVE_UP_MS + 24 * 3600_000) gstore.delivered(item.id);
         else gstore.failedTry(item.id, 60_000);
       }
     }

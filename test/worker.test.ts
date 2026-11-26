@@ -294,6 +294,31 @@ describe("Worker", () => {
     expect(calls).toEqual(["stop", "followUp"]);
   });
 
+  it("a stop in a thread whose first request is still being picked up waits, and stops that request", async () => {
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    const calls: string[] = [];
+    let release!: () => void;
+    const supervisor = {
+      submitNew: async (input: { channel: string; threadTs: string }) => {
+        await new Promise<void>((r) => (release = r));
+        store.create({ id: "q1", channel: input.channel, threadTs: input.threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "running" });
+        calls.push("new");
+      },
+      stop: async (row: { id: string }) => void calls.push(`stop ${row.id}`),
+    } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const msg = (text: string, ts: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, thread_ts: "1700000000.000001" });
+    const first = worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> fix the footer", "1700000000.000002")] });
+    await new Promise((r) => setTimeout(r, 20));
+    const stop = worker.handle({ id: "b", trigger: "mention", messages: [msg("<@U0BOT001> stop", "1700000000.000003")] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toEqual([]);
+    release();
+    await Promise.all([first, stop]);
+    expect(calls).toEqual(["new", "stop q1"]);
+  });
+
   it("settle waits for requests picked up while it waits, up to its cap", async () => {
     const { worker } = setup();
     const gates: Array<() => void> = [];

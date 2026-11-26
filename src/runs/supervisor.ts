@@ -15,6 +15,7 @@ import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 import { footerOf } from "../slack/blocks.ts";
 import { brand } from "../brand.ts";
 import type { Widget } from "../slack/widgets.ts";
+import { retryable } from "../slack/transport.ts";
 
 export interface SlackPort {
   /** Posts in a thread (or top-level when threadTs is null) and returns the new message's ts.
@@ -883,12 +884,14 @@ export class Supervisor {
   /** One follow-up on a draft that's been sitting unfinalized, then the bot leaves it be. */
   async #checkDrafts(): Promise<void> {
     for (const row of this.#d.store.draftsDue(this.#d.now() - this.#d.config.draftFollowUpMs)) {
-      // Marked only once it's posted, so a failed post is tried again on the next poll.
+      // Marked once it's posted, so a post that fails for now (the relay is offline) is tried again
+      // on the next poll. One Slack refuses for good (an archived channel) isn't tried again.
       try {
         await this.#d.slack.post(row.channel, anchorOf(row), lines.draftFollowUp(`<@${row.requesterId}>`, row.draftLabel));
         this.#d.store.update(row.id, { draftNudged: 1 });
       } catch (err) {
         this.#d.log(`draft follow-up failed for ${row.id}`, err);
+        if (!retryable(err)) this.#d.store.update(row.id, { draftNudged: 1 });
       }
     }
   }
@@ -900,7 +903,9 @@ export class Supervisor {
       if (row.prCheckedAt && now - row.prCheckedAt < PR_CHECK_MS) continue;
       const state = await this.#d.prState(row.prUrl!).catch(() => null);
       const ended = state === "MERGED" || state === "CLOSED";
-      // A merge or close is recorded only once the owner has been told, so a failed post is tried again.
+      // A merge or close is recorded once the owner has been told, so a post that fails for now (the
+      // relay is offline) is tried again. One Slack refuses for good doesn't hold up the record (or
+      // Jira's merge move, which hangs off it).
       this.#d.store.update(row.id, { prCheckedAt: now, ...(state && !ended ? { prState: state } : {}) });
       if (!ended) continue;
       try {
@@ -908,7 +913,7 @@ export class Supervisor {
         await this.#d.slack.post(row.channel, anchorOf(row), text);
       } catch (err) {
         this.#d.log(`PR ${state.toLowerCase()} notice failed for ${row.id}`, err);
-        continue;
+        if (retryable(err)) continue;
       }
       this.#d.store.update(row.id, { prState: state });
       // A good moment: the bot's own emoji on the message that started it all.

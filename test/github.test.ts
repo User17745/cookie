@@ -1415,6 +1415,23 @@ describe("GithubWatcher", () => {
     expect(told()).toHaveLength(1);
   });
 
+  it("drops a post it gave up on after a day of Slack refusing the ping", async () => {
+    const c = { id: 504, kind: "issue" as const, author: "owner-gh", authorType: "User", body: "/cook hi", url: "https://github.com/acme/app/issues/3#issuecomment-504", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "IC_504" };
+    gh.comments_ = [c];
+    await w.poll();
+    gh.failPosts = 999;
+    slack.refuse = (t) => t.includes("couldn't post my answer");
+    await w.afterReply(store.get("new1")!, { reply: "Answer", result: { status: "answered" } });
+    for (let i = 0; i < 32; i++) {
+      minutes(61);
+      await w.poll();
+    }
+    const tries = gh.failPosts;
+    minutes(61);
+    await w.poll();
+    expect(gh.failPosts).toBe(tries); // nothing left to post
+  });
+
   it("answers review-body findings it was given with a PR comment", async () => {
     await w.announcePr(row, PR);
     gh.snap.botReviews = [{ id: 55, bot: "coderabbitai", state: "COMMENTED", body: "⚠️ Outside diff range comments (1)", commit: "h1" }];

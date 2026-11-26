@@ -115,12 +115,20 @@ export class Worker {
    * The thread a request would be saved under (`channel:threadTs`, as #handle picks it): a reply's
    * thread, or a top-level batch's last message, which is where its thread hangs.
    */
+  /**
+   * A lone `stop` or `retry` with a request to act on: one already saved for its thread, or (at the
+   * top level) whatever runs in the channel. In a thread whose first request is still being picked
+   * up, it waits its turn instead, so it finds that request rather than becoming one.
+   */
   #isControl(req: WorkerRequest): boolean {
     const { botUserId, ownerId } = this.#d.identity();
     const messages = req.messages.filter((m) => m.user === ownerId);
-    if (messages.length !== 1 || messages[0]!.files?.length) return false;
-    const text = stripMention(messages[0]!.text ?? "", botUserId).trim();
-    return STOP.test(text) || RETRY.test(text);
+    const m = messages[0];
+    if (messages.length !== 1 || !m || m.files?.length || m.attachments?.length) return false;
+    const text = stripMention(m.text ?? "", botUserId).trim();
+    if (!STOP.test(text) && !RETRY.test(text)) return false;
+    const inThread = !!m.thread_ts && m.thread_ts !== m.ts;
+    return !inThread || !!this.#d.store.findByThread(m.channel, m.thread_ts!);
   }
 
   #threadKey(req: WorkerRequest): string | null {

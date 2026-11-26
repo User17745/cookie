@@ -26,6 +26,8 @@ class FakeSlack implements SlackPort {
   failRemove = false;
   /** Posts whose text matches are rejected (e.g. the relay is disconnected). */
   failPost: ((text: string) => boolean) | null = null;
+  /** The Slack error those posts get: by default the relay being offline, which may pass. */
+  postError = "relay_disconnected";
   failReact = false;
   uploads: Array<Array<{ path: string; title: string }>> = [];
   reactions: Array<{ ts: string; name: string }> = [];
@@ -37,7 +39,7 @@ class FakeSlack implements SlackPort {
   said: string[] = [];
   #n = 0;
   async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string; widget?: Widget } = {}) {
-    if (this.failPost?.(text)) throw new Error("not connected");
+    if (this.failPost?.(text)) throw Object.assign(new Error(this.postError), { data: { error: this.postError } });
     const ts = `m${++this.#n}`;
     this.posts.push({ channel, threadTs, text, broadcast: opts.broadcast, footer: opts.footer, ts, ...(opts.widget ? { widget: opts.widget } : {}) });
     this.said.push(text);
@@ -933,6 +935,24 @@ describe("Supervisor", () => {
     await sup.tick();
     expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);
     expect(store.get(a.id)!.prState).toBe("MERGED");
+  });
+
+  it("doesn't retry a draft reminder or merged-PR notice that Slack refuses for good", async () => {
+    const a = await sup.submitNew(input({ threadTs: "1.1" }));
+    t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/3" }));
+    await sup.tick();
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    t3.finish("run:2", "Draft ready." + result({ status: "done", draft: true }));
+    await sup.tick();
+
+    prState = "MERGED";
+    now += 4 * 3600_000;
+    slack.postError = "is_archived";
+    slack.failPost = (text) => text.includes("was merged") || text.includes("still waiting");
+    await sup.tick();
+    // Recorded anyway: the merge (so Jira's move still happens) and the reminder, each tried once.
+    expect(store.get(a.id)!.prState).toBe("MERGED");
+    expect(store.get(b.id)!.draftNudged).toBe(1);
   });
 
   it("never lets a poll reject, even when the database read fails", async () => {
