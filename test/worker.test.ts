@@ -31,7 +31,7 @@ class FakeTransport implements SlackTransport {
   async upload() {}
 }
 
-function setup(opts: { dmSessionMs?: number; now?: () => number } = {}) {
+function setup(opts: { dmSessionMs?: number; now?: () => number; command?: never; onStop?: never } = {}) {
   const t = new FakeTransport();
   const store = new Store(":memory:", opts.now);
   const calls: Array<{ kind: string; args: unknown[] }> = [];
@@ -103,6 +103,26 @@ describe("Worker", () => {
     // "stop the build when tests fail" is a request, not a stop.
     await worker.handle({ id: "c", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> stop the build when tests fail", ts: "1700000000.000011" }] });
     expect(calls.at(-1)!.kind).toBe("new");
+  });
+
+  it("hands one-word GitHub commands in a PR thread to GitHub support, and stop pauses it", async () => {
+    const said: string[] = [];
+    const paused: string[] = [];
+    const { worker, store, calls, t } = setup({
+      command: async (_row: unknown, text: string) => (text === "pause" ? "⏸️ Paused" : null),
+      onStop: (row: { id: string }) => void paused.push(row.id),
+    } as never);
+    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "done" });
+    const inThread = (text: string) => ({ channel: "C0000001", user: OWNER, text, ts: "1700000000.000009", thread_ts: "1700000000.000001" });
+    await worker.handle({ id: "a", trigger: "mention", messages: [inThread("<@U0BOT001> pause")] });
+    for (const c of t.calls) if (c.method === "chat.postMessage") said.push(c.args.text);
+    expect(said).toEqual(["⏸️ Paused"]);
+    expect(calls).toEqual([]);
+    // Not a command (the hook says null): an ordinary follow-up.
+    await worker.handle({ id: "b", trigger: "mention", messages: [inThread("<@U0BOT001> pause the deploy")] });
+    expect(calls.map((c) => c.kind)).toEqual(["followUp"]);
+    await worker.handle({ id: "c", trigger: "mention", messages: [inThread("<@U0BOT001> stop")] });
+    expect(paused).toEqual(["q1"]);
   });
 
   it("sends messages in an existing Slacko thread as a follow-up, and `retry` as a retry", async () => {

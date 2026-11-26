@@ -98,6 +98,25 @@ export interface Config {
   longRunNoticeMs: number;
   dbPath: string;
   jira?: JiraConfig;
+  /** GitHub support (docs/GITHUB.md). */
+  github: GithubConfig;
+}
+
+export interface GithubConfig {
+  enabled: boolean;
+  /** owner/repo where the owner's /cook comments are picked up. */
+  repos: string[];
+  /** AI reviewers whose findings are handled automatically (logins without "[bot]"). */
+  bots: Set<string>;
+  pollMs: number;
+  maxRounds: number;
+  maxCiFixes: number;
+}
+
+export const DEFAULT_REVIEW_BOTS = ["coderabbitai", "greptile-apps", "macroscopeapp"];
+
+function list(raw: string | undefined): string[] {
+  return (raw ?? "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
 }
 
 export function expandHome(p: string): string {
@@ -169,6 +188,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     statusDelayMs: intEnv(env, "STATUS_DELAY_MS", 20_000),
     draftFollowUpMs: intEnv(env, "DRAFT_FOLLOWUP_MS", 4 * 3600_000),
     longRunNoticeMs: intEnv(env, "LONG_RUN_NOTICE_MS", 45 * 60_000),
+    github: {
+      enabled: !/^(off|false|0|no)$/i.test(env.GITHUB?.trim() ?? ""),
+      repos: list(env.GITHUB_REPOS).map((r) => {
+        if (!/^[\w.-]+\/[\w.-]+$/.test(r)) throw new Error(`GITHUB_REPOS must be owner/repo names, got "${r}"`);
+        return r.toLowerCase();
+      }),
+      bots: new Set((env.GITHUB_REVIEW_BOTS?.trim() ? list(env.GITHUB_REVIEW_BOTS) : DEFAULT_REVIEW_BOTS).map((b) => b.replace(/\[bot\]$/i, "").toLowerCase())),
+      pollMs: intEnv(env, "GITHUB_POLL_MS", 60_000),
+      maxRounds: intEnv(env, "GITHUB_MAX_ROUNDS", 3),
+      maxCiFixes: intEnv(env, "GITHUB_MAX_CI_FIXES", 3),
+    },
     dbPath: path.resolve(expandHome(setting(env, "WORKER_DB", "SLACKO_DB") || orOld(path.join(workspace, `${SLUG}.db`), path.join(workspace, `${OLD_SLUG}.db`)))),
     jira: loadJira(env),
   };

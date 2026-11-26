@@ -522,7 +522,7 @@ describe("JiraBridge", () => {
     const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
     expect(jira.text()).toContain("Answer from Abhishek (in Slack):");
     expect(jira.text()).toContain("4.2");
-    await sup.submitFollowUp(store.get(row.id)!, owner, ["4.2"], undefined, undefined, custom as Exclude<typeof custom, "held">);
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["4.2"], undefined, undefined, "slack", custom as Exclude<typeof custom, "held">);
     expect(t3.sent.at(-1)!.prompt).toContain("received in Slack (already copied to the Jira ticket");
     // Ordinary chat (not waiting on questions) isn't copied.
     expect(await bridge.fromSlack({ ...store.get(row.id)!, status: "done" }, owner, ["thanks"])).toBeUndefined();
@@ -561,7 +561,7 @@ describe("JiraBridge", () => {
     await sup.submitFollowUp(store.get(row.id)!, owner, ["should we close it?"]);
     await agentSays("t1", "run:3", `Which status?${result({ status: "needs_input" })}`);
     const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["Tested and Closed"]);
-    await sup.submitFollowUp(store.get(row.id)!, owner, ["Tested and Closed"], undefined, undefined, custom as Exclude<typeof custom, "held">);
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["Tested and Closed"], undefined, undefined, "slack", custom as Exclude<typeof custom, "held">);
     before = jira.posted.length;
     await agentSays("t1", "run:4", `Ok, it can go to Tested and Closed.${result({ status: "answered" })}`);
     expect(jira.posted.length).toBe(before + 1);

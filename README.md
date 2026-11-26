@@ -1,9 +1,9 @@
 # Cookie
 
 A drop-in replacement for copying a Slack conversation into T3 Code, running the agent, and pasting
-its answer back, on a loop, with a few conveniences. Slack is the first source. Jira works too: label
-a ticket or comment `@cookie` on it, and your agent builds or tests it and reports on the ticket and
-in Slack ([docs/JIRA.md](docs/JIRA.md)). GitHub support is coming. The agent gets no identity or persona: it's your own coding agent, reached from
+its answer back, on a loop, with a few conveniences. Slack is the first source. GitHub is the second
+([docs/GITHUB.md](docs/GITHUB.md)). Jira works too: label a ticket or comment `@cookie` on it, and your
+agent builds or tests it and reports on the ticket and in Slack ([docs/JIRA.md](docs/JIRA.md)). The agent gets no identity or persona: it's your own coding agent, reached from
 Slack.
 
 One Slack app for the whole team. People tag it by the app's bot name (`@<bot>` below). Each
@@ -61,6 +61,16 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
 - **Long runs are never cut off:** after 45 min (`LONG_RUN_NOTICE_MS`) the bot says once that it's
   still going. Reply `stop` to make the worker stop working on it and stop posting. T3 doesn't let
   the worker interrupt the agent itself, so the reply links to the T3 thread, where you can.
+- **GitHub** ([docs/GITHUB.md](docs/GITHUB.md)), with your own `gh` login:
+  - On PRs your agent opened, it handles AI review comments (CodeRabbit, Greptile, Macroscope). It
+    checks each one against the code, fixes the valid ones, replies on every thread, and resolves only
+    the fixed ones.
+  - It reruns, then fixes, red CI, within a budget.
+  - One PR card in the Slack thread is edited as things change. You're pinged only when you're needed:
+    the PR is ready, it's stuck, or a person asked for changes.
+  - Reply `pause`, `resume`, `rerun` or `ready` in the thread.
+  - Write `/cook` or `/cookie` at the start of a line in your own comment on GitHub to ask your agent
+    there. It answers there and in Slack, and an issue that asks for a change becomes a draft PR.
 - **People without a worker** get a one-line pointer to the setup guide (once a day). If their
   worker is offline, the request waits 2 minutes for it to reconnect, then they're told.
 

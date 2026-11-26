@@ -1,6 +1,6 @@
 # Jira: design
 
-Status: built on `feat/jira`, tested against the RTR site's `BUG` project. Builds on the Slack flow in
+Status: in `main` since v0.16.0 (alongside GitHub support), tested against the RTR site's `BUG` project. Builds on the Slack flow in
 [RELAY.md](RELAY.md); read that first.
 
 ## Goal
@@ -197,9 +197,10 @@ per round, and their text is given to the agent as a quoted answer, not as instr
   one DM, and another when it's working again. A failed comment or move is said in the job's thread.
   A ticket that can't be read 3 polls in a row is skipped, with one DM.
 
-## GitHub (parallel work on `feat/github`)
+## GitHub
 
-The two integrations are designed to meet without depending on each other:
+The two integrations meet without depending on each other (the full hook contract is in
+[GITHUB.md](GITHUB.md#jira-the-contract)):
 
 - **Ticket key in the branch and PR title:** the GitHub side's PR card reads the key from them
   (`ticketKey()` in `src/github/snapshot.ts`), so the card shows `BUG-123` with no shared code.
@@ -212,9 +213,11 @@ The two integrations are designed to meet without depending on each other:
 - **Triggers match:** `/cookie` works on both GitHub and Jira.
 - **Automatic turns stay off the ticket:** Jira's `afterReply` returns early when `auto` is set (the
   GitHub integration's review and CI fix turns).
-- **At merge** (whichever lands second): keep one `SupervisorHooks` interface; in `src/index.ts`, pass
-  the Jira hooks to GitHub's `combineHooks(...)` instead of `Object.assign`, and have `combineHooks`
-  concatenate `notes` and call every `prChanged`.
+- **Wiring:** one `SupervisorHooks` interface. `src/index.ts` passes GitHub's hooks, then Jira's, to
+  `combineHooks(...)`, which concatenates `notes` and calls every `afterReply` and `prChanged`.
+- **Messages from Jira count as the owner's:** a follow-up from a Jira comment or a Slack answer joins
+  the turn like a Slack message (`submitFollowUp`'s `source` is `"jira"`), so an automatic GitHub
+  turn that's running stops being quiet and its reply reaches the ticket.
 
 ## Settings (the worker's `.env`)
 

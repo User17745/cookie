@@ -7,8 +7,8 @@ import { chmodSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } fr
 import { open as openSealed, sealAad, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
-import { isStatusQuestion } from "../runs/supervisor.ts";
-import type { Store } from "../store/db.ts";
+import { anchorOf, isStatusQuestion } from "../runs/supervisor.ts";
+import type { RequestRow, Store } from "../store/db.ts";
 import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
 import { stripMention } from "../shared/router.ts";
@@ -37,6 +37,10 @@ export interface WorkerDeps {
   dmSessionMs?: number;
   /** The Jira integration, when it's turned on (docs/JIRA.md). */
   jira?: JiraBridge | null;
+  /** A one-word GitHub command in a conversation with a PR (pause, resume, rerun, ready): the reply, or null. */
+  command?: (row: RequestRow, text: string) => Promise<string | null>;
+  /** `stop` was said in a conversation (GitHub support pauses its automatic fixes). */
+  onStop?: (row: RequestRow) => void;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -53,7 +57,15 @@ export class Worker {
   readonly inFlight = new Set<Promise<void>>();
 
   constructor(deps: WorkerDeps) {
-    this.#d = { log: (msg, extra) => console.log(`${brand.tag} ${msg}`, extra ?? ""), dmSessionMs: 0, now: Date.now, jira: null, ...deps };
+    this.#d = {
+      log: (msg, extra) => console.log(`${brand.tag} ${msg}`, extra ?? ""),
+      dmSessionMs: 0,
+      now: Date.now,
+      jira: null,
+      command: async () => null,
+      onStop: () => {},
+      ...deps,
+    };
   }
 
   /** Picks up a request without blocking the caller; failures are reported in Slack. */
@@ -102,6 +114,7 @@ export class Worker {
       const target = existing ?? (!inThread ? store.runningFor(ownerId, first.channel) : undefined);
       if (target) {
         await slack.react(last.channel, last.ts, "octagonal_sign");
+        this.#d.onStop(target);
         await supervisor.stop(target);
         return;
       }
@@ -112,6 +125,15 @@ export class Worker {
       const done = await this.#d.jira.slackCommand(existing, texts[0]!);
       if (done === "done") await slack.react(last.channel, last.ts, "white_check_mark");
       if (done) return;
+    }
+
+    // pause / resume / rerun / ready, said on its own in a conversation that has a PR.
+    if (existing && texts.length === 1 && !attachments.length) {
+      const reply = await this.#d.command(existing, texts[0]!);
+      if (reply) {
+        await slack.post(first.channel, anchorOf(existing), reply);
+        return;
+      }
     }
 
     if (existing) {
@@ -132,7 +154,7 @@ export class Worker {
       // A Jira job waiting on its questions: the reply is an answer, copied to the ticket too.
       const custom = existing.jiraKey && this.#d.jira ? await this.#d.jira.fromSlack(existing, requester, texts) : undefined;
       if (custom === "held") return;
-      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, custom);
+      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", custom);
       return;
     }
 

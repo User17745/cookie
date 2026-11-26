@@ -90,10 +90,10 @@ export class SlackAdapter implements SlackPort {
     if (channel) await this.post(channel, null, text);
   }
 
-  /** The DM channel with this person (in relay mode, only the owner's own). */
+  /** The DM channel with this person (the relay only allows the owner's own). */
   async openDm(userId: string): Promise<string | undefined> {
     const open = await this.#t.call("conversations.open", { users: userId });
-    return open?.channel?.id as string | undefined;
+    return open?.channel?.id;
   }
 
   /** Reacts, after the configured pause (in the background, so callers don't wait). */

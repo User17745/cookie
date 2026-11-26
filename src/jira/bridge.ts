@@ -220,7 +220,7 @@ export class JiraBridge {
           const note = ev.text || "(handed over again, with no note)";
           await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)));
           store.update(existing.id, { jiraPost: 1 });
-          await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, (ctx) =>
+          await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, "jira", (ctx) =>
             buildJiraFollowUp(ev.key, [{ who: requester.name, text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
           );
           return;
@@ -271,7 +271,7 @@ export class JiraBridge {
         }
         const requester = await this.#requester();
         store.update(row.id, { jiraPost: 1 });
-        await this.#d.supervisor.submitFollowUp(row, requester, [ev.text], undefined, undefined, (ctx) =>
+        await this.#d.supervisor.submitFollowUp(row, requester, [ev.text], undefined, undefined, "jira", (ctx) =>
           buildJiraFollowUp(ev.key, [{ who, text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
         );
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.sentAsAnswer);
@@ -440,7 +440,7 @@ export class JiraBridge {
           await say(jiraLines.postFailed(key, errText(err)));
         }
         store.update(existing.id, { jiraPost: 1 });
-        await this.#d.supervisor.submitFollowUp(existing, await this.#requester(), [note], undefined, undefined, (ctx) =>
+        await this.#d.supervisor.submitFollowUp(existing, await this.#requester(), [note], undefined, undefined, "jira", (ctx) =>
           buildJiraFollowUp(key, [{ who: ctx.ownerName, text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
         );
       }
@@ -521,7 +521,7 @@ export class JiraBridge {
     const requester = await this.#requester();
     const prUrl = this.#d.store.findByJira(key, "build")?.prUrl ?? undefined;
     this.#d.store.update(testJob.id, { jiraPost: 1, jiraQa: null, jiraSigned: 0 });
-    await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, (ctx) => buildRetest(key, prUrl, ctx, note && this.#clean(note)));
+    await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, "jira", (ctx) => buildRetest(key, prUrl, ctx, note && this.#clean(note)));
   }
 
   /**
@@ -593,7 +593,7 @@ export class JiraBridge {
       this.#d.store.setJiraState(`sentBack:${build.id}`, "1");
       // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
       const merged = build.prState === "MERGED" || build.prState === "CLOSED";
-      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, (ctx) => buildSentBack(key, requester.name, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
+      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) => buildSentBack(key, requester.name, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
       await this.#d.slack.post(build.channel, build.threadTs, jiraLines.sentBackToBuild(key, row.permalink ?? undefined));
       extra.push(jiraLines.reportPassed);
     }

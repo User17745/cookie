@@ -24,6 +24,8 @@ export interface AgentResult {
   secret?: { label: string };
   /** Jira test jobs: the verdict ("blocked" when it couldn't be tested). */
   qa?: "pass" | "fail" | "blocked";
+  /** Automatic GitHub review turns: what happened to each AI finding. */
+  findings?: Array<{ url: string; outcome: "fixed" | "pushed_back"; reason?: string; reply?: string }>;
 }
 
 const STATUSES = new Set<ResultStatus>(["done", "needs_input", "failed", "answered"]);
@@ -60,6 +62,17 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
   const secret = r.secret as Record<string, unknown> | undefined;
   if (secret && typeof secret === "object" && str(secret.label)) result.secret = { label: str(secret.label)!.slice(0, 140) };
   if (r.qa === "pass" || r.qa === "fail" || r.qa === "blocked") result.qa = r.qa;
+  if (Array.isArray(r.findings)) {
+    result.findings = r.findings
+      .filter((f): f is Record<string, unknown> => !!f && typeof f === "object" && !!str((f as Record<string, unknown>).url))
+      .filter((f) => f.outcome === "fixed" || f.outcome === "pushed_back")
+      .map((f) => ({
+        url: str(f.url)!,
+        outcome: f.outcome as "fixed" | "pushed_back",
+        ...(str(f.reason) ? { reason: str(f.reason)!.slice(0, 120) } : {}),
+        ...(str(f.reply) ? { reply: str(f.reply)!.slice(0, 2000) } : {}),
+      }));
+  }
   if (Array.isArray(r.questions)) result.questions = r.questions.filter((q): q is string => typeof q === "string");
   if (r.tests && typeof r.tests === "object") result.tests = r.tests as AgentResult["tests"];
   if (Array.isArray(r.media)) {
