@@ -107,9 +107,10 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      with `gh`. The `github-issue-support` skill has it check the issue is valid first, then fix it in
      a draft PR that says `Closes #N` (which gets the card and review handling), or say why not.
    - **"Working on it" on GitHub.** When the turn is queued, the worker posts a comment there (or a
-     reply in the review thread you wrote in): "🍪 Working on it". Every 2 minutes at most, it's
-     edited to show the agent's steps so far, the same ones as the Slack status line, which is
-     masked like every other post. This happens in a channel conversation too, where Slack has no
+     reply in the review thread you wrote in): "🍪 Working on it". It's edited to show the
+     same text as the Slack status line (the current step on top with the minutes, then the
+     finished ones, latest first), masked like every other post. The agent's first step shows
+     straight away; after that it's edited at most every 2 minutes. This happens in a channel conversation too, where Slack has no
      status line.
    - The answer then replaces that comment, so a `/cook` leaves one comment. Slack gets it too.
      - If the turn fails or you stop it, the comment says so. `retry` edits the same comment again.
