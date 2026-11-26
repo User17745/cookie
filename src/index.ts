@@ -216,13 +216,17 @@ async function runRelayMode(cfg: Config): Promise<void> {
     },
     onFatal: (why) => {
       console.error(`${brand.tag} stopping: ${why}. Run \`node src/index.ts --pair\` to pair again.`);
-      process.exit(pairOnly ? 1 : 0);
+      // Requests already acknowledged finish being picked up (saved) before the process ends.
+      void (parts?.worker.settle(75_000) ?? Promise.resolve()).then(() => process.exit(pairOnly ? 1 : 0));
     },
     log: (m) => log(m),
   });
   client.start();
   shutdownHooks.push(async () => {
-    if (parts?.worker.inFlight.size) await Promise.race([Promise.allSettled([...parts.worker.inFlight]), new Promise((r) => setTimeout(r, 75_000))]);
+    // New requests are left unacknowledged (the relay resends them to the next run) while the ones
+    // already taken finish being picked up.
+    client.drain();
+    await parts?.worker.settle(75_000);
     client.stop();
     parts?.store.close();
   });

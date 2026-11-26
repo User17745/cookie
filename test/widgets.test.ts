@@ -72,6 +72,36 @@ describe("WidgetKit tokens", () => {
     expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1" })).toMatchObject({ kind: "deliver", event: { action: "run_stop", ref: "run:mf1x2-a1b2c3" } });
   });
 
+  it("a full map drops tokens from older renders first; a form opened from one still works until then", () => {
+    const kit = new WidgetKit();
+    type Els = Array<{ elements: Array<{ action_id: string; value: string }> }>;
+    const tokenOf = (blocks: unknown[]) => (blocks as Els)[0]!.elements[0]!.value;
+    const click = (value: string) => kit.click({ actionId: "w:button:0", value, userId: "U1" });
+    // A card on screen, and a sign-off whose Send back form is open while the message is re-rendered.
+    const card = kit.blocks("U1", { buttons: [{ action: "jira_test", label: "Test", ref: "card" }] });
+    kit.shown("C1:1.0", card);
+    const first = kit.blocks("U1", cleanWidget(signOffWidget("r:1", "fail", {}, "")));
+    kit.shown("C1:2.0", first);
+    const form = click((first as Els)[0]!.elements[1]!.value) as unknown as { view: { private_metadata: string } };
+    kit.shown("C1:2.0", kit.blocks("U1", cleanWidget(signOffWidget("r:1", "fail", {}, ""))));
+    expect(kit.submit({ privateMetadata: form.view.private_metadata, userId: "U1", state: { reason: { v: { value: "x" } } } })).toMatchObject({ kind: "deliver" });
+    // A status line re-rendered until the map fills (20,000 tokens).
+    let status: unknown[] = [];
+    for (let i = 0; i < 20_000; i++) kit.shown("C1:3.0", (status = kit.blocks("U1", { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] })));
+    // Old renders went; everything on screen is still live.
+    expect(click(tokenOf(card))).toMatchObject({ kind: "deliver", event: { ref: "card" } });
+    expect(click(tokenOf(status))).toMatchObject({ kind: "deliver", event: { ref: "run:r1" } });
+    expect(kit.submit({ privateMetadata: form.view.private_metadata, userId: "U1", state: { reason: { v: { value: "x" } } } })).toMatchObject({ kind: "errors" });
+  });
+
+  it("a full map of tokens all on screen still makes room, oldest first", () => {
+    const kit = new WidgetKit();
+    const values: string[] = [];
+    for (let i = 0; i < 20_001; i++) values.push((kit.blocks("U1", { buttons: [{ action: "jira_test", label: "T", ref: "r" }] }) as Array<{ elements: Array<{ value: string }> }>)[0]!.elements[0]!.value);
+    expect(kit.click({ actionId: "w:button:0", value: values[0]!, userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
+    expect(kit.click({ actionId: "w:button:0", value: values.at(-1)!, userId: "U1" })).toMatchObject({ kind: "deliver" });
+  });
+
   it("a form's choices come back as the chosen text, never a forged one", () => {
     const kit = new WidgetKit();
     const w = cleanWidget(answerWidget("row1:1", ["Colour?"], [["Blue", "Red"]]));

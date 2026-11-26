@@ -171,8 +171,9 @@ picked by what the relay offers (it says so in `hello`):
      It is never stored, queued, logged or put in the form's metadata. If the worker isn't connected,
      the form shows an error and nothing is kept.
   5. The worker opens it, saves it to `<workspace>/secrets/<id>.txt` (mode 600, deleted
-     after a day) and tells the agent the file path, never the value. The ask then shows
-     "received privately"; if the worker can't save it, the button comes back.
+     after a day) and confirms at once; the ask then shows "received privately". If the worker
+     can't save it, the button comes back. After confirming, the worker tells the agent the file
+     path, never the value; if that fails, it says so in the thread.
   6. Limit: 3000 characters (Slack's). Longer values use T3's card.
 - **T3 card** (no form, standalone, or long values): the agent calls T3's `request_secret`. The value
   goes from the owner to their own machine and never touches Slack or the relay. Slack tags the
@@ -200,6 +201,9 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   `{type: "action", event: {action, ref, value?, values?, channel?, ts?}}`. A menu accepts only the
   options it was shown with. Form values are masked like messages. A form can be sent again if the
   worker was offline; the worker refuses a second sign-off or answer itself.
+- **Tokens of an older render** (a message edited with new buttons, or the Home tab published again)
+  stay live, so a form opened from it can still be sent. The relay keeps up to 20,000 tokens; when
+  it's full, those older renders' tokens go first, and only then the oldest tokens still on screen.
 - **After a relay restart** old buttons say they've expired, and typed replies still work.
 - **Who uses them:** Jira (`jira_*` actions), GitHub's PR card and pings (`gh_pause`, `gh_resume`,
   `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), and the ⏳ status line
@@ -212,7 +216,8 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   projects; repeated every 10 minutes, since the relay keeps it in memory). When its owner posts a
   link to one of those tickets in a message not meant for the bot, the relay shows the owner alone a
   private **Build it · Test it · Not now** prompt. This happens once a day per ticket, and is shown
-  instead of the follow-up ask. Nothing reaches the worker unless they click.
+  instead of the follow-up ask. Nothing reaches the worker unless they click. The prompt goes once
+  it's answered, except when the worker was offline: then it says so and stays, to click again.
 
 ## Slack calls: the allow-list
 
@@ -308,9 +313,12 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 - Both sides use the `ws` package (Node's built-in WebSocket client can't send the
   `Authorization` header).
 
-Workers reconnect with backoff (1 s doubling to 30 s, with jitter). Pings run every 30 s. The relay
+Workers reconnect with backoff (1 s doubling to 30 s, with jitter); a connect that hasn't completed
+after 30 s is given up and retried the same way. Pings run every 30 s. The relay
 keeps a 2-minute queue per worker, and requests sent but not acknowledged go back in it when a
-connection drops, so a reconnect doesn't lose messages.
+connection drops, so a reconnect doesn't lose messages. A worker that is shutting down (or was
+unpaired) first finishes picking up the requests it has acknowledged (up to 75 s), and stops
+acknowledging new ones, which the relay resends to its next run.
 
 ## Rate limits
 
