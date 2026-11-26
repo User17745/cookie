@@ -99,8 +99,8 @@ WORKER_ENV_FILE="$HOME/.cookiebot/.env" node "$HOME/.cookiebot/app/src/index.ts"
 $env:WORKER_ENV_FILE="$env:USERPROFILE\.cookiebot\.env"; node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --pair
 ```
 
-Then run the installer again to set up the service. Running it again is always safe; it backs up
-your old `.env` first.
+Then run the installer again to set up the service. Running it again is safe; it backs up
+your old `.env` first. But see "Settings the installer doesn't keep" below.
 
 ## Updating
 
@@ -111,6 +111,26 @@ node ~/.cookiebot/app/scripts/install.mjs
 
 On Linux, then run `systemctl --user restart cookiebot.service`. On Windows, sign out and back in
 (or end and re-run the `cookiebot` task) so the new code is picked up.
+
+### Settings the installer doesn't keep
+
+The installer writes `.env` from scratch with only the settings it knows: `RELAY_URL`,
+`AGENT_MODEL`, `WORKER_WORKSPACE`, `T3_BIN` and `GITHUB_ACCOUNT`. Anything you added by hand is
+**dropped** on every run, for example:
+
+- `GITHUB_AUTO_REVIEW=on` (automatic reviews when your review is requested)
+- `GITHUB=off`, `GITHUB_REVIEW_BOTS`, `GITHUB_MAX_ROUNDS` and the other GitHub settings
+- `JIRA_*` (Jira support)
+- tuning such as `MAX_CONCURRENT_RUNS`
+
+Your old file is kept next to it as `.env.<date>-<time>`. After running the installer, copy those
+lines back from it into `.env`, then restart the worker:
+
+```sh
+ls -t ~/.cookiebot/.env.*                    # the newest backup is first
+grep -E '^(GITHUB_|JIRA_)' ~/.cookiebot/.env.<date>-<time> >> ~/.cookiebot/.env
+launchctl kickstart -k gui/$(id -u)/com.cookiebot.worker   # macOS
+```
 
 ## Logs
 

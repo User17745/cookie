@@ -339,6 +339,9 @@ install paths.
 - **AI findings on a real PR.** These were tested only from saved answers of real public PRs
   (`test/fixtures/github/`). CodeRabbit rate-limited the sandbox repo during testing.
 
+- **The installer drops settings it doesn't write.** Re-running it keeps `GITHUB_ACCOUNT` but drops
+  `GITHUB_AUTO_REVIEW` and the other GitHub settings. Copy them back from the `.env` backup it makes
+  (see INSTALL.md, "Settings the installer doesn't keep").
 - **One PR per conversation.** When the agent opens a second PR in the same conversation, that one
   is watched and the first PR's card says it no longer is. A `/cook` on the first PR watches it again,
   in its own conversation.
