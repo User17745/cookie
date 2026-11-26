@@ -1,5 +1,6 @@
 // The only module that talks to GitHub: the `gh` CLI, logged in as the worker's owner. Everything
 // the worker reads or writes on GitHub goes through GhPort, so tests swap in a fake.
+// With GITHUB_ACCOUNT set, every call uses that login's token, whichever account is active in gh.
 import { spawnRunner, type Runner } from "../agent/t3.ts";
 import { parseSnapshot, type PrSnapshot } from "./snapshot.ts";
 
@@ -83,17 +84,46 @@ export const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){
 
 const REPO = /^[\w.-]+\/[\w.-]+$/;
 
+/** The environment without GitHub tokens, so gh reads its own logins. */
+function withoutTokens(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const { GH_TOKEN: _a, GITHUB_TOKEN: _b, ...rest } = env;
+  return rest;
+}
+
+/** How long a looked-up token is reused before asking gh again (gh refreshes or rotates it). */
+const TOKEN_TTL_MS = 10 * 60_000;
+
 export class GhCli implements GhPort {
   readonly #bin: string;
   readonly #run: Runner;
+  readonly #account: string | undefined;
+  #token: { value: string; at: number } | null = null;
 
-  constructor(bin = "gh", run: Runner = spawnRunner) {
+  /** `account` is a gh login (GITHUB_ACCOUNT). Without it, gh picks the account as usual. */
+  constructor(bin = "gh", run: Runner = spawnRunner, account?: string) {
     this.#bin = bin;
     this.#run = run;
+    this.#account = account;
+  }
+
+  /**
+   * The environment for gh calls: unchanged without an account, else with GH_TOKEN set to that
+   * login's token, so the call can't fall to another login (an active-account switch, or a wrapper
+   * that picks one per repo).
+   */
+  async env(): Promise<NodeJS.ProcessEnv | undefined> {
+    if (!this.#account) return undefined;
+    if (!this.#token || Date.now() - this.#token.at > TOKEN_TTL_MS) {
+      const { stdout, stderr, code } = await this.#run(this.#bin, ["auth", "token", "--hostname", "github.com", "--user", this.#account], undefined, withoutTokens(process.env));
+      const value = stdout.trim();
+      if (code !== 0 || !value) throw new Error(`gh has no login for GITHUB_ACCOUNT=${this.#account} (run: gh auth login): ${stderr.trim().slice(0, 200)}`);
+      this.#token = { value, at: Date.now() };
+    }
+    return { ...withoutTokens(process.env), GH_TOKEN: this.#token.value };
   }
 
   async #gh(args: string[], stdin?: string): Promise<string> {
-    const { stdout, stderr, code } = await this.#run(this.#bin, args, stdin);
+    const { stdout, stderr, code } = await this.#run(this.#bin, args, stdin, await this.env());
     if (code !== 0) throw new Error(`gh ${args.slice(0, 2).join(" ")} failed (${code}): ${stderr.trim().slice(0, 300)}`);
     return stdout;
   }

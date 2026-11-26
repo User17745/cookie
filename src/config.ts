@@ -104,6 +104,8 @@ export interface Config {
 
 export interface GithubConfig {
   enabled: boolean;
+  /** The gh login the worker uses on GitHub (GITHUB_ACCOUNT). Unset: whichever account gh picks. */
+  account?: string;
   /** owner/repo where the owner's /cook comments are picked up. */
   repos: string[];
   /** AI reviewers whose findings are handled automatically (logins without "[bot]"). */
@@ -190,6 +192,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     longRunNoticeMs: intEnv(env, "LONG_RUN_NOTICE_MS", 45 * 60_000),
     github: {
       enabled: !/^(off|false|0|no)$/i.test(env.GITHUB?.trim() ?? ""),
+      account: githubAccount(env.GITHUB_ACCOUNT),
       repos: list(env.GITHUB_REPOS).map((r) => {
         if (!/^[\w.-]+\/[\w.-]+$/.test(r)) throw new Error(`GITHUB_REPOS must be owner/repo names, got "${r}"`);
         return r.toLowerCase();
@@ -202,4 +205,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dbPath: path.resolve(expandHome(setting(env, "WORKER_DB", "SLACKO_DB") || orOld(path.join(workspace, `${SLUG}.db`), path.join(workspace, `${OLD_SLUG}.db`)))),
     jira: loadJira(env),
   };
+}
+
+/** GITHUB_ACCOUNT: a GitHub login, or unset. */
+function githubAccount(raw: string | undefined): string | undefined {
+  const v = raw?.trim();
+  if (!v) return undefined;
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(v)) throw new Error(`GITHUB_ACCOUNT must be a GitHub login, got "${v}"`);
+  return v;
 }

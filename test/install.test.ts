@@ -13,6 +13,7 @@ const {
   winQuote,
   commandFor,
   envFileContent,
+  activeGhAccount,
   backupName,
   launchdPlist,
   systemdUnit,
@@ -35,6 +36,8 @@ interface FakeOptions {
   skillsCode?: number;
   /** launchctl print exit code (0 = already loaded). */
   loadedCode?: number;
+  /** The login `gh auth status --active` reports. */
+  ghActive?: string;
 }
 
 /** A runner that records every command and never executes anything. */
@@ -46,7 +49,12 @@ function fakeRunner(o: FakeOptions = {}) {
     const ok = { code: 0, stdout: "", stderr: "" };
     const fail = (code: number) => ({ code, stdout: "", stderr: "boom" });
     if (cmd === "which" || cmd === "where") return onPath.has(args[0]!) ? ok : fail(1);
-    if (cmd === "gh" && args[0] === "auth") return o.ghAuthCode ? fail(o.ghAuthCode) : ok;
+    if (cmd === "gh" && args[0] === "auth") {
+      if (o.ghAuthCode) return fail(o.ghAuthCode);
+      // Recent gh versions print the status on stderr.
+      if (args.includes("--active") && o.ghActive) return { ...ok, stderr: `github.com\n  ✓ Logged in to github.com account ${o.ghActive} (keyring)\n  - Active account: true\n` };
+      return ok;
+    }
     if (cmd === "gh" && args[0] === "release") {
       // Pretend the download happened so the extract step has something to find.
       const dir = args[args.indexOf("-D") + 1]!;
@@ -385,16 +393,17 @@ describe("install() real run with a fake runner", () => {
       argv: ["--no-skills", "--no-service"],
       run: fake.run,
       log: () => {},
-      prompt: async (q: string) => (asked.push(q), q === "Model" ? "claude-sonnet-x" : "~/work"),
+      prompt: async (q: string) => (asked.push(q), q === "Model" ? "claude-sonnet-x" : q === "GitHub account" ? "work-login" : "~/work"),
       interactive: true,
       nodePath: NODE,
       nodeVersion: "24.0.0",
       appDir: APP,
     });
     expect(code).toBe(0);
-    expect(asked).toEqual(["Model", "Workspace folder"]);
+    expect(asked).toEqual(["Model", "Workspace folder", "GitHub account"]);
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env).toContain("AGENT_MODEL=claude-sonnet-x");
+    expect(env).toContain("GITHUB_ACCOUNT=work-login\n");
     expect(env).toContain(`WORKER_WORKSPACE=${path.join(home, "work")}`);
   });
 
@@ -462,5 +471,31 @@ describe("install() failures", () => {
 
   it("refuses to run without an injected runner", async () => {
     await expect(install({ home: "/x", platform: "darwin", argv: [], nodePath: NODE, nodeVersion: "24.0.0" })).rejects.toThrow(/run function/);
+  });
+});
+
+describe("GitHub account", () => {
+  it("reads the active login from gh auth status", () => {
+    expect(activeGhAccount("github.com\n  ✓ Logged in to github.com account octo-cat (keyring)\n")).toBe("octo-cat");
+    expect(activeGhAccount("You are not logged into any GitHub hosts.")).toBeUndefined();
+  });
+  it("writes gh's active login on a new install", async () => {
+    const home = tempHome("darwin");
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ ghActive: "work-login" }))).code).toBe(0);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("GITHUB_ACCOUNT=work-login\n");
+  });
+  it("keeps an account the owner set, over gh's active one", async () => {
+    const home = tempHome("darwin");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), "RELAY_URL=x\nGITHUB_ACCOUNT='chosen-one'\n");
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ ghActive: "work-login" }))).code).toBe(0);
+    const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
+    expect(env).toContain("GITHUB_ACCOUNT=chosen-one\n");
+    expect(env).not.toContain("work-login");
+  });
+  it("leaves it out when gh doesn't say", async () => {
+    const home = tempHome("darwin");
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"])).code).toBe(0);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain("GITHUB_ACCOUNT");
   });
 });

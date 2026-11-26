@@ -214,6 +214,11 @@ describe("GitHub settings", () => {
     expect(c.repos).toEqual(["org/app", "org/web"]);
     expect([...c.bots]).toEqual(["coderabbitai"]);
   });
+  it("reads GITHUB_ACCOUNT and rejects one that isn't a login", () => {
+    expect(loadConfig(base as NodeJS.ProcessEnv).github.account).toBeUndefined();
+    expect(loadConfig({ ...base, GITHUB_ACCOUNT: " work-login " } as NodeJS.ProcessEnv).github.account).toBe("work-login");
+    expect(() => loadConfig({ ...base, GITHUB_ACCOUNT: "a b" } as NodeJS.ProcessEnv)).toThrow(/GITHUB_ACCOUNT/);
+  });
   it("rejects a repo that isn't owner/repo", () => {
     expect(() => loadConfig({ ...base, GITHUB_REPOS: "just-a-name" } as NodeJS.ProcessEnv)).toThrow(/owner\/repo/);
   });
@@ -229,6 +234,31 @@ describe("GhCli", () => {
     await gh.comment("o/r", 5, "hello `$(rm -rf ~)`");
     expect(calls[0]!.args).toEqual(["api", "-X", "POST", "repos/o/r/issues/5/comments", "--input", "-"]);
     expect(JSON.parse(calls[0]!.stdin!)).toEqual({ body: "hello `$(rm -rf ~)`" });
+  });
+  it("uses the GITHUB_ACCOUNT login's token for every call, looked up once", async () => {
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const gh = new GhCli("gh", async (_b, args, _stdin, env) => {
+      calls.push({ args, env });
+      if (args[0] === "auth") return { stdout: "tok-work\n", stderr: "", code: 0 };
+      return { stdout: "work-login\n", stderr: "", code: 0 };
+    }, "work-login");
+    expect(await gh.viewer()).toBe("work-login");
+    await gh.viewer();
+    expect(calls.map((c) => c.args.slice(0, 2))).toEqual([["auth", "token"], ["api", "user"], ["api", "user"]]);
+    expect(calls[0]!.args).toEqual(["auth", "token", "--hostname", "github.com", "--user", "work-login"]);
+    expect(calls[0]!.env?.GH_TOKEN).toBeUndefined();
+    expect(calls[1]!.env?.GH_TOKEN).toBe("tok-work");
+    expect(calls[2]!.env?.GH_TOKEN).toBe("tok-work");
+  });
+  it("says which login is missing when gh has no token for GITHUB_ACCOUNT", async () => {
+    const gh = new GhCli("gh", async (_b, args) => (args[0] === "auth" ? { stdout: "", stderr: "no account found", code: 1 } : { stdout: "x", stderr: "", code: 0 }), "gone-login");
+    await expect(gh.viewer()).rejects.toThrow(/GITHUB_ACCOUNT=gone-login/);
+  });
+  it("leaves gh's environment alone without GITHUB_ACCOUNT", async () => {
+    const envs: Array<NodeJS.ProcessEnv | undefined> = [];
+    const gh = new GhCli("gh", async (_b, _a, _s, env) => (envs.push(env), { stdout: "me", stderr: "", code: 0 }));
+    await gh.viewer();
+    expect(envs).toEqual([undefined]);
   });
   it("reports gh failures", async () => {
     const gh = new GhCli("gh", async () => ({ stdout: "", stderr: "HTTP 404", code: 1 }));
