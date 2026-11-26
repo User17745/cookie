@@ -108,6 +108,21 @@ pnpm start
 Without `RELAY_URL`, a worker runs **standalone** with its own Slack app (`SLACK_BOT_TOKEN`,
 `SLACK_APP_TOKEN`, `OWNER_SLACK_ID`), serving its owner only, with the same rules.
 
+## Skills (agent-skills)
+
+How the agent works and replies is set by skills, not by Cookie's prompts. A prompt says which
+skill to use: `slack-reply` today, with Jira and GitHub skills to follow. The skills live in the
+private [agent-skills](https://github.com/User17745/agent-skills) repo, not here:
+
+- **On your machine:** agent-skills' `install.sh` links its skills into Claude Code, Codex,
+  OpenCode and `~/.agents/skills`, so a `git pull` there updates every agent.
+- **Teammates:** they get the skills listed in agent-skills' `team.json` through the team package
+  (`skill-issue`). A skill Cookie relies on must be listed there.
+- **Changing a skill:** do it in agent-skills, with its `skill-maker` skill. When a prompt here
+  and a skill change together, change both in the same piece of work.
+
+The product rules for working on Cookie are in [AGENTS.md](AGENTS.md).
+
 ## Development
 
 ```bash
