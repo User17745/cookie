@@ -100,7 +100,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
        something too.
      - If the agent is busy, the turn runs as soon as it's free.
    - Anywhere else, a new conversation starts in your DM with Cookie. The prompt is a short ask with
-     the link ("Can you please check this GitHub issue …?") and your comment; the agent reads the rest
+     the link ("Can you please check this GitHub issue <link>?") and `For you:` with your comment; the agent reads the rest
      with `gh`. The `github-issue-support` skill has it check the issue is valid first, then fix it in
      a draft PR that says `Closes #N` (which gets the card and review handling), or say why not.
    - The answer is posted as a GitHub comment (or as a reply in the review thread you wrote in) as
@@ -152,9 +152,11 @@ Everything else is ignored, trigger or not. Also:
   - The worker makes every GitHub post. The agent is told not to comment, reply or resolve threads
     itself.
   - An answer goes to GitHub only when GitHub started that turn. A Slack conversation is never copied
-    there. For a `/cook` follow-up, the agent is told to answer only from GitHub and the code, and
-    to quote nothing from Slack.
-  - What's posted has personal details masked, using the same rules the relay uses for Slack.
+    there. The `github-issue-support` and `github-pr-support` skills tell the agent to quote
+    nothing from Slack in an answer that goes to GitHub.
+  - What's posted has personal details masked, using the same rules the relay uses for Slack. So
+    is your `/cook` note in the prompt. Text the agent reads itself with `gh` isn't masked (see
+    AGENTS.md, "Personal details").
   - It ends with a small signature line: "Cookie, on behalf of Ada ([ada-l](https://github.com/ada-l))".
     The name is your GitHub profile name, cut down to plain words, and the login is a link, not an
     @mention. Without a profile name it shows just the login.

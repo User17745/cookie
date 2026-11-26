@@ -14,6 +14,7 @@ import { Store, type RequestRow } from "../src/store/db.ts";
 import type { NewRequestInput, Requester } from "../src/runs/supervisor.ts";
 import { Supervisor, combineHooks, type SlackPort } from "../src/runs/supervisor.ts";
 import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
+import type { PromptContext } from "../src/agent/prompt.ts";
 import { parseAgentReply } from "../src/agent/result.ts";
 import { loadConfig } from "../src/config.ts";
 
@@ -446,15 +447,20 @@ class FakeRuns implements GithubRuns {
     this.store.update(row.id, { status: this.failStart ? "failed" : "running" });
     return true;
   }
+  /** The prompts the agent would get, rendered with a sample context. */
+  prompts: string[] = [];
+  ctx = (id: string): PromptContext => ({ requestId: id, ownerId: "U1", ownerName: "Owner", channelKind: "dm", outputsDir: `/tmp/out/${id}`, messages: [], redacted: true });
   async submitNew(input: NewRequestInput) {
     this.news.push(input);
+    if (input.prompt) this.prompts.push(input.prompt(this.ctx(`new${this.news.length}`)));
     const row = this.store.create({ id: `new${this.news.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: input.requester.id, requesterName: input.requester.name, channelKind: input.channelKind, channelName: null, permalink: null });
     input.onCreated?.(row);
     return row;
   }
   sources: string[] = [];
-  async submitFollowUp(row: RequestRow, _r: Requester, messages: string[], _a?: string[], _s?: unknown, source = "slack") {
+  async submitFollowUp(row: RequestRow, _r: Requester, messages: string[], _a?: string[], _s?: unknown, source = "slack", custom?: (ctx: PromptContext) => string) {
     this.followUps.push({ id: row.id, messages });
+    if (custom) this.prompts.push(custom(this.ctx(row.id)));
     this.sources.push(source);
   }
   failStart = false;
@@ -1454,7 +1460,9 @@ describe("GithubWatcher", () => {
       expect(runs.news).toHaveLength(1);
       expect(runs.news[0]!.channel).toBe("D1");
       expect(runs.news[0]!.messages[0]).toContain("why does login break on Safari?");
-      expect(runs.news[0]!.messages[0]).toContain("Use the 'github-issue-support' skill.");
+      // Written as the owner would type it: the ask and the link, their note, the skill. No title or issue text.
+      expect(runs.prompts[0]).toMatch(/^Can you please check this GitHub issue\? https:\/\/github\.com\/acme\/app\/issues\/3#issuecomment-501\n\nFor you:\nwhy does login break on Safari\?\n\nUse the 'github-issue-support' skill\.\n/);
+      expect(runs.prompts[0]).not.toContain("slack chat transcript");
       expect(slack.posts[0]!.text).toContain("`/cook` on <https://github.com/acme/app/issues/3|acme/app#3>");
       expect(gh.reactions).toEqual([501]);
       // Handled once.
@@ -1472,8 +1480,18 @@ describe("GithubWatcher", () => {
       gh.comments_.push(comment({ id: 502, body: "/cook and on Firefox?" }));
       await w.poll();
       expect(runs.news).toHaveLength(1);
-      expect(runs.followUps).toEqual([{ id: "new1", messages: [expect.stringContaining("and on Firefox?")] }]);
+      expect(runs.followUps).toEqual([{ id: "new1", messages: ["and on Firefox?"] }]);
+      expect(runs.prompts[1]).toMatch(/^A new comment on the GitHub issue: \S+\nYour reply is posted there too\.\n\nFor you:\nand on Firefox\?\n\nUse the 'github-issue-support' skill\./);
       expect(slack.posts.at(-1)!.text).toContain("↪️ From GitHub");
+    });
+
+    it("masks personal details in the /cook note, and a bare /cook sends just the ask", async () => {
+      w = make(["acme/app"]);
+      gh.comments_ = [comment({ body: "/cook mail jane@example.com about it" }), comment({ id: 502, number: 4, url: "https://github.com/acme/app/issues/4#issuecomment-502", body: "/cook" })];
+      await w.poll();
+      expect(runs.prompts[0]).toContain("For you:\nmail [email] about it");
+      expect(runs.prompts[0]).not.toContain("jane@example.com");
+      expect(runs.prompts[1]).toMatch(/^Can you please check this GitHub issue\? \S+\n\nUse the 'github-issue-support' skill\./);
     });
 
     it("replies in the review thread when the /cook was an inline comment", async () => {
@@ -1557,7 +1575,8 @@ describe("GithubWatcher", () => {
       await w.poll();
       const note = slack.posts.find((p) => p.text.startsWith("↪️"))!;
       expect(note.text).not.toContain("private repo detail");
-      expect(runs.followUps[0]!.messages[0]).toContain("quote nothing from it");
+      expect(runs.prompts[0]).toContain("Your reply is posted there too.");
+      expect(runs.prompts[0]).toContain("Use the 'github-pr-support' skill.");
     });
 
     it("never starts two conversations for one /cook, even if starting fails", async () => {
@@ -1615,7 +1634,8 @@ describe("GithubWatcher", () => {
         comment({ id: 4, number: 14, updatedAt: now + 1000, nodeId: "N4" }), // edited by the owner
       ];
       await w.poll();
-      expect(runs.news.map((n) => n.messages[0]!.match(/acme\/app#(\d+)/)![1])).toEqual(["13", "14"]);
+      expect(runs.news).toHaveLength(2);
+      expect(slack.posts.map((p) => p.text.match(/^🍪 `\/cook` on <[^|]+\|acme\/app#(\d+)>/)?.[1]).filter(Boolean)).toEqual(["13", "14"]);
     });
 
     it("keeps Slack text off GitHub when the owner writes in Slack during a /cook run", async () => {
