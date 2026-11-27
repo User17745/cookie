@@ -277,6 +277,11 @@ export class Relay {
     return this.#wss.clients.size;
   }
 
+  /** "Once a day" notice markers held (for tests: earlier days' must not pile up). */
+  get noticeMarkers(): number {
+    return this.#noticed.size;
+  }
+
   /** The bearer key from a request, or null. */
   #keyOf(req: IncomingMessage): string | null {
     const m = /^Bearer\s+(\S{32,200})$/.exec(req.headers.authorization ?? "");
@@ -388,9 +393,12 @@ export class Relay {
       this.#o.db.workerDisconnected(conn.owner, conn.closeWhy ?? closeReason(code));
     }
     // Anything sent on this connection but not acknowledged goes back in the queue, to be
-    // resent on reconnect (or to the connection that replaced it).
+    // resent on reconnect (or to the connection that replaced it). Workers acknowledge once a
+    // request is saved, which can take a while, so its 2-minute wait for a worker starts now.
     if (conn.unacked.size) {
-      this.#queue.set(conn.owner, [...conn.unacked.values(), ...(this.#queue.get(conn.owner) ?? [])]);
+      const now = this.#o.now();
+      const back = [...conn.unacked.values()].map((held) => ({ ...held, at: now }));
+      this.#queue.set(conn.owner, [...back, ...(this.#queue.get(conn.owner) ?? [])]);
       conn.unacked.clear();
       this.#flushQueue(conn.owner);
     }
@@ -519,7 +527,10 @@ export class Relay {
     return this.#o.slack.call(method, base);
   }
 
-  /** True when `user` is a member of the conversation. */
+  /**
+   * True when `user` is a member of the conversation. Throws (see #memberIds) when Slack won't say
+   * who's in a channel, so the call is refused with an error the worker can retry.
+   */
   async isMember(user: string, channel: string): Promise<boolean> {
     if (!CONVERSATION.test(channel)) return false;
     if (channel.startsWith("D")) {
@@ -548,8 +559,12 @@ export class Relay {
         for (const id of res?.members ?? []) ids.add(id);
         cursor = res?.response_metadata?.next_cursor || undefined;
       } while (cursor && ids.size < 5000);
-    } catch {
-      return ids; // Can't read it: nobody counts as a member (fail closed). Not cached.
+    } catch (err) {
+      // Can't read it: nobody counts as a member (fail closed), and nothing is cached. The error is
+      // Slack's own (or service_unavailable when Slack couldn't be reached), not not_in_channel, so
+      // a worker tries its reply again later instead of dropping it as refused for good.
+      const code = slackErrorCode(err) ?? "service_unavailable";
+      throw Object.assign(new Error(code), { data: { error: code } });
     }
     this.#members.set(channel, { ids, at: this.#o.now() });
     return ids;
@@ -559,7 +574,8 @@ export class Relay {
     const hit = this.#solo.get(channel);
     if (hit && this.#o.now() - hit.at < SOLO_TTL_MS) return hit.value;
     let humans = 0;
-    for (const id of await this.#memberIds(channel)) {
+    // Members unreadable: not solo (a tag is needed), as before.
+    for (const id of await this.#memberIds(channel).catch(() => new Set<string>())) {
       let bot = this.#isBot.get(id);
       if (bot === undefined) {
         const u = await this.#o.slack.call("users.info", { user: id }).catch(() => null);
@@ -688,7 +704,13 @@ export class Relay {
           },
         ],
       })
-      .catch((err) => this.#o.log("follow-up ask failed", slackErrorCode(err) ?? err));
+      .catch((err) => {
+        this.#o.log("follow-up ask failed", slackErrorCode(err) ?? err);
+        // Never shown, so nobody can answer it: close it, so the next burst gets an ask of its own
+        // instead of joining this one.
+        this.#asks.delete(id);
+        if (this.#askFor.get(key) === id) this.#askFor.delete(key);
+      });
   }
 
   #cancelAsk(key: string): void {
@@ -939,7 +961,8 @@ export class Relay {
     const day = new Date(this.#o.now()).toISOString().slice(0, 10);
     const key = linkedTickets(m.text ?? "", watch.site, watch.projects).find((k) => !this.#linkPrompted.has(`${m.user}:${k}:${day}`));
     if (!key) return false;
-    this.#linkPrompted.add(`${m.user}:${key}:${day}`);
+    const marker = `${m.user}:${key}:${day}`;
+    this.#linkPrompted.add(marker);
     const where = m.thread_ts ?? m.ts;
     const widget: Widget = {
       buttons: [
@@ -951,7 +974,12 @@ export class Relay {
     const text = relayLines.linkPrompt(key);
     await this.#o.slack
       .call("chat.postEphemeral", { channel: m.channel, user: m.user, ...(m.thread_ts ? { thread_ts: m.thread_ts } : {}), text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }, ...this.#kit.blocks(m.user, widget)] })
-      .catch((err) => this.#o.log("link prompt failed", slackErrorCode(err) ?? err));
+      .catch((err) => {
+        this.#o.log("link prompt failed", slackErrorCode(err) ?? err);
+        // Not shown: the next message with this link may prompt again today.
+        this.#linkPrompted.delete(marker);
+      });
+    // True even when the post failed: the message still isn't a follow-up for the bot.
     return true;
   }
 
@@ -1024,6 +1052,9 @@ export class Relay {
     const now = this.#o.now();
     this.#kit.sweep();
     if (this.#linkPrompted.size > 10_000) this.#linkPrompted.clear();
+    // "Once a day" notices: only today's markers matter.
+    const today = new Date(now).toISOString().slice(0, 10);
+    for (const k of this.#noticed) if (!k.endsWith(`:${today}`)) this.#noticed.delete(k);
     for (const [id, ask] of this.#asks) {
       if (ask.expiresAt > now) continue;
       this.#asks.delete(id);
@@ -1039,12 +1070,16 @@ export class Relay {
     // Post → thread entries only matter while a run may still update its posts. A hard cap keeps
     // the map small; losing an entry only means one status update doesn't extend the window.
     if (this.#postThread.size > 10_000) this.#postThread.clear();
+    // The queue is changed before any notice is sent: a request queued while a notice is on its way
+    // must not be overwritten by this pass's older copy of the queue.
+    const dropped: Array<{ owner: string; held: Held }> = [];
     for (const [owner, items] of this.#queue) {
       const keep = items.filter((h) => now - h.at <= QUEUE_TTL_MS);
-      for (const h of items.filter((x) => !keep.includes(x))) await this.#notice(owner, h.req.messages.at(-1)!, relayLines.dropped);
+      for (const held of items) if (!keep.includes(held)) dropped.push({ owner, held });
       if (keep.length) this.#queue.set(owner, keep);
       else this.#queue.delete(owner);
     }
+    for (const { owner, held } of dropped) await this.#notice(owner, held.req.messages.at(-1)!, relayLines.dropped);
   }
 
   async #noticeOnce(user: string, kind: string, where: SlackMessage, text: string): Promise<void> {
@@ -1146,7 +1181,8 @@ export class Relay {
     const shares = f.shares ?? {};
     const where = new Set<string>([...(f.channels ?? []), ...(f.groups ?? []), ...(f.ims ?? []), ...Object.keys(shares.public ?? {}), ...Object.keys(shares.private ?? {})]);
     let allowed = false;
-    for (const c of where) if ((allowed = await this.isMember(owner, c))) break;
+    // A conversation whose members can't be read doesn't count; another one the file is in may.
+    for (const c of where) if ((allowed = await this.isMember(owner, c).catch(() => false))) break;
     if (!allowed) return void res.writeHead(403).end("not shared with you");
     if ((f.size ?? 0) > MAX_FILE) return void res.writeHead(413).end("too large");
     const src = String(f.url_private_download ?? f.url_private ?? "");

@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { Supervisor, type NewRequestInput, type SlackPort } from "../src/runs/supervisor.ts";
+import { Supervisor, type NewRequestInput, type SlackPort, type SupervisorHooks } from "../src/runs/supervisor.ts";
 import { Store } from "../src/store/db.ts";
 import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
 import type { TurnUsage } from "../src/agent/usage.ts";
@@ -129,7 +129,7 @@ describe("Supervisor", () => {
     ...over,
   });
 
-  function make(maxConcurrentRuns = 5, widgets = false) {
+  function make(maxConcurrentRuns = 5, widgets = false, hooks: SupervisorHooks = {}) {
     sup = new Supervisor({
       config: {
         botName: "Cookie",
@@ -152,6 +152,7 @@ describe("Supervisor", () => {
       now: () => now,
       log: () => {},
       widgets: () => widgets,
+      hooks,
     });
   }
 
@@ -1185,6 +1186,184 @@ describe("Supervisor", () => {
 
     const final = store.get(row.id)!;
     expect(t3.sent).toEqual([expect.objectContaining({ threadId: final.t3ThreadId, prompt: expect.stringContaining("also make it bigger") })]);
+  });
+
+  it("keeps following the retry's thread when the stopped start's thread arrives after it", async () => {
+    const gates: Array<() => void> = [];
+    const realStart = t3.start.bind(t3);
+    t3.start = async (dir, prompt) => {
+      await new Promise<void>((r) => gates.push(r));
+      return realStart(dir, prompt);
+    };
+
+    const first = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r));
+    const row = store.listByStatus("running")[0]!;
+    await sup.stop(store.get(row.id)!);
+    const retried = sup.retry(store.get(row.id)!);
+    await new Promise((r) => setImmediate(r));
+    expect(gates).toHaveLength(2);
+    // The retry's start finishes first (thread t1); the stopped one comes back late (thread t2).
+    gates[1]!();
+    await retried;
+    gates[0]!();
+    await first;
+
+    expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1", pendingPrompt: null });
+  });
+
+  it("doesn't fail the retried turn when the stopped start fails late", async () => {
+    const gates: Array<(ok: boolean) => void> = [];
+    const realStart = t3.start.bind(t3);
+    t3.start = async (dir, prompt) => {
+      if (!(await new Promise<boolean>((r) => gates.push(r)))) throw new Error("t3 is down");
+      return realStart(dir, prompt);
+    };
+
+    const first = sup.submitNew(input());
+    await new Promise((r) => setImmediate(r));
+    const row = store.listByStatus("running")[0]!;
+    await sup.stop(store.get(row.id)!);
+    const retried = sup.retry(store.get(row.id)!);
+    await new Promise((r) => setImmediate(r));
+    gates[1]!(true);
+    await retried;
+    const posted = slack.posts.length;
+    gates[0]!(false);
+    await first;
+
+    expect(store.get(row.id)!).toMatchObject({ status: "running", t3ThreadId: "t1", error: null });
+    expect(slack.posts.length).toBe(posted); // no failure notice for the stopped start
+  });
+
+  it("posts each reply bubble once when one fails part-way and the next poll finishes the turn", async () => {
+    await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "1.1", topLevel: true }));
+    t3.finish("run:1", "Sure!\n---\nThe hero is the Tax Relax banner." + result({ status: "answered", delivery: "inline" }));
+    slack.failPost = (text) => text === "The hero is the Tax Relax banner.";
+    await sup.tick();
+    slack.failPost = null;
+    await sup.tick();
+
+    expect(slack.posts.map((p) => p.text)).toEqual(["Sure!", "The hero is the Tax Relax banner."]);
+    // Replies under the first bubble still continue the conversation.
+    expect(store.findByThread("D1", slack.posts[0]!.ts)?.status).toBe("done");
+  });
+
+  it("ends a turn whose reply Slack refuses for good, so its hooks still run", async () => {
+    const replies: string[] = [];
+    make(5, false, { afterReply: async (_row, info) => void replies.push(info.reply) });
+    const row = await sup.submitNew(input());
+    slack.postError = "is_archived";
+    slack.failPost = (text) => text === "Done.";
+    t3.finish("run:1", "Done." + result({ status: "done" }));
+    await sup.tick();
+
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(replies).toEqual(["Done."]);
+  });
+
+  it("posts the start of a reply Slack refuses for good (too long), linking the T3 thread with the rest", async () => {
+    const row = await sup.submitNew(input());
+    const long = "Here's the full audit. " + "Every page checked in detail. ".repeat(1400);
+    // The relay's limit: it refuses the post with its own code, which won't change on a retry.
+    slack.postError = "invalid_arguments: text too long";
+    slack.failPost = (text) => text.length > 39_000;
+    t3.finish("run:1", long + result({ status: "done" }));
+    await sup.tick();
+
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(slack.posts).toHaveLength(1);
+    const posted = slack.posts[0]!;
+    expect(posted.text.startsWith("Here's the full audit. Every page checked in detail.")).toBe(true);
+    expect(posted.text.length).toBeLessThan(4_000);
+    expect(posted.text).toContain("…\n\n<https://app.t3.codes/t1|Open in T3 ↗>");
+    expect(posted.footer).toBe("claude-opus-5-5 · <https://app.t3.codes/t1|T3 thread>");
+  });
+
+  it("tries a reply again, rather than dropping it, when Slack fails without an error code (an HTTP 503)", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "Done." + result({ status: "done" }));
+    const realPost = slack.post.bind(slack);
+    slack.post = async (...args) => {
+      // The shape @slack/web-api's WebAPIHTTPError has: a code of its own, no Slack `data.error`.
+      if (args[2] === "Done.") throw Object.assign(new Error("An HTTP protocol error occurred: statusCode = 503"), { code: "slack_webapi_http_error", statusCode: 503 });
+      return realPost(...args);
+    };
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("running");
+    slack.post = realPost;
+    await sup.tick();
+    expect(slack.posts.filter((p) => p.text === "Done.")).toHaveLength(1);
+    expect(store.get(row.id)!.status).toBe("done");
+  });
+
+  it("still ends the turn and frees its slot when the stop notice can't be posted", async () => {
+    const calls: string[] = [];
+    make(1, false, {
+      ended: async (_row, how) => void calls.push(`ended:${how}`),
+      afterReply: async (_row, info) => void calls.push(`afterReply:${info.reply}`),
+    });
+    const a = await sup.submitNew(input({ threadTs: "1.1" }));
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    expect(store.get(b.id)!.status).toBe("queued");
+    slack.failPost = (text) => text.startsWith("Stopped");
+    await expect(sup.stop(store.get(a.id)!)).resolves.toBeUndefined();
+
+    expect(store.get(a.id)!.status).toBe("failed");
+    expect(calls).toEqual(["ended:stopped", "afterReply:Stopped by you."]);
+    expect(store.get(b.id)!.status).toBe("running");
+  });
+
+  it("keeps a mid-run instruction that couldn't be sent, so retry sends it", async () => {
+    const row = await sup.submitNew(input());
+    const realSend = t3.send.bind(t3);
+    t3.send = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    };
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    expect(store.get(row.id)!.status).toBe("failed");
+
+    t3.send = realSend;
+    await sup.retry(store.get(row.id)!);
+    expect(t3.sent.at(-1)).toEqual({ threadId: "t1", prompt: expect.stringContaining("also fix the footer") });
+  });
+
+  it("tags the owner about a waiting approval once Slack is back, after the first try failed", async () => {
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, pendingRequestCount: 1, link: "https://app.t3.codes/t1" };
+    slack.failPost = (text) => text.includes("I need something from you");
+    await sup.tick();
+    slack.failPost = null;
+    await sup.tick();
+    await sup.tick();
+    expect(slack.posts.filter((p) => p.text.includes("I need something from you"))).toHaveLength(1);
+  });
+
+  it("doesn't try a waiting notice again that Slack refuses for good", async () => {
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, pendingRequestCount: 1 };
+    let tries = 0;
+    slack.postError = "is_archived";
+    slack.failPost = (text) => text.includes("I need something from you") && ++tries > 0;
+    for (let i = 0; i < 3; i++) await sup.tick();
+    expect(tries).toBe(1);
+  });
+
+  it("forgets a finished request's T3 link", async () => {
+    make(1, true);
+    const a = await sup.submitNew(input({ threadTs: "1.1" }));
+    t3.view = { ...t3.view, link: "https://app.t3.codes/t1" };
+    await sup.tick(); // the link is seen
+    t3.finish("run:1", "Done." + result({ status: "done" }));
+    await sup.tick();
+    expect(store.get(a.id)!.status).toBe("done");
+
+    // Another request takes the only slot, so a follow-up on the first one waits in line.
+    await sup.submitNew(input({ threadTs: "2.2" }));
+    await sup.submitFollowUp(store.get(a.id)!, { id: "U1", name: "Priya" }, ["one more thing"]);
+    const notice = slack.posts.at(-1)!;
+    expect(notice.text).toContain("next in line");
+    expect(notice.widget).toEqual({ buttons: [expect.objectContaining({ action: "run_stop" })] });
   });
 
   it("keeps following a mid-run follow-up when the turn finishes while it's being sent", async () => {

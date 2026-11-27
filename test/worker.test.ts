@@ -1,10 +1,10 @@
-import { existsSync, mkdtempSync, statSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, statSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { BARE_TAG, Worker } from "../src/worker/worker.ts";
+import { BARE_TAG, Worker, repeat } from "../src/worker/worker.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
-import { logRateLimits, type SlackTransport } from "../src/slack/transport.ts";
+import { logRateLimits, retryable, slackErrorCode, type SlackTransport } from "../src/slack/transport.ts";
 import { EventEmitter } from "node:events";
 import { Store } from "../src/store/db.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
@@ -242,6 +242,25 @@ describe("Worker", () => {
     expect(await worker.receiveSecret({ id: "s4", requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
   });
 
+  it("deletes private values after a day, without waiting for another one to arrive", () => {
+    let now = Date.now();
+    const workspace = mkdtempSync(path.join(os.tmpdir(), "slacko-w-"));
+    const worker = new Worker({ slack: new SlackAdapter(new FakeTransport()), supervisor: {} as Supervisor, store: new Store(":memory:"), workspace, botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {}, now: () => now });
+    // No value saved yet: nothing to do.
+    worker.sweepSecrets();
+    const dir = path.join(workspace, "secrets");
+    mkdirSync(dir, { recursive: true });
+    const old = path.join(dir, "s1.txt");
+    writeFileSync(old, "sk_old");
+    now += 25 * 3600_000;
+    const fresh = path.join(dir, "s2.txt");
+    writeFileSync(fresh, "sk_new");
+    utimesSync(fresh, new Date(now), new Date(now));
+    worker.sweepSecrets();
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+  });
+
   it("confirms a private value once it's saved, without waiting for the agent's turn", async () => {
     const { generateSealKeys, seal, sealAad } = await import("../src/shared/seal.ts");
     const t = new FakeTransport();
@@ -296,6 +315,67 @@ describe("Worker", () => {
     expect(calls).toEqual(["new", "followUp", "new", "followUp"]);
     expect(t.calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([]);
     expect(worker.inFlight.size).toBe(0);
+  });
+
+  it("says a new request is saved as soon as it exists, before its agent turn has started", async () => {
+    const t = new FakeTransport();
+    const store = new Store(":memory:");
+    const events: string[] = [];
+    let release!: () => void;
+    const supervisor = {
+      // Like the real one: the row is created first (onCreated), then the T3 start can take a while.
+      submitNew: async (input: { onCreated?: (row: unknown) => void }) => {
+        input.onCreated?.({ id: "q1" });
+        events.push("created");
+        await new Promise<void>((r) => (release = r));
+        events.push("started");
+      },
+    } as unknown as Supervisor;
+    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const done = worker.handle({ id: "r", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi there", ts: "1700000000.000001" }] }, () => events.push("saved"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(events).toEqual(["saved", "created"]);
+    release();
+    await done;
+    expect(events).toEqual(["saved", "created", "started"]);
+  });
+
+  it("a relay request resent after a restart (its ack was lost) isn't handled again", async () => {
+    let now = 1_000_000;
+    const store = new Store(":memory:", () => now);
+    const calls: string[] = [];
+    const t = new FakeTransport();
+    const supervisor = {
+      // Like the real one: the row is created under the batch's thread, then onCreated.
+      submitNew: async (input: { channel: string; threadTs: string; onCreated?: (row: unknown) => void }) => {
+        const row = store.create({ id: `q${calls.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "dm", channelName: null, permalink: null, status: "running" });
+        input.onCreated?.(row);
+        calls.push("new");
+      },
+      submitFollowUp: async () => void calls.push("followUp"),
+    } as unknown as Supervisor;
+    const workspace = mkdtempSync(path.join(os.tmpdir(), "slacko-w-"));
+    // A fresh Worker on the same database: the process restarted, so nothing is remembered in memory.
+    const run = () => new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace, botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {}, dmSessionMs: 30 * 60_000, now: () => now });
+    const msg = (text: string, ts: string, extra = {}) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, ...extra });
+    const burst = { id: "burst", trigger: "mention" as const, messages: [msg("<@U0BOT001> one", "1700000000.000001"), msg("two", "1700000000.000002")] };
+    const reply = { id: "reply", trigger: "mention" as const, messages: [msg("<@U0BOT001> fix it", "1700000001.000002", { thread_ts: "1700000001.000001" })] };
+    const dm = { id: "dm", trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "and the footer", ts: "1700000002.000001" }] };
+    store.create({ id: "d1", channel: "D0000001", threadTs: "1700000000.000009", requesterId: OWNER, requesterName: "Priya", channelKind: "dm", channelName: null, permalink: null, status: "done", topLevel: 1 });
+    for (const req of [burst, reply, dm]) await run().handle(req, () => {});
+    expect(calls).toEqual(["new", "new", "followUp"]);
+    // Restarted, and the relay resends all three: each is acknowledged, none handled again.
+    const acked: string[] = [];
+    for (const req of [burst, reply, dm]) await run().handle(req, () => acked.push(req.id));
+    expect(acked).toEqual(["burst", "reply", "dm"]);
+    expect(calls).toEqual(["new", "new", "followUp"]);
+    expect(t.calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
+    // A standalone worker's ids (local-1, …) start again each run: never treated as seen.
+    const local = { id: "local-1", trigger: "dm" as const, messages: [{ channel: "D0000002", channel_type: "im", user: OWNER, text: "hi", ts: "1700000003.000001" }] };
+    await run().handle(local);
+    now += 31 * 60_000;
+    await run().handle({ ...local, messages: [{ ...local.messages[0]!, ts: "1700000004.000001" }] });
+    expect(calls).toEqual(["new", "new", "followUp", "new", "new"]);
   });
 
   it("a lone stop in a thread acts at once, without waiting behind a slow pickup there", async () => {
@@ -395,6 +475,52 @@ describe("Worker", () => {
   });
 });
 
+describe("repeat (the worker's polls)", () => {
+  it("runs one at a time, and stop ends the timer and waits for the run in progress", async () => {
+    let runs = 0;
+    let finished = 0;
+    const gates: Array<() => void> = [];
+    const poll = repeat(
+      async () => {
+        runs++;
+        await new Promise<void>((r) => gates.push(r));
+        finished++;
+      },
+      10,
+      { now: true },
+    );
+    // Started at once; ticks while it runs don't start another.
+    expect(runs).toBe(1);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(runs).toBe(1);
+    gates.shift()!();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(runs).toBe(2);
+    // Shutdown: no new runs, and it waits for the one in progress (it may have just taken work).
+    let stopped = false;
+    const stopping = poll.stop(5000).then(() => (stopped = true));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(stopped).toBe(false);
+    gates.shift()!();
+    await stopping;
+    expect(finished).toBe(2);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(runs).toBe(2);
+  });
+
+  it("stop gives up waiting at its cap, and a failed run is reported, not thrown", async () => {
+    const errors: unknown[] = [];
+    const failing = repeat(async () => Promise.reject(new Error("gh down")), 10, { now: true, onError: (e) => void errors.push(e) });
+    await new Promise((r) => setTimeout(r, 30));
+    await failing.stop(1000);
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    const stuck = repeat(() => new Promise(() => {}), 1000, { now: true });
+    const t0 = Date.now();
+    await stuck.stop(50);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+});
+
 describe("relay client helpers", () => {
   it("derives WebSocket and HTTP addresses from RELAY_URL", () => {
     expect(relayAddresses("https://slacko.example.com")).toEqual({ ws: "wss://slacko.example.com/worker", http: "https://slacko.example.com" });
@@ -479,6 +605,137 @@ describe("relay client connection handling", () => {
       while (connections < 2 && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
       expect(connections).toBeGreaterThanOrEqual(2);
       expect(got).toEqual(["req-1"]);
+    } finally {
+      client.stop();
+      await new Promise((r) => wss.close(r));
+    }
+  });
+
+  it("acknowledges a request once it's picked up, not when it arrives, and handles a resend only once", async () => {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => wss.once("listening", r));
+    const acks: string[] = [];
+    let relay!: { send: (m: unknown) => void };
+    wss.on("connection", (ws) => {
+      relay = { send: (m) => ws.send(JSON.stringify(m)) };
+      ws.on("message", (data) => {
+        const msg = JSON.parse(String(data));
+        if (msg.type === "ack") acks.push(msg.id);
+      });
+      relay.send({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" } });
+    });
+    const port = (wss.address() as AddressInfo).port;
+    const got: string[] = [];
+    let release!: () => void;
+    let saved!: () => void;
+    const client = new RelayClient({
+      url: `ws://127.0.0.1:${port}`,
+      key: "k".repeat(43),
+      onHello: () => {},
+      onPairCode: () => {},
+      onRequest: (r, ack) => {
+        got.push(r.id);
+        if (r.id === "quick") return; // returns nothing: acknowledged at once
+        if (r.id === "early") {
+          // Says it's saved before it's done (a new request, once its row exists).
+          saved = ack;
+          return new Promise(() => {});
+        }
+        return new Promise<void>((res) => (release = res));
+      },
+      log: () => {},
+    });
+    client.start();
+    const settle = () => new Promise((r) => setTimeout(r, 50));
+    try {
+      const end = Date.now() + 2000;
+      while (!client.connected && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+      relay.send({ type: "request", id: "slow", trigger: "dm", messages: [] });
+      await settle();
+      expect(got).toEqual(["slow"]);
+      expect(acks).toEqual([]);
+      // Resent (e.g. after a reconnect) while still being picked up: neither handled again nor acknowledged.
+      relay.send({ type: "request", id: "slow", trigger: "dm", messages: [] });
+      await settle();
+      expect(got).toEqual(["slow"]);
+      expect(acks).toEqual([]);
+      release();
+      await settle();
+      expect(acks).toEqual(["slow"]);
+      // Resent after it was picked up: acknowledged at once, not handled again.
+      relay.send({ type: "request", id: "slow", trigger: "dm", messages: [] });
+      relay.send({ type: "request", id: "quick", trigger: "dm", messages: [] });
+      relay.send({ type: "request", id: "early", trigger: "dm", messages: [] });
+      await settle();
+      expect(got).toEqual(["slow", "quick", "early"]);
+      expect(acks).toEqual(["slow", "slow", "quick"]);
+      saved();
+      saved();
+      await settle();
+      expect(acks).toEqual(["slow", "slow", "quick", "early"]);
+    } finally {
+      client.stop();
+      await new Promise((r) => wss.close(r));
+    }
+  });
+
+  it("while shutting down, still acknowledges a resend of a request it already handled", async () => {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => wss.once("listening", r));
+    const acks: string[] = [];
+    let relay!: { send: (m: unknown) => void };
+    wss.on("connection", (ws) => {
+      relay = { send: (m) => ws.send(JSON.stringify(m)) };
+      ws.on("message", (data) => {
+        const msg = JSON.parse(String(data));
+        if (msg.type === "ack") acks.push(msg.id);
+      });
+      relay.send({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" } });
+    });
+    const port = (wss.address() as AddressInfo).port;
+    const got: string[] = [];
+    const client = new RelayClient({ url: `ws://127.0.0.1:${port}`, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: (r) => void got.push(r.id), log: () => {} });
+    client.start();
+    const settle = () => new Promise((r) => setTimeout(r, 50));
+    try {
+      const end = Date.now() + 2000;
+      while (!client.connected && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+      relay.send({ type: "request", id: "done-1", trigger: "dm", messages: [] });
+      await settle();
+      expect(acks).toEqual(["done-1"]);
+      client.drain();
+      // Its ack was lost, so the relay sends it again, and a new one arrives too.
+      relay.send({ type: "request", id: "done-1", trigger: "dm", messages: [] });
+      relay.send({ type: "request", id: "new-1", trigger: "dm", messages: [] });
+      await settle();
+      // The handled one is acknowledged (or the next run would handle it again); the new one isn't taken.
+      expect(acks).toEqual(["done-1", "done-1"]);
+      expect(got).toEqual(["done-1"]);
+    } finally {
+      client.stop();
+      await new Promise((r) => wss.close(r));
+    }
+  });
+
+  it("a call cut off by the connection dropping fails as retryable, like one made while disconnected", async () => {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => wss.once("listening", r));
+    wss.on("connection", (ws) => {
+      ws.send(JSON.stringify({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" } }));
+      // The connection drops while the call is in flight.
+      ws.on("message", (data) => void (JSON.parse(String(data)).type === "call" && ws.terminate()));
+    });
+    const port = (wss.address() as AddressInfo).port;
+    let hello = false;
+    const client = new RelayClient({ url: `ws://127.0.0.1:${port}`, key: "k".repeat(43), onHello: () => (hello = true), onPairCode: () => {}, onRequest: () => {}, log: () => {} });
+    client.start();
+    try {
+      const end = Date.now() + 2000;
+      while (!hello && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+      const err = await client.call("chat.postMessage", { channel: "C0000001", text: "draft reminder" }).catch((e: unknown) => e);
+      expect(slackErrorCode(err)).toBe("relay_disconnected");
+      // So a draft reminder or a merged notice is tried again on the next poll, not given up.
+      expect(retryable(err)).toBe(true);
     } finally {
       client.stop();
       await new Promise((r) => wss.close(r));

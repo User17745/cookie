@@ -2,11 +2,13 @@
 // tickets handed over, copies comments and answers between the ticket and the job's Slack thread, and
 // posts the agent's results, files and moves back on the ticket. Every Jira write is made here, in
 // code; the agent only works and replies.
+import { createHash } from "node:crypto";
 import type { JiraConfig } from "../config.ts";
 import type { Store, RequestRow } from "../store/db.ts";
 import type { AfterReplyInfo, Requester, Supervisor, SupervisorHooks } from "../runs/supervisor.ts";
 import type { PromptContext } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
+import { retryable } from "../slack/transport.ts";
 import { brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
 import { mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
@@ -75,6 +77,13 @@ export class JiraBridge {
   #homeSeen = false;
   /** Widget actions in progress, per ticket (see onAction). */
   readonly #lanes = new Map<string, Promise<void>>();
+  /**
+   * `take` / `test` from Slack in progress, per ticket. Separate from `#lanes`: a link prompt's
+   * button runs `startFromSlack` inside its ticket's lane, and would wait on itself.
+   */
+  readonly #starts = new Map<string, Promise<boolean>>();
+  /** Test jobs whose sign-off is being posted right now (see verdict). */
+  readonly #signing = new Set<string>();
   #linksAt = 0;
 
   constructor(deps: JiraBridgeDeps) {
@@ -170,7 +179,8 @@ export class JiraBridge {
           seen: (id) => store.jiraSeen(id),
           isOwn: (text) => text.includes(footerMark()),
         });
-        for (const ev of events) await this.#handleOnce(issue, ev);
+        // An event to try again keeps the cursor put too, or the next poll might no longer reach it.
+        for (const ev of events) if (!(await this.#handleOnce(issue, ev))) failed = true;
       }
       if (!failed) store.setJiraState("lastPoll", String(now));
       // Kept in the database, so a restart during an outage neither says it again nor forgets "back".
@@ -189,21 +199,25 @@ export class JiraBridge {
     }
   }
 
-  /** Handles an event, marking it done; a failing one is retried on the next polls, then skipped. */
-  async #handleOnce(issue: JiraIssue, ev: JiraEvent): Promise<void> {
+  /**
+   * Handles an event, marking it done; a failing one is retried on the next polls, then skipped.
+   * False when it failed and is to be tried again.
+   */
+  async #handleOnce(issue: JiraIssue, ev: JiraEvent): Promise<boolean> {
     try {
       await this.#handle(issue, ev);
       this.#d.store.markJiraSeen(ev.id);
       this.#attempts.delete(ev.id);
+      return true;
     } catch (err) {
       const n = (this.#attempts.get(ev.id) ?? 0) + 1;
       this.#attempts.set(ev.id, n);
       this.#d.log(`${ev.kind} on ${ev.key} failed (try ${n})`, err);
-      if (n >= MAX_ATTEMPTS) {
-        this.#d.store.markJiraSeen(ev.id);
-        this.#attempts.delete(ev.id);
-        await this.#dmOwner(jiraLines.eventFailed(ev.key, errText(err))).catch(() => {});
-      }
+      if (n < MAX_ATTEMPTS) return false;
+      this.#d.store.markJiraSeen(ev.id);
+      this.#attempts.delete(ev.id);
+      await this.#dmOwner(jiraLines.eventFailed(ev.key, errText(err))).catch(() => {});
+      return true;
     }
   }
 
@@ -427,9 +441,22 @@ export class JiraBridge {
     const key = m[2]!;
     const want: JobMode = m[1] === "test" ? "test" : "build";
     const note = m[3]!.trim();
-    const { config, store } = this.#d;
     // Not a watched project: an ordinary request ("take SHA-256 out of the hasher"), for the agent.
-    if (!config.projects.has(key.split("-")[0]!)) return false;
+    if (!this.#d.config.projects.has(key.split("-")[0]!)) return false;
+    // One at a time per ticket (from any thread): a second `take` waits, then finds the first one's
+    // job, so two can't both start one. A failed start doesn't hold up the next.
+    const prev = this.#starts.get(key) ?? Promise.resolve(true);
+    const run = prev.catch(() => true).then(() => this.#startFromSlack(key, want, note, origin));
+    this.#starts.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.#starts.get(key) === run) this.#starts.delete(key);
+    }
+  }
+
+  async #startFromSlack(key: string, want: JobMode, note: string, origin: { channel: string; threadTs: string }): Promise<boolean> {
+    const { store } = this.#d;
     store.setJiraState(`unwatched:${key}`, "");
     const existing = this.#job(key, want);
     if (existing) {
@@ -558,17 +585,28 @@ export class JiraBridge {
   async fromSlack(row: RequestRow, requester: Requester, texts: string[]): Promise<((ctx: PromptContext) => string) | "held" | undefined> {
     if (!row.jiraKey || row.status !== "needs_input" || this.#unwatched(row.jiraKey)) return undefined;
     const text = texts.join("\n\n");
-    try {
-      await this.#comment(row.jiraKey, toAdf(jiraLines.slackAnswer(requester.name, this.#clean(text))), requester.name);
-    } catch (err) {
-      // Not copied, so not sent either: both sides keep reading the same. The job keeps waiting.
-      await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerHeld(row.jiraKey, errText(err)));
-      return "held";
+    // Saved once the answer is on the ticket: the same answer to the same round (the worker stopped
+    // before handing it on, and the relay sent it again) isn't copied twice. Only a hash is kept.
+    const copied = `answerCopied:${row.id}`;
+    const mark = `${row.turnStartedAt ?? ""}:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+    if (this.#d.store.jiraState(copied) !== mark) {
+      try {
+        await this.#comment(row.jiraKey, toAdf(jiraLines.slackAnswer(requester.name, this.#clean(text))), requester.name);
+      } catch (err) {
+        // Not copied, so not sent either: both sides keep reading the same. The job keeps waiting.
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerHeld(row.jiraKey, errText(err)));
+        return "held";
+      }
+      this.#d.store.setJiraState(copied, mark);
     }
     this.#d.store.update(row.id, { jiraPost: 1 });
-    await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerCopied(row.jiraKey, this.#url(row.jiraKey)));
+    // The answer is on the ticket now, so it goes to the agent whatever Slack does: a failed line
+    // here is only logged (otherwise the answer would be stuck, and sending it again would post it
+    // on the ticket twice).
+    const log = (err: unknown) => this.#d.log(`couldn't confirm the answer on ${row.jiraKey}`, err);
+    await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerCopied(row.jiraKey, this.#url(row.jiraKey))).catch(log);
     await this.#closeAsk(row.id, jiraLines.answered);
-    await this.#startMove(row);
+    await this.#startMove(row).catch(log);
     return (ctx) => buildJiraFollowUp(row.jiraKey!, [{ text }], ctx, { from: "Slack", answer: true });
   }
 
@@ -602,43 +640,73 @@ export class JiraBridge {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.nothingToSignOff);
       return false;
     }
-    if (row.jiraSigned) {
+    // A verdict already on the ticket whose steps after it (the move, the send-back) didn't all happen,
+    // because the worker stopped: signing off again (the relay resends a typed `approve`) finishes
+    // them, without a second comment. Only for this result, and only while it counts as signed off.
+    const qaSeq = this.#d.store.jiraState(`qaSeq:${row.id}`) ?? "";
+    const left = row.jiraSigned ? unfinished(this.#d.store.jiraState(`verdict:${row.id}`), qaSeq) : undefined;
+    if (this.#signing.has(row.id) || (row.jiraSigned && !left)) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.alreadySigned);
       return false;
     }
-    // Claimed now; given back if the comment can't be posted, so it can be tried again.
-    this.#d.store.update(row.id, { jiraSigned: 1 });
+    // Claimed now, in memory, until every step is done: given back if the comment can't be posted, so
+    // it can be tried again. Saved as signed only once the verdict is on the ticket, so a restart
+    // before then doesn't leave a result that says "already signed off" with no verdict anywhere.
+    this.#signing.add(row.id);
+    try {
+      // The reason is kept masked, as other Slack text kept here is, until the sign-off is done.
+      return await this.#signOff(row, left ?? { seq: qaSeq, pass, ...(reason ? { reason: this.#clean(reason) } : {}) }, !left);
+    } finally {
+      this.#signing.delete(row.id);
+    }
+  }
+
+  /** The sign-off itself (see verdict): the comment unless it's on the ticket already, then each step left. */
+  async #signOff(row: RequestRow, s: VerdictSteps, comment: boolean): Promise<boolean> {
+    const key = row.jiraKey!;
+    const { pass, reason } = s;
+    const save = () => this.#d.store.setJiraState(`verdict:${row.id}`, JSON.stringify(s));
     const extra: string[] = [];
     let requester: Requester;
     try {
       requester = await this.#requester();
-      await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass, reason && this.#clean(reason))), requester.name);
+      if (comment) await this.#comment(key, toAdf(jiraLines.verdictComment(requester.name, pass, reason && this.#clean(reason))), requester.name);
     } catch (err) {
-      this.#d.store.update(row.id, { jiraSigned: 0 });
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
       return false;
     }
+    if (comment) {
+      save();
+      this.#d.store.update(row.id, { jiraSigned: 1 });
+    }
     const target = pass ? this.#d.config.moves.pass : this.#d.config.moves.fail;
-    if (target) {
+    if (target && !s.moved) {
       try {
         extra.push(await this.#move(key, target));
       } catch (err) {
         extra.push(jiraLines.moveFailed(target, errText(err)));
       }
     }
+    s.moved = true;
+    save();
     // Sent back: the test report goes, word for word, to the build job as its next message.
     const build = pass ? undefined : this.#d.store.findByJira(key, "build");
     const report = this.#d.store.jiraState(`qaReport:${row.id}`);
     if (build && report) {
-      this.#d.store.update(build.id, { jiraPost: 1 });
-      // When its fix is done, the PR move is made again (the ticket was moved back).
-      this.#d.store.setJiraState(`sentBack:${build.id}`, "1");
-      // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
-      const merged = build.prState === "MERGED" || build.prState === "CLOSED";
-      await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) => buildSentBack(key, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
+      if (!s.sentBack) {
+        this.#d.store.update(build.id, { jiraPost: 1 });
+        // When its fix is done, the PR move is made again (the ticket was moved back).
+        this.#d.store.setJiraState(`sentBack:${build.id}`, "1");
+        // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
+        const merged = build.prState === "MERGED" || build.prState === "CLOSED";
+        await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) => buildSentBack(key, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
+        s.sentBack = true;
+        save();
+      }
       await this.#d.slack.post(build.channel, build.threadTs, jiraLines.sentBackToBuild(key, row.permalink ?? undefined));
       extra.push(jiraLines.reportPassed);
     }
+    this.#d.store.setJiraState(`verdict:${row.id}`, "");
     await this.#retire(`signoff:${row.id}`, jiraLines.signedOffBy(pass));
     await this.#d.slack.post(row.channel, row.threadTs, jiraLines.signedOff(key, pass, extra));
     await this.#refresh(key);
@@ -710,7 +778,9 @@ export class JiraBridge {
       const qa = info.result.qa;
       if (qa !== "blocked") {
         // Tested, however it was asked for: a snoozed offer would only re-test and void this result.
+        // An offer still open is done with too, so its Remind me can't bring it back.
         this.#cancelReminder(key);
+        await this.#retire(`testMsg:${key}`, jiraLines.tested);
         tail =`\n${this.#w() ? jiraLines.signOffButtons(qa) : jiraLines.signOff(qa, config.moves.pass, config.moves.fail)}`;
         widget = signOffWidget(`${row.id}:${seq}`, qa, config.moves, qa === "fail" ? failedChecks(this.#clean(info.reply)) : "");
         remember = `signoff:${row.id}`;
@@ -829,14 +899,22 @@ export class JiraBridge {
 
   /** Reminders that are due: the test offer again, in the ticket's latest thread. */
   async #dueReminders(now: number): Promise<void> {
-    const all = this.#reminders();
-    const due = Object.entries(all).filter(([, r]) => r.due <= now);
-    if (!due.length) return;
-    for (const [key] of due) delete all[key];
-    this.#d.store.setJiraState("reminders", JSON.stringify(all));
-    for (const [key] of due) {
+    const due = Object.entries(this.#reminders()).filter(([, r]) => r.due <= now);
+    for (const [key, r] of due) {
       const row = this.#watched(key);
-      if (row) await this.#offerTest(row, jiraLines.reminder(key, this.#url(key))).catch((err) => this.#d.log(`reminder for ${key} failed`, err));
+      try {
+        if (row) await this.#offerTest(row, jiraLines.reminder(key, this.#url(key)));
+      } catch (err) {
+        this.#d.log(`reminder for ${key} failed`, err);
+        // Kept while Slack is unreachable (tried again next poll); dropped if Slack refuses it for good.
+        if (retryable(err)) continue;
+      }
+      // Read again: it may have been cancelled, or snoozed anew, while the offer was being posted.
+      const all = this.#reminders();
+      if (all[key]?.due === r.due) {
+        delete all[key];
+        this.#d.store.setJiraState("reminders", JSON.stringify(all));
+      }
     }
   }
 
@@ -905,7 +983,14 @@ export class JiraBridge {
       }
       case "jira_remind": {
         const key = ev.ref;
-        if (!this.#watched(key)) return;
+        const row = this.#watched(key);
+        if (!row) return;
+        // Only while the offer is open: not one replaced or done with (tested). One already snoozed
+        // (a double click, or the Home tab after the thread) needs nothing more said.
+        if (!store.jiraState(`testMsg:${key}`)) {
+          if (!this.#reminders()[key]) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.staleOffer);
+          return;
+        }
         const due = this.#d.now() + REMIND_MS;
         this.#d.store.setJiraState("reminders", JSON.stringify({ ...this.#reminders(), [key]: { due } }));
         await this.#retire(`testMsg:${key}`, jiraLines.remindAt(Math.round(due / 1000)));
@@ -1124,6 +1209,19 @@ export class JiraBridge {
 /** The words that hand a ticket over: the trigger, and `/cook` as on GitHub when it's "cookie". */
 function triggerWords(trigger: string): string[] {
   return trigger.toLowerCase() === "cookie" ? ["cookie", "cook"] : [trigger];
+}
+
+/** A sign-off in progress, saved once its comment is on the ticket: the verdict, and the steps done. */
+type VerdictSteps = { seq: string; pass: boolean; reason?: string; moved?: boolean; sentBack?: boolean };
+
+/** The saved sign-off still to finish for this result (`seq`), if there is one. */
+function unfinished(raw: string | undefined, seq: string): VerdictSteps | undefined {
+  try {
+    const s = JSON.parse(raw || "null") as VerdictSteps | null;
+    return s && s.seq === seq ? s : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** A job whose turn just ended, with how it ended (the supervisor records it only after the hooks). */

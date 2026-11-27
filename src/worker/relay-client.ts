@@ -64,7 +64,11 @@ export interface RelayClientOptions {
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
   onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
   onPairCode: (code: string, expiresAt: number) => void;
-  onRequest: (req: WorkerRequest) => void;
+  /**
+   * A request from the owner. It's acknowledged (the relay stops holding it) when the returned
+   * promise settles, or earlier when `saved` is called; if nothing is returned, at once.
+   */
+  onRequest: (req: WorkerRequest, saved: () => void) => unknown;
   /** The owner used a widget on one of this worker's messages. */
   onAction?: (event: WidgetEvent) => void;
   /** The owner opened the bot's Home tab. */
@@ -87,6 +91,8 @@ export class RelayClient implements SlackTransport {
   #lastHeard = 0;
   #watchdog: NodeJS.Timeout | null = null;
   readonly #seen: string[] = [];
+  /** Requests being picked up and not acknowledged yet. */
+  readonly #handling = new Set<string>();
   #attempt = 0;
   /** This run's key pair for private values; the private half never leaves this process. */
   readonly #keys: SealKeys = generateSealKeys();
@@ -154,7 +160,8 @@ export class RelayClient implements SlackTransport {
       this.#ready = false;
       for (const [id, p] of this.#pending) {
         clearTimeout(p.timer);
-        p.reject(new Error("relay_disconnected"));
+        // Same shape as Slack's errors, so callers see it as "try again later" (see retryable()).
+        p.reject(Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } }));
         this.#pending.delete(id);
       }
       if (this.#ws === ws) this.#ws = null;
@@ -208,14 +215,35 @@ export class RelayClient implements SlackTransport {
           .catch(() => false)
           .then((ok) => this.#send({ type: "secretAck", id: msg.id, ok }));
         return;
-      case "request":
+      case "request": {
+        const id = msg.id;
+        // Resent after a reconnect: still being picked up (acknowledged when that's done), or done.
+        // A done one is acknowledged even while shutting down, or the next run would handle it again.
+        if (this.#handling.has(id)) return;
+        if (this.#seen.includes(id)) return void this.#send({ type: "ack", id });
         if (this.#draining) return;
-        this.#send({ type: "ack", id: msg.id });
-        if (this.#seen.includes(msg.id)) return; // resent after a reconnect; already handled
-        this.#seen.push(msg.id);
+        this.#seen.push(id);
         if (this.#seen.length > SEEN_IDS) this.#seen.shift();
-        this.#o.onRequest({ id: msg.id, trigger: msg.trigger, messages: msg.messages, ...(msg.solo ? { solo: true } : {}) });
+        // Acknowledged once it's saved, not when it arrives: if this process dies while picking it
+        // up, the relay still holds it and resends it to the next run. An ack sent while the
+        // connection is down is lost; the relay then resends, and the `#seen` check acks it.
+        this.#handling.add(id);
+        let acked = false;
+        const ack = () => {
+          if (acked) return;
+          acked = true;
+          this.#handling.delete(id);
+          this.#send({ type: "ack", id });
+        };
+        let out: unknown;
+        try {
+          out = this.#o.onRequest({ id, trigger: msg.trigger, messages: msg.messages, ...(msg.solo ? { solo: true } : {}) }, ack);
+        } finally {
+          if (out instanceof Promise) out.then(ack, ack);
+          else ack();
+        }
         return;
+      }
       case "action":
         if (msg.event && typeof msg.event === "object") this.#o.onAction(msg.event);
         return;

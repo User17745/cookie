@@ -183,7 +183,10 @@ While the agent waits on its questions (the job is `needs_input`):
 
 - **Your answer in Slack** (a reply in the job's thread) is copied to the ticket as "Answer from
   <you> (in Slack): …" and sent to the agent. If it can't be copied, it isn't sent either (both sides
-  stay the same) and you're asked to send it again; the job keeps waiting.
+  stay the same) and you're asked to send it again; the job keeps waiting. Once Jira has confirmed
+  the copy, the answer goes to the agent even if Slack is down. If the worker stops after that, the
+  same answer sent again (the relay resends it) goes to the agent without a second copy on the
+  ticket.
 - **An answer on the ticket** is copied to the Slack thread and sent to the agent, but only when it's
   from the **reporter or you** (not the assignee: anyone who can assign can make themselves it). Anyone else's comment is copied to Slack only, with a
   note that it wasn't passed on; you can pass it on by replying.
@@ -259,7 +262,7 @@ message, with a short note of what happened.
 | Where | Widget | Does |
 | --- | --- | --- |
 | Under a test result | **✅ Approve → *status*** · **↩️ Send back…** | Signs off *that* result: a button on an older result says it was replaced. **Send back…** opens a form whose reason starts as the failed checks, editable |
-| Under "merged" / "moved to Ready for QA" | **🧪 Test now** · **⏰ Remind me in 1h** | Starts or re-runs the test job. The reminder posts the offer again in the thread an hour later (kept in the worker's database, so it survives a restart). Starting a test any other way first cancels it, and so does a new pass or fail result |
+| Under "merged" / "moved to Ready for QA" | **🧪 Test now** · **⏰ Remind me in 1h** | Starts or re-runs the test job. The reminder posts the offer again in the thread an hour later (kept in the worker's database, so it survives a restart; if Slack can't take it then, it's tried again on the next poll). Starting a test any other way first cancels it, and so does a new pass or fail result, which also takes the buttons off an offer still open. **Remind me** on an offer that's done with says so and sets nothing |
 | Under the agent's questions | **✍️ Answer** | One form, a field per question. A question the agent gave `options` for is a pick list. The answer is copied to the ticket and the thread, and sent to the agent, like a typed answer. Each round of questions has its own form: once it's answered (anywhere) or the agent's turn ends, that form is closed, here and on the Home tab, and a click on it is refused. Not shown for a private-value ask, which has its own form, nor for questions that couldn't be posted on the ticket |
 | The job's first message: a live card | Status, progress (Picked up › PR › Merged › Tested › Signed off), the PR with its CI and AI-review line from the GitHub card, **🧪 Test**, **Stop following** (asks first), **Open in Jira**, **Move to…** (asks first) | Edited in place as things happen. Once the ticket is closed or unfollowed, only **Open in Jira** stays |
 | Cookie's **Home tab** | *Waiting on you* (questions, sign-offs, ready to test), *Running*, *Recent* (7 days), each with the same buttons | Published when the owner opens the tab, and refreshed while the worker runs |
@@ -269,7 +272,10 @@ message, with a short note of what happened.
   button isn't theirs. Clicks on one ticket run one at a time, so a double click signs off once. A
   sign-off is claimed before anything is written, so a button, a typed `approve` / `send back` and an
   `@cookie approve` arriving together still give one verdict (if its comment can't be posted, the
-  claim is given back and you can try again).
+  claim is given back and you can try again). It counts as signed off once Jira has confirmed its
+  comment, so if the worker stops before then, the result can still be signed off. If it stops
+  after that, signing off again (or the relay resending your `approve`) makes the move and the
+  send-back that are left, without a second comment, for the verdict already on the ticket.
 - **Agent's choices:** the standing notes tell the agent it may add `"options"` (one list per
   question) to its reply-result block.
 - **The card and the GitHub card:** the Jira card shows the GitHub card's CI and review line, taken

@@ -278,6 +278,9 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 - File downloads resolve the file through `files.info`, check the owner is in a conversation it's
   shared in, and fetch only from `files.slack.com`.
 - Any other method is refused.
+- When Slack won't say who's in a channel, the call is refused (fail closed) with Slack's own error,
+  or `service_unavailable` if Slack couldn't be reached, rather than `not_in_channel`. The worker
+  then tries again later instead of treating it as refused for good.
 - The bot token never leaves the relay. File downloads and uploads go through relay HTTP
   endpoints (`GET /files/:id`, `POST /upload`) instead of the worker calling Slack directly.
 
@@ -345,7 +348,7 @@ replaces the old key.
 relay → worker  {type:"pairCode", code, expiresAt}          // the key isn't paired yet
 relay → worker  {type:"hello", botUserId, owner:{id,name}}
 relay → worker  {type:"request", id, trigger:"dm"|"mention"|"solo", messages:[event…]}   // one closed batch
-worker → relay  {type:"ack", id}                            // got the request; stop holding it
+worker → relay  {type:"ack", id}                            // the request is saved (or handled); stop holding it
 worker → relay  {type:"call", id, method, args}             // allow-listed Slack call
 relay → worker  {type:"result", id, ok, data | error}
 relay → worker  {type:"action", id, event:{action, ref, value?, values?, channel?, ts?}}   // the owner used a widget
@@ -380,9 +383,21 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 Workers reconnect with backoff (1 s doubling to 30 s, with jitter); a connect that hasn't completed
 after 30 s is given up and retried the same way. Pings run every 30 s. The relay
 keeps a 2-minute queue per worker, and requests sent but not acknowledged go back in it when a
-connection drops, so a reconnect doesn't lose messages. A worker that is shutting down (or was
-unpaired) first finishes picking up the requests it has acknowledged (up to 75 s), and stops
-acknowledging new ones, which the relay resends to its next run.
+connection drops (their 2 minutes start then), so a reconnect doesn't lose messages.
+
+- **When a worker acknowledges:** a new request once it's saved (before its agent turn starts),
+  anything else once it's handled. So a worker that crashes while picking a request up gets it
+  again on its next run. A resend of a request still being picked up is ignored; one already
+  picked up is acknowledged at once, even while shutting down and even after a restart (the worker
+  keeps the ids of requests it saved or handled in its database for a week).
+- **At least once:** a worker that crashes part-way through a follow-up (or a `stop`, `retry`,
+  Jira or GitHub command) may handle it again after it restarts.
+- **Older relays** start the 2 minutes when the request was first queued, so a request picked up
+  for longer than that, then cut off by a dropped connection, gets a false "wasn't delivered"
+  notice there (the worker still handles it).
+- **Shutting down (or unpaired):** a worker stops its polls (waiting up to 15 s for one in
+  progress), finishes picking up the requests it has taken (up to 75 s), and stops taking new ones,
+  which the relay resends to its next run.
 
 ## Rate limits
 

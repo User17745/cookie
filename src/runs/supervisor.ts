@@ -15,7 +15,7 @@ import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 import { footerOf } from "../slack/blocks.ts";
 import { brand } from "../brand.ts";
 import type { Widget } from "../slack/widgets.ts";
-import { retryable } from "../slack/transport.ts";
+import { retryable, slackErrorCode } from "../slack/transport.ts";
 
 export interface SlackPort {
   /** Posts in a thread (or top-level when threadTs is null) and returns the new message's ts.
@@ -68,7 +68,9 @@ export interface NewRequestInput {
 /**
  * What afterReply gets. `media` are the uploaded files. `auto`: a turn nobody typed (GitHub fixing
  * review comments or CI). `quiet`: an automatic turn whose reply wasn't posted (it goes on the PR
- * card instead); one that failed or needs the owner is posted.
+ * card instead); one that failed or needs the owner is posted. `runId`: the T3 run whose end this
+ * is (none when the turn was stopped or failed without one). If the worker stops before the turn's
+ * end is saved, the same run is handed over again after a restart.
  */
 export interface AfterReplyInfo {
   reply: string;
@@ -77,6 +79,7 @@ export interface AfterReplyInfo {
   prOpened: boolean;
   quiet: boolean;
   auto: boolean;
+  runId?: string | null;
 }
 
 /**
@@ -205,6 +208,8 @@ const NUDGE_PROMPT = [
   `and end your final message with the ${RESULT_TAG} block.`,
 ].join(" ");
 const MAX_MEDIA = 10;
+/** A reply Slack refuses for good (e.g. too long) is posted cut to this length instead, linking to the whole one in T3. */
+const REFUSED_REPLY_CHARS = 3_000;
 
 export class Supervisor {
   readonly #d: Required<Omit<SupervisorDeps, "config">> & { config: SupervisorDeps["config"] };
@@ -214,6 +219,12 @@ export class Supervisor {
   readonly #links = new Map<string, string>();
   /** Requests whose turn is being handed to T3 right now (start or send), settled once it's done. */
   readonly #starting = new Map<string, Promise<void>>();
+  /**
+   * How many of a finished run's reply messages are already posted, per request. A poll that fails
+   * part-way (Slack unreachable) finishes the turn again next time and skips these, so none is posted
+   * twice. In memory only: after a restart, a reply that was cut short is posted again whole.
+   */
+  readonly #replied = new Map<string, { runId: string | null; posted: number; firstTs?: string }>();
 
   constructor(deps: SupervisorDeps) {
     this.#d = {
@@ -356,6 +367,8 @@ export class Supervisor {
       try {
         await t3.send(row.t3ThreadId, prompt);
       } catch (err) {
+        // Kept as the prompt that never reached T3, so `retry` (or the owner's next message) sends it.
+        store.update(row.id, { pendingPrompt: prompt });
         await this.#fail(store.get(row.id)!, err);
         return;
       }
@@ -460,7 +473,8 @@ export class Supervisor {
     store.update(row.id, { status: "failed", error: "Stopped by you.", pendingTurns: 0, pendingPrompt: null, pendingStatus: null, statusMsgTs: null });
     if (row.statusMsgTs) await slack.remove(row.channel, row.statusMsgTs).catch(() => {});
     const link = row.t3ThreadId ? (await t3.show(row.t3ThreadId, 1).catch(() => null))?.link : undefined;
-    await slack.post(row.channel, anchorOf(row), lines.stopped(link ?? undefined));
+    // The stop is recorded either way: a notice that can't be posted mustn't skip the hooks below.
+    await slack.post(row.channel, anchorOf(row), lines.stopped(link ?? undefined)).catch((err) => this.#d.log(`stop notice failed for ${row.id}`, err));
     this.#d.log(`stopped ${row.id} at the owner's request`);
     await this.#hook("ended", row, () => this.#d.hooks.ended?.(store.get(row.id)!, "stopped"));
     // A turn stopped by the owner ends without a reply: GitHub support undoes what an automatic turn
@@ -509,9 +523,11 @@ export class Supervisor {
     let handedOver!: () => void;
     const handover = new Promise<void>((r) => (handedOver = r));
     this.#starting.set(row.id, handover);
-    // Only this start's entry: a retry after a stop may already have started another one.
+    // False once a retry after a stop has started another turn for this request: that one owns the
+    // row now, so this (stopped) start must not change it when it comes back late.
+    const current = () => this.#starting.get(row.id) === handover;
     const settle = () => {
-      if (this.#starting.get(row.id) === handover) this.#starting.delete(row.id);
+      if (current()) this.#starting.delete(row.id);
       handedOver();
     };
     try {
@@ -527,13 +543,16 @@ export class Supervisor {
           provider: config.agent.provider,
           model: config.agent.model,
         });
-        store.update(row.id, { t3ThreadId: threadId, baselineRunId: null });
+        if (current()) store.update(row.id, { t3ThreadId: threadId, baselineRunId: null });
       }
+      if (!current()) return settle();
       row = store.update(row.id, { pendingPrompt: null });
       settle();
       if (waitedInQueue) await this.#setStatus(row, lines.dequeued);
       this.#d.log(`started turn for ${row.id}`, { thread: row.t3ThreadId });
     } catch (err) {
+      // A stopped start failing after its retry began: the retry's turn isn't this one's to fail.
+      if (!current()) return settle();
       // Failed first, then let waiting follow-ups through: they see a failed row, not a running one.
       try {
         await this.#fail(store.get(row.id)!, err);
@@ -570,6 +589,7 @@ export class Supervisor {
     }
     // Each step on its own: one that fails (e.g. Slack unreachable) is logged and doesn't skip the rest.
     for (const [name, step] of [
+      ["cleanup", () => this.#forgetEnded()],
       ["PR check", () => this.#checkPrs()],
       ["draft check", () => this.#checkDrafts()],
       ["queue", () => this.pump()],
@@ -578,6 +598,16 @@ export class Supervisor {
         await step();
       } catch (err) {
         this.#d.log(`${name} failed`, err);
+      }
+    }
+  }
+
+  /** Drops what's kept in memory for requests that are no longer queued or running, so it doesn't pile up until a restart. */
+  #forgetEnded(): void {
+    for (const map of [this.#links, this.#replied]) {
+      for (const id of map.keys()) {
+        const status = this.#d.store.get(id)?.status;
+        if (status !== "running" && status !== "queued") map.delete(id);
       }
     }
   }
@@ -653,7 +683,11 @@ export class Supervisor {
         // A new message, not a status-line edit: edits don't notify, and the person has to act.
         const who = `<@${row.requesterId}>`;
         const text = secret ? lines.waitingSecret(secret, view.link) : lines.waitingApproval(view.link);
-        await this.#d.slack.post(row.channel, anchorOf(row), `${who} ${text}`).catch((err) => this.#d.log(`waiting notice failed for ${row.id}`, err));
+        await this.#d.slack.post(row.channel, anchorOf(row), `${who} ${text}`).catch((err) => {
+          this.#d.log(`waiting notice failed for ${row.id}`, err);
+          // Slack unreachable for now: tried again next poll. One Slack refuses for good isn't.
+          if (!refusedForGood(err)) store.update(row.id, { waitingNotified: 0 });
+        });
       }
     }
 
@@ -756,9 +790,36 @@ export class Supervisor {
     const replacement = quietTurn && needsOwner ? hooks.slackReplacement?.(row.id, t3Failed || result?.status === "failed") : undefined;
     const replyText = `${quietTurn && needsOwner ? `<@${row.requesterId}> ` : ""}${replacement ?? (parsed.reply || "_(The agent finished without a reply.)_")}`;
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm" || !!row.solo;
+    const prev = this.#replied.get(row.id);
+    const replied = prev?.runId === view.latestRunId ? prev : { runId: view.latestRunId, posted: 0 };
+    this.#replied.set(row.id, replied);
+    let step = 0;
+    // Posts one reply message, unless an earlier try at this turn already did. A post that may work
+    // later (Slack unreachable) throws, so the next poll tries again. One Slack refuses for good (most
+    // likely too long) is posted cut short, with a link to the whole reply in T3. If that's refused
+    // too (e.g. an archived channel), it's skipped, so the turn still ends and its hooks run.
+    const say = async (threadTs: string | null, text: string, opts: { footer?: string } = {}): Promise<string | undefined> => {
+      if (step++ < replied.posted) return undefined;
+      let ts: string | undefined;
+      try {
+        ts = await slack.post(row.channel, threadTs, text, opts);
+      } catch (err) {
+        if (!refusedForGood(err)) throw err;
+        this.#d.log(`reply refused for ${row.id}; posting its start instead`, err);
+        const start = clipStep(text, REFUSED_REPLY_CHARS);
+        try {
+          ts = await slack.post(row.channel, threadTs, view.link ? `${start}\n\n<${view.link}|${lines.openInT3}>` : start, opts);
+        } catch (again) {
+          if (!refusedForGood(again)) throw again;
+          this.#d.log(`shortened reply refused too for ${row.id}`, again);
+        }
+      }
+      replied.posted = step;
+      return ts;
+    };
     // Only earlier runs that answered (they have a result block). A run without one ended
     // unfinished, e.g. to wait for background tests: its text was a progress note, not a reply.
-    if (!quiet) for (const e of earlier) if (e.reply && e.result) await slack.post(row.channel, anchorOf(row), e.reply);
+    if (!quiet) for (const e of earlier) if (e.reply && e.result) await say(anchorOf(row), e.reply);
     // A DM conversation answers each top-level message like a new one; otherwise only the first turn
     // of a top-level request can go inline (later turns are thread replies).
     const firstOrChat = row.chatTs ? true : row.turns === 0 && remaining === 0 && !earlier.length;
@@ -768,14 +829,14 @@ export class Supervisor {
     // Post the answer as new message(s) (Slack doesn't notify on edits), then remove the status
     // message, which has done its job. If it can't be deleted, shrink it to a short "done" line.
     const bubbles = quiet ? [] : inline ? splitBubbles(replyText) : [replyText];
-    let replyTs: string | undefined;
     for (const [i, text] of bubbles.entries()) {
       if (i > 0) await this.#d.sleep(Math.min(2500, 600 + text.length * 15));
       const last = i === bubbles.length - 1;
-      const ts = await slack.post(row.channel, inline ? null : anchorOf(row), text, last ? { footer: this.#footer(view) } : {});
-      replyTs ??= ts;
+      const ts = await say(inline ? null : anchorOf(row), text, last ? { footer: this.#footer(view) } : {});
+      // Kept with the record, so it survives a retry that skips the bubbles already posted.
+      replied.firstTs ??= ts;
     }
-    if (inline && replyTs) store.update(row.id, { aliasTs: replyTs });
+    if (inline && replied.firstTs) store.update(row.id, { aliasTs: replied.firstTs });
     if (row.statusMsgTs) {
       try {
         await slack.remove(row.channel, row.statusMsgTs);
@@ -818,7 +879,7 @@ export class Supervisor {
       await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result!.prUrl!), { broadcast: row.channelKind !== "dm" });
     }
 
-    await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn }));
+    await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn, runId: view.latestRunId }));
 
     // Re-read: a follow-up may have been sent to T3 while this reply was being posted.
     remaining = Math.max(0, store.get(row.id)!.pendingTurns - 1 - earlier.length);
@@ -1132,6 +1193,14 @@ export function turnRef(kind: "run" | "retry", row: Pick<RequestRow, "id" | "tur
 export function parseTurnRef(ref: string): { kind: "run" | "retry"; id: string; turn?: number } | null {
   const m = /^(run|retry):([\w-]{1,64})(?::(\d{1,6}))?$/.exec(ref);
   return m ? { kind: m[1] as "run" | "retry", id: m[2]!, ...(m[3] !== undefined ? { turn: Number(m[3]) } : {}) } : null;
+}
+
+/**
+ * Slack answered with an error that trying again won't change (an archived channel, a deleted
+ * thread). A dropped connection, which has no Slack error code, may still work later.
+ */
+function refusedForGood(err: unknown): boolean {
+  return !!slackErrorCode(err) && !retryable(err);
 }
 
 /** Where this request's messages go now: the latest DM message that joined it, else its thread. */

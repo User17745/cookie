@@ -194,6 +194,20 @@ export class Store {
     // small bits of state (where polling got to, moves it made, unfollowed tickets).
     this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+    // Relay requests already saved or handled, by the relay's request id: one resent because its
+    // acknowledgement was lost (e.g. the worker restarted) is acknowledged, not handled again.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS relay_requests (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
+  }
+
+  relayRequestSeen(id: string): boolean {
+    return !!this.#db.prepare(`SELECT 1 FROM relay_requests WHERE id = ?`).get(id);
+  }
+
+  /** Remembers a relay request id for a week (the relay only ever resends within minutes). */
+  markRelayRequest(id: string): void {
+    const now = this.#now();
+    this.#db.prepare(`INSERT OR IGNORE INTO relay_requests (id, at) VALUES (?, ?)`).run(id, now);
+    this.#db.prepare(`DELETE FROM relay_requests WHERE at < ?`).run(now - 7 * 24 * 3600_000);
   }
 
   jiraSeen(id: string): boolean {

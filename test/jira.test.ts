@@ -832,6 +832,106 @@ describe("JiraBridge", () => {
     expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Tested and Closed" });
   });
 
+  it("a restart while the sign-off is being posted doesn't count it as signed off", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `ok${result({ status: "done", qa: "pass" })}`);
+    const comment = jira.comment.bind(jira);
+    let posting!: () => void;
+    const started = new Promise<void>((r) => (posting = r));
+    // Jira never answers: the worker stops while the verdict comment is in flight.
+    jira.comment = () => {
+      posting();
+      return new Promise<string>(() => {});
+    };
+    void bridge.slackCommand(store.get(row.id)!, "approve");
+    await started;
+    jira.comment = comment;
+    make(); // the restart: a new bridge with the same database
+    expect(await bridge.slackCommand(store.get(row.id)!, "approve")).toBe("done");
+    expect(jira.text()).toContain("QA approved by Abhishek.");
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Tested and Closed" });
+    expect(store.get(row.id)!.jiraSigned).toBe(1);
+  });
+
+  it("an `approve` resent after a restart, once its comment is on the ticket, makes the move without a second comment", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `ok${result({ status: "done", qa: "pass" })}`);
+    const transitions = jira.transitions.bind(jira);
+    let moving!: () => void;
+    const reached = new Promise<void>((r) => (moving = r));
+    // The verdict goes on the ticket, then the worker stops before the move.
+    jira.transitions = () => {
+      moving();
+      return new Promise<JiraTransition[]>(() => {});
+    };
+    void bridge.slackCommand(store.get(row.id)!, "approve");
+    await reached;
+    jira.transitions = transitions;
+    make(); // the restart; the relay resends the same `approve`
+    expect(await bridge.slackCommand(store.get(row.id)!, "approve")).toBe("done");
+    expect(jira.posted.filter((c) => adfToText(c.body).includes("QA approved"))).toHaveLength(1);
+    expect(jira.moves.filter((m) => m.to === "Tested and Closed")).toHaveLength(1);
+    expect(slack.last()).toContain("Approved: BUG-1");
+    // Finished now: asked again, it's signed off already.
+    expect(await bridge.slackCommand(store.get(row.id)!, "approve")).toBe("refused");
+    expect(slack.last()).toContain("already signed off");
+  });
+
+  it("an interrupted sign-off doesn't stand in for the next result's", async () => {
+    jira.issues.get("BUG-1")!.status = "Ready for QA";
+    const row = await handOver();
+    await agentSays("t1", "run:1", `ok${result({ status: "done", qa: "pass" })}`);
+    const transitions = jira.transitions.bind(jira);
+    let moving!: () => void;
+    const reached = new Promise<void>((r) => (moving = r));
+    jira.transitions = () => {
+      moving();
+      return new Promise<JiraTransition[]>(() => {});
+    };
+    void bridge.slackCommand(store.get(row.id)!, "approve");
+    await reached;
+    jira.transitions = transitions;
+    make();
+    // Re-tested instead: the new result needs its own sign-off, with its own comment.
+    expect(await bridge.slackCommand(store.get(row.id)!, "test")).toBe("done");
+    await agentSays("t1", "run:2", `ok again${result({ status: "done", qa: "fail" })}`);
+    expect(await bridge.slackCommand(store.get(row.id)!, "send back")).toBe("done");
+    expect(jira.posted.filter((c) => adfToText(c.body).includes("QA approved"))).toHaveLength(1);
+    expect(jira.posted.filter((c) => adfToText(c.body).includes("QA: sent back"))).toHaveLength(1);
+    expect(jira.moves.filter((m) => m.to === "To Do-Bugs and Development")).toHaveLength(1);
+  });
+
+  it("a `send back` resent after a restart, once the report reached the build job, doesn't send it twice", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `- Login: fail${result({ status: "done", qa: "fail" })}`);
+    const post = slack.post.bind(slack);
+    let told!: () => void;
+    const reached = new Promise<void>((r) => (told = r));
+    // The report goes to the build job, then the worker stops before saying so in its thread.
+    slack.post = async (channel, threadTs, text, opts) => {
+      if (text.includes("was sent back from")) {
+        told();
+        return new Promise<string>(() => {});
+      }
+      return post(channel, threadTs, text, opts);
+    };
+    const sent = t3.sent.length;
+    void bridge.slackCommand(store.get(test.id)!, "send back");
+    await reached;
+    slack.post = post;
+    make();
+    expect(await bridge.slackCommand(store.get(test.id)!, "send back")).toBe("done");
+    expect(jira.posted.filter((c) => adfToText(c.body).includes("QA: sent back"))).toHaveLength(1);
+    expect(jira.moves.filter((m) => m.to === "To Do-Bugs and Development")).toHaveLength(1);
+    expect(t3.sent.length).toBe(sent + 1);
+    expect(slack.inThread(build.threadTs).join("\n")).toContain("was sent back from");
+  });
+
   it("two moves in a row aren't announced either", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
@@ -1066,6 +1166,56 @@ describe("JiraBridge", () => {
     expect(store.get(row.id)!.status).toBe("needs_input");
   });
 
+  it("an answer copied to the ticket reaches the agent even when Slack refuses the lines after it", async () => {
+    await bridge.startFromSlack("take BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
+    const row = store.findByJira("BUG-1")!;
+    await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
+    // Slack is unreachable for the job's thread: the receipt, the start move's line and anything the
+    // follow-up posts all fail, as they would while the worker hands the answer on.
+    const fail = async () => {
+      throw new Error("relay_disconnected");
+    };
+    slack.post = fail;
+    slack.update = fail;
+    const posted = jira.posted.length;
+    const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
+    expect(typeof custom).toBe("function");
+    expect(jira.posted.length).toBe(posted + 1);
+    expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }]);
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["4.2"], undefined, undefined, "slack", custom as Exclude<typeof custom, "held" | undefined>);
+    expect(t3.sent.at(-1)!.prompt).toContain("Answers to your questions, from Slack (already copied to the Jira ticket):\n4.2");
+    expect(store.get(row.id)!.status).toBe("running");
+  });
+
+  it("an answer resent after a restart, once it's on the ticket, isn't copied again and still reaches the agent", async () => {
+    const row = await handOver();
+    await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
+    const answers = () => jira.posted.filter((c) => adfToText(c.body).includes("Answer from Abhishek")).length;
+    const post = slack.post.bind(slack);
+    let copied!: () => void;
+    const reached = new Promise<void>((r) => (copied = r));
+    // The answer goes on the ticket, then the worker stops before handing it to the agent.
+    slack.post = async (channel, threadTs, text, opts) => {
+      if (text.includes("as your answer")) {
+        copied();
+        return new Promise<string>(() => {});
+      }
+      return post(channel, threadTs, text, opts);
+    };
+    void bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
+    await reached;
+    slack.post = post;
+    make(); // the restart; the relay resends the same reply
+    const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
+    expect(answers()).toBe(1);
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["4.2"], undefined, undefined, "slack", custom as Exclude<typeof custom, "held" | undefined>);
+    expect(t3.sent.at(-1)!.prompt).toContain("Answers to your questions, from Slack (already copied to the Jira ticket):\n4.2");
+    // The next round's answer is copied, even word for word the same.
+    await agentSays("t1", "run:2", `And on which phone?${result({ status: "needs_input" })}`);
+    await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
+    expect(answers()).toBe(2);
+  });
+
   it("while a job waits on questions, 'approve' is an answer, not a command", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Go with option A?${result({ status: "needs_input" })}`);
@@ -1133,6 +1283,39 @@ describe("JiraBridge", () => {
       now += 60_000;
     }
     expect(slack.posts.filter((p) => p.text.includes("couldn't read BUG-1 3 times"))).toHaveLength(1);
+  });
+
+  describe("an event older than the overlap (seen late, or after a gap) that fails", () => {
+    const failingFirst = () => {
+      jira.label("BUG-1", OWNER);
+      now += 2 * 3600_000; // the worker didn't poll for two hours (a laptop asleep)
+      const userName = slack.userName.bind(slack);
+      slack.userName = async () => {
+        throw new Error("Slack is down");
+      };
+      return () => (slack.userName = userName);
+    };
+
+    it("is retried on the next poll", async () => {
+      const restore = failingFirst();
+      await bridge.poll();
+      expect(store.findByJira("BUG-1")).toBeUndefined();
+      restore();
+      now += 60_000;
+      await bridge.poll();
+      expect(store.findByJira("BUG-1")).toBeDefined();
+      expect(t3.started).toHaveLength(1);
+    });
+
+    it("is skipped after 3 tries, once, with a DM", async () => {
+      failingFirst();
+      for (let i = 0; i < 5; i++) {
+        await bridge.poll();
+        now += 60_000;
+      }
+      expect(slack.posts.filter((p) => p.text.includes("couldn't be handled after 3 tries"))).toHaveLength(1);
+      expect(store.findByJira("BUG-1")).toBeUndefined();
+    });
   });
 
   it("back in QA after a fix, the thread offers a re-test", async () => {
@@ -1269,6 +1452,18 @@ describe("JiraBridge", () => {
     expect(await bridge.startFromSlack("take SHA-256 out of the hasher", origin)).toBe(false);
     expect(await bridge.startFromSlack("take a look at this", origin)).toBe(false);
     expect(await bridge.startFromSlack("Take BUG-1", origin)).toBe(true);
+  });
+
+  it("two `take BUG-1` in different threads at once start one job; the second note goes to it", async () => {
+    const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
+    const b = { channel: "C0TEAM02", threadTs: "1700000000.000002" };
+    // Both arrive before either has read the ticket from Jira.
+    await Promise.all([bridge.startFromSlack("take BUG-1", a), bridge.startFromSlack("take BUG-1 also cover tablets", b)]);
+    expect(store.jiraJobs("BUG-1")).toHaveLength(1);
+    expect(t3.started).toHaveLength(1);
+    expect(slack.posts.filter((p) => p.channel === "D0OWNER1" && p.threadTs === null)).toHaveLength(1);
+    expect(slack.posts.filter((p) => p.channel === b.channel).map((p) => p.text).join("\n")).toContain("already has a build job");
+    expect(t3.sent.at(-1)!.prompt).toContain("also cover tablets");
   });
 
   it("Jira jobs never join a DM conversation", async () => {
@@ -1437,6 +1632,40 @@ describe("JiraBridge", () => {
       expect(slack.current(again.ts)!.text).toContain("Testing started");
     });
 
+    it("a reminder Slack can't take for now is tried again; one it refuses for good isn't", async () => {
+      const build = await handOver();
+      await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+      prState = "MERGED";
+      now += 10 * 60_000;
+      await sup.tick();
+      // A double click snoozes it once, and the second click isn't told the offer is out of date.
+      await Promise.all([bridge.onAction({ action: "jira_remind", ref: "BUG-1" }), bridge.onAction({ action: "jira_remind", ref: "BUG-1" })]);
+      expect(slack.posts.some((p) => p.text.includes("out of date"))).toBe(false);
+      const post = slack.post.bind(slack);
+      const failWith = (code: string) =>
+        (slack.post = async (channel, threadTs, text, opts) => {
+          if (text.includes("Reminder")) throw Object.assign(new Error(code), { data: { error: code } });
+          return post(channel, threadTs, text, opts);
+        });
+      failWith("relay_disconnected");
+      now += 61 * 60_000;
+      await bridge.poll();
+      slack.post = post;
+      now += 60_000;
+      await bridge.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(1);
+      expect(slack.withWidget()!.threadTs).toBe(build.threadTs);
+      // Snoozed again, and this time Slack refuses it for good (an archived channel): dropped.
+      await bridge.onAction({ action: "jira_remind", ref: "BUG-1" });
+      failWith("is_archived");
+      now += 61 * 60_000;
+      await bridge.poll();
+      slack.post = post;
+      now += 60_000;
+      await bridge.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(1);
+    });
+
     it("starting a test cancels a pending reminder, so a finished result isn't offered for testing again", async () => {
       const build = await handOver();
       await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
@@ -1463,6 +1692,28 @@ describe("JiraBridge", () => {
       jira.say("BUG-1", OWNER, "@cookie please test again");
       await bridge.poll();
       await agentSays("t2", "run:2", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
+      now += 61 * 60_000;
+      await bridge.poll();
+      expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(0);
+      expect(store.get(test.id)!.jiraQa).toBe("pass");
+    });
+
+    it("an old test offer's Remind me, clicked after a new result, brings nothing back", async () => {
+      const { test } = await tested("fail");
+      now += 60_000;
+      jira.move("BUG-1", "Ready for QA", OTHER);
+      await bridge.poll();
+      const offer = slack.withWidget()!;
+      expect(buttons(offer)).toEqual(["jira_test", "jira_remind"]);
+      // Re-tested from the ticket, not from the offer.
+      now += 60_000;
+      jira.say("BUG-1", OWNER, "@cookie please test again");
+      await bridge.poll();
+      await agentSays("t2", "run:2", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
+      // Tested: the offer loses its buttons, and a click that was already on its way is refused.
+      expect(slack.current(offer.ts)!.widget).toBeUndefined();
+      await bridge.onAction({ action: "jira_remind", ref: "BUG-1" });
+      expect(slack.last()).toContain("That test offer is out of date");
       now += 61 * 60_000;
       await bridge.poll();
       expect(slack.posts.filter((p) => p.text.includes("Reminder"))).toHaveLength(0);
