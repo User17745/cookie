@@ -170,6 +170,8 @@ export function missedList(missed: ReadonlyArray<{ name: string; reason: keyof t
 
 /** What the relay says. These come from the shared Slack app, not from anyone's worker. */
 export const relayLines = {
+  paused: (reason?: string) =>
+    `New requests are paused here for now${reason ? ` (${reason})` : ""}, so I haven't passed this on. Work already running carries on, and \`stop\` still works. Try again later.`,
   homeOffline: `Your agent's machine is offline, so there's nothing to show yet. This tab fills in once it's back.`,
   linkPrompt: (key: string) => `You linked *${key}*. Hand it to your agent?`,
   linkBuild: "Build it",

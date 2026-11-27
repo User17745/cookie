@@ -3,7 +3,10 @@
 //   pnpm relay start              run the relay (Slack Socket Mode + the worker endpoint)
 //   pnpm relay allow U0123ABCD    let someone pair a worker (their Slack member ID)
 //   pnpm relay revoke U0123ABCD   remove them and disconnect their worker
-//   pnpm relay list               who's allowed, and who's paired
+//   pnpm relay list               who's allowed, paired and online (last seen, why it went, version)
+//   pnpm relay audit [n]          the latest admin changes (allow, revoke, pair, unpair, pause)
+//   pnpm relay pause <C…|all> [why]   hold back new requests in a channel (or everywhere)
+//   pnpm relay resume <C…|all>    let them through again
 //
 // Settings come from the repo's .env: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID,
 // and optionally RELAY_PORT (8787), RELAY_DB, RELAY_GUIDE_URL, BOT_DISPLAY_NAME, BOT_ICON_URL,
@@ -15,7 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
-import { RelayDb } from "./db.ts";
+import { RelayDb, ago, rosterLine } from "./db.ts";
 import { FOLLOW_UP_ACTIONS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
 import { WIDGET_ACTION_ID, WIDGET_VIEW } from "../slack/widgets.ts";
 import { logRateLimits } from "../slack/transport.ts";
@@ -151,13 +154,36 @@ async function start(): Promise<void> {
   process.on("SIGTERM", () => void stop("SIGTERM"));
 }
 
-function admin(cmd: string, user?: string): void {
+function admin(cmd: string, args: string[]): void {
   const db = new RelayDb(dbPath);
+  const [user, ...rest] = args;
   try {
     if (cmd === "list") {
-      const rows = db.listAllowed();
+      const rows = db.roster();
       if (!rows.length) console.log("Nobody is allowed yet.");
-      for (const r of rows) console.log(`${r.user}  ${r.paired ? "paired" : "not paired"}`);
+      for (const r of rows) console.log(rosterLine(r));
+      for (const p of db.pauses()) console.log(`paused: ${p.scope === "*" ? "everywhere" : p.scope}${p.reason ? ` (${p.reason})` : ""} since ${ago(p.at)}`);
+      return;
+    }
+    if (cmd === "audit") {
+      const n = Number(user) || 50;
+      const rows = db.auditLog(n);
+      if (!rows.length) console.log("No admin changes recorded yet.");
+      for (const r of rows) console.log(`${new Date(r.at).toISOString().slice(0, 16).replace("T", " ")}  ${r.action.padEnd(7)} ${r.target}  by ${r.actor}${r.detail ? `  (${r.detail})` : ""}`);
+      return;
+    }
+    if (cmd === "pause" || cmd === "resume") {
+      const scope = user === "all" ? "*" : user;
+      if (!scope || (scope !== "*" && !/^[CGD][A-Z0-9]{6,}$/.test(scope))) {
+        console.error(`Usage: pnpm relay ${cmd} <channel ID, e.g. C0123ABCD, or "all">${cmd === "pause" ? " [reason]" : ""}`);
+        process.exitCode = 1;
+        return;
+      }
+      const where = scope === "*" ? "everywhere" : `in ${scope}`;
+      if (cmd === "pause") {
+        db.pause(scope, rest.join(" ").trim() || undefined, "admin");
+        console.log(`New requests ${where} are held back now (runs already going carry on). Undo: pnpm relay resume ${user}`);
+      } else console.log(db.resume(scope, "admin") ? `New requests ${where} go through again.` : `New requests ${where} weren't paused.`);
       return;
     }
     if (!user || !USER.test(user)) {
@@ -166,10 +192,10 @@ function admin(cmd: string, user?: string): void {
       return;
     }
     if (cmd === "allow") {
-      db.allow(user);
+      db.allow(user, "admin");
       console.log(`${user} can now pair a worker. They run the installer, then DM @${brand.handle} the code it shows.`);
     } else {
-      db.revoke(user);
+      db.revoke(user, "admin");
       console.log(`${user} removed. A running relay disconnects their worker on its next message.`);
     }
   } finally {
@@ -177,15 +203,15 @@ function admin(cmd: string, user?: string): void {
   }
 }
 
-const [cmd, arg] = process.argv.slice(2);
+const [cmd] = process.argv.slice(2);
 if (cmd === "start") {
   start().catch((err) => {
     console.error("[relay] failed to start", err);
     process.exit(1);
   });
-} else if (cmd === "allow" || cmd === "revoke" || cmd === "list") {
-  admin(cmd, arg);
+} else if (["allow", "revoke", "list", "audit", "pause", "resume"].includes(cmd ?? "")) {
+  admin(cmd!, process.argv.slice(3));
 } else {
-  console.log("Usage: pnpm relay start | allow <U…> | revoke <U…> | list");
+  console.log("Usage: pnpm relay start | allow <U…> | revoke <U…> | list | audit [n] | pause <C…|all> [reason] | resume <C…|all>");
   process.exitCode = cmd ? 1 : 0;
 }

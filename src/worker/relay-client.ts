@@ -8,7 +8,8 @@ import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
-import { CLOSE, peerRevision, PROTOCOL, PROTOCOL_HEADER, type RelayFeatures, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
+import { VERSION } from "../version.ts";
+import { CLOSE, peerRevision, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayFeatures, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
 import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
@@ -131,7 +132,10 @@ export class RelayClient implements SlackTransport {
   }
 
   #connect(): void {
-    const ws = new WebSocket(this.#addr.ws, { headers: { Authorization: `Bearer ${this.#o.key}`, [PROTOCOL_HEADER]: String(PROTOCOL.speaks) }, handshakeTimeout: this.#o.handshakeTimeoutMs });
+    const ws = new WebSocket(this.#addr.ws, {
+      headers: { Authorization: `Bearer ${this.#o.key}`, [PROTOCOL_HEADER]: String(PROTOCOL.speaks), [VERSION_HEADER]: VERSION },
+      handshakeTimeout: this.#o.handshakeTimeoutMs,
+    });
     this.#ws = ws;
     const heard = () => (this.#lastHeard = Date.now());
     ws.on("open", () => {

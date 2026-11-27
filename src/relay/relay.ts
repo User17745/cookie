@@ -11,7 +11,7 @@ import { redactDeep, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
-import { CLOSE, peerRevision, pickMessage, PROTOCOL, PROTOCOL_HEADER, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
+import { CLOSE, peerRevision, pickMessage, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
 import { footerOf, withFooter, withWidget } from "../slack/blocks.ts";
 import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
@@ -107,6 +107,8 @@ const TS = /^\d{10}\.\d{6}$/;
 const ownDm = (channel: string) => channel.startsWith("D");
 const PAIR = /^\s*pair\s+(\d{4}-\d{4})\s*$/i;
 const UNPAIR = /^\s*unpair\s*$/i;
+/** The worker's own stop words (src/worker/worker.ts): these pass a pause. */
+const STOP_WORD = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
 
 interface Conn {
   ws: WebSocket;
@@ -117,6 +119,22 @@ interface Conn {
   unacked: Map<string, Held>;
   /** The worker's public key for sealed values; private values are refused until it has sent one. */
   publicKey?: string;
+  /** Why the relay is closing this connection, when it's the relay's doing (for the roster). */
+  closeWhy?: string;
+}
+
+/** What a worker said about itself when it connected (headers), for the admin's roster. */
+interface PeerInfo {
+  ip: string;
+  protocol: number;
+  version?: string;
+}
+
+/** Plain words for a close the relay didn't make, by WebSocket close code. */
+function closeReason(code: number): string {
+  if (code === 1000 || code === 1001) return "the worker stopped";
+  if (code === 1006) return "the connection dropped (network or sleep)";
+  return `closed (code ${code})`;
 }
 
 /** A private value a worker asked its owner for. Holds no value: only where the ask is. */
@@ -155,6 +173,8 @@ export class Relay {
   readonly #pairing = new Map<string, WebSocket>();
   /** For each waiting socket: stops its pairing wait (timer and close listener) once it's paired. */
   readonly #pairingDone = new WeakMap<WebSocket, () => void>();
+  /** What each waiting socket said about itself, used once it's paired. */
+  readonly #pairingPeer = new WeakMap<WebSocket, PeerInfo>();
   /** Requests waiting for a worker to connect, by owner. */
   readonly #queue = new Map<string, Held[]>();
   readonly #members = new Map<string, { ids: Set<string>; at: number }>();
@@ -200,6 +220,8 @@ export class Relay {
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
     this.#signatureEmoji = opts.signatureEmoji;
     this.#o.db.allow(opts.adminId);
+    // Nobody is connected to a relay that just started, whatever the last run recorded.
+    this.#o.db.allWorkersOffline("the relay restarted");
     this.#batcher = new Batcher(opts.quietMs, (owner, trigger, messages) => {
       const p = this.#deliver(owner, trigger, messages);
       const done = () => void this.#delivering.delete(p);
@@ -275,7 +297,9 @@ export class Relay {
         this.#o.log(`refused a worker on protocol ${speaks} (this relay accepts ${PROTOCOL.accepts} and up)`);
         return void ws.close(CLOSE.outdated, `protocol ${speaks} is too old; this relay accepts ${PROTOCOL.accepts} and up`);
       }
-      this.#onWorker(ws, hashKey(key), this.#clientIp(req));
+      const v = req.headers[VERSION_HEADER];
+      const version = typeof v === "string" && /^[\w.+-]{1,40}$/.test(v) ? v : undefined;
+      this.#onWorker(ws, hashKey(key), { ip: this.#clientIp(req), protocol: speaks, version });
     });
   }
 
@@ -285,30 +309,32 @@ export class Relay {
     return (Array.isArray(cf) ? cf[0] : cf) || req.socket.remoteAddress || "unknown";
   }
 
-  #onWorker(ws: WebSocket, keyHash: string, ip: string): void {
+  #onWorker(ws: WebSocket, keyHash: string, peer: PeerInfo): void {
+    const { ip } = peer;
     const owner = this.#o.db.ownerOf(keyHash);
-    if (owner) return void this.#connectOwner(ws, keyHash, owner);
+    if (owner) return void this.#connectOwner(ws, keyHash, owner, peer);
 
     // Not paired yet: hand out a code, within limits (this socket needs no prior secret).
     const now = this.#o.now();
     // A key reconnecting while its code is still live (e.g. after a network blip) gets the same
     // code back, so the one on screen keeps working and it doesn't count as a new attempt.
     const live = this.#o.db.liveCode(keyHash);
-    if (live) return void this.#awaitPairing(ws, keyHash, live);
+    if (live) return void this.#awaitPairing(ws, keyHash, live, peer);
     const recent = (this.#pairAttempts.get(ip) ?? []).filter((t) => now - t < PAIR_WINDOW_MS);
     if (recent.length >= PAIR_PER_IP || this.#o.db.pendingCodes() >= MAX_PENDING_CODES) {
       ws.close(1008, "too many pairing attempts; try again later");
       return;
     }
     this.#pairAttempts.set(ip, [...recent, now]);
-    this.#awaitPairing(ws, keyHash, this.#o.db.createCode(keyHash));
+    this.#awaitPairing(ws, keyHash, this.#o.db.createCode(keyHash), peer);
   }
 
   /** Shows the code and keeps the socket until its owner DMs it, or it expires. */
-  #awaitPairing(ws: WebSocket, keyHash: string, { code, expiresAt }: { code: string; expiresAt: number }): void {
+  #awaitPairing(ws: WebSocket, keyHash: string, { code, expiresAt }: { code: string; expiresAt: number }, peer: PeerInfo): void {
     const now = this.#o.now();
     const old = this.#pairing.get(keyHash);
     this.#pairing.set(keyHash, ws);
+    this.#pairingPeer.set(ws, peer);
     if (old && old !== ws) old.close(CLOSE.replaced, "a newer pairing attempt took over");
     this.#send(ws, { type: "pairCode", code, expiresAt });
     const expiry = setTimeout(() => {
@@ -330,7 +356,7 @@ export class Relay {
     });
   }
 
-  async #connectOwner(ws: WebSocket, keyHash: string, owner: string): Promise<void> {
+  async #connectOwner(ws: WebSocket, keyHash: string, owner: string, peer?: PeerInfo): Promise<void> {
     // Look the name up first: once the connection is registered, requests may be sent on it, and
     // the worker must have its hello before any of them.
     const name = await this.#name(owner);
@@ -340,16 +366,27 @@ export class Relay {
     const conn: Conn = { ws, keyHash, owner, alive: true, unacked: new Map() };
     this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, botHandle: brand.handle, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm, widgets: !!this.#o.widgets }, protocol: PROTOCOL.speaks });
     this.#conns.set(owner, conn);
-    if (old) old.ws.close(CLOSE.replaced, "replaced by a newer connection");
-    ws.on("pong", () => (conn.alive = true));
+    if (old) {
+      old.closeWhy = "replaced by a newer connection";
+      old.ws.close(CLOSE.replaced, "replaced by a newer connection");
+    }
+    ws.on("pong", () => {
+      conn.alive = true;
+      this.#o.db.workerSeen(owner);
+    });
     ws.on("message", (data) => void this.#onWorkerMessage(conn, String(data)));
-    ws.on("close", () => this.#onWorkerClose(conn));
-    this.#o.log(`worker connected for ${owner}`);
+    ws.on("close", (code) => this.#onWorkerClose(conn, code));
+    this.#o.db.workerConnected(owner, { version: peer?.version, protocol: peer?.protocol });
+    this.#o.log(`worker connected for ${owner}${peer?.version ? ` (v${peer.version})` : ""}`);
     this.#flushQueue(owner);
   }
 
-  #onWorkerClose(conn: Conn): void {
-    if (this.#conns.get(conn.owner) === conn) this.#conns.delete(conn.owner);
+  #onWorkerClose(conn: Conn, code = 1006): void {
+    if (this.#conns.get(conn.owner) === conn) {
+      this.#conns.delete(conn.owner);
+      // A replaced connection isn't recorded: the one that replaced it is the live one.
+      this.#o.db.workerDisconnected(conn.owner, conn.closeWhy ?? closeReason(code));
+    }
     // Anything sent on this connection but not acknowledged goes back in the queue, to be
     // resent on reconnect (or to the connection that replaced it).
     if (conn.unacked.size) {
@@ -366,6 +403,7 @@ export class Relay {
     for (const ws of this.#pairing.values()) ws.ping();
     for (const c of this.#conns.values()) {
       if (!c.alive) {
+        c.closeWhy = "stopped answering pings";
         c.ws.terminate();
         continue;
       }
@@ -383,6 +421,7 @@ export class Relay {
   /** Re-checks a connection's key on every use, so `revoke` and `unpair` take effect at once. */
   #stillValid(conn: Conn): boolean {
     if (this.#o.db.ownerOf(conn.keyHash) === conn.owner) return true;
+    conn.closeWhy = "key revoked";
     conn.ws.close(CLOSE.revoked, "key revoked");
     return false;
   }
@@ -944,6 +983,14 @@ export class Relay {
       await this.#noticeOnce(owner, "setup", last, relayLines.notSetUp(this.#o.guideUrl));
       return;
     }
+    // An admin paused new requests here (`relay pause`): held back, and the sender told why. A lone
+    // `stop` still goes through, so work already running can be stopped during a pause.
+    const paused = this.#o.db.pausedFor(last.channel);
+    const onlyStop = messages.length === 1 && STOP_WORD.test(stripMention(last.text ?? "", this.#o.botUserId).trim());
+    if (paused && !onlyStop) {
+      await this.#notice(owner, last, relayLines.paused(paused.reason ?? undefined));
+      return;
+    }
     // Personal details are masked before the messages leave the relay (see redact.ts).
     // Tagged or not, a channel with no other people gets DM-style replies (short answers inline).
     const solo = trigger === "solo" || (last.channel_type !== "im" && last.channel_type !== "mpim" && (await this.#isSolo(last.channel)));
@@ -1028,21 +1075,31 @@ export class Relay {
     if (!r.ok) return this.#reply(m, relayLines.badCode);
     // Pairing again replaces the old key: close the old machine's connection.
     const old = this.#conns.get(user);
-    if (old && old.keyHash !== r.keyHash) old.ws.close(CLOSE.revoked, "paired a different machine");
+    const replaced = !!old && old.keyHash !== r.keyHash;
+    if (replaced) {
+      old!.closeWhy = "a different machine was paired";
+      old!.ws.close(CLOSE.revoked, "paired a different machine");
+    }
+    this.#o.db.audit("pair", user, user, replaced ? "replaced the machine paired before" : undefined);
     const ws = this.#pairing.get(r.keyHash);
     this.#pairing.delete(r.keyHash);
     this.#o.log(`paired ${user}`);
     await this.#reply(m, relayLines.paired);
     if (ws && ws.readyState === WebSocket.OPEN) {
       this.#pairingDone.get(ws)?.();
-      await this.#connectOwner(ws, r.keyHash, user);
+      await this.#connectOwner(ws, r.keyHash, user, this.#pairingPeer.get(ws));
     }
   }
 
   async #unpair(m: SlackMessage): Promise<void> {
     const user = m.user!;
     const had = this.#o.db.unpair(user);
-    this.#conns.get(user)?.ws.close(CLOSE.revoked, "unpaired");
+    if (had) this.#o.db.audit("unpair", user, user);
+    const conn = this.#conns.get(user);
+    if (conn) {
+      conn.closeWhy = "unpaired by its owner";
+      conn.ws.close(CLOSE.revoked, "unpaired");
+    }
     await this.#reply(m, had ? relayLines.unpaired : relayLines.nothingToUnpair);
   }
 

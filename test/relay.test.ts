@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Relay, QUEUE_TTL_MS, SECRET_ACK_MS, SECRET_ACTION, SECRET_TTL_MS, FOLLOW_UP_ACTIONS, FOLLOW_UP_TTL_MS, FOLLOW_UP_WINDOW_MS, type RelaySlack } from "../src/relay/relay.ts";
-import { RelayDb, CODE_TTL_MS } from "../src/relay/db.ts";
+import { RelayDb, CODE_TTL_MS, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
 import { Supervisor } from "../src/runs/supervisor.ts";
@@ -184,6 +184,64 @@ describe("relay", () => {
       expect(r3.readiness()).toMatchObject({ ready: false, checks: { db: false } });
       await r2.stop();
       await r3.stop();
+    });
+  });
+
+  describe("roster, audit and pauses", () => {
+    it("records who's online, their version, and why a worker went offline", async () => {
+      const w = await pairPriya();
+      await waitFor(() => db.roster().find((r) => r.user === PRIYA)?.online);
+      const on = db.roster().find((r) => r.user === PRIYA)!;
+      expect(on).toMatchObject({ paired: true, online: true, protocol: PROTOCOL.speaks });
+      expect(on.version).toMatch(/^\d+\.\d+\.\d+/);
+      expect(rosterLine(on, now)).toBe(`${PRIYA}  online since just now · v${on.version}`);
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      const off = db.roster().find((r) => r.user === PRIYA)!;
+      expect(off.closeReason).toBe("the worker stopped");
+      now += 3 * 3600_000;
+      expect(rosterLine(off, now)).toBe(`${PRIYA}  offline · last seen 3 h ago (the worker stopped) · v${on.version}`);
+      expect(rosterLine(db.roster().find((r) => r.user === ADMIN)!, now)).toBe(`${ADMIN}  not paired`);
+    });
+
+    it("says a worker was unpaired by its owner, and audits allow, pair, unpair and revoke", async () => {
+      db.allow(BHANU, "admin");
+      await pairPriya();
+      await dm(PRIYA, DM_PRIYA, "unpair");
+      await waitFor(() => db.roster().find((r) => r.user === PRIYA)?.closeReason === "unpaired by its owner");
+      db.revoke(BHANU, "admin");
+      expect(db.auditLog().map((a) => `${a.action} ${a.target} ${a.actor}`).reverse()).toEqual([`allow ${BHANU} admin`, `pair ${PRIYA} ${PRIYA}`, `unpair ${PRIYA} ${PRIYA}`, `revoke ${BHANU} admin`]);
+      // Nothing secret is recorded.
+      expect(JSON.stringify(db.auditLog())).not.toContain(KEY_A);
+    });
+
+    it("marks everyone offline when the relay restarts", async () => {
+      await pairPriya();
+      await waitFor(() => db.roster().find((r) => r.user === PRIYA)?.online);
+      const again = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {} });
+      expect(db.roster().find((r) => r.user === PRIYA)).toMatchObject({ online: false, closeReason: "the relay restarted" });
+      await again.stop();
+    });
+
+    it("holds back new requests in a paused channel, says why, lets `stop` through, and resumes", async () => {
+      const w = await pairPriya();
+      db.pause(CHAN, "release freeze", "admin");
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> deploy it.`, ts: ts() });
+      await waitFor(() => slack.texts("chat.postEphemeral").some((t) => t.includes("paused")));
+      expect(slack.texts("chat.postEphemeral").at(-1)).toBe("New requests are paused here for now (release freeze), so I haven't passed this on. Work already running carries on, and `stop` still works. Try again later.");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(w.got.requests).toEqual([]);
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> stop`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+      // Other channels aren't affected; "all" covers them too.
+      await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi.`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 2);
+      expect(db.resume(CHAN, "admin")).toBe(true);
+      db.pause("*", undefined, "admin");
+      expect(db.pausedFor(SOLO)).toEqual({ scope: "*", reason: null });
+      expect(db.resume("*", "admin")).toBe(true);
+      expect(db.resume("*", "admin")).toBe(false);
+      expect(db.auditLog().map((a) => a.action).slice(0, 4)).toEqual(["resume", "pause", "resume", "pause"]);
     });
   });
 

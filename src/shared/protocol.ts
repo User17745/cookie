@@ -81,6 +81,8 @@ export const PROTOCOL = { speaks: 1, accepts: 1 } as const;
 
 /** The header a worker sends its `speaks` revision in when it connects. */
 export const PROTOCOL_HEADER = "x-relay-protocol";
+/** The header a worker sends its release version in (package.json), for the admin's roster. */
+export const VERSION_HEADER = "x-worker-version";
 
 /** A peer's revision as sent. Peers from before revisions send none, and count as revision 1. */
 export function peerRevision(sent: unknown): number {

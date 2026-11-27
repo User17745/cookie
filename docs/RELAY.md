@@ -295,6 +295,26 @@ The installer runs it as one step.
 To revoke: the admin runs `pnpm relay revoke U0123ABCD`, or the person DMs `unpair`. Pairing again
 replaces the old key.
 
+## Admin: who's online, what changed, pausing
+
+- **`pnpm relay list`** shows everyone allowed, one line each: `not paired`, `online since 3 min ago
+  · v0.28.0`, or `offline · last seen 2 h ago (the connection dropped (network or sleep)) · v0.27.0`.
+  The running relay records each worker's connection in `relay.db` (the `workers` table: online,
+  since, last pong, version, protocol, why it closed). Close reasons: the worker stopped, the
+  connection dropped, stopped answering pings, replaced by a newer connection, key revoked, unpaired
+  by its owner, a different machine was paired, the relay restarted. It answers "is the relay down,
+  or just my machine?" without reading anyone's logs. Workers send their version in the
+  `x-worker-version` header; older ones send none and show without it.
+- **`pnpm relay audit [n]`** lists the latest admin changes, newest first: allow and revoke (by
+  `admin`, the command line), pair and unpair (by the person, from their DM), pause and resume. It
+  records who, what and when, plus a short note (a pause's reason, "replaced the machine paired
+  before"). Never a key, a code or message text.
+- **`pnpm relay pause <channel ID | all> [reason]`** holds back new requests there: the sender gets a
+  private note saying requests are paused (with the reason) and nothing reaches their worker. Runs
+  already going carry on, and a lone `stop` still goes through. Buttons (a link prompt's Build it)
+  aren't held back. **`pnpm relay resume <channel ID | all>`** undoes it. No pairing, allow-list
+  entry or run is touched, so it's safe to use while sorting out a noisy channel.
+
 ## Keys and connections
 
 - The relay stores key hashes, allowed Slack IDs and pairing codes in SQLite (`relay.db`).
