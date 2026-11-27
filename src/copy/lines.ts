@@ -154,6 +154,12 @@ export const lines = {
   stopButton: "⏹️ Stop",
   stopConfirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" },
   openInT3: "Open in T3 ↗",
+  retryButton: "🔁 Retry",
+  staleStop: "That Stop button was for an earlier turn, so I didn't stop anything. Use the Stop on the latest status line, or reply `stop`.",
+  staleRetry: "That Retry button was for an earlier turn, and there's been more since, so I didn't replay it. Reply `retry` if the latest one failed.",
+  /** A DM fresh start: `new` on its own. */
+  freshStart: "Fresh start: your next message here begins a new conversation. The last one stays in T3 Code.",
+  nothingToRefresh: "Already fresh: your next message here begins a new conversation.",
   /** Some of the owner's own attachments didn't come through; the agent is told the same. */
   filesMissed: (list: string) => `Heads-up: I couldn't get ${list}, so I'm going ahead without ${list.includes(",") ? "them" : "it"}. Re-send smaller files or a link if they matter.`,
   /** Files the agent made that couldn't be posted. */

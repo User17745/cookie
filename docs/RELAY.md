@@ -121,7 +121,9 @@ Use the 'slack-reply' skill to come up with the final response.
   activity (`DM_SESSION_MIN`, 0 turns it off) continues the same T3 thread, so a chat
   keeps its memory and doesn't make one thread per message. It's answered like a new message
   (inline when short, else in a thread under it). After a longer gap a new thread starts.
-  Channels and group DMs aren't affected.
+  Channels and group DMs aren't affected. **`new`** on its own (or "fresh start", "start over")
+  ends the conversation in progress at once: the next message starts a new T3 thread. The old thread
+  stays in T3 and nothing is pasted across.
 - **Compacting:** when a long thread compacts its context, the status line says so straight away
   ("⏳ Tidying up my notes…"). The `t3` CLI only shows messages, so the worker reads the thread's
   activity log from the local T3 server's MCP endpoint with a read-only token (`orchestration:read`,
@@ -221,9 +223,13 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   it's full, those older renders' tokens go first, and only then the oldest tokens still on screen.
 - **After a relay restart** old buttons say they've expired, and typed replies still work.
 - **Who uses them:** Jira (`jira_*` actions), GitHub's PR card and pings (`gh_pause`, `gh_resume`,
-  `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), and the ⏳ status line
-  of a queued or running request (`run_stop`, ref `run:<request id>`, which asks first and does what
-  replying `stop` does; plus an **Open in T3** link). The worker routes an action by its name.
+  `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), the ⏳ status line
+  of a queued or running request (`run_stop`, ref `run:<request id>:<turn>`, which asks first and
+  does what replying `stop` does; plus an **Open in T3** link), and a failure message (`run_retry`,
+  ref `retry:<request id>:<turn>`, the same as replying `retry`). `<turn>` is how many turns the
+  conversation had finished when the button was made: a Stop or Retry left over from an earlier turn
+  says so and does nothing, rather than stopping or replaying newer work. (A `run:<request id>` from
+  before this counts as the current turn.) The worker routes an action by its name.
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
   publishes for that owner only. If the worker is offline, the relay publishes a line saying so.

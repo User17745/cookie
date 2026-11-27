@@ -81,6 +81,8 @@ export interface RequestRow {
   jiraSigned: number;
   /** 1 while the current turn's reply should also go on the ticket (a Jira turn, or an answer to questions). */
   jiraPost: number;
+  /** 1 once the owner said `new` in the DM: a new top-level message there starts a fresh agent thread. */
+  sessionClosed: number;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -132,6 +134,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["jiraPost", "INTEGER NOT NULL DEFAULT 0"],
   ["error", "TEXT"],
   ["solo", "INTEGER NOT NULL DEFAULT 0"],
+  ["sessionClosed", "INTEGER NOT NULL DEFAULT 0"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
 ];
@@ -294,6 +297,7 @@ export class Store {
       jiraQa: null,
       jiraSigned: 0,
       jiraPost: 0,
+      sessionClosed: 0,
       error: null,
       createdAt: now,
       updatedAt: now,
@@ -325,7 +329,7 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND (channelKind = 'dm' OR solo = 1) AND status != 'failed'
-         AND jiraKey IS NULL AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
+         AND jiraKey IS NULL AND sessionClosed = 0 AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
       )
       .get(requesterId, channel, sinceMs) as RequestRow | undefined;
   }

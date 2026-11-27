@@ -227,7 +227,11 @@ async function runRelayMode(cfg: Config): Promise<void> {
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
     // Buttons: GitHub's (the PR card and pings) and Jira's; the Home tab is Jira's.
     onAction: (event) =>
-      void (event.action === "run_stop" ? parts?.worker.onStopButton(event) : GithubWatcher.handles(event.action) ? parts?.github?.onAction(event) : parts?.jira?.onAction(event)),
+      void (event.action === "run_stop" || event.action === "run_retry"
+        ? parts?.worker.onTurnButton(event)
+        : GithubWatcher.handles(event.action)
+          ? parts?.github?.onAction(event)
+          : parts?.jira?.onAction(event)),
     onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome()).catch(() => {})),
     onRequest: (req) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.

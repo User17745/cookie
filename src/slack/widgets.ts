@@ -26,6 +26,8 @@ export const WIDGET_ACTIONS = [
   "gh_retry",
   // The status line of a running request (src/runs/supervisor.ts): the same as replying `stop`.
   "run_stop",
+  // A failure message's Retry (src/runs/supervisor.ts): the same as replying `retry`, for that turn only.
+  "run_retry",
   "dismiss",
 ] as const;
 export type WidgetAction = (typeof WIDGET_ACTIONS)[number];

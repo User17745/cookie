@@ -42,6 +42,7 @@ function setup(opts: { dmSessionMs?: number; now?: () => number; command?: never
     submitFollowUp: async (...args: unknown[]) => void calls.push({ kind: "followUp", args }),
     retry: async (...args: unknown[]) => void calls.push({ kind: "retry", args }),
     stop: async (...args: unknown[]) => void calls.push({ kind: "stop", args }),
+    onTurnButton: async (...args: unknown[]) => void calls.push({ kind: "turn", args }),
     progressFor: async () => "⏳ progress",
   } as unknown as Supervisor;
   const worker = new Worker({
@@ -573,24 +574,73 @@ describe("relay client handshake", () => {
   });
 });
 
-describe("Worker.onStopButton", () => {
-  it("stops the owner's own request, the same as replying stop", async () => {
+describe("Worker.onTurnButton", () => {
+  it("passes the owner's own Stop to the supervisor with the turn it was made for", async () => {
     const stopped: string[] = [];
     const { worker, store, calls } = setup({ onStop: (row) => void stopped.push(row.id) });
     const row = store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null });
-    await worker.onStopButton({ action: "run_stop", ref: `run:${row.id}`, channel: "C0000001", ts: "1.5" });
+    await worker.onTurnButton({ action: "run_stop", ref: `run:${row.id}:0`, channel: "C0000001", ts: "1.5" });
     expect(stopped).toEqual(["r1"]);
-    expect(calls).toEqual([{ kind: "stop", args: [expect.objectContaining({ id: "r1" })] }]);
+    expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 0] }]);
   });
 
-  it("ignores someone else's request, another channel, or a bad ref", async () => {
+  it("doesn't pause GitHub's fixes for a Stop from an earlier turn, and still lets the supervisor say so", async () => {
+    const stopped: string[] = [];
+    const { worker, store, calls } = setup({ onStop: (row) => void stopped.push(row.id) });
+    store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null, turns: 2 });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:r1:1", channel: "C0000001" });
+    expect(stopped).toEqual([]);
+    expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 1] }]);
+  });
+
+  it("treats a Stop made before turns were tracked (run:<id>) as the current turn, and routes Retry", async () => {
+    const { worker, store, calls } = setup();
+    store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null, turns: 3 });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:r1" });
+    await worker.onTurnButton({ action: "run_retry", ref: "retry:r1:3" });
+    expect(calls.map((c) => c.args.slice(1))).toEqual([["run", 3], ["retry", 3]]);
+  });
+
+  it("ignores someone else's request, another channel, a mismatched or bad ref", async () => {
     const { worker, store, calls } = setup();
     store.create({ id: "theirs", channel: "C0000001", threadTs: "1.0", requesterId: "U0000009", requesterName: "B", channelKind: "channel", channelName: null, permalink: null });
     store.create({ id: "r1", channel: "C0000001", threadTs: "2.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null });
-    await worker.onStopButton({ action: "run_stop", ref: "run:theirs" });
-    await worker.onStopButton({ action: "run_stop", ref: "run:r1", channel: "C0000002" });
-    await worker.onStopButton({ action: "run_stop", ref: "gh:r1:7" });
-    await worker.onStopButton({ action: "run_stop", ref: "run:nope" });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:theirs:0" });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:r1:0", channel: "C0000002" });
+    await worker.onTurnButton({ action: "run_stop", ref: "gh:r1:7" });
+    await worker.onTurnButton({ action: "run_stop", ref: "retry:r1:0" });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:nope:0" });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("DM fresh start", () => {
+  const dm = (text: string, ts: string) => ({ id: ts, trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text, ts }] });
+
+  it("`new` ends the DM conversation in progress, so the next message starts a new agent thread", async () => {
+    let now = 1_000_000;
+    const { t, worker, store, calls } = setup({ dmSessionMs: 30 * 60_000, now: () => now });
+    store.create({ id: "chat", channel: "D0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "dm", channelName: null, permalink: null, status: "done" });
+    await worker.handle(dm("new", "1700000001.000001"));
+    expect(store.get("chat")!.sessionClosed).toBe(1);
+    expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).toContain("Fresh start");
+    now += 60_000;
+    await worker.handle(dm("what's on my calendar?", "1700000002.000001"));
+    expect(calls.map((c) => c.kind)).toEqual(["new"]);
+  });
+
+  it("only on its own, at the top level of a DM: 'new feature for X' is a request", async () => {
+    const { worker, store, calls } = setup({ dmSessionMs: 30 * 60_000 });
+    store.create({ id: "chat", channel: "D0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "dm", channelName: null, permalink: null, status: "done" });
+    await worker.handle(dm("new feature for the footer", "1700000003.000001"));
+    expect(store.get("chat")!.sessionClosed).toBe(0);
+    expect(calls.map((c) => c.kind)).toEqual(["followUp"]);
+  });
+
+  it("says it's already fresh when there's nothing to end", async () => {
+    const { t, worker, calls } = setup({ dmSessionMs: 30 * 60_000 });
+    await worker.handle(dm("start over", "1700000004.000001"));
+    expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).toContain("Already fresh");
     expect(calls).toEqual([]);
   });
 });

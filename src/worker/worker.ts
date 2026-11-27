@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } fr
 import { open as openSealed, sealAad, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { MissedFile, SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
-import { anchorOf, isStatusQuestion } from "../runs/supervisor.ts";
+import { anchorOf, isStatusQuestion, parseTurnRef } from "../runs/supervisor.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
@@ -23,6 +23,8 @@ const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 const SECRET_FILE_TTL_MS = 24 * 3600_000;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
 const STOP = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
+/** A DM fresh start: the next top-level message begins a new agent conversation. */
+const FRESH = /^(new|new chat|new conversation|fresh start|start over|start fresh)\W*$/i;
 /** Stands in for the request when someone only tagged the bot. Written as the person, like the rest of the prompt. */
 export const BARE_TAG = "(I only tagged you, with no message: my own message just before the tag, in the conversation above, is the request.)";
 
@@ -244,6 +246,15 @@ export class Worker {
       }
     }
 
+    // `new` on its own, at the top level of a DM (or solo channel): the conversation in progress
+    // ends here; the next message starts a new agent thread. Nothing is deleted.
+    if (!inThread && (first.channel_type === "im" || req.solo) && texts.length === 1 && FRESH.test(texts[0]!) && !attachments.length) {
+      const recent = store.recentDm(ownerId, first.channel, 0);
+      if (recent) store.update(recent.id, { sessionClosed: 1 });
+      await slack.post(first.channel, null, recent ? lines.freshStart : lines.nothingToRefresh);
+      return;
+    }
+
     // In a 1:1 DM, or a channel where the owner is the only person, a new top-level message soon
     // after the last one is the same conversation: it continues that agent thread (with its memory)
     // and is answered like a new message. After a longer gap, a new thread starts.
@@ -281,18 +292,20 @@ export class Worker {
   }
 
   /**
-   * The owner pressed Stop on a status line: the same as replying `stop` in the thread. The relay
+   * The owner pressed Stop on a status line, or Retry on a failure message: the same as replying
+   * `stop` or `retry` in the thread, but only for the turn the button was made for. The relay
    * checked who pressed it; the request is checked again here (the owner's, in that channel).
    */
-  async onStopButton(ev: WidgetEvent): Promise<void> {
-    const id = /^run:([\w-]{1,64})$/.exec(ev.ref)?.[1];
-    const row = id ? this.#d.store.get(id) : undefined;
-    if (!row || row.requesterId !== this.#d.identity().ownerId || (ev.channel && ev.channel !== row.channel)) {
-      this.#d.log(`ignored a stop button (${ev.ref}): not one of this owner's requests`);
+  async onTurnButton(ev: WidgetEvent): Promise<void> {
+    const ref = parseTurnRef(ev.ref);
+    const row = ref ? this.#d.store.get(ref.id) : undefined;
+    const kind = ev.action === "run_retry" ? "retry" : "run";
+    if (!ref || ref.kind !== kind || !row || row.requesterId !== this.#d.identity().ownerId || (ev.channel && ev.channel !== row.channel)) {
+      this.#d.log(`ignored a ${kind} button (${ev.ref}): not one of this owner's requests`);
       return;
     }
-    this.#d.onStop(row);
-    await this.#d.supervisor.stop(row);
+    if (kind === "run" && (ref.turn === undefined || ref.turn === row.turns)) this.#d.onStop(row);
+    await this.#d.supervisor.onTurnButton(row, kind, ref.turn ?? row.turns);
   }
 
   /**

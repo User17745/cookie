@@ -379,11 +379,47 @@ describe("Supervisor", () => {
       now += 181_000;
       await sup.tick();
       const line = slack.posts.find((p) => p.text === "⏳ Still working (3 min)")!;
-      expect(line.widget).toEqual({ buttons: [{ ...stop, ref: `run:${row.id}` }], links: [{ label: "Open in T3 ↗", url: "https://app.t3.codes/t1" }] });
+      expect(line.widget).toEqual({ buttons: [{ ...stop, ref: `run:${row.id}:0` }], links: [{ label: "Open in T3 ↗", url: "https://app.t3.codes/t1" }] });
       // Each edit keeps them.
       now += 181_000;
       await sup.tick();
       expect(slack.updates.at(-1)).toMatchObject({ ts: line.ts, widget: { buttons: [{ action: "run_stop" }] } });
+    });
+
+    it("a Stop from an earlier turn doesn't stop the turn running now", async () => {
+      make(5, true);
+      const row = await sup.submitNew(input());
+      t3.finish("run:1", `First.${result({ status: "done" })}`);
+      await sup.tick();
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["now the footer"]);
+      expect(store.get(row.id)!.status).toBe("running");
+      await sup.onTurnButton(store.get(row.id)!, "run", 0);
+      expect(store.get(row.id)!.status).toBe("running");
+      expect(slack.last()).toContain("That Stop button was for an earlier turn");
+      await sup.onTurnButton(store.get(row.id)!, "run", 1);
+      expect(store.get(row.id)!).toMatchObject({ status: "failed", error: "Stopped by you." });
+    });
+
+    it("a failure carries a Retry for that turn; one from before newer work says so instead of replaying", async () => {
+      make(5, true);
+      t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+      const row = await sup.submitNew(input());
+      const failure = slack.posts.at(-1)!;
+      expect(failure.widget).toEqual({ buttons: [{ action: "run_retry", label: "🔁 Retry", ref: `retry:${row.id}:0` }] });
+      t3.startError = null;
+      await sup.onTurnButton(store.get(row.id)!, "retry", 0);
+      expect(store.get(row.id)!.status).toBe("running");
+      t3.finish("run:1", `Fine now.${result({ status: "done" })}`);
+      await sup.tick();
+      await sup.onTurnButton(store.get(row.id)!, "retry", 0);
+      expect(slack.last()).toContain("That Retry button was for an earlier turn");
+      expect(t3.started).toHaveLength(1);
+    });
+
+    it("no Retry button without widgets", async () => {
+      t3.startError = new Error("boom");
+      await sup.submitNew(input());
+      expect(slack.posts.at(-1)!.widget).toBeUndefined();
     });
 
     it("once the request is done, the status line goes, or loses its buttons if it can't", async () => {
