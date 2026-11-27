@@ -147,6 +147,9 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    - Only new requests: the ones already in your notifications when it's first turned on are left
      alone. Each PR is reviewed once; after that, ask again with `/cook` (the same conversation
      continues, and its answers have no notice).
+   - If the worker stops after posting the DM heading but before the conversation is saved, the
+     request is picked up again on the next start, so its DM heading (and "Working on it") can show
+     twice.
    - Skipped: your own PRs, closed or merged ones, and PRs that already have a conversation.
    - If the agent asks you something, or you write in its Slack thread while it runs, it carries on
      in Slack. The "working on it" comment says so, and nothing else goes on the PR until you
@@ -310,6 +313,11 @@ relay, and there's no public endpoint.
   fails, the DM thread says so, and the comment isn't picked up again. If the worker stops after
   posting the DM heading but before the conversation is saved, the comment is picked up again on the
   next start, so its DM heading (and "Working on it") can show twice.
+- **A `/cook` on an existing conversation runs once.** If the worker stops before handing it over,
+  it's picked up again on the next start. If it stops after, the `/cook` waits while its turn runs
+  and is marked handled when that turn ends. A turn that hadn't reached the agent yet fails with
+  the restart and tags you, like any turn that couldn't start, and `retry` runs it. Known gap: if
+  that turn stalls and is handed back to you after its nudges, the `/cook` can run again.
 - **A failed or stopped `/cook` turn keeps its place.** `retry` answers on GitHub, and in a
   channel the answer is still only a link there. Automatic fixes on the conversation's PR wait
   meanwhile, so none replaces it. Writing anything else in the thread, or `resume`, drops it: fixes

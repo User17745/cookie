@@ -1837,6 +1837,38 @@ describe("GithubWatcher", () => {
       expect(slack.posts.filter((p) => p.text.includes("Your review was requested"))).toHaveLength(1);
       expect(slack.posts.at(-1)!.text).toContain("couldn't start on this");
     });
+
+    it("picks a review request up again when the worker stopped before its conversation existed, and never starts it twice", async () => {
+      w = auto();
+      await w.poll();
+      gh.issue = async (repo: string, number: number) => ({ ...prOf(number, repo), open: true });
+      gh.reviewRequests_ = [req(2)];
+      // The worker stops while posting the "working on it" comment: the DM heading is posted, the request isn't made.
+      const post = gh.comment.bind(gh);
+      gh.comment = () => new Promise<number>(() => {});
+      void auto().poll();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(slack.posts.filter((p) => p.text.includes("Your review was requested"))).toHaveLength(1);
+      expect(runs.news).toHaveLength(0);
+      gh.comment = post;
+      // Restarted: the PR is still reviewed.
+      await auto().poll();
+      expect(runs.news).toHaveLength(1);
+
+      // A worker that stops once the request is made: restarted, it doesn't start it again.
+      gh.reviewRequests_ = [req(2), req(3)];
+      const submit = runs.submitNew.bind(runs);
+      runs.submitNew = (input) => {
+        void submit(input);
+        return new Promise<RequestRow>(() => {});
+      };
+      void auto().poll();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(runs.news).toHaveLength(2);
+      runs.submitNew = submit;
+      await auto().poll();
+      expect(runs.news).toHaveLength(2);
+    });
   });
 
   describe("/cook comments", () => {
@@ -2061,6 +2093,47 @@ describe("GithubWatcher", () => {
       runs.submitNew = submit;
       await make().poll();
       expect(runs.news).toHaveLength(2);
+    });
+
+    it("a /cook on an existing conversation is picked up again when the worker stopped before handing it over, and runs once when it stopped after", async () => {
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment()];
+      // The worker stops while posting the "working on it" comment: nothing was handed over yet.
+      const post = gh.comment.bind(gh);
+      gh.comment = () => new Promise<number>(() => {});
+      void make().poll();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(runs.followUps).toHaveLength(0);
+      gh.comment = post;
+      // Restarted: the /cook still runs.
+      w = make();
+      await w.poll();
+      expect(runs.followUps).toHaveLength(1);
+      store.update("r1", { status: "running" });
+      await w.afterReply(store.get("r1")!, { reply: "First.", result: { status: "answered" } });
+      idle();
+
+      // The worker stops once the follow-up is accepted (the conversation is queued for it), before the call returns.
+      gh.comments_.push(comment({ id: 502, body: "/cook and on Firefox?", url: "https://github.com/acme/app/issues/3#issuecomment-502", nodeId: "IC_502" }));
+      const followUp = runs.submitFollowUp.bind(runs);
+      runs.submitFollowUp = (...args: Parameters<typeof followUp>) => {
+        void followUp(...args);
+        store.update(args[0].id, { status: "queued" });
+        return new Promise<void>(() => {});
+      };
+      void make().poll();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(runs.followUps).toHaveLength(2);
+      runs.submitFollowUp = followUp;
+      // Restarted: the conversation is busy with that /cook's turn, which then ends. It isn't run again.
+      w = make();
+      await w.poll();
+      store.update("r1", { status: "running" });
+      await w.afterReply(store.get("r1")!, { reply: "Firefox too.", result: { status: "answered" } });
+      idle();
+      await w.poll();
+      await w.poll();
+      expect(runs.followUps).toHaveLength(2);
     });
 
     it("still answers on GitHub when the worker stopped while that answer was being written", async () => {
@@ -2642,6 +2715,37 @@ describe("Supervisor with GitHub support", () => {
         expect(store.get(id)!.status).toBe("needs_input");
       }
     });
+  });
+
+  it("a /cook on an existing conversation that the worker stopped before T3 had it: failed after the restart, not run again by itself, and `retry` sends it once", async () => {
+    let now = 5_000_000;
+    const world = { store: new Store(":memory:", () => now), gstore: new GithubStore(":memory:", () => now), gh: new FakeGh(), slack: new SupSlack(), t3: new SupT3(), now: () => now };
+    const { store, gstore, gh, t3 } = world;
+    let { sup, watcher } = bootWorker(world);
+    await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["look at #3"] });
+    t3.finish("run:1", `Looked.\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered" })}\n\`\`\``);
+    now += 1000;
+    await sup.tick();
+    const id = store.listByStatus("done")[0]!.id;
+    gstore.link("acme/app#3", id);
+    gh.comments_ = [{ id: 9, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook check Safari", url: "https://github.com/acme/app/issues/3#issuecomment-9", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "N9" }];
+    // The worker stops while the /cook's prompt is being sent to T3.
+    const send = t3.send.bind(t3);
+    t3.send = () => new Promise<void>(() => {});
+    void watcher.poll();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.get(id)!.status).toBe("running");
+    t3.send = send;
+    // Restarted: that turn fails (the owner is told, as for any turn that couldn't start), and the /cook isn't sent again by itself.
+    ({ sup, watcher } = bootWorker(world));
+    await sup.recover();
+    await watcher.poll();
+    await watcher.poll();
+    expect(store.get(id)!.status).toBe("failed");
+    expect(t3.sent).toEqual([]);
+    await sup.retry(store.get(id)!);
+    expect(t3.sent).toHaveLength(1);
+    expect(t3.sent[0]!.match(/check Safari/g)).toHaveLength(1);
   });
 
   it("a review turn that fails with red CI: one try and one tag, and CI waits in that poll too", async () => {

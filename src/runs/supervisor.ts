@@ -12,7 +12,7 @@ import { SIGNATURE_REACTION, addStep, clipStep, lines, renderTimeline } from "..
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
-import { footerOf } from "../slack/blocks.ts";
+import { chunkText, footerOf } from "../slack/blocks.ts";
 import { brand } from "../brand.ts";
 import type { Widget } from "../slack/widgets.ts";
 import { retryable, slackErrorCode } from "../slack/transport.ts";
@@ -202,8 +202,33 @@ const NUDGE_PROMPT = [
   `and end your final message with the ${RESULT_TAG} block.`,
 ].join(" ");
 const MAX_MEDIA = 10;
-/** A reply Slack refuses for good (e.g. too long) is posted cut to this length instead, linking to the whole one in T3. */
-const REFUSED_REPLY_CHARS = 3_000;
+/**
+ * A reply longer than this is posted as several messages, broken at paragraphs or lines. 12,000
+ * characters is comfortably under every limit a message meets on the way: the relay refuses text
+ * over 39,000 (src/relay/policy.ts), Slack over 40,000 (`msg_too_long`), and a message shows at
+ * most 49 section blocks of up to ~2,900 characters each (withFooter in src/slack/blocks.ts), so
+ * text past roughly 70,000 can be dropped silently; a 12,000-character part needs only 5 to 10 of
+ * them, even when breaks fall early. It also leaves room for masking to lengthen the text.
+ */
+const REPLY_PART_CHARS = 12_000;
+
+/** A finished run's end of turn, so far: what an earlier try already did (see Supervisor.#replied). */
+interface TurnEnd {
+  runId: string | null;
+  /** How many reply messages are posted. */
+  posted: number;
+  /** The first one's ts (an inline answer's replies continue the conversation under it). */
+  firstTs?: string;
+  /** The request's turn count and PR before the first try, so a retry counts the turn once and still sees a PR it opened as new. */
+  turns: number;
+  prUrl: string | null;
+  /** Steps after the reply that are done, so a retry doesn't repeat them. */
+  done: Set<"metrics" | "media" | "secret" | "pr">;
+  /** The uploaded files, for afterReply on a retry. */
+  media: string[];
+  /** What announcePr answered (the hook runs once: a second call would post a second PR card). */
+  card?: boolean;
+}
 
 export class Supervisor {
   readonly #d: Required<Omit<SupervisorDeps, "config">> & { config: SupervisorDeps["config"] };
@@ -214,11 +239,12 @@ export class Supervisor {
   /** Requests whose turn is being handed to T3 right now (start or send), settled once it's done. */
   readonly #starting = new Map<string, Promise<void>>();
   /**
-   * How many of a finished run's reply messages are already posted, per request. A poll that fails
-   * part-way (Slack unreachable) finishes the turn again next time and skips these, so none is posted
-   * twice. In memory only: after a restart, a reply that was cut short is posted again whole.
+   * How far a finished run's end of turn got, per request: reply messages posted, and the steps
+   * after them (metrics, files, private-value ask, PR notice). A poll that fails part-way (Slack
+   * unreachable) finishes the turn again next time and skips what's done, so nothing is posted,
+   * uploaded or counted twice. In memory only: after a restart, the end of the turn runs again whole.
    */
-  readonly #replied = new Map<string, { runId: string | null; posted: number; firstTs?: string }>();
+  readonly #replied = new Map<string, TurnEnd>();
 
   constructor(deps: SupervisorDeps) {
     this.#d = {
@@ -684,9 +710,14 @@ export class Supervisor {
     // message (so it notifies) says it's still going and how to stop it.
     const started = row.turnStartedAt;
     if (started && !this.#isQuiet(row.id) && now - started >= config.longRunNoticeMs && (row.longNoticeAt ?? 0) < started) {
+      const before = row.longNoticeAt;
       row = store.update(row.id, { longNoticeAt: now });
       const minutes = Math.round((now - started) / 60_000);
-      await this.#d.slack.post(row.channel, anchorOf(row), lines.longRunning(`<@${row.requesterId}>`, minutes));
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.longRunning(`<@${row.requesterId}>`, minutes)).catch((err) => {
+        this.#d.log(`long-run notice failed for ${row.id}`, err);
+        // Slack unreachable for now: tried again next poll. One Slack refuses for good isn't.
+        if (!refusedForGood(err)) store.update(row.id, { longNoticeAt: before });
+      });
     }
 
     await this.#progressStatus(row, view, now);
@@ -732,7 +763,6 @@ export class Supervisor {
 
   async #finishTurn(row: RequestRow, view: ThreadView): Promise<void> {
     const { store, slack, hooks } = this.#d;
-    const knownPr = row.prUrl;
     const quietTurn = this.#isQuiet(row.id);
     const autoTurn = this.#isAuto(row.id);
     const runTexts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
@@ -750,7 +780,15 @@ export class Supervisor {
     // A Jira test turn tests someone's PR; it never opens one. A PR it names isn't announced or watched.
     // A test turn is a test job's, or one the agent reports as a test (or, saying nothing, gives a verdict).
     if (result && (row.jiraMode === "test" || result.job === "test" || (!result.job && !!result.qa))) delete result.prUrl;
-    this.#recordMetrics(row, view, result);
+    // What an earlier try at this run's end already did (none for a run seen for the first time).
+    const prev = this.#replied.get(row.id);
+    const replied: TurnEnd =
+      prev?.runId === view.latestRunId ? prev : { runId: view.latestRunId, posted: 0, turns: row.turns, prUrl: row.prUrl, done: new Set(), media: [] };
+    this.#replied.set(row.id, replied);
+    if (!replied.done.has("metrics")) {
+      this.#recordMetrics(row, view, result);
+      replied.done.add("metrics");
+    }
 
     if (t3Failed && !parsed.reply) {
       store.update(row.id, { baselineRunId: view.latestRunId });
@@ -779,14 +817,12 @@ export class Supervisor {
     const replacement = quietTurn && needsOwner ? hooks.slackReplacement?.(row.id, t3Failed || result?.status === "failed") : undefined;
     const replyText = `${quietTurn && needsOwner ? `<@${row.requesterId}> ` : ""}${replacement ?? (parsed.reply || "_(The agent finished without a reply.)_")}`;
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm" || !!row.solo;
-    const prev = this.#replied.get(row.id);
-    const replied = prev?.runId === view.latestRunId ? prev : { runId: view.latestRunId, posted: 0 };
-    this.#replied.set(row.id, replied);
     let step = 0;
     // Posts one reply message, unless an earlier try at this turn already did. A post that may work
-    // later (Slack unreachable) throws, so the next poll tries again. One Slack refuses for good (most
-    // likely too long) is posted cut short, with a link to the whole reply in T3. If that's refused
-    // too (e.g. an archived channel), it's skipped, so the turn still ends and its hooks run.
+    // later (Slack unreachable) throws, so the next poll tries again. One Slack refuses for good is
+    // skipped, so the turn still ends and its hooks run. That refusal isn't about length (long
+    // replies are split up-front, see REPLY_PART_CHARS) but e.g. an archived channel, where a
+    // shorter copy would be refused too.
     const say = async (threadTs: string | null, text: string, opts: { footer?: string } = {}): Promise<string | undefined> => {
       if (step++ < replied.posted) return undefined;
       let ts: string | undefined;
@@ -794,32 +830,28 @@ export class Supervisor {
         ts = await slack.post(row.channel, threadTs, text, opts);
       } catch (err) {
         if (!refusedForGood(err)) throw err;
-        this.#d.log(`reply refused for ${row.id}; posting its start instead`, err);
-        const start = clipStep(text, REFUSED_REPLY_CHARS);
-        try {
-          ts = await slack.post(row.channel, threadTs, view.link ? `${start}\n\n<${view.link}|${lines.openInT3}>` : start, opts);
-        } catch (again) {
-          if (!refusedForGood(again)) throw again;
-          this.#d.log(`shortened reply refused too for ${row.id}`, again);
-        }
+        this.#d.log(`reply refused for ${row.id}; skipping it`, err);
       }
       replied.posted = step;
       return ts;
     };
     // Only earlier runs that answered (they have a result block). A run without one ended
     // unfinished, e.g. to wait for background tests: its text was a progress note, not a reply.
-    if (!quiet) for (const e of earlier) if (e.reply && e.result) await say(anchorOf(row), e.reply);
+    if (!quiet) for (const e of earlier) if (e.reply && e.result) for (const part of splitLong(e.reply)) await say(anchorOf(row), part);
     // A DM conversation answers each top-level message like a new one; otherwise only the first turn
-    // of a top-level request can go inline (later turns are thread replies).
-    const firstOrChat = row.chatTs ? true : row.turns === 0 && remaining === 0 && !earlier.length;
+    // of a top-level request can go inline (later turns are thread replies). The turn count from
+    // before this run's first try, so a retry posts to the same place.
+    const firstOrChat = row.chatTs ? true : replied.turns === 0 && remaining === 0 && !earlier.length;
     const canInline = inDm && !!row.topLevel && firstOrChat && !result?.prUrl && !result?.media?.length;
     const inline = canInline && (result?.delivery === "inline" || (!result?.delivery && replyText.length <= INLINE_MAX_CHARS));
 
     // Post the answer as new message(s) (Slack doesn't notify on edits), then remove the status
     // message, which has done its job. If it can't be deleted, shrink it to a short "done" line.
-    const bubbles = quiet ? [] : inline ? splitBubbles(replyText) : [replyText];
+    // A long answer (or bubble: the agent may pick inline for a long one) goes as several messages.
+    const bubbles = quiet ? [] : (inline ? splitBubbles(replyText) : [replyText]).flatMap(splitLong);
     for (const [i, text] of bubbles.entries()) {
-      if (i > 0) await this.#d.sleep(Math.min(2500, 600 + text.length * 15));
+      // Inline bubbles are paced like someone typing; the parts of a thread reply follow at once.
+      if (i > 0 && inline) await this.#d.sleep(Math.min(2500, 600 + text.length * 15));
       const last = i === bubbles.length - 1;
       const ts = await say(inline ? null : anchorOf(row), text, last ? { footer: this.#footer(view) } : {});
       // Kept with the record, so it survives a retry that skips the bubbles already posted.
@@ -838,7 +870,7 @@ export class Supervisor {
       statusMsgTs: null,
       pendingStatus: null,
       lastStatusText: null,
-      turns: row.turns + 1,
+      turns: replied.turns + 1,
       replySummary: (result?.summary ?? parsed.reply).replace(/\s+/g, " ").slice(0, 300) || null,
       ...(result?.prUrl && result.prUrl !== row.prUrl ? { prUrl: result.prUrl, prState: "OPEN", prCheckedAt: this.#d.now() } : {}),
       // A shared draft (no PR yet) gets one follow-up later if nobody finalizes it. The wait counts
@@ -852,20 +884,41 @@ export class Supervisor {
             : {}),
     });
 
-    const media = quiet ? [] : await this.#uploadMedia(row, result);
+    // The steps below run once per run: a later one that throws makes the next poll finish the turn
+    // again, and what's in `replied.done` is skipped then.
+    if (!replied.done.has("media")) {
+      replied.media = quiet ? [] : await this.#uploadMedia(row, result);
+      replied.done.add("media");
+    }
+    const media = replied.media;
+    // A message after the reply. One that may work later (Slack unreachable) throws, so the next
+    // poll tries again; one Slack refuses for good (an archived channel) is skipped, so the turn ends.
+    const notice = async (text: string, opts: { broadcast?: boolean } = {}): Promise<void> => {
+      try {
+        await slack.post(row.channel, anchorOf(row), text, opts);
+      } catch (err) {
+        if (!refusedForGood(err)) throw err;
+        this.#d.log(`notice refused for ${row.id}; skipping it`, err);
+      }
+    };
 
     // The agent needs a private value: the relay posts a button that opens a private form.
-    if (result?.secret && this.#d.secretForm() && slack.askSecret) {
+    if (result?.secret && this.#d.secretForm() && slack.askSecret && !replied.done.has("secret")) {
       await slack.askSecret(row.channel, anchorOf(row), result.secret.label, row.id).catch(async (err) => {
         this.#d.log(`private-value ask failed for ${row.id}`, err);
-        await slack.post(row.channel, anchorOf(row), lines.secretAskFailed);
+        await notice(lines.secretAskFailed);
       });
+      replied.done.add("secret");
     }
 
-    // Announce a PR once, when it's first opened. Later turns on the same PR just reply.
-    const prOpened = !!result?.prUrl && result.prUrl !== knownPr;
-    if (prOpened && !(await hooks.announcePr?.(store.get(row.id)!, result!.prUrl!).catch(() => false))) {
-      await slack.post(row.channel, anchorOf(row), lines.prOpened(`<@${row.requesterId}>`, result!.prUrl!), { broadcast: row.channelKind !== "dm" });
+    // Announce a PR once, when it's first opened. Later turns on the same PR just reply. Compared
+    // with the PR from before this run's first try: the row already has it if a try got past saving it.
+    const prOpened = !!result?.prUrl && result.prUrl !== replied.prUrl;
+    if (prOpened && !replied.done.has("pr")) {
+      // Asked once (GitHub posts a PR card): if only the plain message below failed, a retry posts just that.
+      replied.card ??= (await hooks.announcePr?.(store.get(row.id)!, result!.prUrl!).catch(() => false)) ?? false;
+      if (!replied.card) await notice(lines.prOpened(`<@${row.requesterId}>`, result!.prUrl!), { broadcast: row.channelKind !== "dm" });
+      replied.done.add("pr");
     }
 
     await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn, runId: view.latestRunId }));
@@ -1144,6 +1197,13 @@ function refusedForGood(err: unknown): boolean {
 /** Where this request's messages go now: the latest DM message that joined it, else its thread. */
 export function anchorOf(row: Pick<RequestRow, "threadTs" | "chatTs">): string {
   return row.chatTs ?? row.threadTs;
+}
+
+/** A reply as one message, or several when it's longer than REPLY_PART_CHARS (broken at paragraphs, then lines). */
+function splitLong(text: string): string[] {
+  if (text.length <= REPLY_PART_CHARS) return [text];
+  const parts = chunkText(text, REPLY_PART_CHARS);
+  return parts.length ? parts : [text];
 }
 
 /** Splits an inline reply into at most MAX_BUBBLES chat-style messages at "---" lines. */
