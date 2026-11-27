@@ -162,6 +162,31 @@ describe("relay", () => {
     return w;
   }
 
+  describe("health and readiness", () => {
+    it("is live and ready with no workers connected; a sleeping laptop doesn't make it unready", async () => {
+      expect(await (await fetch(`${url}/health`)).text()).toBe("ok");
+      const res = await fetch(`${url}/ready`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ready: true, checks: { slack: true, db: true }, workersConnected: 0 });
+      await pairPriya();
+      expect(((await (await fetch(`${url}/ready`)).json()) as { workersConnected: number }).workersConnected).toBe(1);
+    });
+
+    it("isn't ready while Slack is disconnected or the database is gone, and names no one", async () => {
+      let up = false;
+      const r2 = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {}, slackConnected: () => up });
+      expect(r2.readiness()).toEqual({ ready: false, checks: { slack: false, db: true }, workersConnected: 0 });
+      up = true;
+      expect(r2.readiness().ready).toBe(true);
+      const gone = new RelayDb(":memory:");
+      const r3 = new Relay({ db: gone, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {} });
+      gone.close();
+      expect(r3.readiness()).toMatchObject({ ready: false, checks: { db: false } });
+      await r2.stop();
+      await r3.stop();
+    });
+  });
+
   describe("pairing", () => {
     it("links a key to the person who DMs its code, and says hello", async () => {
       const w = await pairPriya();

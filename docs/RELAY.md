@@ -436,7 +436,11 @@ change).
   keeps every pairing. The relay still reads the old `~/.slacko-relay/relay.db` if that's the only
   one (`RELAY_DB` overrides both).
 - After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`.
-- Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok`.
+- Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok` (the process
+  answers). `/ready` says whether it can do its job: `200` with
+  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3}`, or `503` while the Slack
+  connection is down or the database can't be read. The worker count is for information only: one
+  person's laptop being asleep doesn't make the relay unready. It names no one.
 - Manage these services only by label. T3 Code runs its own `cloudflared`, so never kill
   cloudflared by name.
 

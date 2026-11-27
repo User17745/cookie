@@ -57,8 +57,18 @@ export interface RelayOptions {
    * On by default; needs interactivity on (and, for the Home tab, the app_home_opened event).
    */
   widgets?: boolean;
+  /** True while the Slack Socket Mode connection is up (for /ready). Defaults to always up. */
+  slackConnected?: () => boolean;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
+}
+
+/** What /ready reports: whether the relay can take Slack messages now, and how many workers are on. */
+export interface Readiness {
+  ready: boolean;
+  checks: { slack: boolean; db: boolean };
+  /** Not part of `ready`: one person's machine being asleep doesn't make the relay unready. */
+  workersConnected: number;
 }
 
 /** A queued request waits this long for its worker to (re)connect. */
@@ -184,7 +194,7 @@ export class Relay {
   #signatureEmoji: string | undefined;
 
   constructor(opts: RelayOptions) {
-    this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), followUpAsk: true, secretForm: true, widgets: true, ...opts };
+    this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), followUpAsk: true, secretForm: true, widgets: true, slackConnected: () => true, ...opts };
     this.#kit = new WidgetKit(this.#o.now);
     this.#events = new SeenEvents(this.#o.now);
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
@@ -231,6 +241,13 @@ export class Relay {
     for (const c of this.#conns.values()) c.ws.close(1001);
     for (const ws of this.#pairing.values()) ws.close(1001);
     this.#wss.close();
+  }
+
+  /** Whether the relay can do its job right now (GET /ready). No names, IDs or message content. */
+  readiness(): Readiness {
+    const slack = this.#o.slackConnected();
+    const db = this.#o.db.ping();
+    return { ready: slack && db, checks: { slack, db }, workersConnected: this.#conns.size };
   }
 
   /** Worker sockets the WebSocket server still tracks (for tests: closed ones must not stay). */
@@ -1034,7 +1051,12 @@ export class Relay {
   async #onHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://relay");
     try {
+      // Liveness: the process answers. Readiness: it can take Slack messages and reach its database.
       if (req.method === "GET" && url.pathname === "/health") return void res.writeHead(200).end("ok");
+      if (req.method === "GET" && url.pathname === "/ready") {
+        const r = this.readiness();
+        return void res.writeHead(r.ready ? 200 : 503, { "Content-Type": "application/json" }).end(JSON.stringify(r));
+      }
       if (url.pathname === "/worker") return void res.writeHead(426).end("WebSocket only");
       const key = this.#keyOf(req);
       const owner = key ? this.#o.db.ownerOf(hashKey(key)) : undefined;

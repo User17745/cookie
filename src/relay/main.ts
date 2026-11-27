@@ -51,7 +51,14 @@ async function start(): Promise<void> {
   if (auth.user && !env.BOT_HANDLE) env.BOT_HANDLE = auth.user;
   const db = new RelayDb(dbPath);
   const token = need("SLACK_BOT_TOKEN");
+  // The Socket Mode connection's state, for /ready. Bolt keeps the client on its receiver; if a
+  // Bolt update moves it, /ready falls back to "connected once app.start() returned".
+  let slackUp = false;
+  const socket = (app as unknown as { receiver?: { client?: { on?: (e: string, f: () => void) => void } } }).receiver?.client;
+  socket?.on?.("connected", () => (slackUp = true));
+  for (const e of ["disconnected", "reconnecting"]) socket?.on?.(e, () => (slackUp = false));
   const relay = new Relay({
+    slackConnected: () => slackUp,
     db,
     botUserId: auth.user_id ?? "",
     adminId,
@@ -128,6 +135,7 @@ async function start(): Promise<void> {
   relay.attach(server);
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   await app.start();
+  if (!socket?.on) slackUp = true;
   console.log(`[relay] up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
 
   const stop = async (signal: string) => {

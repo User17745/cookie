@@ -132,6 +132,16 @@ export class RelayDb {
     return (this.#db.prepare(`SELECT user FROM dms WHERE channel = ?`).get(channel) as { user: string } | undefined)?.user;
   }
 
+  /** True when the database answers a query (for /ready). */
+  ping(): boolean {
+    try {
+      this.#db.prepare(`SELECT 1`).get();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   close(): void {
     this.#db.close();
   }
