@@ -3,7 +3,7 @@
 // pasted links and attachments, gathers the conversation, and hands the request to the supervisor.
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { open as openSealed, sealAad, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
@@ -44,6 +44,32 @@ export interface WorkerDeps {
   onStop?: (row: RequestRow) => void;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
+}
+
+/**
+ * Runs `job` every `ms` (and once straight away with `now`), one run at a time: a tick while a run
+ * is in progress is skipped. `stop` ends the timer and waits, up to `maxMs`, for the run in progress,
+ * so shutdown doesn't close the database under a poll (src/index.ts uses it for every poll).
+ */
+export function repeat(job: () => unknown, ms: number, opts: { now?: boolean; onError?: (err: unknown) => void } = {}): { stop(maxMs: number): Promise<void> } {
+  let running: Promise<void> | null = null;
+  const run = () => {
+    if (running) return;
+    running = (async () => void (await job()))()
+      .catch((err) => opts.onError?.(err))
+      .finally(() => (running = null));
+  };
+  const timer = setInterval(run, ms);
+  if (opts.now) run();
+  return {
+    async stop(maxMs) {
+      clearInterval(timer);
+      if (!running) return;
+      let cap: NodeJS.Timeout | undefined;
+      await Promise.race([running, new Promise((r) => (cap = setTimeout(r, maxMs)))]);
+      clearTimeout(cap);
+    },
+  };
 }
 
 interface Expanded {
@@ -88,14 +114,41 @@ export class Worker {
    * Picks up a request without blocking the caller; failures are reported in Slack. Requests for the
    * same thread are picked up one at a time, so a second tag sent while the first is being picked
    * up finds the first one's request and joins it, instead of starting a second one there.
+   * `saved` is called as soon as a new request is saved, before its agent turn starts (relay mode
+   * acknowledges the request then, or when the returned promise settles).
+   *
+   * Relay requests (the ones with `saved`) are remembered by id once saved or handled, so one the
+   * relay resends because its acknowledgement was lost (e.g. this process restarted) is only
+   * acknowledged. A standalone worker's ids (local-1, …) start again each run, so aren't remembered.
    */
-  handle(req: WorkerRequest): Promise<void> {
+  handle(req: WorkerRequest, saved?: () => void): Promise<void> {
+    const { store } = this.#d;
+    if (saved && store.relayRequestSeen(req.id)) {
+      saved();
+      return Promise.resolve();
+    }
+    let remembered = false;
+    const remember = saved
+      ? () => {
+          if (remembered) return;
+          remembered = true;
+          try {
+            store.markRelayRequest(req.id);
+          } catch (err) {
+            this.#d.log("couldn't record a handled request", err);
+          }
+          saved();
+        }
+      : undefined;
     const run = () =>
-      this.#handle(req).catch(async (err) => {
-        this.#d.log("picking up a request failed", err);
-        const last = req.messages.at(-1);
-        if (last) await this.#d.slack.post(last.channel, last.thread_ts ?? last.ts, lines.pickupFailed).catch(() => {});
-      });
+      this.#handle(req, remember).then(
+        () => remember?.(),
+        async (err) => {
+          this.#d.log("picking up a request failed", err);
+          const last = req.messages.at(-1);
+          if (last) await this.#d.slack.post(last.channel, last.thread_ts ?? last.ts, lines.pickupFailed).catch(() => {});
+        },
+      );
     // A lone `stop` or `retry` acts now, not after the pickup in front of it (which may be a whole
     // side answer, or a T3 start that hangs).
     const key = this.#isControl(req) ? null : this.#threadKey(req);
@@ -140,7 +193,7 @@ export class Worker {
     return `${first.channel}:${inThread ? first.thread_ts : messages.at(-1)!.ts}`;
   }
 
-  async #handle(req: WorkerRequest): Promise<void> {
+  async #handle(req: WorkerRequest, saved?: () => void): Promise<void> {
     const { slack, store, supervisor } = this.#d;
     const { botUserId, ownerId } = this.#d.identity();
     // Only the owner's own messages are requests. The relay already guarantees this; checking
@@ -267,6 +320,8 @@ export class Worker {
       solo: !!req.solo,
       transcript: convo.chat,
       attachments,
+      // Saved once the row exists: starting the agent's turn can take a while.
+      onCreated: () => saved?.(),
     });
   }
 
@@ -303,10 +358,7 @@ export class Worker {
     }
     const dir = path.join(this.#d.workspace, "secrets");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    for (const f of readdirSync(dir)) {
-      const p = path.join(dir, f);
-      if (this.#d.now() - statSync(p).mtimeMs > SECRET_FILE_TTL_MS) rmSync(p, { force: true });
-    }
+    this.sweepSecrets();
     const file = path.join(dir, `${msg.id}.txt`);
     writeFileSync(file, value, { mode: 0o600 });
     try {
@@ -327,6 +379,19 @@ export class Worker {
     this.inFlight.add(tell);
     void tell.finally(() => this.inFlight.delete(tell));
     return true;
+  }
+
+  /**
+   * Deletes private values saved more than a day ago. Runs when a value arrives and on a timer
+   * (src/index.ts), so the last value an owner sends is deleted too.
+   */
+  sweepSecrets(): void {
+    const dir = path.join(this.#d.workspace, "secrets");
+    if (!existsSync(dir)) return;
+    for (const f of readdirSync(dir)) {
+      const p = path.join(dir, f);
+      if (this.#d.now() - statSync(p).mtimeMs > SECRET_FILE_TTL_MS) rmSync(p, { force: true });
+    }
   }
 
   /** One message's text with forwarded messages and pasted links folded in, credited to their authors. */

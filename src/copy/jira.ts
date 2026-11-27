@@ -83,6 +83,8 @@ export const jiraLines = {
   formAnswer: (who: string, text: string) => `✍️ ${who} answered (form):\n${quote(text)}`,
   answered: "_Answered._",
   testStarted: "_→ 🧪 Testing started._",
+  tested: "_→ 🧪 Tested._",
+  staleOffer: "That test offer is out of date: it's been tested since, or a newer offer replaced it. Reply `test` here to test again.",
   remindAt: (unix: number) => `_⏰ I'll remind you at <!date^${unix}^{time}|in an hour>._`,
   reminder: (key: string, url: string) => `⏰ Reminder: ${link(url, key)} is ready to be tested.`,
   staleResult: "That result was replaced by a newer test run. Sign off the latest one.",

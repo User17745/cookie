@@ -13,7 +13,7 @@ import { anchorOf } from "../runs/supervisor.ts";
 import type { GhComment, GhPort, GhReviewRequest } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
-import type { GithubStore, Origin, Watch } from "./store.ts";
+import type { Answered, GithubStore, Origin, Watch } from "./store.ts";
 import { AUTO_REVIEW_ASK, autoReviewHead, cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, progressLines, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
 import type { PromptContext } from "../agent/prompt.ts";
 import { lines, renderTimeline } from "../copy/lines.ts";
@@ -139,8 +139,24 @@ export class GithubWatcher implements SupervisorHooks {
 
   // ---- Supervisor hooks -----------------------------------------------------------------------
 
+  /**
+   * The turn now ending, when GitHub was already handed its end (afterReply, which cleared its origin)
+   * but the supervisor hadn't saved it yet: the worker stopped in between, and after a restart the
+   * supervisor sees the same run again. Saving the turn's end moves baselineRunId on, so then it's none.
+   * Nor when a follow-up was sent during that turn (pendingTurns above 1): the run ending may be the
+   * follow-up's, whose reply isn't posted yet.
+   */
+  #handed(requestId: string): Answered | undefined {
+    const a = this.#d.gstore.answered(requestId);
+    if (!a) return undefined;
+    const row = this.#d.store.get(requestId);
+    return row?.status === "running" && row.pendingTurns <= 1 && row.baselineRunId === a.baseline ? a : undefined;
+  }
+
   /** True while an automatic turn runs: no status line, and the reply goes to the card, not the thread. */
   isQuiet(requestId: string): boolean {
+    // Seen again after a restart: its Slack reply was posted (or held back) before GitHub got it.
+    if (this.#handed(requestId)) return true;
     const o = this.#d.gstore.origin(requestId);
     if (!o || o.joined) return false;
     if (o.kind === "review" || o.kind === "ci") return true;
@@ -151,13 +167,13 @@ export class GithubWatcher implements SupervisorHooks {
 
   /** A turn nobody typed (fixing review comments or CI). A /cook is the owner's own, even when quiet. */
   isAuto(requestId: string): boolean {
-    const o = this.#d.gstore.origin(requestId);
+    const o = this.#handed(requestId)?.origin ?? this.#d.gstore.origin(requestId);
     return !!o && !o.joined && (o.kind === "review" || o.kind === "ci" || !!o.auto);
   }
 
   /** A channel /cook turn that failed or asks something: a link in the channel, not repo text. */
   slackReplacement(requestId: string, failed: boolean): string | undefined {
-    const o = this.#d.gstore.origin(requestId);
+    const o = this.#handed(requestId)?.origin ?? this.#d.gstore.origin(requestId);
     if (!o || o.joined || o.kind !== "trigger" || this.#d.store.get(requestId)?.channelKind === "dm") return undefined;
     const where = o.commentKind === "review" ? `https://github.com/${o.repo}/pull/${o.number}` : `https://github.com/${o.repo}/issues/${o.number}`;
     return ghLines.linkOnly(where, `${o.repo}#${o.number}`, failed);
@@ -205,11 +221,25 @@ export class GithubWatcher implements SupervisorHooks {
   }
 
   /** A turn ended: post the agent's answers on GitHub for turns GitHub started, and keep score. */
-  async afterReply(row: RequestRow, info: { reply: string; result: AgentResult | null; quiet?: boolean }): Promise<void> {
+  async afterReply(row: RequestRow, info: { reply: string; result: AgentResult | null; quiet?: boolean; runId?: string | null }): Promise<void> {
     const { gstore } = this.#d;
+    // This run's end was handled already, and the worker stopped before the supervisor saved it: the
+    // answer is in the outbox and the budget booked, so nothing is done twice.
+    if (info.runId && gstore.answered(row.id)?.runId === info.runId) return;
+    if (!gstore.origin(row.id)) return;
+    // Who posts are signed as is looked up before the origin is cleared (a GitHub call, the first
+    // time). From the clear below until a /cook answer is in the outbox nothing waits on the network,
+    // so a worker that stops meanwhile can't lose it: after a restart the supervisor sees the run
+    // again and comes back here with the origin still there.
+    await this.#sign();
+    // Read again after that wait: another end of this turn (a stop racing it) may have handled it.
     const origin = gstore.origin(row.id);
     if (!origin) return;
     gstore.clearOrigin(row.id);
+    // Kept past the clear, for a restart before the supervisor saves the turn's end (see #handed).
+    if (info.runId) gstore.setAnswered({ requestId: row.id, runId: info.runId, baseline: row.baselineRunId, origin });
+    // Its "working on it" comment: a `retry` shows its first step at once again (and the set stays small).
+    if (origin.progressId) this.#stepsShown.delete(origin.progressId);
     const note = (info.result?.summary ?? info.reply).replace(/\s+/g, " ").trim().slice(0, 200) || null;
     const watch = gstore.watch(row.id);
     // A CI turn that failed or asked the owner something already tagged them: no second "not fixed" ping.
@@ -226,7 +256,9 @@ export class GithubWatcher implements SupervisorHooks {
         // `resume` (a fresh one).
         gstore.unsee(...items);
         gstore.setOrigin(origin);
-        if (watch) {
+        // "failed" is set exactly when the budget is given back, so a `retry` that fails again (still
+        // "failed") gives nothing more back: once per booking.
+        if (watch && watch.stuck !== "failed") {
           gstore.updateWatch(row.id, {
             stuck: "failed",
             ...(origin.major ? { rounds: Math.max(0, watch.rounds - 1) } : { polish: Math.max(0, watch.polish - 1) }),
@@ -238,7 +270,8 @@ export class GithubWatcher implements SupervisorHooks {
       gstore.markSeen(...items);
       // It asked the owner something: still attached, so the turn that answers it posts the outcomes.
       if (info.result.status === "needs_input") gstore.setOrigin({ ...origin, joined: 1 });
-      if (watch?.stuck === "failed") gstore.updateWatch(row.id, { stuck: null });
+      // A `retry` that worked: the budget given back when it failed is used again.
+      if (watch?.stuck === "failed") gstore.updateWatch(row.id, { stuck: null, ...(origin.major ? { rounds: watch.rounds + 1 } : { polish: watch.polish + 1 }) });
       await this.#postFindingReplies(row, origin, info.result);
     }
     if (origin.kind === "ci" && watch) {
@@ -474,6 +507,11 @@ export class GithubWatcher implements SupervisorHooks {
       for (const row of store.openPrRequests()) {
         const w = gstore.watch(row.id);
         if (!w || w.prUrl !== row.prUrl) {
+          // A /cook moved this PR to a new conversation (this one's Slack thread can't be reached; see
+          // #trigger): it's watched from there only, though this conversation still names it.
+          const pr = parsePrUrl(row.prUrl!);
+          const owner = pr && gstore.linked(`${pr.repo}#${pr.number}`.toLowerCase());
+          if (owner && owner !== row.id) continue;
           if (w) await this.#retire(row, w);
           gstore.addWatch(row.id, row.prUrl!, true);
         }
@@ -1123,8 +1161,10 @@ export class GithubWatcher implements SupervisorHooks {
     if (!channel) throw new Error("couldn't open the owner's DM");
     const threadTs = await slack.post(channel, null, `🍪 \`/cook\` on <${issue.url}|${c.repo}#${c.number}> · ${issue.title}\n>${text.slice(0, 600).replace(/\n/g, "\n>")}`);
     if (!threadTs) throw new Error("couldn't post in the owner's DM");
-    // At most once from here (the DM thread exists): a failure is said there, never a second conversation.
-    gstore.markSeen(`comment:${c.kind}:${c.id}`);
+    // Marked handled once the request is saved (onCreated), or once starting it failed (said in the DM
+    // thread): never a second conversation. Not before, so a worker that stops in between picks the
+    // /cook up again after a restart (its DM heading is then posted again).
+    const handled = () => gstore.markSeen(`comment:${c.kind}:${c.id}`);
     const started = { ...origin, ...(await this.#startProgress(origin)) };
     let created: RequestRow;
     try {
@@ -1138,11 +1178,13 @@ export class GithubWatcher implements SupervisorHooks {
         transcript: [],
         // Tied before its turn starts: a Slack reply in the new thread then joins it, not GitHub.
         onCreated: (r) => {
+          handled();
           gstore.link(`${c.repo}#${c.number}`.toLowerCase(), r.id);
           gstore.setOrigin({ requestId: r.id, ...started });
         },
       });
     } catch (err) {
+      handled();
       await slack.post(channel, threadTs, ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
       await this.#failedStart(started);
       throw err;

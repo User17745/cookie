@@ -278,7 +278,8 @@ relay, and there's no public endpoint.
     - This applies however it failed: the agent failed, the turn couldn't start (even after
       waiting in the queue), or the worker restarted.
     - Its findings count as not handled again, so Ready waits and nothing is lost. The budget it used
-      (a round, or a polish turn) is given back.
+      (a round, or a polish turn) is given back once, however often its `retry` fails. A `retry` that
+      works uses it again.
     - Every automatic fix on that PR waits, CI included, so nothing replaces the turn `retry` would
       run.
     - `retry` runs that same turn again. It's still quiet: no status line, and its replies are still
@@ -306,7 +307,9 @@ relay, and there's no public endpoint.
   includes red CI, which is left alone until a new commit. They get no card until something new
   happens on them.
 - **A new `/cook` conversation starts at most once.** 👀 goes on only once it's queued. If starting
-  fails, the DM thread says so, and the comment isn't picked up again.
+  fails, the DM thread says so, and the comment isn't picked up again. If the worker stops after
+  posting the DM heading but before the conversation is saved, the comment is picked up again on the
+  next start, so its DM heading (and "Working on it") can show twice.
 - **A failed or stopped `/cook` turn keeps its place.** `retry` answers on GitHub, and in a
   channel the answer is still only a link there. Automatic fixes on the conversation's PR wait
   meanwhile, so none replaces it. Writing anything else in the thread, or `resume`, drops it: fixes
@@ -318,12 +321,20 @@ relay, and there's no public endpoint.
   - If a `/cook` turn never finishes and you then write in Slack, the later reply stays in Slack.
   - If a `/cook` turn asks you something, your next Slack message is the answer: it's copied to
     GitHub, and the reply goes to both places (in a channel, GitHub plus a link).
+  - When a turn's answer is handed to GitHub, its destination is kept in `gh_answered` until the
+    turn's end is saved. If the worker stops in between, the restarted worker sees the same run
+    again but handles it once only: nothing more goes on GitHub, and an answered turn posts nothing
+    more in Slack. Known gaps: a turn that failed or asked you something tags you in Slack again; a
+    turn you wrote into while it ran posts its reply again; and in a channel, the "Answered on
+    GitHub" link is lost if the stop came while the answer was being sent.
 - **The "working on it" comment** is saved with the turn's destination (`gh_origin.progressId`).
   The supervisor hands every poll's steps to GitHub support, for quiet turns too; the edit is
   skipped when the last one was under 2 minutes ago. Progress edits are best effort. The answer,
   and "failed" or "stopped", go through the outbox like any other post.
 - **GitHub posts are kept until delivered** (`gh_outbox`).
   - A failed post is retried with growing waits, from 1 minute up to an hour.
+  - A newer edit of the "working on it" comment drops an older one still waiting, so a late
+    "stopped" never replaces the answer of the `retry` that followed.
   - A finding's reply is posted once; if resolving its thread fails, only the resolve is retried.
     If GitHub no longer lists the thread by then (only a PR's last 100 are read), it's left as is.
   - After 6 hours a post is given up, and you're tagged in Slack with what didn't go out. The post

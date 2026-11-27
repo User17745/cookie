@@ -110,6 +110,19 @@ export interface OutboxItem {
   createdAt: number;
 }
 
+/**
+ * The latest turn GitHub was handed the end of (afterReply), per conversation: `runId` is that turn's
+ * T3 run, `baseline` the conversation's baselineRunId while it ran, and `origin` why it started (its
+ * origin is cleared then). Until the supervisor saves the turn's end, which moves baselineRunId on, a
+ * worker that stops and restarts sees the same run again; this says it was already handled.
+ */
+export interface Answered {
+  requestId: string;
+  runId: string;
+  baseline: string | null;
+  origin: Origin;
+}
+
 export interface FindingOutcome {
   url: string;
   prUrl: string;
@@ -162,6 +175,8 @@ export class GithubStore {
     this.#table("gh_origin", `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
       number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0, items TEXT, major INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 0,
       progressId INTEGER, progressKind TEXT, progressAt INTEGER NOT NULL DEFAULT 0`);
+    // See Answered. `origin` is JSON.
+    this.#table("gh_answered", `requestId TEXT PRIMARY KEY, runId TEXT NOT NULL, baseline TEXT, origin TEXT NOT NULL`);
     // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
     this.#table("gh_link", `target TEXT PRIMARY KEY, requestId TEXT NOT NULL`);
     // Read points. "feed": when the owner's activity feed was first read (no backlog before it).
@@ -259,6 +274,15 @@ export class GithubStore {
     this.#db.prepare(`DELETE FROM gh_origin WHERE requestId = ?`).run(requestId);
   }
 
+  setAnswered(a: Answered): void {
+    this.#db.prepare(`INSERT OR REPLACE INTO gh_answered (requestId, runId, baseline, origin) VALUES (?, ?, ?, ?)`).run(a.requestId, a.runId, a.baseline, JSON.stringify(a.origin));
+  }
+
+  answered(requestId: string): Answered | undefined {
+    const row = this.#db.prepare(`SELECT * FROM gh_answered WHERE requestId = ?`).get(requestId) as (Omit<Answered, "origin"> & { origin: string }) | undefined;
+    return row && { ...row, origin: JSON.parse(row.origin) as Origin };
+  }
+
   link(target: string, requestId: string): void {
     this.#db.prepare(`INSERT OR REPLACE INTO gh_link (target, requestId) VALUES (?, ?)`).run(target, requestId);
   }
@@ -290,6 +314,12 @@ export class GithubStore {
   }
 
   enqueue(item: Omit<OutboxItem, "id" | "attempts" | "replied" | "nextAt" | "createdAt">): void {
+    // An edit replaces the comment's whole text, so only the latest one matters. An older edit of the
+    // same comment still waiting (backing off after a failure) is dropped: sent later, it would
+    // overwrite this one (a "stopped" landing on top of the retry's answer).
+    if (item.kind === "edit-issue" || item.kind === "edit-review") {
+      this.#db.prepare(`DELETE FROM gh_outbox WHERE kind = ? AND repo = ? AND commentId = ?`).run(item.kind, item.repo, item.commentId);
+    }
     this.#db
       .prepare(`INSERT INTO gh_outbox (requestId, kind, repo, number, commentId, url, outcome, body, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(item.requestId, item.kind, item.repo, item.number, item.commentId, item.url, item.outcome, item.body, this.#now());
