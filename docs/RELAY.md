@@ -110,6 +110,12 @@ Use the 'slack-reply' skill to come up with the final response.
   were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the
   latest are shown. Either way the agent is told to ask if the rest matters. Follow-ups don't say
   this yet: when the thread can't be read, the "posted since" part is just left out.
+- **Attachment receipts.** A file the owner attached that didn't come through (over 50 MB, past
+  10 per message, or the download failed) is named in a short note in the thread, and as a
+  first-person line in "For you", so the agent knows it's answering without it. Files from the
+  surrounding conversation are capped on purpose and aren't reported. The same goes the other way:
+  files the agent lists in `media` that can't be posted (missing, outside the outputs folder, past
+  10, or the upload failed) are named in the thread.
 - Follow-ups in the same Slack thread go to the same T3 thread, with only the new messages.
 - **DM conversations:** in a 1:1 DM, a new top-level message within 30 minutes of the last
   activity (`DM_SESSION_MIN`, 0 turns it off) continues the same T3 thread, so a chat

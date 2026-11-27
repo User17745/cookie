@@ -269,6 +269,51 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.status).toBe("done");
   });
 
+  it("names the files it couldn't post, and why, instead of leaving them out silently", async () => {
+    const row = await sup.submitNew(input());
+    const out = sup.outputsDir(row.id);
+    writeFileSync(path.join(out, "after.png"), "png");
+    t3.finish(
+      "run:1",
+      "Here are the shots." +
+        result({
+          status: "done",
+          media: [
+            { kind: "after", path: path.join(out, "after.png") },
+            { kind: "before", path: path.join(out, "before.png") },
+            { kind: "secret", path: "/etc/hosts" },
+          ],
+        }),
+    );
+    await sup.tick();
+    expect(slack.uploads[0]!.map((f) => path.basename(f.path))).toEqual(["after.png"]);
+    expect(slack.last()).toBe("I couldn't attach `before.png` (not found), `hosts` (outside the outputs folder) here. They're in the outputs folder on your machine.");
+  });
+
+  it("says so when Slack refuses the upload, and still hands the files on (Jira attaches them)", async () => {
+    let seen: string[] = [];
+    sup = new Supervisor({
+      config: { botName: "Cookie", workspace, maxConcurrentRuns: 5, heartbeatMs: 180_000, longRunNoticeMs: 45 * 60_000, statusDelayMs: STATUS_DELAY, agent: { provider: "claudeAgent", model: "m" }, draftFollowUpMs: 4 * 3600_000 },
+      store,
+      t3,
+      slack,
+      usage: () => null,
+      sleep: async () => {},
+      now: () => now,
+      log: () => {},
+      hooks: { afterReply: async (_row, info) => void (seen = info.media) },
+    });
+    slack.upload = async () => {
+      throw new Error("relay_disconnected");
+    };
+    const row = await sup.submitNew(input());
+    writeFileSync(path.join(sup.outputsDir(row.id), "a.png"), "png");
+    t3.finish("run:1", "Done." + result({ status: "done", media: [{ kind: "after", path: "a.png" }] }));
+    await sup.tick();
+    expect(slack.last()).toBe("I couldn't attach `a.png` (the upload failed) here. It's in the outputs folder on your machine.");
+    expect(seen.map((p) => path.basename(p))).toEqual(["a.png"]);
+  });
+
   it("runs every request on the configured model", async () => {
     await sup.submitNew(input({ threadTs: "1.1", messages: ["hi"] }));
     await sup.submitNew(input({ threadTs: "2.2", messages: ["open a PR for the footer fix"] }));

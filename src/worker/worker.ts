@@ -5,7 +5,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { open as openSealed, sealAad, type Sealed, type SealKeys } from "../shared/seal.ts";
-import type { SlackAdapter } from "../slack/adapter.ts";
+import type { MissedFile, SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
 import { anchorOf, isStatusQuestion } from "../runs/supervisor.ts";
 import type { RequestRow, Store } from "../store/db.ts";
@@ -15,7 +15,7 @@ import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
 import { channelKindOf } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
-import { lines } from "../copy/lines.ts";
+import { lines, missedList } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
@@ -159,7 +159,16 @@ export class Worker {
     if (!texts.length && !expanded.some((e) => e.files.length)) texts.push(BARE_TAG);
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
     const inbox = (suffix = "") => path.join(this.#d.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
-    const attachments = await slack.downloadFiles(expanded.flatMap((e) => e.files), inbox());
+    // The owner's own files: any that don't come through are named to them and to the agent, so an
+    // answer without them isn't mistaken for one that looked at them. (Context files from the
+    // conversation are capped on purpose and aren't reported.)
+    const missed: MissedFile[] = [];
+    const attachments = await slack.downloadFiles(expanded.flatMap((e) => e.files), inbox(), undefined, missed);
+    if (missed.length) {
+      const list = missedList(missed);
+      texts.push(`(${missed.length === 1 ? "One file I attached" : `${missed.length} files I attached`} didn't come through: ${list}. Ask me if you need ${missed.length === 1 ? "it" : "them"}.)`);
+      await slack.post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(list)).catch((err) => this.#d.log("couldn't post the missed-files note", err));
+    }
     let existing = store.findByThread(first.channel, anchor);
 
     if (existing && texts.length === 1 && RETRY.test(texts[0]!)) {

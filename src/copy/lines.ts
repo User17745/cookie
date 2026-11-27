@@ -154,7 +154,19 @@ export const lines = {
   stopButton: "⏹️ Stop",
   stopConfirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" },
   openInT3: "Open in T3 ↗",
+  /** Some of the owner's own attachments didn't come through; the agent is told the same. */
+  filesMissed: (list: string) => `Heads-up: I couldn't get ${list}, so I'm going ahead without ${list.includes(",") ? "them" : "it"}. Re-send smaller files or a link if they matter.`,
+  /** Files the agent made that couldn't be posted. */
+  mediaMissed: (list: string) => `I couldn't attach ${list} here. ${list.includes(",") ? "They're" : "It's"} in the outputs folder on your machine.`,
 } as const;
+
+const MISSED_REASON = { too_large: "over 50 MB", limit: "only 10 files per message", failed: "the download failed" } as const;
+
+/** "`a.pdf` (over 50 MB), `b.png` (the download failed)", at most 8 named. The relay masks it like any post. */
+export function missedList(missed: ReadonlyArray<{ name: string; reason: keyof typeof MISSED_REASON | string }>): string {
+  const shown = missed.slice(0, 8).map((m) => `\`${m.name.replace(/`/g, "'").slice(0, 80)}\` (${MISSED_REASON[m.reason as keyof typeof MISSED_REASON] ?? m.reason})`);
+  return [...shown, ...(missed.length > 8 ? [`${missed.length - 8} more`] : [])].join(", ");
+}
 
 /** What the relay says. These come from the shared Slack app, not from anyone's worker. */
 export const relayLines = {

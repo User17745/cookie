@@ -64,6 +64,27 @@ describe("Worker", () => {
     expect(calls).toEqual([]);
   });
 
+  it("tells the owner and the agent which of the owner's files didn't come through, and why", async () => {
+    const { t, worker, calls } = setup();
+    const big = { id: "F0000001", name: "huge.mov", size: 60 * 1024 * 1024 };
+    const broken = { id: "F0000002", name: "shot.png", size: 10 };
+    await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> see these", ts: "1700000000.000001", files: [big, broken] }] });
+    const req = calls[0]!.args[0] as { messages: string[]; attachments: string[] };
+    expect(req.messages).toEqual(["see these", "(2 files I attached didn't come through: `huge.mov` (over 50 MB), `shot.png` (the download failed). Ask me if you need them.)"]);
+    expect(req.attachments).toEqual([]);
+    const note = t.calls.find((c) => c.method === "chat.postMessage")!;
+    expect(note.args).toMatchObject({ channel: "C0000001", thread_ts: "1700000000.000001" });
+    expect(note.args.text).toBe("Heads-up: I couldn't get `huge.mov` (over 50 MB), `shot.png` (the download failed), so I'm going ahead without them. Re-send smaller files or a link if they matter.");
+  });
+
+  it("says nothing extra when every file came through", async () => {
+    const { t, worker, calls } = setup();
+    t.download = async () => true;
+    await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> see this", ts: "1700000000.000001", files: [{ id: "F0000003", name: "ok.png", size: 10 }] }] });
+    expect((calls[0]!.args[0] as { messages: string[] }).messages).toEqual(["see this"]);
+    expect(t.calls.some((c) => c.method === "chat.postMessage")).toBe(false);
+  });
+
   it("starts a new request with the @mention stripped and the batch in order", async () => {
     const { worker, calls } = setup();
     await worker.handle({

@@ -8,7 +8,7 @@ import type { Config } from "../config.ts";
 import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
 import { RESULT_TAG, parseAgentReply, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
-import { SIGNATURE_REACTION, addStep, clipStep, lines, renderTimeline } from "../copy/lines.ts";
+import { SIGNATURE_REACTION, addStep, clipStep, lines, missedList, renderTimeline } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
@@ -953,21 +953,39 @@ export class Supervisor {
     if (!existsSync(root)) return [];
     const realRoot = realpathSync(root);
     const files: Array<{ path: string; title: string }> = [];
-    for (const m of result.media.slice(0, MAX_MEDIA)) {
+    // Files the agent named that won't be posted, with why: the owner is told, rather than left
+    // wondering why the reply mentions a screenshot that isn't there.
+    const missed: Array<{ name: string; reason: string }> = [];
+    for (const [i, m] of result.media.entries()) {
+      const name = path.basename(m.path);
+      if (i >= MAX_MEDIA) {
+        missed.push({ name, reason: `only ${MAX_MEDIA} files per reply` });
+        continue;
+      }
       const abs = path.resolve(root, m.path);
-      if (!existsSync(abs)) continue;
+      if (!existsSync(abs)) {
+        missed.push({ name, reason: "not found" });
+        continue;
+      }
       const real = realpathSync(abs);
       if (!real.startsWith(realRoot + path.sep) || !statSync(real).isFile()) {
         this.#d.log(`skipping media outside outputs folder: ${m.path}`);
+        missed.push({ name, reason: "outside the outputs folder" });
         continue;
       }
       files.push({ path: real, title: `${m.kind}: ${path.basename(real)}` });
     }
-    if (!files.length) return [];
-    try {
-      await this.#d.slack.upload(row.channel, anchorOf(row), files);
-    } catch (err) {
-      this.#d.log(`media upload failed for ${row.id}`, err);
+    if (files.length) {
+      try {
+        await this.#d.slack.upload(row.channel, anchorOf(row), files);
+      } catch (err) {
+        this.#d.log(`media upload failed for ${row.id}`, err);
+        // Still returned below: Jira attaches them to the ticket on its own.
+        missed.push(...files.map((f) => ({ name: path.basename(f.path), reason: "the upload failed" })));
+      }
+    }
+    if (missed.length) {
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.mediaMissed(missedList(missed))).catch((err) => this.#d.log(`missed-media note failed for ${row.id}`, err));
     }
     return files.map((f) => f.path);
   }
