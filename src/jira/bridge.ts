@@ -78,10 +78,13 @@ export class JiraBridge {
   /** Widget actions in progress, per ticket (see onAction). */
   readonly #lanes = new Map<string, Promise<void>>();
   /**
-   * `take` / `test` from Slack in progress, per ticket. Separate from `#lanes`: a link prompt's
-   * button runs `startFromSlack` inside its ticket's lane, and would wait on itself.
+   * Whatever can start a job on a ticket, in progress, per ticket (see #oneStart): `take` / `test`
+   * from Slack, `test` in a job's thread or on its card, and a hand-over on the ticket. Separate from
+   * `#lanes`: a link prompt's button runs `startFromSlack` inside its ticket's lane, and would wait on
+   * itself. So nothing run under #oneStart goes back through `onAction`, `startFromSlack` or
+   * `slackCommand`.
    */
-  readonly #starts = new Map<string, Promise<boolean>>();
+  readonly #starts = new Map<string, Promise<unknown>>();
   /** Test jobs whose sign-off is being posted right now (see verdict). */
   readonly #signing = new Set<string>();
   #linksAt = 0;
@@ -225,32 +228,36 @@ export class JiraBridge {
     const { store, config } = this.#d;
     switch (ev.kind) {
       case "trigger": {
-        // The ticket's latest job carries on; a ticket with no job gets one, and the agent decides
-        // from the request whether it's a build or a test.
-        const existing = store.findByJira(ev.key);
-        // A closed ticket asks first when the label is put on it (a comment is deliberate).
-        if (issue.statusCategory === "done" && ev.via === "label") {
-          await this.#dmOwner(jiraLines.closed(ev.key, this.#url(ev.key), issue.status));
-          return;
-        }
-        // Accepted: the ticket is followed again (if it wasn't).
-        store.setJiraState(`unwatched:${ev.key}`, "");
-        if (existing) {
-          // The label put back with nothing to do: follow the ticket again, without a turn.
-          if (ev.via === "label" && !ev.text) {
-            await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.followingAgain(ev.key));
+        // One at a time per ticket with `take` / `test` from Slack (see #starts): a job one of them
+        // is starting is found here once it has started.
+        await this.#oneStart(ev.key, async () => {
+          // The ticket's latest job carries on; a ticket with no job gets one, and the agent decides
+          // from the request whether it's a build or a test.
+          const existing = store.findByJira(ev.key);
+          // A closed ticket asks first when the label is put on it (a comment is deliberate).
+          if (issue.statusCategory === "done" && ev.via === "label") {
+            await this.#dmOwner(jiraLines.closed(ev.key, this.#url(ev.key), issue.status));
             return;
           }
-          const requester = await this.#requester();
-          const note = ev.text || "(handed over again, with no note)";
-          await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)));
-          store.update(existing.id, { jiraPost: 1 });
-          await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, "jira", (ctx) =>
-            buildJiraFollowUp(ev.key, [{ text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
-          );
-          return;
-        }
-        await this.startJob({ issue, instruction: ev.text, via: "Jira" });
+          // Accepted: the ticket is followed again (if it wasn't).
+          store.setJiraState(`unwatched:${ev.key}`, "");
+          if (existing) {
+            // The label put back with nothing to do: follow the ticket again, without a turn.
+            if (ev.via === "label" && !ev.text) {
+              await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.followingAgain(ev.key));
+              return;
+            }
+            const requester = await this.#requester();
+            const note = ev.text || "(handed over again, with no note)";
+            await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)));
+            store.update(existing.id, { jiraPost: 1 });
+            await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, "jira", (ctx) =>
+              buildJiraFollowUp(ev.key, [{ text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
+            );
+            return;
+          }
+          await this.startJob({ issue, instruction: ev.text, via: "Jira" });
+        });
         return;
       }
       case "untrigger": {
@@ -444,9 +451,18 @@ export class JiraBridge {
     // Not a watched project: an ordinary request ("take SHA-256 out of the hasher"), for the agent.
     if (!this.#d.config.projects.has(key.split("-")[0]!)) return false;
     // One at a time per ticket (from any thread): a second `take` waits, then finds the first one's
-    // job, so two can't both start one. A failed start doesn't hold up the next.
-    const prev = this.#starts.get(key) ?? Promise.resolve(true);
-    const run = prev.catch(() => true).then(() => this.#startFromSlack(key, want, note, origin));
+    // job, so two can't both start one.
+    return this.#oneStart(key, () => this.#startFromSlack(key, want, note, origin));
+  }
+
+  /**
+   * Runs `fn` once every earlier start on this ticket has finished, so it finds any job they started.
+   * Claimed before the first await: call it before awaiting anything. A failed start doesn't hold up
+   * the next.
+   */
+  async #oneStart<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#starts.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
     this.#starts.set(key, run);
     try {
       return await run;
@@ -526,10 +542,9 @@ export class JiraBridge {
       await say(jiraLines.unfollowed(key));
       return "refused";
     }
-    // `test` in a thread whose job isn't a build yet tests in that same job.
-    const testJob = known(row) === "build" ? this.#job(key, "test") : row;
     if (signOff) {
       // Sign-off happens where the result is: in whichever job tested it.
+      const testJob = known(row) === "build" ? this.#job(key, "test") : row;
       const tested = row.jiraQa ? row : withResult(this.#d.store.jiraJobs(key)) ?? testJob;
       if (tested?.id !== row.id) {
         await say(jiraLines.signOffElsewhere(key, tested?.permalink ?? undefined));
@@ -538,19 +553,26 @@ export class JiraBridge {
       const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
       return (await this.verdict(row, APPROVE.test(t), reason)) ? "done" : "refused";
     }
-    const blocked = this.#testBlocked(key, testJob);
-    if (blocked) {
-      await say(blocked);
-      return "refused";
-    }
-    if (testJob) {
-      await this.#retest(testJob, "");
-      if (testJob.id !== row.id) await say(jiraLines.retesting(key, testJob.permalink ?? undefined));
+    // One at a time per ticket with every other start (see #starts); looked up again once it's this
+    // one's turn, so a `test BUG-1` typed elsewhere at the same time finds this test job, or this the other's.
+    return this.#oneStart<"done" | "refused">(key, async () => {
+      const cur = this.#d.store.get(row.id) ?? row;
+      // `test` in a thread whose job isn't a build yet tests in that same job.
+      const testJob = known(cur) === "build" ? this.#job(key, "test") : cur;
+      const blocked = this.#testBlocked(key, testJob);
+      if (blocked) {
+        await say(blocked);
+        return "refused";
+      }
+      if (testJob) {
+        await this.#retest(testJob, "");
+        if (testJob.id !== row.id) await say(jiraLines.retesting(key, testJob.permalink ?? undefined));
+        return "done";
+      }
+      const issue = await this.#d.jira.issue(key);
+      await this.startJob({ issue, mode: "test", instruction: "", via: "Slack", origin: { channel: row.channel, threadTs: row.threadTs } });
       return "done";
-    }
-    const issue = await this.#d.jira.issue(key);
-    await this.startJob({ issue, mode: "test", instruction: "", via: "Slack", origin: { channel: row.channel, threadTs: row.threadTs } });
-    return "done";
+    });
   }
 
   /**

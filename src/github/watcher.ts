@@ -200,8 +200,10 @@ export class GithubWatcher implements SupervisorHooks {
       // While it runs, the owner's Slack message joins the turn: its reply then stays in Slack (it may
       // use what they wrote there), and GitHub just hears it was answered in Slack.
       const row = this.#d.store.get(requestId);
-      if (row && row.status !== "running" && row.status !== "queued") this.#d.gstore.clearOrigin(requestId);
-      else this.#d.gstore.joinOrigin(requestId);
+      if (row && row.status !== "running" && row.status !== "queued") {
+        this.#d.gstore.clearOrigin(requestId);
+        if (o.progressId) this.#stepsShown.delete(o.progressId);
+      } else this.#d.gstore.joinOrigin(requestId);
       return;
     }
     // A review or CI turn: while it runs, the owner's message joins it. Kept after a failed review turn
@@ -236,6 +238,9 @@ export class GithubWatcher implements SupervisorHooks {
     const origin = gstore.origin(row.id);
     if (!origin) return;
     gstore.clearOrigin(row.id);
+    // The /cook this turn ran for is handled, if it wasn't yet: the worker stopped while handing it
+    // over (after the conversation took it), so a restart must not run it a second time (see #trigger).
+    if (origin.kind === "trigger" && origin.commentId && origin.commentKind) gstore.markSeen(`comment:${origin.commentKind}:${origin.commentId}`);
     // Kept past the clear, for a restart before the supervisor saves the turn's end (see #handed).
     if (info.runId) gstore.setAnswered({ requestId: row.id, runId: info.runId, baseline: row.baselineRunId, origin });
     // Its "working on it" comment: a `retry` shows its first step at once again (and the set stays small).
@@ -383,7 +388,10 @@ export class GithubWatcher implements SupervisorHooks {
       // A failed review turn's findings go to a fresh turn. A failed /cook kept for `retry` is dropped
       // too, so automatic fixes really are back on (a later `retry` of it answers in Slack only).
       const o = gstore.origin(row.id);
-      if (o && row.status !== "running" && row.status !== "queued" && (o.kind !== "trigger" || row.status === "failed")) gstore.clearOrigin(row.id);
+      if (o && row.status !== "running" && row.status !== "queued" && (o.kind !== "trigger" || row.status === "failed")) {
+        gstore.clearOrigin(row.id);
+        if (o.progressId) this.#stepsShown.delete(o.progressId);
+      }
       gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null, ciStuck: null });
       return ghLines.resumed(settings.maxRounds);
     }
@@ -1062,8 +1070,10 @@ export class GithubWatcher implements SupervisorHooks {
     if (!channel) return false;
     const threadTs = await slack.post(channel, null, autoReviewHead(pr.url, r.repo, r.number, pr.title || r.title));
     if (!threadTs) return false;
-    // At most once from here (the DM thread exists): a failure is said there, never a second review.
-    gstore.markSeen(reviewKey(r.repo, r.number));
+    // Marked handled once the request is saved (onCreated), or once starting it failed (said in the DM
+    // thread): never a second review. Not before, so a worker that stops in between picks the request
+    // up again after a restart (its DM heading is then posted again), as for a /cook.
+    const handled = () => gstore.markSeen(reviewKey(r.repo, r.number));
     const base = { kind: "trigger" as const, repo: r.repo, number: r.number, commentId: null, commentKind: null, auto: 1 };
     const origin = { ...base, ...(await this.#startProgress(base)) };
     try {
@@ -1077,12 +1087,14 @@ export class GithubWatcher implements SupervisorHooks {
         transcript: [],
         // Tied before its turn starts, like a /cook: a later /cook on the PR continues this conversation.
         onCreated: (row) => {
+          handled();
           gstore.link(target, row.id);
           gstore.setOrigin({ requestId: row.id, ...origin });
         },
       });
       this.#d.log(`review requested on ${pr.url}: started ${created.id}`);
     } catch (err) {
+      handled();
       await slack.post(channel, threadTs, ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
       await this.#failedStart(origin);
       throw err;
@@ -1149,7 +1161,9 @@ export class GithubWatcher implements SupervisorHooks {
         await this.#failedStart(started);
         throw err;
       }
-      // Handled from here, whatever happens next: never queued twice.
+      // Handled from here, whatever happens next: never queued twice. If the worker stops before this
+      // line, the conversation is busy with it after the restart (the /cook waits), and its turn's end
+      // marks it handled (afterReply).
       gstore.markSeen(`comment:${c.kind}:${c.id}`);
       if (c.onPr && !gstore.watch(row.id)) await this.#enroll(row.id, c, viewer);
       this.#d.log(`/cook on ${c.url} continues ${row.id}`);

@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { Supervisor, type NewRequestInput, type SlackPort, type SupervisorHooks } from "../src/runs/supervisor.ts";
+import { Supervisor, type AfterReplyInfo, type NewRequestInput, type SlackPort, type SupervisorDeps, type SupervisorHooks } from "../src/runs/supervisor.ts";
 import { Store } from "../src/store/db.ts";
 import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
 import type { TurnUsage } from "../src/agent/usage.ts";
@@ -55,6 +55,13 @@ class FakeSlack implements SlackPort {
   }
   async upload(_c: string, _t: string, files: Array<{ path: string; title: string }>) {
     this.uploads.push(files);
+  }
+  /** Private-value form asks (relay mode). */
+  secretAsks: string[] = [];
+  failAskSecret = false;
+  async askSecret(_c: string, _t: string, label: string) {
+    if (this.failAskSecret) throw Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } });
+    this.secretAsks.push(label);
   }
   last(): string {
     return this.said.at(-1) ?? "";
@@ -129,7 +136,7 @@ describe("Supervisor", () => {
     ...over,
   });
 
-  function make(maxConcurrentRuns = 5, widgets = false, hooks: SupervisorHooks = {}) {
+  function make(maxConcurrentRuns = 5, widgets = false, hooks: SupervisorHooks = {}, more: Partial<SupervisorDeps> = {}) {
     sup = new Supervisor({
       config: {
         botName: "Cookie",
@@ -153,6 +160,7 @@ describe("Supervisor", () => {
       log: () => {},
       widgets: () => widgets,
       hooks,
+      ...more,
     });
   }
 
@@ -1260,11 +1268,19 @@ describe("Supervisor", () => {
 
     expect(store.get(row.id)!.status).toBe("done");
     expect(replies).toEqual(["Done."]);
+    // Not about length (that's split up-front), so nothing shorter is tried in its place.
+    expect(slack.posts).toEqual([]);
   });
 
-  it("posts the start of a reply Slack refuses for good (too long), linking the T3 thread with the rest", async () => {
+  /** A long reply: paragraphs of about 600 characters, `n` of them. */
+  const longReply = (n: number) =>
+    Array.from({ length: n }, (_, i) => `Section ${i + 1}. ` + "Every page was checked in detail and the findings are listed here. ".repeat(9)).join("\n\n");
+  /** The words of a text, ignoring where it was broken into messages. */
+  const words = (text: string) => text.replace(/\s+/g, " ").trim();
+
+  it("posts a long reply as several messages in the thread, in order, each well under Slack's limits, with the footer on the last", async () => {
     const row = await sup.submitNew(input());
-    const long = "Here's the full audit. " + "Every page checked in detail. ".repeat(1400);
+    const long = longReply(70); // about 42,000 characters: over the relay's 39,000 limit
     // The relay's limit: it refuses the post with its own code, which won't change on a retry.
     slack.postError = "invalid_arguments: text too long";
     slack.failPost = (text) => text.length > 39_000;
@@ -1272,12 +1288,75 @@ describe("Supervisor", () => {
     await sup.tick();
 
     expect(store.get(row.id)!.status).toBe("done");
+    expect(slack.posts.length).toBeGreaterThan(2);
+    for (const p of slack.posts) {
+      expect(p.threadTs).toBe("100.1");
+      expect(p.text.length).toBeLessThanOrEqual(12_000);
+    }
+    // Nothing cut: all of it, in order.
+    expect(words(slack.posts.map((p) => p.text).join(" "))).toBe(words(long));
+    expect(slack.posts.map((p) => p.footer)).toEqual([...slack.posts.slice(1).map(() => undefined), "claude-opus-5-5 · <https://app.t3.codes/t1|T3 thread>"]);
+  });
+
+  it("posts each part of a long reply once when one fails part-way and the next poll finishes the turn", async () => {
+    const row = await sup.submitNew(input());
+    const long = longReply(50);
+    t3.finish("run:1", long + result({ status: "done" }));
+    let failed = 0;
+    // The second part can't be posted the first time (the relay is offline).
+    slack.failPost = () => slack.posts.length === 1 && ++failed === 1;
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("running");
     expect(slack.posts).toHaveLength(1);
-    const posted = slack.posts[0]!;
-    expect(posted.text.startsWith("Here's the full audit. Every page checked in detail.")).toBe(true);
-    expect(posted.text.length).toBeLessThan(4_000);
-    expect(posted.text).toContain("…\n\n<https://app.t3.codes/t1|Open in T3 ↗>");
-    expect(posted.footer).toBe("claude-opus-5-5 · <https://app.t3.codes/t1|T3 thread>");
+    slack.failPost = null;
+    await sup.tick();
+
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(slack.posts.length).toBeGreaterThan(2);
+    expect(words(slack.posts.map((p) => p.text).join(" "))).toBe(words(long));
+  });
+
+  it("splits a long reply the agent chose to send inline, keeping the bubbles top-level", async () => {
+    await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "1.1", topLevel: true }));
+    const long = longReply(50);
+    t3.finish("run:1", `Sure!\n---\n${long}` + result({ status: "answered", delivery: "inline" }));
+    await sup.tick();
+
+    expect(slack.posts[0]).toMatchObject({ threadTs: null, text: "Sure!" });
+    expect(slack.posts.length).toBeGreaterThan(3);
+    for (const p of slack.posts) {
+      expect(p.threadTs).toBeNull();
+      expect(p.text.length).toBeLessThanOrEqual(12_000);
+    }
+    expect(words(slack.posts.slice(1).map((p) => p.text).join(" "))).toBe(words(long));
+    expect(slack.posts.map((p) => !!p.footer)).toEqual([...slack.posts.slice(1).map(() => false), true]);
+  });
+
+  it("splits a long reply from an earlier run that finished between checks", async () => {
+    const row = await sup.submitNew(input());
+    const r = (n: number) => `run:thread:t1:ordinal:${n}`;
+    t3.finish(r(1), "first" + result({ status: "answered" }));
+    await sup.tick();
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["audit every page"]);
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["thanks!"]);
+    const long = longReply(50);
+    t3.view = {
+      ...t3.view,
+      status: "completed",
+      latestRunId: r(3),
+      messages: [
+        { role: "assistant", runId: r(2), text: long + result({ status: "done" }) },
+        { role: "assistant", runId: r(3), text: "You're welcome." + result({ status: "answered" }) },
+      ],
+    };
+    await sup.tick();
+
+    // The earlier run's parts, then the latest run's answer.
+    expect(slack.posts.at(-1)!.text).toBe("You're welcome.");
+    const parts = slack.posts.slice(slack.posts.findIndex((p) => p.text.startsWith("Section 1.")), -1);
+    expect(parts.length).toBeGreaterThan(2);
+    for (const p of parts) expect(p.text.length).toBeLessThanOrEqual(12_000);
+    expect(words(parts.map((p) => p.text).join(" "))).toBe(words(long));
   });
 
   it("tries a reply again, rather than dropping it, when Slack fails without an error code (an HTTP 503)", async () => {
@@ -1295,6 +1374,81 @@ describe("Supervisor", () => {
     await sup.tick();
     expect(slack.posts.filter((p) => p.text === "Done.")).toHaveLength(1);
     expect(store.get(row.id)!.status).toBe("done");
+  });
+
+  it("finishes a turn once when the PR notice fails after the reply: counted once, files and metrics once, the PR still announced", async () => {
+    const infos: AfterReplyInfo[] = [];
+    make(5, false, { afterReply: async (_row, info) => void infos.push(info) });
+    const row = await sup.submitNew(input());
+    writeFileSync(path.join(sup.outputsDir(row.id), "after.png"), "png");
+    const pr = "https://github.com/o/r/pull/7";
+    t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: pr, media: [{ kind: "after", path: "after.png" }] }));
+    // The PR notice can't be posted the first time (the relay is offline).
+    slack.failPost = (text) => text.includes("ready for review");
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("running");
+    slack.failPost = null;
+    await sup.tick();
+
+    expect(slack.posts.filter((p) => p.text === "PR is up.")).toHaveLength(1);
+    expect(slack.posts.filter((p) => p.text.includes("ready for review"))).toHaveLength(1);
+    expect(store.get(row.id)!).toMatchObject({ status: "done", turns: 1, prUrl: pr });
+    expect(store.turnMetrics(row.id)).toHaveLength(1);
+    expect(slack.uploads).toHaveLength(1);
+    // Jira moves the ticket to its PR status on this flag.
+    expect(infos).toHaveLength(1);
+    expect(infos[0]).toMatchObject({ prOpened: true, runId: "run:1", media: [expect.stringContaining("after.png")] });
+  });
+
+  it("asks for a private value and shows the PR card once, even when the end of the turn runs again", async () => {
+    let cards = 0;
+    make(5, false, { announcePr: async () => (++cards, false) }, { secretForm: () => true });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "Need the key." + result({ status: "done", prUrl: "https://github.com/o/r/pull/7", secret: { label: "Stripe test key" } }));
+    slack.failPost = (text) => text.includes("ready for review");
+    await sup.tick();
+    slack.failPost = null;
+    await sup.tick();
+
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(slack.secretAsks).toEqual(["Stripe test key"]);
+    expect(cards).toBe(1);
+    expect(slack.posts.filter((p) => p.text.includes("ready for review"))).toHaveLength(1);
+  });
+
+  it("ends the turn when the private-form fallback and the PR notice are refused for good", async () => {
+    const infos: AfterReplyInfo[] = [];
+    make(5, false, { afterReply: async (_row, info) => void infos.push(info) }, { secretForm: () => true });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "Need the key." + result({ status: "done", prUrl: "https://github.com/o/r/pull/7", secret: { label: "Stripe test key" } }));
+    slack.failAskSecret = true;
+    slack.postError = "is_archived";
+    slack.failPost = (text) => text.includes("private form") || text.includes("ready for review");
+    await sup.tick();
+
+    expect(store.get(row.id)!).toMatchObject({ status: "done", turns: 1 });
+    expect(infos).toEqual([expect.objectContaining({ prOpened: true })]);
+  });
+
+  it("says a run is still going once Slack is back, after the first try failed", async () => {
+    await sup.submitNew(input());
+    now += 46 * 60_000;
+    slack.failPost = (text) => /still on this after/.test(text);
+    await sup.tick();
+    slack.failPost = null;
+    await sup.tick();
+    await sup.tick();
+    expect(slack.posts.filter((p) => /still on this after/.test(p.text))).toHaveLength(1);
+  });
+
+  it("doesn't try a still-going notice again that Slack refuses for good", async () => {
+    await sup.submitNew(input());
+    now += 46 * 60_000;
+    let tries = 0;
+    slack.postError = "is_archived";
+    slack.failPost = (text) => /still on this after/.test(text) && ++tries > 0;
+    for (let i = 0; i < 3; i++) await sup.tick();
+    expect(tries).toBe(1);
   });
 
   it("still ends the turn and frees its slot when the stop notice can't be posted", async () => {

@@ -140,7 +140,10 @@ again, and that PR's merge makes the merge move. If the fix ends up anywhere els
 ticket wasn't moved and why.
 
 A `take BUG-123 <note>` to a ticket that already has a job is commented on the ticket ("From <you>
-(in Slack): …") before it goes to the agent. On Jira, your own `@cookie <note>` to a job waiting on
+(in Slack): …") before it goes to the agent. Everything that can start a job on a ticket (`take` /
+`test` in any thread, `test` in a job's thread or on its card, the label or an `@cookie` on the
+ticket) runs one at a time for that ticket, so two at once start one job: the second finds the
+first's job and its note goes there (a second `test` is told a test is running). On Jira, your own `@cookie <note>` to a job waiting on
 its questions is a new instruction, not an answer; a plain comment from you or the reporter is the
 answer. When the fix is in, `test` in the
 build thread has the same test job test again, against the PR's latest commits. Each new result can
