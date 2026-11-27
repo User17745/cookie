@@ -124,6 +124,10 @@ Use the 'slack-reply' skill to come up with the final response.
   Channels and group DMs aren't affected. **`new`** on its own (or "fresh start", "start over")
   ends the conversation in progress at once: the next message starts a new T3 thread. The old thread
   stays in T3 and nothing is pasted across.
+- **`usage`** on its own in the DM shows your own turns for the last 7 and 30 days, by model: how
+  many, agent time, and tokens where the agent's session log reported them (turns without figures
+  are counted as unknown, not zero). It reads only your machine's `turn_metrics`; nothing is sent
+  anywhere, and a subscription's token count isn't a bill.
 - **Compacting:** when a long thread compacts its context, the status line says so straight away
   ("⏳ Tidying up my notes…"). The `t3` CLI only shows messages, so the worker reads the thread's
   activity log from the local T3 server's MCP endpoint with a read-only token (`orchestration:read`,

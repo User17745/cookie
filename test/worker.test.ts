@@ -614,6 +614,36 @@ describe("Worker.onTurnButton", () => {
   });
 });
 
+describe("DM usage", () => {
+  it("`usage` reports this worker's own turns by model, unknown tokens as unknown, and starts nothing", async () => {
+    let now = 100 * 24 * 3600_000;
+    const { t, worker, store, calls } = setup({ now: () => now });
+    store.recordTurn({ requestId: "a", turn: 1, model: "claude-opus-5-5", durationMs: 30 * 60_000, inputTokens: 12_000, cacheReadTokens: 400_000, outputTokens: 3_000 });
+    store.recordTurn({ requestId: "a", turn: 2, model: "claude-opus-5-5", durationMs: 30 * 60_000 });
+    now += 10 * 24 * 3600_000;
+    store.recordTurn({ requestId: "b", turn: 1, model: "gpt-6.2-sol", durationMs: 5 * 60_000 });
+    await worker.handle({ id: "u", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "usage", ts: "1700000000.000001" }] });
+    expect(calls).toEqual([]);
+    expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).toBe(
+      [
+        "*Last 7 days:* 1 turn, 5 min of agent time",
+        "• gpt-6.2-sol: 1 · tokens unknown",
+        "*Last 30 days:* 3 turns, 1.1 h of agent time",
+        "• claude-opus-5-5: 2 · 412k in · 3k out (1 without figures)",
+        "• gpt-6.2-sol: 1 · tokens unknown",
+        "_From your own machine's records. Token counts are what the agent reported, not a bill._",
+      ].join("\n"),
+    );
+  });
+
+  it("only in a DM, and only on its own", async () => {
+    const { worker, calls } = setup();
+    await worker.handle({ id: "u", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> usage", ts: "1700000000.000001" }] });
+    await worker.handle({ id: "v", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "usage of the API in prod?", ts: "1700000001.000001" }] });
+    expect(calls.map((c) => c.kind)).toEqual(["new", "new"]);
+  });
+});
+
 describe("DM fresh start", () => {
   const dm = (text: string, ts: string) => ({ id: ts, trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text, ts }] });
 

@@ -235,6 +235,22 @@ export class Store {
       .run(...cols.map((c) => (m[c] ?? null) as string | number | null), this.#now());
   }
 
+  /**
+   * Turns since `sinceMs`, by model: how many, total time, and tokens where they were measured.
+   * `unmeasured` counts turns with no token figures (unknown, not zero).
+   */
+  usageSince(sinceMs: number): Array<{ model: string; turns: number; durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; unmeasured: number }> {
+    return this.#db
+      .prepare(
+        `SELECT COALESCE(model, 'unknown model') AS model, COUNT(*) AS turns, COALESCE(SUM(durationMs), 0) AS durationMs,
+                COALESCE(SUM(inputTokens), 0) AS inputTokens, COALESCE(SUM(outputTokens), 0) AS outputTokens,
+                COALESCE(SUM(cacheReadTokens), 0) AS cacheReadTokens,
+                SUM(CASE WHEN inputTokens IS NULL AND outputTokens IS NULL THEN 1 ELSE 0 END) AS unmeasured
+         FROM turn_metrics WHERE createdAt >= ? GROUP BY COALESCE(model, 'unknown model') ORDER BY turns DESC`,
+      )
+      .all(sinceMs) as never;
+  }
+
   /** Metrics rows for one request, oldest first (for inspection and tests). */
   turnMetrics(requestId: string): Array<TurnMetrics & { createdAt: number }> {
     return this.#db.prepare(`SELECT * FROM turn_metrics WHERE requestId = ? ORDER BY id`).all(requestId) as never;

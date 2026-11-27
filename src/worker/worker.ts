@@ -15,7 +15,7 @@ import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
 import { channelKindOf } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
-import { lines, missedList } from "../copy/lines.ts";
+import { lines, missedList, usageReport } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
@@ -23,6 +23,8 @@ const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 const SECRET_FILE_TTL_MS = 24 * 3600_000;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
 const STOP = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
+/** `usage` in a DM: the owner's own turn counts and tokens. */
+const USAGE = /^(usage|my usage|show usage|stats)\W*$/i;
 /** A DM fresh start: the next top-level message begins a new agent conversation. */
 const FRESH = /^(new|new chat|new conversation|fresh start|start over|start fresh)\W*$/i;
 /** Stands in for the request when someone only tagged the bot. Written as the person, like the rest of the prompt. */
@@ -244,6 +246,17 @@ export class Worker {
         await slack.post(first.channel, threadTs, await supervisor.progressFor(running));
         return;
       }
+    }
+
+    // `usage` on its own in a DM: this worker's own turn counts, time and tokens (local records only).
+    if (!inThread && first.channel_type === "im" && texts.length === 1 && USAGE.test(texts[0]!) && !attachments.length) {
+      const now = this.#d.now();
+      const day = 24 * 3600_000;
+      await slack.post(first.channel, null, usageReport([
+        { label: "Last 7 days", rows: store.usageSince(now - 7 * day) },
+        { label: "Last 30 days", rows: store.usageSince(now - 30 * day) },
+      ]));
+      return;
     }
 
     // `new` on its own, at the top level of a DM (or solo channel): the conversation in progress

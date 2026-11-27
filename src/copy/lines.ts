@@ -166,6 +166,36 @@ export const lines = {
   mediaMissed: (list: string) => `I couldn't attach ${list} here. ${list.includes(",") ? "They're" : "It's"} in the outputs folder on your machine.`,
 } as const;
 
+type UsageRow = { model: string; turns: number; durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; unmeasured: number };
+
+const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+const hours = (ms: number) => (ms >= 3600_000 ? `${(ms / 3600_000).toFixed(1)} h` : `${Math.round(ms / 60_000)} min`);
+
+/**
+ * `usage` in a DM: this worker's own turns, from its local metrics. Token counts are what the
+ * agent's session logs reported; a subscription's tokens aren't a bill, and turns without figures
+ * are counted as unknown rather than zero.
+ */
+export function usageReport(periods: Array<{ label: string; rows: UsageRow[] }>): string {
+  const out: string[] = [];
+  for (const { label, rows } of periods) {
+    const turns = rows.reduce((n, r) => n + r.turns, 0);
+    if (!turns) {
+      out.push(`*${label}:* no turns yet.`);
+      continue;
+    }
+    const time = rows.reduce((n, r) => n + r.durationMs, 0);
+    out.push(`*${label}:* ${turns} ${turns === 1 ? "turn" : "turns"}, ${hours(time)} of agent time`);
+    for (const r of rows) {
+      const measured = r.turns - r.unmeasured;
+      const tok = measured ? `${tokens(r.inputTokens + r.cacheReadTokens)} in · ${tokens(r.outputTokens)} out` : "tokens unknown";
+      out.push(`• ${r.model}: ${r.turns} · ${tok}${measured && r.unmeasured ? ` (${r.unmeasured} without figures)` : ""}`);
+    }
+  }
+  out.push("_From your own machine's records. Token counts are what the agent reported, not a bill._");
+  return out.join("\n");
+}
+
 const MISSED_REASON = { too_large: "over 50 MB", limit: "only 10 files per message", failed: "the download failed" } as const;
 
 /** "`a.pdf` (over 50 MB), `b.png` (the download failed)", at most 8 named. The relay masks it like any post. */
