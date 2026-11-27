@@ -278,6 +278,66 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.status).toBe("done");
   });
 
+  it("tells the agent, in the owner's voice, which attached files didn't come through", async () => {
+    await sup.submitNew(input({ messages: ["see the logs"], missed: "`a.log` (over 50 MB)" }));
+    expect(t3.started[0]!.prompt).toContain("For you:\nsee the logs\n\nThese files I attached didn't come through: `a.log` (over 50 MB). Ask me if you need them.");
+  });
+
+  it("makes the outputs folder again for a later turn if it was cleaned up", async () => {
+    const { rmSync, existsSync } = await import("node:fs");
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", `ok${result({ status: "done" })}`);
+    await sup.tick();
+    rmSync(sup.outputsDir(row.id), { recursive: true });
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["and a screenshot please"]);
+    expect(existsSync(sup.outputsDir(row.id))).toBe(true);
+  });
+
+  it("names the files it couldn't post, and why, instead of leaving them out silently", async () => {
+    const row = await sup.submitNew(input());
+    const out = sup.outputsDir(row.id);
+    writeFileSync(path.join(out, "after.png"), "png");
+    t3.finish(
+      "run:1",
+      "Here are the shots." +
+        result({
+          status: "done",
+          media: [
+            { kind: "after", path: path.join(out, "after.png") },
+            { kind: "before", path: path.join(out, "before.png") },
+            { kind: "secret", path: "/etc/hosts" },
+          ],
+        }),
+    );
+    await sup.tick();
+    expect(slack.uploads[0]!.map((f) => path.basename(f.path))).toEqual(["after.png"]);
+    expect(slack.last()).toBe("I couldn't attach `before.png` (not found), `hosts` (outside the outputs folder) here. They're in the outputs folder on your machine.");
+  });
+
+  it("says so when Slack refuses the upload, and still hands the files on (Jira attaches them)", async () => {
+    let seen: string[] = [];
+    sup = new Supervisor({
+      config: { botName: "Cookie", workspace, maxConcurrentRuns: 5, heartbeatMs: 180_000, longRunNoticeMs: 45 * 60_000, statusDelayMs: STATUS_DELAY, agent: { provider: "claudeAgent", model: "m" }, draftFollowUpMs: 4 * 3600_000 },
+      store,
+      t3,
+      slack,
+      usage: () => null,
+      sleep: async () => {},
+      now: () => now,
+      log: () => {},
+      hooks: { afterReply: async (_row, info) => void (seen = info.media) },
+    });
+    slack.upload = async () => {
+      throw new Error("relay_disconnected");
+    };
+    const row = await sup.submitNew(input());
+    writeFileSync(path.join(sup.outputsDir(row.id), "a.png"), "png");
+    t3.finish("run:1", "Done." + result({ status: "done", media: [{ kind: "after", path: "a.png" }] }));
+    await sup.tick();
+    expect(slack.last()).toBe("I couldn't attach `a.png` (the upload failed) here. It's in the outputs folder on your machine.");
+    expect(seen.map((p) => path.basename(p))).toEqual(["a.png"]);
+  });
+
   it("runs every request on the configured model", async () => {
     await sup.submitNew(input({ threadTs: "1.1", messages: ["hi"] }));
     await sup.submitNew(input({ threadTs: "2.2", messages: ["open a PR for the footer fix"] }));
@@ -343,11 +403,66 @@ describe("Supervisor", () => {
       now += 181_000;
       await sup.tick();
       const line = slack.posts.find((p) => p.text === "⏳ Still working (3 min)")!;
-      expect(line.widget).toEqual({ buttons: [{ ...stop, ref: `run:${row.id}` }], links: [{ label: "Open in T3 ↗", url: "https://app.t3.codes/t1" }] });
+      expect(line.widget).toEqual({ buttons: [{ ...stop, ref: `run:${row.id}:0` }], links: [{ label: "Open in T3 ↗", url: "https://app.t3.codes/t1" }] });
       // Each edit keeps them.
       now += 181_000;
       await sup.tick();
       expect(slack.updates.at(-1)).toMatchObject({ ts: line.ts, widget: { buttons: [{ action: "run_stop" }] } });
+    });
+
+    it("a Stop from an earlier turn doesn't stop the turn running now", async () => {
+      make(5, true);
+      const row = await sup.submitNew(input());
+      t3.finish("run:1", `First.${result({ status: "done" })}`);
+      await sup.tick();
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["now the footer"]);
+      expect(store.get(row.id)!.status).toBe("running");
+      await sup.onTurnButton(store.get(row.id)!, "run", 0);
+      expect(store.get(row.id)!.status).toBe("running");
+      expect(slack.last()).toContain("That Stop button was for an earlier turn");
+      await sup.onTurnButton(store.get(row.id)!, "run", 1);
+      expect(store.get(row.id)!).toMatchObject({ status: "failed", error: "Stopped by you." });
+    });
+
+    it("a failure carries a Retry for that turn; one from before newer work says so instead of replaying", async () => {
+      make(5, true);
+      t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+      const row = await sup.submitNew(input());
+      const failure = slack.posts.at(-1)!;
+      expect(failure.widget).toEqual({ buttons: [{ action: "run_retry", label: "🔁 Retry", ref: `retry:${row.id}:0` }] });
+      t3.startError = null;
+      await sup.onTurnButton(store.get(row.id)!, "retry", 0);
+      expect(store.get(row.id)!.status).toBe("running");
+      t3.finish("run:1", `Fine now.${result({ status: "done" })}`);
+      await sup.tick();
+      await sup.onTurnButton(store.get(row.id)!, "retry", 0);
+      expect(slack.last()).toContain("That Retry button was for an earlier turn");
+      expect(t3.started).toHaveLength(1);
+    });
+
+    it("no Retry button for a relay too old to know it (it would refuse the whole post)", async () => {
+      sup = new Supervisor({
+        config: { botName: "Cookie", workspace, maxConcurrentRuns: 5, heartbeatMs: 180_000, longRunNoticeMs: 45 * 60_000, statusDelayMs: STATUS_DELAY, agent: { provider: "claudeAgent", model: "m" }, draftFollowUpMs: 4 * 3600_000 },
+        store,
+        t3,
+        slack,
+        usage: () => null,
+        sleep: async () => {},
+        now: () => now,
+        log: () => {},
+        widgets: () => true,
+        retryButton: () => false,
+      });
+      t3.startError = new Error("boom");
+      await sup.submitNew(input());
+      expect(slack.posts.at(-1)!.widget).toBeUndefined();
+      expect(slack.last()).toContain("<@U1>");
+    });
+
+    it("no Retry button without widgets", async () => {
+      t3.startError = new Error("boom");
+      await sup.submitNew(input());
+      expect(slack.posts.at(-1)!.widget).toBeUndefined();
     });
 
     it("once the request is done, the status line goes, or loses its buttons if it can't", async () => {

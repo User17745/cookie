@@ -5,9 +5,9 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { open as openSealed, sealAad, type Sealed, type SealKeys } from "../shared/seal.ts";
-import type { SlackAdapter } from "../slack/adapter.ts";
+import type { MissedFile, SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
-import { anchorOf, isStatusQuestion } from "../runs/supervisor.ts";
+import { anchorOf, isStatusQuestion, parseTurnRef } from "../runs/supervisor.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
@@ -15,7 +15,7 @@ import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
 import { channelKindOf } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
-import { lines } from "../copy/lines.ts";
+import { lines, missedList, usageReport } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
@@ -23,6 +23,10 @@ const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 const SECRET_FILE_TTL_MS = 24 * 3600_000;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
 const STOP = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
+/** `usage` in a DM: the owner's own turn counts and tokens. */
+const USAGE = /^(usage|my usage)\W*$/i;
+/** A DM fresh start: the next top-level message begins a new agent conversation. */
+const FRESH = /^(new|new chat|new conversation)\W*$/i;
 /** Stands in for the request when someone only tagged the bot. Written as the person, like the rest of the prompt. */
 export const BARE_TAG = "(I only tagged you, with no message: my own message just before the tag, in the conversation above, is the request.)";
 
@@ -212,7 +216,18 @@ export class Worker {
     if (!texts.length && !expanded.some((e) => e.files.length)) texts.push(BARE_TAG);
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
     const inbox = (suffix = "") => path.join(this.#d.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
-    const attachments = await slack.downloadFiles(expanded.flatMap((e) => e.files), inbox());
+    // The owner's own files: any that don't come through are named to them and to the agent, so an
+    // answer without them isn't mistaken for one that looked at them. (Context files from the
+    // conversation are capped on purpose and aren't reported.)
+    const missed: MissedFile[] = [];
+    const attachments = await slack.downloadFiles(expanded.flatMap((e) => e.files), inbox(), undefined, missed);
+    // Said in the prompt (PromptContext.missed), not added to the owner's words, which Jira and
+    // GitHub copy onward.
+    const missedText = missed.length ? missedList(missed) : undefined;
+    if (missedText) {
+      const list = missedText;
+      await slack.post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(list)).catch((err) => this.#d.log("couldn't post the missed-files note", err));
+    }
     let existing = store.findByThread(first.channel, anchor);
 
     if (existing && texts.length === 1 && RETRY.test(texts[0]!)) {
@@ -267,7 +282,7 @@ export class Worker {
       // A Jira job waiting on its questions: the reply is an answer, copied to the ticket too.
       const custom = existing.jiraKey && this.#d.jira ? await this.#d.jira.fromSlack(existing, requester, texts) : undefined;
       if (custom === "held") return;
-      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", custom);
+      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", custom, missedText);
       return;
     }
 
@@ -288,6 +303,26 @@ export class Worker {
       }
     }
 
+    // `usage` on its own in a DM: this worker's own turn counts, time and tokens (local records only).
+    if (!inThread && first.channel_type === "im" && texts.length === 1 && USAGE.test(texts[0]!) && !attachments.length) {
+      const now = this.#d.now();
+      const day = 24 * 3600_000;
+      await slack.post(first.channel, null, usageReport([
+        { label: "Last 7 days", rows: store.usageSince(now - 7 * day) },
+        { label: "Last 30 days", rows: store.usageSince(now - 30 * day) },
+      ]));
+      return;
+    }
+
+    // `new` on its own, at the top level of a DM (or solo channel): the conversation in progress
+    // ends here; the next message starts a new agent thread. Nothing is deleted.
+    if (!inThread && (first.channel_type === "im" || req.solo) && texts.length === 1 && FRESH.test(texts[0]!) && !attachments.length) {
+      const recent = store.recentDm(ownerId, first.channel, 0);
+      if (recent) store.update(recent.id, { sessionClosed: 1 });
+      await slack.post(first.channel, null, recent ? lines.freshStart : lines.nothingToRefresh);
+      return;
+    }
+
     // In a 1:1 DM, or a channel where the owner is the only person, a new top-level message soon
     // after the last one is the same conversation: it continues that agent thread (with its memory)
     // and is answered like a new message. After a longer gap, a new thread starts.
@@ -296,7 +331,7 @@ export class Worker {
       if (recent) {
         const row = store.update(recent.id, { chatTs: threadTs, topLevel: 1 });
         this.#d.log(`continuing DM conversation ${row.id}`);
-        await supervisor.submitFollowUp(row, requester, texts, attachments);
+        await supervisor.submitFollowUp(row, requester, texts, attachments, undefined, "slack", undefined, missedText);
         return;
       }
     }
@@ -319,25 +354,29 @@ export class Worker {
       topLevel: !inThread,
       solo: !!req.solo,
       transcript: convo.chat,
+      history: convo.history,
       attachments,
+      missed: missedText,
       // Saved once the row exists: starting the agent's turn can take a while.
       onCreated: () => saved?.(),
     });
   }
 
   /**
-   * The owner pressed Stop on a status line: the same as replying `stop` in the thread. The relay
+   * The owner pressed Stop on a status line, or Retry on a failure message: the same as replying
+   * `stop` or `retry` in the thread, but only for the turn the button was made for. The relay
    * checked who pressed it; the request is checked again here (the owner's, in that channel).
    */
-  async onStopButton(ev: WidgetEvent): Promise<void> {
-    const id = /^run:([\w-]{1,64})$/.exec(ev.ref)?.[1];
-    const row = id ? this.#d.store.get(id) : undefined;
-    if (!row || row.requesterId !== this.#d.identity().ownerId || (ev.channel && ev.channel !== row.channel)) {
-      this.#d.log(`ignored a stop button (${ev.ref}): not one of this owner's requests`);
+  async onTurnButton(ev: WidgetEvent): Promise<void> {
+    const ref = parseTurnRef(ev.ref);
+    const row = ref ? this.#d.store.get(ref.id) : undefined;
+    const kind = ev.action === "run_retry" ? "retry" : "run";
+    if (!ref || ref.kind !== kind || !row || row.requesterId !== this.#d.identity().ownerId || (ev.channel && ev.channel !== row.channel)) {
+      this.#d.log(`ignored a ${kind} button (${ev.ref}): not one of this owner's requests`);
       return;
     }
-    this.#d.onStop(row);
-    await this.#d.supervisor.stop(row);
+    if (kind === "run" && (ref.turn === undefined || ref.turn === row.turns)) this.#d.onStop(row);
+    await this.#d.supervisor.onTurnButton(row, kind, ref.turn ?? row.turns);
   }
 
   /**

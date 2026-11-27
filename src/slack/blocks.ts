@@ -3,18 +3,51 @@
 
 const SECTION_LIMIT = 2900; // Slack allows 3000 characters per section block.
 
-/** Splits text into chunks under the section limit, preferring paragraph, then line, breaks. */
+const FENCE = /^\s*```/;
+const CLOSE_FENCE = "\n```";
+
+/** The opening line of the code block `text` ends inside, or "" when every code block is closed. */
+function openFence(text: string): string {
+  let opener = "";
+  for (const line of text.split("\n")) if (FENCE.test(line)) opener = opener ? "" : line.trim();
+  return opener;
+}
+
+/**
+ * Splits text into chunks under the section limit, preferring paragraph, then line, breaks.
+ * A split inside a code block closes the block at the end of one chunk and reopens it (same
+ * opening line) at the start of the next, and keeps the code's indentation; otherwise everything
+ * after the split renders as broken text.
+ */
 export function chunkText(text: string, limit = SECTION_LIMIT): string[] {
   const chunks: string[] = [];
   let rest = text.trim();
   while (rest.length > limit) {
-    const window = rest.slice(0, limit);
+    const room = limit - CLOSE_FENCE.length; // space for closing a code block cut in two
+    const window = rest.slice(0, room);
     let cut = window.lastIndexOf("\n\n");
-    if (cut < limit / 2) cut = window.lastIndexOf("\n");
-    if (cut < limit / 2) cut = window.lastIndexOf(" ");
-    if (cut <= 0) cut = limit;
-    chunks.push(rest.slice(0, cut).trim());
-    rest = rest.slice(cut).trim();
+    if (cut < room / 2) cut = window.lastIndexOf("\n");
+    if (cut < room / 2) cut = window.lastIndexOf(" ");
+    // No break in the second half (one very long word or line): cut at the limit.
+    if (cut < room / 2) cut = room;
+    // Never inside a fence line (e.g. the space in "``` ts"): before it if possible, else at the limit.
+    const lineStart = rest.lastIndexOf("\n", cut - 1) + 1;
+    const lineEnd = rest.indexOf("\n", cut);
+    if (cut > lineStart && FENCE.test(rest.slice(lineStart, lineEnd < 0 ? undefined : lineEnd))) cut = lineStart > 0 ? lineStart : room;
+    // Reopening must leave less to split, or the loop would never end (a cut just after the
+    // reopened opener line, in code with one long unbroken line): then cut at the limit instead.
+    const split = (at: number) => {
+      const head = rest.slice(0, at);
+      const opener = openFence(head);
+      const next = opener ? `${opener}\n${rest.slice(at).replace(/^\n+/, "")}` : rest.slice(at).trim();
+      return { head: opener ? head.trim() + CLOSE_FENCE : head.trim(), next };
+    };
+    let part = split(cut);
+    if (part.next.length >= rest.length) part = split(room);
+    // Still no shorter (an opener line nearly as long as a section): split without reopening.
+    if (part.next.length >= rest.length) part = { head: rest.slice(0, room), next: rest.slice(room) };
+    chunks.push(part.head);
+    rest = part.next;
   }
   if (rest) chunks.push(rest);
   return chunks;

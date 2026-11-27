@@ -16,8 +16,12 @@ export interface PromptContext {
   messages: string[];
   /** Files attached to those messages, downloaded locally (absolute paths). */
   attachments?: string[];
+  /** Files the owner attached that didn't come through, already listed with why. */
+  missed?: string;
   /** The conversation before the request (or, for a follow-up, what others posted since the last reply). */
   transcript?: Array<{ who: string; text: string }>;
+  /** The transcript isn't everything: "partial" (more messages than were read) or "unavailable" (Slack couldn't be read). */
+  history?: "partial" | "unavailable";
   /** A follow-up that's a new top-level DM continuing the conversation, not a reply in a thread. */
   dmChat?: boolean;
   /** Relay mode: personal details in Slack text arrive masked, and the agent is told how to get a real one. */
@@ -64,16 +68,26 @@ const RECENT = 5;
 const OLDER_CHARS = 500;
 
 function transcriptLines(ctx: PromptContext): string[] {
+  // Said plainly, so missing messages aren't read as "nothing was said".
+  if (ctx.history === "unavailable") return ["(I couldn't load the earlier messages from Slack. If they matter, ask me.)"];
   if (!ctx.transcript?.length) return ["(no earlier messages)"];
   const firstRecent = ctx.transcript.length - RECENT;
-  return ctx.transcript.map((m, i) =>
-    i >= firstRecent ? `${m.who}: ${m.text.trim()}` : `${m.who}: ${clip(m.text.replace(/\s+/g, " "), OLDER_CHARS)}`,
-  );
+  return [
+    ...(ctx.history === "partial" ? ["(Only the latest messages are here; there are earlier ones. If they matter, ask me.)"] : []),
+    ...ctx.transcript.map((m, i) =>
+      i >= firstRecent ? `${m.who}: ${m.text.trim()}` : `${m.who}: ${clip(m.text.replace(/\s+/g, " "), OLDER_CHARS)}`,
+    ),
+  ];
 }
 
 function forYouLines(ctx: PromptContext): string[] {
   const text = ctx.messages.length ? ctx.messages.join("\n\n") : "(see the attached files)";
-  return [text, ...(ctx.attachments?.length ? ["", "Attached files:", ...ctx.attachments.map((p) => `- ${p}`)] : [])];
+  return [
+    text,
+    ...(ctx.attachments?.length ? ["", "Attached files:", ...ctx.attachments.map((p) => `- ${p}`)] : []),
+    // Said as the person would: so an answer without these isn't taken as one that looked at them.
+    ...(ctx.missed ? ["", `These files I attached didn't come through: ${ctx.missed}. Ask me if you need them.`] : []),
+  ];
 }
 
 /**

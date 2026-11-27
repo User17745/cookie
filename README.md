@@ -33,6 +33,7 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
   gets a private "were those for me?" with Yes / No buttons. Nothing runs unless you click Yes.
 - **Personal details are masked:** emails, phone numbers, card, Aadhaar and PAN numbers are replaced
   (e.g. `[email]`) before a request reaches anyone's agent, and in what it posts back. Files aren't masked.
+  [PRIVACY.md](docs/PRIVACY.md) lists everything kept, where, for how long, and what isn't masked.
 - **Private values:** when the agent needs a real value (a key, a password), you get an **Enter it
   privately** button in the thread (experimental), or a private card in T3 Code.
   Only you can answer, and the value goes encrypted to your own worker, never into the chat.

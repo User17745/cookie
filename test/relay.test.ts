@@ -8,14 +8,15 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Relay, QUEUE_TTL_MS, SECRET_ACK_MS, SECRET_ACTION, SECRET_TTL_MS, FOLLOW_UP_ACTIONS, FOLLOW_UP_TTL_MS, FOLLOW_UP_WINDOW_MS, type RelaySlack } from "../src/relay/relay.ts";
-import { RelayDb, CODE_TTL_MS } from "../src/relay/db.ts";
+import { RelayDb, CODE_TTL_MS, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
 import { Supervisor } from "../src/runs/supervisor.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
 import { Store } from "../src/store/db.ts";
 import type { T3Port, ThreadView } from "../src/agent/t3.ts";
-import type { WorkerRequest } from "../src/shared/protocol.ts";
+import { CLOSE, PROTOCOL, PROTOCOL_HEADER, type WorkerRequest } from "../src/shared/protocol.ts";
+import { WebSocket } from "ws";
 import { retryable, slackErrorCode } from "../src/slack/transport.ts";
 import { blockProblems, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WIDGET_OFFLINE, type WidgetEvent } from "../src/slack/widgets.ts";
 
@@ -162,12 +163,139 @@ describe("relay", () => {
     return w;
   }
 
+  describe("health and readiness", () => {
+    it("is live and ready with no workers connected; a sleeping laptop doesn't make it unready", async () => {
+      expect(await (await fetch(`${url}/health`)).text()).toBe("ok");
+      const res = await fetch(`${url}/ready`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ready: true, checks: { slack: true, db: true }, workersConnected: 0 });
+      await pairPriya();
+      expect(((await (await fetch(`${url}/ready`)).json()) as { workersConnected: number }).workersConnected).toBe(1);
+    });
+
+    it("/me tells a worker about its own key only: paired, and connected now", async () => {
+      expect((await fetch(`${url}/me`)).status).toBe(401);
+      const me = async (key: string) => (await fetch(`${url}/me`, { headers: { Authorization: `Bearer ${key}` } })).json();
+      expect(await me(KEY_A)).toEqual({ paired: false, online: false });
+      const w = await pairPriya();
+      expect(await me(KEY_A)).toEqual({ paired: true, online: true, owner: PRIYA });
+      w.client.stop();
+      for (let i = 0; i < 100 && ((await me(KEY_A)) as { online: boolean }).online; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(await me(KEY_A)).toEqual({ paired: true, online: false, owner: PRIYA });
+      expect(await me(KEY_B)).toEqual({ paired: false, online: false });
+    });
+
+    it("isn't ready while Slack is disconnected or the database is gone, and names no one", async () => {
+      let up = false;
+      const r2 = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {}, slackConnected: () => up });
+      expect(r2.readiness()).toEqual({ ready: false, checks: { slack: false, db: true }, workersConnected: 0 });
+      up = true;
+      expect(r2.readiness().ready).toBe(true);
+      const gone = new RelayDb(":memory:");
+      const r3 = new Relay({ db: gone, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {} });
+      gone.close();
+      expect(r3.readiness()).toMatchObject({ ready: false, checks: { db: false } });
+      await r2.stop();
+      await r3.stop();
+    });
+  });
+
+  describe("roster, audit and pauses", () => {
+    it("records who's online, their version, and why a worker went offline", async () => {
+      const w = await pairPriya();
+      await waitFor(() => db.roster().find((r) => r.user === PRIYA)?.online);
+      const on = db.roster().find((r) => r.user === PRIYA)!;
+      expect(on).toMatchObject({ paired: true, online: true, protocol: PROTOCOL.speaks });
+      expect(on.version).toMatch(/^\d+\.\d+\.\d+/);
+      expect(rosterLine(on, now)).toBe(`${PRIYA}  online since just now · v${on.version}`);
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      const off = db.roster().find((r) => r.user === PRIYA)!;
+      expect(off.closeReason).toBe("the worker stopped");
+      now += 3 * 3600_000;
+      expect(rosterLine(off, now)).toBe(`${PRIYA}  offline · last seen 3 h ago (the worker stopped) · v${on.version}`);
+      expect(rosterLine(db.roster().find((r) => r.user === ADMIN)!, now)).toBe(`${ADMIN}  not paired`);
+    });
+
+    it("says a worker was unpaired by its owner, and audits allow, pair, unpair and revoke", async () => {
+      db.allow(BHANU, "admin");
+      await pairPriya();
+      await dm(PRIYA, DM_PRIYA, "unpair");
+      await waitFor(() => db.roster().find((r) => r.user === PRIYA)?.closeReason === "unpaired by its owner");
+      db.revoke(BHANU, "admin");
+      expect(db.auditLog().map((a) => `${a.action} ${a.target} ${a.actor}`).reverse()).toEqual([`allow ${BHANU} admin`, `pair ${PRIYA} ${PRIYA}`, `unpair ${PRIYA} ${PRIYA}`, `revoke ${BHANU} admin`]);
+      // Nothing secret is recorded.
+      expect(JSON.stringify(db.auditLog())).not.toContain(KEY_A);
+    });
+
+    it("marks everyone offline when the relay restarts", async () => {
+      await pairPriya();
+      await waitFor(() => db.roster().find((r) => r.user === PRIYA)?.online);
+      const again = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {} });
+      expect(db.roster().find((r) => r.user === PRIYA)).toMatchObject({ online: false, closeReason: "the relay restarted" });
+      await again.stop();
+    });
+
+    it("holds back new requests in a paused channel, says why, lets `stop` through, and resumes", async () => {
+      const w = await pairPriya();
+      db.pause(CHAN, "release freeze", "admin");
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> deploy it.`, ts: ts() });
+      await waitFor(() => slack.texts("chat.postEphemeral").some((t) => t.includes("paused")));
+      expect(slack.texts("chat.postEphemeral").at(-1)).toBe("New requests are paused here for now (release freeze), so I haven't passed this on. Work already running carries on, and `stop` still works. Try again later.");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(w.got.requests).toEqual([]);
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> stop`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+      // Other channels aren't affected; "all" covers them too.
+      await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi.`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 2);
+      expect(db.resume(CHAN, "admin")).toBe(true);
+      db.pause("*", undefined, "admin");
+      expect(db.pausedFor(SOLO)).toEqual({ scope: "*", reason: null });
+      expect(db.resume("*", "admin")).toBe(true);
+      expect(db.resume("*", "admin")).toBe(false);
+      expect(db.auditLog().map((a) => a.action).slice(0, 4)).toEqual(["resume", "pause", "resume", "pause"]);
+    });
+  });
+
   describe("pairing", () => {
     it("links a key to the person who DMs its code, and says hello", async () => {
       const w = await pairPriya();
       expect(w.got.hello!.owner).toEqual({ id: PRIYA, name: "Priya" });
       expect(slack.texts().at(-1)).toContain("Paired");
       expect(db.ownerOf((await import("../src/relay/db.ts")).hashKey(KEY_A))).toBe(PRIYA);
+    });
+
+    it("refuses a worker on an older protocol revision than it accepts, before pairing", async () => {
+      /** Connects with a raw socket, so the revision header can be anything; returns the first message or close. */
+      const raw = (headers: Record<string, string>) =>
+        new Promise<{ code?: number; reason?: string; type?: string }>((resolve) => {
+          const ws = new WebSocket(`${url.replace("http", "ws")}/worker`, { headers: { Authorization: `Bearer ${KEY_A}`, ...headers } });
+          ws.on("message", (d) => {
+            resolve({ type: (JSON.parse(String(d)) as { type: string }).type });
+            ws.close();
+          });
+          ws.on("close", (code, reason) => resolve({ code, reason: String(reason) }));
+        });
+      const old = await raw({ [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
+      expect(old.code).toBe(CLOSE.outdated);
+      expect(old.reason).toContain(`accepts ${PROTOCOL.accepts} and up`);
+      expect(db.pendingCodes()).toBe(0);
+      // A worker from before revisions sends no header, and counts as revision 1.
+      expect(await raw({})).toEqual({ type: "pairCode" });
+      expect(await raw({ [PROTOCOL_HEADER]: String(PROTOCOL.speaks) })).toEqual({ type: "pairCode" });
+    });
+
+    it("tells a worker its protocol revision in hello", async () => {
+      db.allow(PRIYA);
+      const ws = new WebSocket(`${url.replace("http", "ws")}/worker`, { headers: { Authorization: `Bearer ${KEY_A}` } });
+      const got: Array<{ type: string; code?: string; protocol?: number }> = [];
+      ws.on("message", (d) => got.push(JSON.parse(String(d))));
+      await waitFor(() => got.length);
+      await dm(PRIYA, DM_PRIYA, `pair ${got[0]!.code}`);
+      await waitFor(() => got.some((m) => m.type === "hello"));
+      expect(got.find((m) => m.type === "hello")!.protocol).toBe(PROTOCOL.speaks);
+      ws.close();
     });
 
     it("forgets a paired socket once it closes", async () => {
@@ -256,6 +384,25 @@ describe("relay", () => {
       expect(w.got.requests[0]).toMatchObject({ trigger: "dm", messages: [{ user: PRIYA, text: "check the footer." }] });
       expect(slack.of("reactions.add")).toHaveLength(1);
       expect(["eyes", "saluting_face", "ok_hand", "writing_hand", "handshake"]).toContain(slack.of("reactions.add")[0]!.args.name);
+    });
+
+    it("drops an event Slack delivers twice, but keeps an edit of the same message", async () => {
+      const w = await pairPriya();
+      const msg = { channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> check the build.`, ts: "1700000200.000001" };
+      await relay.onSlackMessage(msg, "Ev01");
+      await relay.onSlackMessage({ ...msg }, "Ev01"); // Slack's retry of the same event
+      await waitFor(() => w.got.requests.length === 1);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(w.got.requests).toHaveLength(1);
+      expect(w.got.requests[0]!.messages.map((m) => m.text)).toEqual([`<@${BOT}> check the build.`]);
+      expect(slack.of("reactions.add")).toHaveLength(1);
+
+      // A different event about the same message (a tag added by editing) still counts.
+      await relay.onSlackMessage(
+        { channel: CHAN, channel_type: "channel", subtype: "message_changed", message: { user: PRIYA, text: `<@${BOT}> also lint.`, ts: "1700000200.000002", edited: { user: PRIYA } }, previous_message: { user: PRIYA, text: "also lint.", ts: "1700000200.000002" }, ts: ts() },
+        "Ev02",
+      );
+      await waitFor(() => w.got.requests.length === 2);
     });
 
     it("reacts after a short pause, and falls back to :+1: when Slacko's emoji isn't in the workspace", async () => {

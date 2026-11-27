@@ -8,7 +8,8 @@ import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
-import { CLOSE, type RelayFeatures, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
+import { VERSION } from "../version.ts";
+import { CLOSE, peerRevision, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayFeatures, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
 import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
@@ -58,7 +59,8 @@ export function backoffMs(attempt: number, rand: () => number = Math.random): nu
 export interface RelayClientOptions {
   url: string;
   key: string;
-  onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures }) => void;
+  /** `protocol`: the relay's revision (1 for relays from before revisions). */
+  onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures; protocol: number }) => void;
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
   onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
   onPairCode: (code: string, expiresAt: number) => void;
@@ -72,7 +74,8 @@ export interface RelayClientOptions {
   /** The owner opened the bot's Home tab. */
   onHomeOpened?: () => void;
   /** The relay closed for good (key revoked or unpaired); the worker should stop. */
-  onFatal?: (reason: string) => void;
+  /** The relay won't take this worker. `pairAgain`: pairing again would fix it (false for a version mismatch). */
+  onFatal?: (reason: string, pairAgain: boolean) => void;
   log?: (msg: string) => void;
   /** For tests: how long without any traffic from the relay before reconnecting. */
   deadAfterMs?: number;
@@ -136,7 +139,10 @@ export class RelayClient implements SlackTransport {
   }
 
   #connect(): void {
-    const ws = new WebSocket(this.#addr.ws, { headers: { Authorization: `Bearer ${this.#o.key}` }, handshakeTimeout: this.#o.handshakeTimeoutMs });
+    const ws = new WebSocket(this.#addr.ws, {
+      headers: { Authorization: `Bearer ${this.#o.key}`, [PROTOCOL_HEADER]: String(PROTOCOL.speaks), [VERSION_HEADER]: VERSION },
+      handshakeTimeout: this.#o.handshakeTimeoutMs,
+    });
     this.#ws = ws;
     const heard = () => (this.#lastHeard = Date.now());
     ws.on("open", () => {
@@ -160,10 +166,15 @@ export class RelayClient implements SlackTransport {
       }
       if (this.#ws === ws) this.#ws = null;
       if (this.#stopped) return;
-      if (code === CLOSE.revoked || code === CLOSE.replaced) {
-        const why = code === CLOSE.revoked ? "this worker was unpaired or revoked" : "another worker connected with the same key";
+      if (code === CLOSE.revoked || code === CLOSE.replaced || code === CLOSE.outdated) {
+        const why =
+          code === CLOSE.revoked
+            ? "this worker was unpaired or revoked"
+            : code === CLOSE.outdated
+              ? `this worker is too old for the relay (${reason.toString() || "protocol too old"}); update it and start it again`
+              : "another worker connected with the same key";
         this.#o.log(`relay closed the connection: ${why}`);
-        this.#o.onFatal(why);
+        this.#o.onFatal(why, code !== CLOSE.outdated);
         return;
       }
       const wait = backoffMs(this.#attempt++);
@@ -183,11 +194,21 @@ export class RelayClient implements SlackTransport {
       case "pairCode":
         this.#o.onPairCode(msg.code, msg.expiresAt);
         return;
-      case "hello":
+      case "hello": {
+        // A relay too old for this worker: stop rather than half-work against messages it doesn't know.
+        const relaySpeaks = peerRevision(msg.protocol);
+        if (relaySpeaks < PROTOCOL.accepts) {
+          const why = `the relay speaks protocol ${relaySpeaks}, and this worker needs ${PROTOCOL.accepts} or newer; ask whoever runs the relay to update it`;
+          this.#o.log(why);
+          this.stop();
+          this.#o.onFatal(why, false);
+          return;
+        }
         this.#ready = true;
         this.#send({ type: "publicKey", key: this.#keys.publicKey });
-        this.#o.onHello({ botUserId: msg.botUserId, botHandle: msg.botHandle, owner: msg.owner, features: msg.features ?? {} });
+        this.#o.onHello({ botUserId: msg.botUserId, botHandle: msg.botHandle, owner: msg.owner, features: msg.features ?? {}, protocol: relaySpeaks });
         return;
+      }
       case "secret":
         void this.#o
           .onSecret({ id: msg.id, requestId: msg.requestId, label: msg.label, sealed: msg.sealed }, this.#keys)

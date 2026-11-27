@@ -62,6 +62,10 @@ Deterministic rules, checked by the relay:
   same thread, A's request runs on A's machine and B's on B's, and each reply says whose it is.
   B's agent can't see A's local work (worktrees, drafts), only what's in Slack.
 - Everything else is ignored, including messages that say the bot's name without the @.
+- **Repeats are dropped.** Slack sometimes delivers one event twice (a retry, a Socket Mode
+  reconnect). Each event's `event_id` is remembered for an hour and a repeat is ignored, so it
+  can't become a second request. It's the event that counts, not the message: editing a message
+  to add the tag is a new event and still counts.
 
 ### Follow-ups without a tag
 
@@ -101,12 +105,30 @@ Use the 'slack-reply' skill to come up with the final response.
 
 - The line with request, place, permalink and outputs folder is needed: the agent can't work these
   out by itself.
+- **Missing history is said, not hidden.** The transcript is "(no earlier messages)" only when
+  there were none. If Slack couldn't be read, it says so instead; if there were more messages than
+  were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the
+  latest are shown. Either way the agent is told to ask if the rest matters. Follow-ups don't say
+  this yet: when the thread can't be read, the "posted since" part is just left out.
+- **Attachment receipts.** A file the owner attached that didn't come through (over 50 MB, past
+  10 per message, or the download failed) is named in a short note in the thread, and as a
+  first-person line under "For you" (kept apart from the person's own words, which Jira and GitHub
+  copy onward), so the agent knows it's answering without it. Files from the
+  surrounding conversation are capped on purpose and aren't reported. The same goes the other way:
+  files the agent lists in `media` that can't be posted (missing, outside the outputs folder, past
+  10, or the upload failed) are named in the thread.
 - Follow-ups in the same Slack thread go to the same T3 thread, with only the new messages.
 - **DM conversations:** in a 1:1 DM, a new top-level message within 30 minutes of the last
   activity (`DM_SESSION_MIN`, 0 turns it off) continues the same T3 thread, so a chat
   keeps its memory and doesn't make one thread per message. It's answered like a new message
   (inline when short, else in a thread under it). After a longer gap a new thread starts.
-  Channels and group DMs aren't affected.
+  Channels and group DMs aren't affected. **`new`** on its own (or "new chat", "new conversation")
+  ends the conversation in progress at once: the next message starts a new T3 thread. The old thread
+  stays in T3 and nothing is pasted across.
+- **`usage`** on its own in the DM shows your own turns for the last 7 and 30 days, by model: how
+  many, agent time, and tokens where the agent's session log reported them (turns without figures
+  are counted as unknown, not zero). It reads only your machine's `turn_metrics`; nothing is sent
+  anywhere, and a subscription's token count isn't a bill.
 - **Compacting:** when a long thread compacts its context, the status line says so straight away
   ("⏳ Tidying up my notes…"). The `t3` CLI only shows messages, so the worker reads the thread's
   activity log from the local T3 server's MCP endpoint with a read-only token (`orchestration:read`,
@@ -206,12 +228,20 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   it's full, those older renders' tokens go first, and only then the oldest tokens still on screen.
 - **After a relay restart** old buttons say they've expired, and typed replies still work.
 - **Who uses them:** Jira (`jira_*` actions), GitHub's PR card and pings (`gh_pause`, `gh_resume`,
-  `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), and the ⏳ status line
-  of a queued or running request (`run_stop`, ref `run:<request id>`, which asks first and does what
-  replying `stop` does; plus an **Open in T3** link). The worker routes an action by its name.
+  `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), the ⏳ status line
+  of a queued or running request (`run_stop`, ref `run:<request id>:<turn>`, which asks first and
+  does what replying `stop` does; plus an **Open in T3** link), and a failure message (`run_retry`,
+  ref `retry:<request id>:<turn>`, the same as replying `retry`). `<turn>` is how many turns the
+  conversation had finished when the button was made: a Stop or Retry left over from an earlier turn
+  says so and does nothing, rather than stopping or replaying newer work. (A `run:<request id>` from
+  before this counts as the current turn.) The worker routes an action by its name.
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
   publishes for that owner only. If the worker is offline, the relay publishes a line saying so.
+  It lists all of the owner's work from the last week under **Waiting on you** (a question, or a
+  failure with Retry), **Running** (with Stop) and **Recent**: Jira tickets first when Jira is on,
+  then Slack conversations and `/cook` requests, each linking to its thread (and its PR). Without
+  Jira it shows just those (`src/worker/home.ts`).
 - **Link prompts:** a worker sends `relay.watchLinks {site, projects}` (its Jira site and watched
   projects; repeated every 10 minutes, since the relay keeps it in memory). When its owner posts a
   link to one of those tickets in a message not meant for the bot, the relay shows the owner alone a
@@ -283,6 +313,26 @@ The installer runs it as one step.
 To revoke: the admin runs `pnpm relay revoke U0123ABCD`, or the person DMs `unpair`. Pairing again
 replaces the old key.
 
+## Admin: who's online, what changed, pausing
+
+- **`pnpm relay list`** shows everyone allowed, one line each: `not paired`, `online since 3 min ago
+  · v0.28.0`, or `offline · last seen 2 h ago (the connection dropped (network or sleep)) · v0.27.0`.
+  The running relay records each worker's connection in `relay.db` (the `workers` table: online,
+  since, last pong, version, protocol, why it closed). Close reasons: the worker stopped, the
+  connection dropped, stopped answering pings, replaced by a newer connection, key revoked, unpaired
+  by its owner, a different machine was paired, the relay restarted. It answers "is the relay down,
+  or just my machine?" without reading anyone's logs. Workers send their version in the
+  `x-worker-version` header; older ones send none and show without it.
+- **`pnpm relay audit [n]`** lists the latest admin changes, newest first: allow and revoke (by
+  `admin`, the command line), pair and unpair (by the person, from their DM), pause and resume. It
+  records who, what and when, plus a short note (a pause's reason, "replaced the machine paired
+  before"). Never a key, a code or message text.
+- **`pnpm relay pause <channel ID | all> [reason]`** holds back new requests there: the sender gets a
+  private note saying requests are paused (with the reason) and nothing reaches their worker. Runs
+  already going carry on, and a lone `stop` still goes through. Buttons (a link prompt's Build it)
+  aren't held back. **`pnpm relay resume <channel ID | all>`** undoes it. No pairing, allow-list
+  entry or run is touched, so it's safe to use while sorting out a noisy channel.
+
 ## Keys and connections
 
 - The relay stores key hashes, allowed Slack IDs and pairing codes in SQLite (`relay.db`).
@@ -312,7 +362,21 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   normal `request` and the worker sees its thread is running. If thread replies without an @ come
   back (back burner), the relay will need to learn which threads are running.
 - **Close codes:** 4001 code expired (reconnect for a new one), 4002 replaced by a newer
-  connection, 4003 revoked or unpaired (the worker stops).
+  connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's protocol is too old
+  (the worker stops and says to update it).
+- **Protocol revisions** (`PROTOCOL` in `src/shared/protocol.ts`): one integer, separate from the
+  release version, since most releases change nothing on the wire. `speaks` is the newest
+  revision the code implements, `accepts` the oldest a peer may speak. The worker sends its
+  `speaks` in the `x-relay-protocol` header when it connects; the relay sends its own in `hello`.
+  Each side refuses a peer below its `accepts`: the relay closes with 4004 before pairing, and the
+  worker stops on `hello`. A peer from before revisions sends none and counts as 1. Revision 2
+  added the `run_retry` button, `/ready` and `GET /me`; a worker connected to a revision-1 relay
+  leaves the Retry button off (that relay would refuse the whole post) and says so once in its log
+  (`REVISION` in protocol.ts). When a change
+  needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
+  teammates update their workers at different times, a relay sending something new should check the
+  worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:
+  the first change that does should store it with the connection.
 - Both sides use the `ws` package (Node's built-in WebSocket client can't send the
   `Authorization` header).
 
@@ -339,7 +403,9 @@ connection drops (their 2 minutes start then), so a reconnect doesn't lose messa
 
 Every worker's calls share one app's Slack quota. `conversations.history` is Tier 3 (about 50 a
 minute). That's fine for 5–6 people, and forwarding only the sender's own triggered messages keeps
-traffic low. Bolt's client already retries on `ratelimited`. At about 80 people the relay will
+traffic low. Bolt's client already retries on `ratelimited`. While it waits it holds back every
+Slack call, so the log says when that starts (which call, how long) and when it ends
+(`logRateLimits` in `src/slack/transport.ts`); otherwise a long wait looks like a broken bot. At about 80 people the relay will
 probably need to cache history and members; that stays inside the relay, with no worker changes.
 
 ## Config
@@ -423,7 +489,11 @@ change).
   keeps every pairing. The relay still reads the old `~/.slacko-relay/relay.db` if that's the only
   one (`RELAY_DB` overrides both).
 - After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`.
-- Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok`.
+- Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok` (the process
+  answers). `/ready` says whether it can do its job: `200` with
+  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3}`, or `503` while the Slack
+  connection is down or the database can't be read. The worker count is for information only: one
+  person's laptop being asleep doesn't make the relay unready. It names no one.
 - Manage these services only by label. T3 Code runs its own `cloudflared`, so never kill
   cloudflared by name.
 

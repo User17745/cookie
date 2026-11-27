@@ -2,6 +2,8 @@
 //
 //   node src/index.ts          run (relay mode when RELAY_URL is set, otherwise standalone)
 //   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this)
+//   node src/index.ts --doctor check this machine's worker (read only) and say what to fix
+//   node src/index.ts --cleanup [--days N] [--yes]   preview (then remove) old inbox and outputs files
 //
 // Settings come from WORKER_ENV_FILE (default .env in the worker's home, see brand.ts), then the repo's .env.
 import { existsSync, readFileSync } from "node:fs";
@@ -17,7 +19,7 @@ import { T3Activity } from "./agent/t3-activity.ts";
 import { Store } from "./store/db.ts";
 import { Supervisor } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
-import { BoltTransport } from "./slack/transport.ts";
+import { BoltTransport, logRateLimits } from "./slack/transport.ts";
 import { Worker, repeat } from "./worker/worker.ts";
 import { GithubWatcher } from "./github/watcher.ts";
 import { GhCli } from "./github/gh.ts";
@@ -25,12 +27,15 @@ import { GithubApp } from "./github/app.ts";
 import { GithubStore } from "./github/store.ts";
 import { combineHooks } from "./runs/supervisor.ts";
 import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
-import { Batcher, decide, mentionAddedByEdit } from "./shared/router.ts";
-import { pickMessage } from "./shared/protocol.ts";
+import { Batcher, decide, mentionAddedByEdit, SeenEvents } from "./shared/router.ts";
+import { PROTOCOL, REVISION, pickMessage } from "./shared/protocol.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.ts";
 import { stripMention } from "./shared/router.ts";
 import { JiraBridge } from "./jira/bridge.ts";
 import { JiraCli } from "./jira/cli.ts";
+import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
+import { otherWork, plainHome } from "./worker/home.ts";
+import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The old home (before the rename) is read last, so an install the installer hasn't moved yet still starts.
@@ -92,7 +97,8 @@ function githubApp(cfg: Config): GithubApp | undefined {
 }
 
 /** Wires the parts that are the same in both modes. */
-function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false, widgets = false) {
+function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false, widgets = false, relayProtocol: number = PROTOCOL.speaks) {
+  const retry = relayProtocol >= REVISION.retryButton;
   const store = new Store(cfg.dbPath);
   const gh = new GhCli(ghBin, undefined, cfg.github.account, githubApp(cfg), (msg, err) => log(msg, err));
   const prState = prStateVia(gh);
@@ -120,7 +126,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       prChanged: async (row, state) => jira?.hooks().prChanged?.(row, state),
     },
   );
-  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, widgets: () => widgets, hooks });
+  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, widgets: () => widgets, retryButton: () => retry, hooks });
   const gstore = cfg.github.enabled ? new GithubStore(cfg.dbPath) : null;
   if (cfg.github.enabled) {
     github = new GithubWatcher({
@@ -145,6 +151,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       ownerId: () => identity().ownerId,
       redact: !!cfg.relayUrl,
       widgets: () => widgets,
+      otherWork: () => otherWork(store, Date.now(), widgets, retry),
       // The GitHub card's CI and review line (its second line), shown on the Jira card too.
       prLine: (id) => gstore?.watch(id)?.cardText?.split("\n")[1],
     });
@@ -178,11 +185,6 @@ function startGithub(cfg: Config, github: GithubWatcher | null): void {
   polls.push(repeat(() => github.poll(), cfg.github.pollMs, { onError: (err) => log("GitHub poll failed", err) }));
 }
 
-/** The Home tab of a worker without Jira: says what the tab is for. */
-function plainHome() {
-  return { title: brand.name, sections: [], note: `Your tickets show here once Jira is turned on for your ${brand.name} (docs/JIRA.md). Everything else works from Slack messages.` };
-}
-
 /** Polls Jira on its own timer, so a slow Jira never holds up Slack replies. */
 function startJira(jira: JiraBridge | null, cfg: Config): void {
   if (!jira || !cfg.jira) return;
@@ -203,6 +205,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
   let identity = { botUserId: "", ownerId: "" };
   let parts: ReturnType<typeof buildWorker> | null = null;
   let started = false;
+  let widgetsOn = false;
+  let relayProtocol = 1;
 
   const client = new RelayClient({
     url: cfg.relayUrl!,
@@ -222,7 +226,10 @@ async function runRelayMode(cfg: Config): Promise<void> {
       }
       if (started) return;
       started = true;
-      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, !!hello.features.widgets);
+      widgetsOn = !!hello.features.widgets;
+      relayProtocol = hello.protocol;
+      if (relayProtocol < PROTOCOL.speaks) log(`the relay speaks protocol ${relayProtocol} (this worker ${PROTOCOL.speaks}): newer buttons are left off until it's updated`);
+      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, widgetsOn, relayProtocol);
       await parts.supervisor.recover();
       startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
@@ -232,16 +239,20 @@ async function runRelayMode(cfg: Config): Promise<void> {
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
     // Buttons: GitHub's (the PR card and pings) and Jira's; the Home tab is Jira's.
     onAction: (event) =>
-      void (event.action === "run_stop" ? parts?.worker.onStopButton(event) : GithubWatcher.handles(event.action) ? parts?.github?.onAction(event) : parts?.jira?.onAction(event)),
-    onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome()).catch(() => {})),
+      void (event.action === "run_stop" || event.action === "run_retry"
+        ? parts?.worker.onTurnButton(event)
+        : GithubWatcher.handles(event.action)
+          ? parts?.github?.onAction(event)
+          : parts?.jira?.onAction(event)),
+    onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome(otherWork(parts.store, Date.now(), widgetsOn, relayProtocol >= REVISION.retryButton))).catch(() => {})),
     onRequest: (req, saved) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.
       if (!parts) return log("request arrived before hello; ignored");
       // Acknowledged once saved, so a crash while picking it up doesn't lose it (the relay resends).
       return parts.worker.handle(req, saved);
     },
-    onFatal: (why) => {
-      console.error(`${brand.tag} stopping: ${why}. Run \`node src/index.ts --pair\` to pair again.`);
+    onFatal: (why, pairAgain) => {
+      console.error(`${brand.tag} stopping: ${why}.${pairAgain ? " Run `node src/index.ts --pair` to pair again." : ""}`);
       // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
       // (saved) before the process ends.
       void shutdown("relay closed the connection", pairOnly ? 1 : 0);
@@ -261,6 +272,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
 
 async function runStandalone(cfg: Config): Promise<void> {
   const app = new bolt.App({ token: cfg.slackBotToken, appToken: cfg.slackAppToken, socketMode: true, logLevel: bolt.LogLevel.INFO });
+  logRateLimits(app.client, (m) => log(m));
   const transport = new BoltTransport(app.client, { username: cfg.displayName, iconUrl: cfg.iconUrl });
   const auth = await app.client.auth.test();
   const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };
@@ -280,7 +292,10 @@ async function runStandalone(cfg: Config): Promise<void> {
   let n = 0;
   const batcher = new Batcher(cfg.burstQuietMs, (_owner, trigger, messages) => void worker.handle({ id: `local-${++n}`, trigger, messages }));
 
-  app.event("message", async ({ event }) => {
+  const events = new SeenEvents();
+  app.event("message", async ({ event, body }) => {
+    // Slack can deliver one event twice (a retry, a reconnect); a repeat is dropped.
+    if (!events.first((body as { event_id?: string }).event_id)) return;
     const raw = event as unknown as Record<string, unknown>;
     // A tag added by editing counts as sent now (see the relay for the same rule).
     const edited = mentionAddedByEdit(raw, identity.botUserId);
@@ -325,8 +340,40 @@ async function shutdown(signal: string, code = 0): Promise<void> {
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
-if (!pairOnly) checkSkill();
-(config.relayUrl ? runRelayMode(config) : runStandalone(config)).catch((err) => {
-  console.error(`${brand.tag} failed to start`, err);
-  process.exit(1);
-});
+/** `--doctor`: a read-only check of this worker; exits 1 when something needs fixing. */
+async function doctor(cfg: Config): Promise<void> {
+  const exec: DoctorExec = (bin, args) =>
+    new Promise((resolve) => execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : "")) })));
+  // Read, never created: the doctor changes nothing.
+  const key = cfg.relayUrl && existsSync(cfg.keyFile) ? readFileSync(cfg.keyFile, "utf8").trim() || undefined : undefined;
+  const checks = await runDoctor({ config: cfg, exec, key, ghBin, fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(10_000) }) });
+  console.log(formatDoctor(checks));
+  process.exit(checks.some((c) => c.status === "fail") ? 1 : 0);
+}
+
+/** `--cleanup`: previews old inbox and outputs files; `--yes` removes them. */
+function cleanup(cfg: Config): void {
+  const i = process.argv.indexOf("--days");
+  const days = i > 0 ? Number(process.argv[i + 1]) : DEFAULT_RETENTION_DAYS;
+  if (!Number.isFinite(days) || days < 1) {
+    console.error("--days needs a whole number of days, 1 or more");
+    process.exit(1);
+  }
+  const store = new Store(cfg.dbPath);
+  const items = planCleanup(cfg.workspace, store, days);
+  const yes = process.argv.includes("--yes");
+  console.log(formatPlan(items, days, yes ? applyCleanup(items) : undefined));
+  store.close();
+}
+
+if (process.argv.includes("--doctor")) {
+  void doctor(config);
+} else if (process.argv.includes("--cleanup")) {
+  cleanup(config);
+} else {
+  if (!pairOnly) checkSkill();
+  (config.relayUrl ? runRelayMode(config) : runStandalone(config)).catch((err) => {
+    console.error(`${brand.tag} failed to start`, err);
+    process.exit(1);
+  });
+}

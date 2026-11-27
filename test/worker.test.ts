@@ -1,15 +1,17 @@
 import { existsSync, mkdirSync, mkdtempSync, statSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BARE_TAG, Worker, repeat } from "../src/worker/worker.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
-import { retryable, slackErrorCode, type SlackTransport } from "../src/slack/transport.ts";
+import { logRateLimits, retryable, slackErrorCode, type SlackTransport } from "../src/slack/transport.ts";
+import { EventEmitter } from "node:events";
 import { Store } from "../src/store/db.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
 import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
 import { botAuthor } from "../src/slack/adapter.ts";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
+import { CLOSE, PROTOCOL, PROTOCOL_HEADER } from "../src/shared/protocol.ts";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { loadConfig, defaultT3Bin } from "../src/config.ts";
 import { winQuote } from "../src/agent/t3.ts";
@@ -40,6 +42,7 @@ function setup(opts: { dmSessionMs?: number; now?: () => number; command?: never
     submitFollowUp: async (...args: unknown[]) => void calls.push({ kind: "followUp", args }),
     retry: async (...args: unknown[]) => void calls.push({ kind: "retry", args }),
     stop: async (...args: unknown[]) => void calls.push({ kind: "stop", args }),
+    onTurnButton: async (...args: unknown[]) => void calls.push({ kind: "turn", args }),
     progressFor: async () => "⏳ progress",
   } as unknown as Supervisor;
   const worker = new Worker({
@@ -60,6 +63,29 @@ describe("Worker", () => {
     const { worker, calls } = setup();
     await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", user: "U0000009", text: "do my thing", ts: "1700000000.000001" }] });
     expect(calls).toEqual([]);
+  });
+
+  it("tells the owner and the agent which of the owner's files didn't come through, and why", async () => {
+    const { t, worker, calls } = setup();
+    const big = { id: "F0000001", name: "huge.mov", size: 60 * 1024 * 1024 };
+    const broken = { id: "F0000002", name: "shot.png", size: 10 };
+    await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> see these", ts: "1700000000.000001", files: [big, broken] }] });
+    const req = calls[0]!.args[0] as { messages: string[]; attachments: string[]; missed: string };
+    // Kept out of the owner's words (Jira and GitHub copy those onward); the prompt says it.
+    expect(req.messages).toEqual(["see these"]);
+    expect(req.missed).toBe("`huge.mov` (over 50 MB), `shot.png` (the download failed)");
+    expect(req.attachments).toEqual([]);
+    const note = t.calls.find((c) => c.method === "chat.postMessage")!;
+    expect(note.args).toMatchObject({ channel: "C0000001", thread_ts: "1700000000.000001" });
+    expect(note.args.text).toBe("Heads-up: I couldn't get `huge.mov` (over 50 MB), `shot.png` (the download failed), so I'm going ahead without them. Re-send smaller files or a link if they matter.");
+  });
+
+  it("says nothing extra when every file came through", async () => {
+    const { t, worker, calls } = setup();
+    t.download = async () => true;
+    await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> see this", ts: "1700000000.000001", files: [{ id: "F0000003", name: "ok.png", size: 10 }] }] });
+    expect(calls[0]!.args[0]).toMatchObject({ messages: ["see this"], missed: undefined });
+    expect(t.calls.some((c) => c.method === "chat.postMessage")).toBe(false);
   });
 
   it("starts a new request with the @mention stripped and the batch in order", async () => {
@@ -717,6 +743,74 @@ describe("relay client connection handling", () => {
   });
 });
 
+describe("relay client protocol revision", () => {
+  /** A fake relay that runs `onConnection` for each worker, recording the revision header it sent. */
+  async function fakeRelay(onConnection: (ws: WebSocket) => void) {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => wss.once("listening", r));
+    const sent: Array<string | undefined> = [];
+    wss.on("connection", (ws, req) => {
+      sent.push(req.headers[PROTOCOL_HEADER] as string | undefined);
+      onConnection(ws);
+    });
+    return { wss, sent, url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}` };
+  }
+
+  it("sends its revision, and stops (without a pairing hint) on a relay older than it accepts", async () => {
+    const relay = await fakeRelay((ws) => ws.send(JSON.stringify({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" }, protocol: PROTOCOL.accepts - 1 })));
+    const fatal: Array<[string, boolean]> = [];
+    let hellos = 0;
+    const client = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => hellos++, onPairCode: () => {}, onRequest: () => {}, onFatal: (why, pairAgain) => fatal.push([why, pairAgain]), log: () => {} });
+    client.start();
+    try {
+      const end = Date.now() + 3000;
+      while (!fatal.length && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(relay.sent).toEqual([String(PROTOCOL.speaks)]);
+      expect(fatal).toHaveLength(1);
+      expect(fatal[0]![0]).toContain("update it");
+      expect(fatal[0]![1]).toBe(false);
+      expect(hellos).toBe(0);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(relay.sent).toHaveLength(1); // stopped: no reconnect
+    } finally {
+      client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("takes a hello without a revision (a relay from before revisions) as revision 1", async () => {
+    const relay = await fakeRelay((ws) => ws.send(JSON.stringify({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" } })));
+    let hellos = 0;
+    const client = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => hellos++, onPairCode: () => {}, onRequest: () => {}, log: () => {} });
+    client.start();
+    try {
+      const end = Date.now() + 3000;
+      while (!hellos && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(hellos).toBe(1);
+    } finally {
+      client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("stops without reconnecting when the relay closes it as outdated", async () => {
+    const relay = await fakeRelay((ws) => ws.close(CLOSE.outdated, "protocol 1 is too old; this relay accepts 2 and up"));
+    const fatal: Array<[string, boolean]> = [];
+    const client = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: () => {}, onFatal: (why, pairAgain) => fatal.push([why, pairAgain]), log: () => {} });
+    client.start();
+    try {
+      const end = Date.now() + 3000;
+      while (!fatal.length && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(fatal).toEqual([[expect.stringContaining("accepts 2 and up"), false]]);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(relay.sent).toHaveLength(1);
+    } finally {
+      client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+});
+
 describe("relay client handshake", () => {
   it("gives up on a connect that never completes, and tries again", async () => {
     // Accepts the TCP connection, then never answers the WebSocket upgrade.
@@ -739,24 +833,103 @@ describe("relay client handshake", () => {
   });
 });
 
-describe("Worker.onStopButton", () => {
-  it("stops the owner's own request, the same as replying stop", async () => {
+describe("Worker.onTurnButton", () => {
+  it("passes the owner's own Stop to the supervisor with the turn it was made for", async () => {
     const stopped: string[] = [];
     const { worker, store, calls } = setup({ onStop: (row) => void stopped.push(row.id) });
     const row = store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null });
-    await worker.onStopButton({ action: "run_stop", ref: `run:${row.id}`, channel: "C0000001", ts: "1.5" });
+    await worker.onTurnButton({ action: "run_stop", ref: `run:${row.id}:0`, channel: "C0000001", ts: "1.5" });
     expect(stopped).toEqual(["r1"]);
-    expect(calls).toEqual([{ kind: "stop", args: [expect.objectContaining({ id: "r1" })] }]);
+    expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 0] }]);
   });
 
-  it("ignores someone else's request, another channel, or a bad ref", async () => {
+  it("doesn't pause GitHub's fixes for a Stop from an earlier turn, and still lets the supervisor say so", async () => {
+    const stopped: string[] = [];
+    const { worker, store, calls } = setup({ onStop: (row) => void stopped.push(row.id) });
+    store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null, turns: 2 });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:r1:1", channel: "C0000001" });
+    expect(stopped).toEqual([]);
+    expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 1] }]);
+  });
+
+  it("treats a Stop made before turns were tracked (run:<id>) as the current turn, and routes Retry", async () => {
+    const { worker, store, calls } = setup();
+    store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null, turns: 3 });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:r1" });
+    await worker.onTurnButton({ action: "run_retry", ref: "retry:r1:3" });
+    expect(calls.map((c) => c.args.slice(1))).toEqual([["run", 3], ["retry", 3]]);
+  });
+
+  it("ignores someone else's request, another channel, a mismatched or bad ref", async () => {
     const { worker, store, calls } = setup();
     store.create({ id: "theirs", channel: "C0000001", threadTs: "1.0", requesterId: "U0000009", requesterName: "B", channelKind: "channel", channelName: null, permalink: null });
     store.create({ id: "r1", channel: "C0000001", threadTs: "2.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null });
-    await worker.onStopButton({ action: "run_stop", ref: "run:theirs" });
-    await worker.onStopButton({ action: "run_stop", ref: "run:r1", channel: "C0000002" });
-    await worker.onStopButton({ action: "run_stop", ref: "gh:r1:7" });
-    await worker.onStopButton({ action: "run_stop", ref: "run:nope" });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:theirs:0" });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:r1:0", channel: "C0000002" });
+    await worker.onTurnButton({ action: "run_stop", ref: "gh:r1:7" });
+    await worker.onTurnButton({ action: "run_stop", ref: "retry:r1:0" });
+    await worker.onTurnButton({ action: "run_stop", ref: "run:nope:0" });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("DM usage", () => {
+  it("`usage` reports this worker's own turns by model, unknown tokens as unknown, and starts nothing", async () => {
+    let now = 100 * 24 * 3600_000;
+    const { t, worker, store, calls } = setup({ now: () => now });
+    store.recordTurn({ requestId: "a", turn: 1, model: "claude-opus-5-5", durationMs: 30 * 60_000, inputTokens: 12_000, cacheReadTokens: 400_000, outputTokens: 3_000 });
+    store.recordTurn({ requestId: "a", turn: 2, model: "claude-opus-5-5", durationMs: 30 * 60_000 });
+    now += 10 * 24 * 3600_000;
+    store.recordTurn({ requestId: "b", turn: 1, model: "gpt-6.2-sol", durationMs: 5 * 60_000 });
+    await worker.handle({ id: "u", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "usage", ts: "1700000000.000001" }] });
+    expect(calls).toEqual([]);
+    expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).toBe(
+      [
+        "*Last 7 days:* 1 turn, 5 min of agent time",
+        "• gpt-6.2-sol: 1 · tokens unknown",
+        "*Last 30 days:* 3 turns, 1.1 h of agent time",
+        "• claude-opus-5-5: 2 · 412k in · 3k out (1 without figures)",
+        "• gpt-6.2-sol: 1 · tokens unknown",
+        "_From your own machine's records. Token counts are what the agent reported, not a bill._",
+      ].join("\n"),
+    );
+  });
+
+  it("only in a DM, and only on its own", async () => {
+    const { worker, calls } = setup();
+    await worker.handle({ id: "u", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> usage", ts: "1700000000.000001" }] });
+    await worker.handle({ id: "v", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "usage of the API in prod?", ts: "1700000001.000001" }] });
+    expect(calls.map((c) => c.kind)).toEqual(["new", "new"]);
+  });
+});
+
+describe("DM fresh start", () => {
+  const dm = (text: string, ts: string) => ({ id: ts, trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text, ts }] });
+
+  it("`new` ends the DM conversation in progress, so the next message starts a new agent thread", async () => {
+    let now = 1_000_000;
+    const { t, worker, store, calls } = setup({ dmSessionMs: 30 * 60_000, now: () => now });
+    store.create({ id: "chat", channel: "D0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "dm", channelName: null, permalink: null, status: "done" });
+    await worker.handle(dm("new", "1700000001.000001"));
+    expect(store.get("chat")!.sessionClosed).toBe(1);
+    expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).toContain("Fresh start");
+    now += 60_000;
+    await worker.handle(dm("what's on my calendar?", "1700000002.000001"));
+    expect(calls.map((c) => c.kind)).toEqual(["new"]);
+  });
+
+  it("only on its own, at the top level of a DM: 'new feature for X' is a request", async () => {
+    const { worker, store, calls } = setup({ dmSessionMs: 30 * 60_000 });
+    store.create({ id: "chat", channel: "D0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "dm", channelName: null, permalink: null, status: "done" });
+    await worker.handle(dm("new feature for the footer", "1700000003.000001"));
+    expect(store.get("chat")!.sessionClosed).toBe(0);
+    expect(calls.map((c) => c.kind)).toEqual(["followUp"]);
+  });
+
+  it("says it's already fresh when there's nothing to end", async () => {
+    const { t, worker, calls } = setup({ dmSessionMs: 30 * 60_000 });
+    await worker.handle(dm("new chat", "1700000004.000001"));
+    expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).toContain("Already fresh");
     expect(calls).toEqual([]);
   });
 });
@@ -798,5 +971,60 @@ describe("SlackAdapter.conversation", () => {
     // Inside a thread the replies are shown, so no marker.
     const inThread = await slack.conversation("D0000001", "1700000009.000000", "1700000002.000000", "Slacko");
     expect(inThread.chat[0]!.text).not.toContain("in its thread");
+    expect(top.history).toBeUndefined();
+    expect(inThread.history).toBeUndefined();
+  });
+
+  it("says when Slack couldn't be read, or had more than was read", async () => {
+    const t = new FakeTransport();
+    let mode: "fail" | "more" = "fail";
+    let pages = 0;
+    t.call = async (method: string): Promise<any> => {
+      if (method === "users.info") return { user: { profile: { display_name: "Priya" } } };
+      if (mode === "fail") throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+      if (method === "conversations.history") return { messages: [{ ts: "1700000001.000000", user: OWNER, text: "recent" }], has_more: true };
+      // A thread of over 1000 replies: every page says there's another.
+      pages++;
+      return { messages: Array.from({ length: 200 }, (_, i) => ({ ts: `1700000000.${String(pages * 1000 + i).padStart(6, "0")}`, user: OWNER, text: "x" })), response_metadata: { next_cursor: "more" } };
+    };
+    const slack = new SlackAdapter(t);
+    expect(await slack.conversation("C1", "1700000009.000000", null, "Slacko")).toEqual({ chat: [], files: [], history: "unavailable" });
+    mode = "more";
+    const channel = await slack.conversation("C1", "1700000009.000000", null, "Slacko");
+    expect(channel.history).toBe("partial");
+    expect(channel.chat).toHaveLength(1);
+    const thread = await slack.conversation("C1", "1700000009.000000", "1700000000.000000", "Slacko");
+    expect(thread.history).toBe("partial");
+    expect(pages).toBe(5);
+  });
+});
+
+describe("logRateLimits", () => {
+  it("logs when Slack rate-limits a call and once when the longest wait ends", () => {
+    vi.useFakeTimers();
+    try {
+      const client = new EventEmitter();
+      const logs: string[] = [];
+      logRateLimits(client as never, (m) => logs.push(m), () => Date.now());
+      client.emit("rate_limited", 30, { url: "https://slack.com/api/conversations.history" });
+      vi.advanceTimersByTime(10_000);
+      // A second limit during the wait, ending later: the end moves, and is logged once.
+      client.emit("rate_limited", 40, { url: "https://slack.com/api/chat.postMessage" });
+      // One ending sooner doesn't move it back.
+      client.emit("rate_limited", 5, { url: "https://slack.com/api/reactions.add" });
+      expect(logs).toEqual([
+        "Slack rate-limited conversations.history: every Slack call waits 30 s",
+        "Slack rate-limited chat.postMessage: every Slack call waits 40 s",
+        "Slack rate-limited reactions.add: every Slack call waits 5 s",
+      ]);
+      vi.advanceTimersByTime(39_000);
+      expect(logs).toHaveLength(3);
+      vi.advanceTimersByTime(1_000);
+      expect(logs.at(-1)).toBe("Slack calls are going through again after the rate limit");
+      vi.advanceTimersByTime(60_000);
+      expect(logs).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

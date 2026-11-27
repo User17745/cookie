@@ -97,6 +97,14 @@ describe("prompts", () => {
     expect(p).not.toContain("Attached files");
   });
 
+  it("doesn't call unreadable or cut-short history an empty conversation", () => {
+    const unread = buildInitialPrompt({ ...ctx, transcript: [], history: "unavailable" });
+    expect(unread).toContain("Here's my slack chat transcript:\n(I couldn't load the earlier messages from Slack. If they matter, ask me.)");
+    expect(unread).not.toContain("(no earlier messages)");
+    const cut = buildInitialPrompt({ ...ctx, transcript: [{ who: "Priya (U1)", text: "latest" }], history: "partial" });
+    expect(cut).toContain("Here's my slack chat transcript:\n(Only the latest messages are here; there are earlier ones. If they matter, ask me.)\nPriya (U1): latest");
+  });
+
   it("builds a follow-up with only the new messages and what others posted since", () => {
     const p = buildFollowUpPrompt({ ...ctx, messages: ["make it bigger"], attachments: [], transcript: [{ who: "Bhanu (U2)", text: "looks small" }] });
     expect(p.startsWith("Posted in the Slack thread since your last reply:\nBhanu (U2): looks small")).toBe(true);
@@ -122,6 +130,48 @@ describe("Slack blocks", () => {
     expect(chunks.length).toBeGreaterThan(1);
     expect(chunks.every((c) => c.length <= 2900)).toBe(true);
     expect(chunks.join("").replace(/\s/g, "").length).toBe(4500);
+  });
+
+  it("closes and reopens a code block split across sections, keeping its indentation", () => {
+    const code = Array.from({ length: 200 }, (_, i) => `  const line${i} = ${i};`);
+    const chunks = chunkText(`Here is the fix:\n\n\`\`\`ts\n${code.join("\n")}\n\`\`\`\n\nThat's it.`);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every((c) => c.length <= 2900)).toBe(true);
+    // Every section has balanced fences, and every one after the first reopens the same block.
+    for (const c of chunks) expect((c.match(/```/g) ?? []).length % 2).toBe(0);
+    for (const c of chunks.slice(1, -1)) expect(c.startsWith("```ts\n  const")).toBe(true);
+    // No code line is lost or loses its indentation.
+    const lines = chunks.join("\n").split("\n").filter((l) => l.includes("const line"));
+    expect(lines).toEqual(code);
+    expect(chunks.at(-1)!.endsWith("That's it.")).toBe(true);
+  });
+
+  it("always finishes on code with one long unbroken line, an opener with a space, or a huge opener", { timeout: 2000 }, () => {
+    const inputs = [
+      "```ts\n  " + "x".repeat(4000) + "\n```", // a space, then nothing to break at
+      "``` ts\n" + "y".repeat(4000) + "\n```", // a space inside the opener line
+    ];
+    // An opener line longer than a whole section can't stay whole: it just has to finish and fit.
+    expect(chunkText("```" + "z".repeat(3000) + "\n" + "w ".repeat(2000) + "\n```").every((c) => c.length <= 2900)).toBe(true);
+    // Random mixes of fences, spaces, newlines and long runs.
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const bits = ["\n```\n", "\n```ts\n", "\n``` js\n", "\n", " ", "\n\n", "a".repeat(700), "b", "  indented"];
+    for (let n = 0; n < 200; n++) inputs.push(Array.from({ length: 40 }, () => bits[Math.floor(rnd() * bits.length)]).join(""));
+    for (const input of inputs) {
+      const chunks = chunkText(input);
+      expect(chunks.every((c) => c.length <= 2900)).toBe(true);
+      // Nothing but whitespace and fence lines is added or lost.
+      const content = (s: string) => s.split("\n").filter((l) => !/^\s*```/.test(l)).join("").replace(/\s/g, "");
+      expect(content(chunks.join("\n"))).toBe(content(input));
+    }
+  });
+
+  it("splits text without code blocks as before", () => {
+    const words = Array.from({ length: 1200 }, (_, i) => `word${i}`).join(" ");
+    const chunks = chunkText(words);
+    expect(chunks.every((c) => c.length <= 2900 && !c.includes("```"))).toBe(true);
+    expect(chunks.join(" ")).toBe(words);
   });
 
   it("reads a private-value ask", () => {

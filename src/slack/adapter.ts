@@ -15,6 +15,16 @@ export interface LinkedMessage {
   replies: Array<{ who: string; text: string; files: SlackFileRef[] }>;
 }
 
+/** At most this many files are downloaded per batch, each up to MAX_DOWNLOAD bytes. */
+export const MAX_DOWNLOADS = 10;
+export const MAX_DOWNLOAD = 50 * 1024 * 1024;
+
+/** A file that wasn't downloaded: over the size limit, past the count limit, or the download failed. */
+export interface MissedFile {
+  name: string;
+  reason: "too_large" | "limit" | "failed";
+}
+
 export interface ChatLine {
   who: string;
   text: string;
@@ -136,21 +146,34 @@ export class SlackAdapter implements SlackPort {
 
   /**
    * Downloads files into `destDir` and returns their local paths. Skips anything over `maxBytes`
-   * and stops after 10 files.
+   * and stops after 10 files. Each file left out is added to `missed`, when given, with the reason,
+   * so the person and the agent can be told (see "attachment receipts" in docs/RELAY.md).
    */
-  async downloadFiles(files: SlackFileRef[], destDir: string, maxBytes = 50 * 1024 * 1024): Promise<string[]> {
+  async downloadFiles(files: SlackFileRef[], destDir: string, maxBytes = MAX_DOWNLOAD, missed?: MissedFile[]): Promise<string[]> {
     if (!files.length) return [];
     mkdirSync(destDir, { recursive: true });
     const saved: string[] = [];
-    for (const f of files.slice(0, 10)) {
-      if ((f.size ?? 0) > maxBytes) continue;
-      const safe = (f.name ?? f.id).replace(/[^\w.\- ]+/g, "_").slice(0, 120);
+    for (const [i, f] of files.entries()) {
+      const name = f.name ?? f.id;
+      if (i >= MAX_DOWNLOADS) {
+        missed?.push({ name, reason: "limit" });
+        continue;
+      }
+      if ((f.size ?? 0) > maxBytes) {
+        missed?.push({ name, reason: "too_large" });
+        continue;
+      }
+      const safe = name.replace(/[^\w.\- ]+/g, "_").slice(0, 120);
       const file = path.join(destDir, `${f.id}-${safe}`);
       try {
         if (await this.#t.download(f, file)) saved.push(file);
-        else console.warn(`${brand.tag} couldn't download ${f.name ?? f.id}`);
+        else {
+          console.warn(`${brand.tag} couldn't download ${name}`);
+          missed?.push({ name, reason: "failed" });
+        }
       } catch (err) {
-        console.warn(`${brand.tag} download failed for ${f.name ?? f.id}`, (err as Error).message);
+        console.warn(`${brand.tag} download failed for ${name}`, (err as Error).message);
+        missed?.push({ name, reason: "failed" });
       }
     }
     return saved;
@@ -205,7 +228,8 @@ export class SlackAdapter implements SlackPort {
     }
   }
 
-  async #allReplies(channel: string, ts: string): Promise<RawMessage[]> {
+  /** A thread's messages, up to 1000. `more`: the thread has more than were read. */
+  async #allReplies(channel: string, ts: string): Promise<{ messages: RawMessage[]; more: boolean }> {
     const messages: RawMessage[] = [];
     let cursor: string | undefined;
     do {
@@ -213,32 +237,36 @@ export class SlackAdapter implements SlackPort {
       messages.push(...(page?.messages ?? []));
       cursor = page?.response_metadata?.next_cursor || undefined;
     } while (cursor && messages.length < 1000);
-    return messages;
+    return { messages, more: !!cursor };
   }
 
   /**
    * The conversation the bot was called into, for the agent to read: the whole thread when called
    * in a thread, otherwise the channel's recent history (last 50 messages within 24 hours). Each
    * line carries the time, the author (name and Slack ID) and file names; files are returned too.
+   * `history` says when that isn't everything: "partial" when there were more messages than were
+   * read, "unavailable" when Slack couldn't be read at all (so an empty `chat` isn't taken to mean
+   * an empty conversation).
    */
   async conversation(
     channel: string,
     beforeTs: string,
     threadTs: string | null,
     botName: string,
-  ): Promise<{ chat: ChatLine[]; files: Array<SlackFileRef & { from: string; msgTs: string }> }> {
+  ): Promise<{ chat: ChatLine[]; files: Array<SlackFileRef & { from: string; msgTs: string }>; history?: "partial" | "unavailable" }> {
     try {
-      const raw: RawMessage[] = threadTs
+      const read: { messages: RawMessage[]; more: boolean } = threadTs
         ? await this.#allReplies(channel, threadTs)
-        : ((
-            await this.#t.call("conversations.history", {
+        : await this.#t
+            .call("conversations.history", {
               channel,
               latest: beforeTs,
               oldest: String(Number(beforeTs) - 24 * 3600),
               inclusive: false,
               limit: 50,
             })
-          )?.messages ?? []);
+            .then((page) => ({ messages: page?.messages ?? [], more: !!page?.has_more }));
+      const raw = read.messages;
       const messages = raw.filter((m) => m.ts && Number(m.ts) < Number(beforeTs)).sort((x, y) => Number(x.ts) - Number(y.ts));
       const chat: ChatLine[] = [];
       const files: Array<SlackFileRef & { from: string; msgTs: string }> = [];
@@ -257,9 +285,9 @@ export class SlackAdapter implements SlackPort {
         chat.push({ who, text: `[${time}] ${text}${names.length ? ` [files: ${names.join(", ")}]` : ""}${thread}`, ts: m.ts!, isBot: !!m.bot_id });
         for (const f of mfiles) files.push({ ...f, from: `${who} at ${time}`, msgTs: m.ts! });
       }
-      return { chat, files };
+      return { chat, files, ...(read.more ? { history: "partial" as const } : {}) };
     } catch {
-      return { chat: [], files: [] };
+      return { chat: [], files: [], history: "unavailable" };
     }
   }
 

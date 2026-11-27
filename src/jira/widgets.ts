@@ -161,6 +161,12 @@ export function card(c: CardInput): { text: string; widget: Widget } {
   };
 }
 
+/** A Home line for a conversation that isn't a ticket (src/worker/home.ts). */
+export interface HomeLine {
+  text: string;
+  widget?: Widget;
+}
+
 export interface HomeItem {
   key: string;
   url: string;
@@ -170,19 +176,24 @@ export interface HomeItem {
   widget?: Widget;
 }
 
-/** The Home tab: what's waiting on the owner, what's running, and recent tickets. */
-export function homeSpec(h: { waiting: HomeItem[]; running: HomeItem[]; recent: HomeItem[]; otherRunning: number }): HomeSpec {
+/**
+ * The Home tab: what's waiting on the owner, what's running, and recent work. Tickets first, then
+ * the owner's other conversations (`other`, from src/worker/home.ts) under the same headings.
+ */
+export function homeSpec(h: { waiting: HomeItem[]; running: HomeItem[]; recent: HomeItem[]; otherRunning: number; other?: { waiting: HomeLine[]; running: HomeLine[]; recent: HomeLine[] } }): HomeSpec {
   const item = (i: HomeItem) => ({
     text: `*<${i.url}|${i.key}>* · ${i.summary}${i.permalink ? ` · <${i.permalink}|thread>` : ""}\n${i.line}`,
     ...(i.widget ? { widget: i.widget } : {}),
   });
+  const o = h.other;
   return {
-    title: "Your tickets",
+    title: o ? "Your work" : "Your tickets",
     sections: [
-      { title: "⏳ Waiting on you", empty: "Nothing waiting on you.", items: h.waiting.map(item) },
-      { title: "⚙️ Running", empty: "Nothing running.", items: h.running.map(item) },
-      { title: "🗂️ Recent", empty: "No other tickets in the last 7 days.", items: h.recent.map(item) },
+      { title: "⏳ Waiting on you", empty: "Nothing waiting on you.", items: [...h.waiting.map(item), ...(o?.waiting ?? [])] },
+      { title: "⚙️ Running", empty: "Nothing running.", items: [...h.running.map(item), ...(o?.running ?? [])] },
+      { title: "🗂️ Recent", empty: o ? "Nothing in the last 7 days." : "No other tickets in the last 7 days.", items: [...h.recent.map(item), ...(o?.recent ?? [])].slice(0, 12) },
     ],
-    note: jiraLines.homeNote(h.otherRunning),
+    // With the other conversations listed, they needn't be counted.
+    note: jiraLines.homeNote(o ? 0 : h.otherRunning),
   };
 }

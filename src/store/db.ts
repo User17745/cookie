@@ -81,6 +81,8 @@ export interface RequestRow {
   jiraSigned: number;
   /** 1 while the current turn's reply should also go on the ticket (a Jira turn, or an answer to questions). */
   jiraPost: number;
+  /** 1 once the owner said `new` in the DM: a new top-level message there starts a fresh agent thread. */
+  sessionClosed: number;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -132,6 +134,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["jiraPost", "INTEGER NOT NULL DEFAULT 0"],
   ["error", "TEXT"],
   ["solo", "INTEGER NOT NULL DEFAULT 0"],
+  ["sessionClosed", "INTEGER NOT NULL DEFAULT 0"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
 ];
@@ -153,6 +156,9 @@ export interface TurnMetrics {
   durationMs?: number | null;
   prUrl?: string | null;
 }
+
+/** The columns the Home tab reads (see Store.homeRows). */
+export type HomeRow = Pick<RequestRow, "id" | "status" | "channelKind" | "channelName" | "permalink" | "prUrl" | "error" | "turns" | "turnStartedAt" | "updatedAt" | "requestText">;
 
 export type NewRequest = Pick<
   RequestRow,
@@ -246,6 +252,22 @@ export class Store {
       .run(...cols.map((c) => (m[c] ?? null) as string | number | null), this.#now());
   }
 
+  /**
+   * Turns since `sinceMs`, by model: how many, total time, and tokens where they were measured.
+   * `unmeasured` counts turns with no token figures (unknown, not zero).
+   */
+  usageSince(sinceMs: number): Array<{ model: string; turns: number; durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; unmeasured: number }> {
+    return this.#db
+      .prepare(
+        `SELECT COALESCE(model, 'unknown model') AS model, COUNT(*) AS turns, COALESCE(SUM(durationMs), 0) AS durationMs,
+                COALESCE(SUM(inputTokens), 0) AS inputTokens, COALESCE(SUM(outputTokens), 0) AS outputTokens,
+                COALESCE(SUM(cacheReadTokens), 0) AS cacheReadTokens,
+                SUM(CASE WHEN inputTokens IS NULL AND outputTokens IS NULL THEN 1 ELSE 0 END) AS unmeasured
+         FROM turn_metrics WHERE createdAt >= ? GROUP BY COALESCE(model, 'unknown model') ORDER BY turns DESC`,
+      )
+      .all(sinceMs) as never;
+  }
+
   /** Metrics rows for one request, oldest first (for inspection and tests). */
   turnMetrics(requestId: string): Array<TurnMetrics & { createdAt: number }> {
     return this.#db.prepare(`SELECT * FROM turn_metrics WHERE requestId = ? ORDER BY id`).all(requestId) as never;
@@ -308,6 +330,7 @@ export class Store {
       jiraQa: null,
       jiraSigned: 0,
       jiraPost: 0,
+      sessionClosed: 0,
       error: null,
       createdAt: now,
       updatedAt: now,
@@ -339,7 +362,7 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND (channelKind = 'dm' OR solo = 1) AND status != 'failed'
-         AND jiraKey IS NULL AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
+         AND jiraKey IS NULL AND sessionClosed = 0 AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 1`,
       )
       .get(requesterId, channel, sinceMs) as RequestRow | undefined;
   }
@@ -365,6 +388,19 @@ export class Store {
     return this.#db
       .prepare(`SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND status IN ('running','queued') ORDER BY updatedAt DESC LIMIT 1`)
       .get(requesterId, channel) as RequestRow | undefined;
+  }
+
+  /**
+   * Conversations that aren't Jira jobs, changed since `sinceMs`, newest first: only what the Home
+   * tab shows (no prompts), so publishing it stays cheap however long the history.
+   */
+  homeRows(sinceMs: number): HomeRow[] {
+    return this.#db
+      .prepare(
+        `SELECT id, status, channelKind, channelName, permalink, prUrl, error, turns, turnStartedAt, updatedAt, substr(requestText, 1, 200) AS requestText
+         FROM requests WHERE jiraKey IS NULL AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 200`,
+      )
+      .all(sinceMs) as unknown as HomeRow[];
   }
 
   countRunning(): number {

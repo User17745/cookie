@@ -1,0 +1,101 @@
+// `node src/index.ts --cleanup`: old files this worker made on disk, previewed first, removed on
+// `--yes`. Only the worker's own folders in the workspace: `inbox/` (Slack files downloaded for the
+// agent, unmasked) and `runs/<request>/` (each request's outputs folder). Nothing in Slack, Jira,
+// GitHub or T3 is touched, and a request that's still queued or running keeps its folder.
+import { readdirSync, rmSync, statSync } from "node:fs";
+import path from "node:path";
+import type { Store } from "../store/db.ts";
+
+export const DEFAULT_RETENTION_DAYS = 14;
+
+export interface CleanupItem {
+  path: string;
+  kind: "inbox" | "outputs";
+  bytes: number;
+  /** Last change, ms. */
+  at: number;
+}
+
+/** Bytes in a file or folder (folders summed; unreadable entries count as 0). */
+function sizeOf(p: string): number {
+  try {
+    const s = statSync(p);
+    if (!s.isDirectory()) return s.size;
+    return readdirSync(p).reduce((n, f) => n + sizeOf(path.join(p, f)), 0);
+  } catch {
+    return 0;
+  }
+}
+
+/** The newest change anywhere in a folder (a folder's own mtime misses edits deeper down). */
+function newest(p: string): number {
+  try {
+    const s = statSync(p);
+    if (!s.isDirectory()) return s.mtimeMs;
+    return readdirSync(p).reduce((m, f) => Math.max(m, newest(path.join(p, f))), s.mtimeMs);
+  } catch {
+    return Date.now();
+  }
+}
+
+/** What a cleanup would remove: entries older than `days`, never an active request's folder. */
+export function planCleanup(workspace: string, store: Pick<Store, "get">, days: number, now = Date.now()): CleanupItem[] {
+  const cutoff = now - days * 24 * 3600_000;
+  const items: CleanupItem[] = [];
+  const scan = (dir: string, kind: CleanupItem["kind"]) => {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const p = path.join(dir, name);
+      if (kind === "outputs") {
+        const status = store.get(name)?.status;
+        if (status === "running" || status === "queued") continue;
+      }
+      const at = newest(p);
+      if (at < cutoff) items.push({ path: p, kind, bytes: sizeOf(p), at });
+    }
+  };
+  scan(path.join(workspace, "inbox"), "inbox");
+  scan(path.join(workspace, "runs"), "outputs");
+  return items.sort((a, b) => a.at - b.at);
+}
+
+/** Removes what planCleanup listed. Returns how many entries went. */
+export function applyCleanup(items: CleanupItem[]): number {
+  let n = 0;
+  for (const it of items) {
+    try {
+      rmSync(it.path, { recursive: true, force: true });
+      n++;
+    } catch {
+      // Left for next time.
+    }
+  }
+  return n;
+}
+
+export function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(0)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+}
+
+/** The preview: how much of each kind would go, and how to go ahead. */
+export function formatPlan(items: CleanupItem[], days: number, applied?: number): string {
+  if (!items.length) return `Nothing older than ${days} days in the inbox or outputs folders.`;
+  const line = (kind: CleanupItem["kind"], label: string) => {
+    const of = items.filter((i) => i.kind === kind);
+    return of.length ? [`- ${label}: ${of.length} (${formatBytes(of.reduce((n, i) => n + i.bytes, 0))})`] : [];
+  };
+  return [
+    applied === undefined ? `Older than ${days} days, would be removed:` : `Removed ${applied} of ${items.length}, older than ${days} days:`,
+    ...line("inbox", "downloaded Slack files (inbox)"),
+    ...line("outputs", "request outputs folders (runs)"),
+    ...(applied === undefined ? ["", "Nothing in Slack, Jira, GitHub or T3 is touched. Run again with --yes to remove them."] : []),
+  ].join("\n");
+}

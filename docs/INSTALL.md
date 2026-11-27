@@ -139,6 +139,44 @@ node ~/.cookiebot/app/scripts/install.mjs --github-app-id 5938906 --github-app-k
 key, then run the command above with it. If the old machine was lost, delete its key on that page
 too. The App's install on your org belongs to the App, so nothing else needs redoing.
 
+## Something's not working: `doctor`
+
+```sh
+node ~/.cookiebot/app/src/index.ts --doctor
+```
+
+It checks this machine's worker and changes nothing: the version, the workspace folder, the key
+(and that only you can read it), the relay (up, and connected to Slack), whether this key is paired
+and a worker is connected with it now, the background service, T3 Code (running, and the workspace is
+a project), the team skills, and the `gh` and `jira` logins it uses. Anything that isn't right comes
+with the one thing to do next:
+
+```
+✅ Relay: https://cookie.example.com is up and connected to Slack
+❌ Pairing: paired, but no worker is connected with this key right now
+   → Start the background service (see Service below), or run `pnpm start`
+⚠️  Service: com.cookiebot.worker isn't loaded
+   → Re-run the installer, or run `pnpm start` in a terminal
+```
+
+It exits with 1 when something needs fixing. It asks the relay through `GET /me` with your key, so
+it doesn't take over your worker's connection. A relay older than this check can't answer that
+part; the doctor says so as a warning.
+
+## Clearing old files: `cleanup`
+
+```sh
+node ~/.cookiebot/app/src/index.ts --cleanup            # preview
+node ~/.cookiebot/app/src/index.ts --cleanup --yes      # remove
+node ~/.cookiebot/app/src/index.ts --cleanup --days 30  # keep a month
+```
+
+Two folders in your workspace grow with every request: `inbox/` (files downloaded from Slack for
+the agent, **not masked**) and `runs/<request>/` (each request's outputs folder). `cleanup` lists
+what hasn't changed in 14 days (or `--days`), with sizes, and removes it only with `--yes`. A
+request that's still queued or running keeps its folder, and nothing in Slack, Jira, GitHub or T3 is
+touched. `doctor` suggests it once the inbox holds more than 500 batches.
+
 ## Logs
 
 | OS | Where |

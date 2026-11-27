@@ -154,10 +154,60 @@ export const lines = {
   stopButton: "⏹️ Stop",
   stopConfirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" },
   openInT3: "Open in T3 ↗",
+  retryButton: "🔁 Retry",
+  staleStop: "That Stop button was for an earlier turn, so I didn't stop anything. Use the Stop on the latest status line, or reply `stop`.",
+  staleRetry: "That Retry button was for an earlier turn, and there's been more since, so I didn't replay it. Reply `retry` if the latest one failed.",
+  /** A DM fresh start: `new` on its own. */
+  freshStart: "Fresh start: your next message here begins a new conversation. The last one stays in T3 Code.",
+  nothingToRefresh: "Already fresh: your next message here begins a new conversation.",
+  /** Some of the owner's own attachments didn't come through; the agent is told the same. */
+  filesMissed: (list: string) => `Heads-up: I couldn't get ${list}, so I'm going ahead without ${list.includes(",") ? "them" : "it"}. Re-send smaller files or a link if they matter.`,
+  /** Files the agent made that couldn't be posted. */
+  mediaMissed: (list: string) => `I couldn't attach ${list} here. ${list.includes(",") ? "They're" : "It's"} in the outputs folder on your machine.`,
 } as const;
+
+type UsageRow = { model: string; turns: number; durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; unmeasured: number };
+
+const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+const hours = (ms: number) => (ms >= 3600_000 ? `${(ms / 3600_000).toFixed(1)} h` : `${Math.round(ms / 60_000)} min`);
+
+/**
+ * `usage` in a DM: this worker's own turns, from its local metrics. Token counts are what the
+ * agent's session logs reported; a subscription's tokens aren't a bill, and turns without figures
+ * are counted as unknown rather than zero.
+ */
+export function usageReport(periods: Array<{ label: string; rows: UsageRow[] }>): string {
+  const out: string[] = [];
+  for (const { label, rows } of periods) {
+    const turns = rows.reduce((n, r) => n + r.turns, 0);
+    if (!turns) {
+      out.push(`*${label}:* no turns yet.`);
+      continue;
+    }
+    const time = rows.reduce((n, r) => n + r.durationMs, 0);
+    out.push(`*${label}:* ${turns} ${turns === 1 ? "turn" : "turns"}, ${hours(time)} of agent time`);
+    for (const r of rows) {
+      const measured = r.turns - r.unmeasured;
+      const tok = measured ? `${tokens(r.inputTokens + r.cacheReadTokens)} in · ${tokens(r.outputTokens)} out` : "tokens unknown";
+      out.push(`• ${r.model}: ${r.turns} · ${tok}${measured && r.unmeasured ? ` (${r.unmeasured} without figures)` : ""}`);
+    }
+  }
+  out.push("_From your own machine's records. Token counts are what the agent reported, not a bill._");
+  return out.join("\n");
+}
+
+const MISSED_REASON = { too_large: "over 50 MB", limit: "only 10 files per message", failed: "the download failed" } as const;
+
+/** "`a.pdf` (over 50 MB), `b.png` (the download failed)", at most 8 named. The relay masks it like any post. */
+export function missedList(missed: ReadonlyArray<{ name: string; reason: keyof typeof MISSED_REASON | string }>): string {
+  const shown = missed.slice(0, 8).map((m) => `\`${m.name.replace(/`/g, "'").slice(0, 80)}\` (${MISSED_REASON[m.reason as keyof typeof MISSED_REASON] ?? m.reason})`);
+  return [...shown, ...(missed.length > 8 ? [`${missed.length - 8} more`] : [])].join(", ");
+}
 
 /** What the relay says. These come from the shared Slack app, not from anyone's worker. */
 export const relayLines = {
+  paused: (reason?: string) =>
+    `New requests are paused here for now${reason ? ` (${reason})` : ""}, so I haven't passed this on. Work already running carries on, and \`stop\` still works. Try again later.`,
   homeOffline: `Your agent's machine is offline, so there's nothing to show yet. This tab fills in once it's back.`,
   linkPrompt: (key: string) => `You linked *${key}*. Hand it to your agent?`,
   linkBuild: "Build it",

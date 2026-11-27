@@ -1,6 +1,6 @@
 {
   "name": "cookie",
-  "version": "0.26.5",
+  "version": "0.28.1",
   "private": true,
   "description": "Cookie: hands a conversation to your own coding agent on your own machine and posts its answer back. Starts with Slack; one relay routes each person's requests to their own worker.",
   "type": "module",
@@ -10,6 +10,8 @@
   "scripts": {
     "start": "node src/index.ts",
     "pair": "node src/index.ts --pair",
+    "doctor": "node src/index.ts --doctor",
+    "cleanup": "node src/index.ts --cleanup",
     "relay": "node src/relay/main.ts",
     "dev": "node --watch src/index.ts",
     "test": "vitest run",
