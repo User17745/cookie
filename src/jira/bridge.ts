@@ -38,6 +38,8 @@ export interface JiraBridgeDeps {
   ownerId: () => string;
   /** Relay mode: personal details are masked in Jira text, both ways, as Slack text is. */
   redact: boolean;
+  /** The owner's conversations that aren't Jira jobs, for the Home tab (src/worker/home.ts). */
+  otherWork?: () => { waiting: Array<{ text: string; widget?: Widget }>; running: Array<{ text: string; widget?: Widget }>; recent: Array<{ text: string; widget?: Widget }> } | undefined;
   /** Buttons, forms, the live card and the Home tab are on (the relay offers them). */
   widgets?: () => boolean;
   /** The GitHub card's CI and review line for a conversation's PR, when GitHub support has one. */
@@ -76,7 +78,7 @@ export class JiraBridge {
   #linksAt = 0;
 
   constructor(deps: JiraBridgeDeps) {
-    this.#d = { now: Date.now, log: (m, e) => console.log(`${brand.tag} jira: ${m}`, e ?? ""), widgets: () => false, prLine: () => undefined, ...deps };
+    this.#d = { now: Date.now, log: (m, e) => console.log(`${brand.tag} jira: ${m}`, e ?? ""), widgets: () => false, prLine: () => undefined, otherWork: () => undefined, ...deps };
   }
 
   #w(): boolean {
@@ -1079,7 +1081,8 @@ export class JiraBridge {
       }
     }
     const otherRunning = store.listByStatus("running").filter((r) => !r.jiraKey).length;
-    await this.#d.slack.publishHome(homeSpec({ waiting, running, recent: recent.slice(0, 10), otherRunning })).catch((err) => this.#d.log("couldn't publish the Home tab", err));
+    const other = this.#d.otherWork?.();
+    await this.#d.slack.publishHome(homeSpec({ waiting, running, recent: recent.slice(0, 10), otherRunning, ...(other ? { other } : {}) })).catch((err) => this.#d.log("couldn't publish the Home tab", err));
   }
 
   /** Stops every running or queued job on a ticket. */

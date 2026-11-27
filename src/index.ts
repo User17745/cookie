@@ -34,6 +34,7 @@ import { stripMention } from "./shared/router.ts";
 import { JiraBridge } from "./jira/bridge.ts";
 import { JiraCli } from "./jira/cli.ts";
 import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
+import { otherWork, plainHome } from "./worker/home.ts";
 import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -149,6 +150,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       ownerId: () => identity().ownerId,
       redact: !!cfg.relayUrl,
       widgets: () => widgets,
+      otherWork: () => otherWork(store, Date.now(), widgets),
       // The GitHub card's CI and review line (its second line), shown on the Jira card too.
       prLine: (id) => gstore?.watch(id)?.cardText?.split("\n")[1],
     });
@@ -176,11 +178,6 @@ function startGithub(cfg: Config, github: GithubWatcher | null): void {
   setInterval(() => void github.poll(), cfg.github.pollMs);
 }
 
-/** The Home tab of a worker without Jira: says what the tab is for. */
-function plainHome() {
-  return { title: brand.name, sections: [], note: `Your tickets show here once Jira is turned on for your ${brand.name} (docs/JIRA.md). Everything else works from Slack messages.` };
-}
-
 /** Polls Jira on its own timer, so a slow Jira never holds up Slack replies. */
 function startJira(jira: JiraBridge | null, cfg: Config): void {
   if (!jira || !cfg.jira) return;
@@ -202,6 +199,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
   let identity = { botUserId: "", ownerId: "" };
   let parts: ReturnType<typeof buildWorker> | null = null;
   let started = false;
+  let widgetsOn = false;
 
   const client = new RelayClient({
     url: cfg.relayUrl!,
@@ -221,7 +219,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
       }
       if (started) return;
       started = true;
-      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, !!hello.features.widgets);
+      widgetsOn = !!hello.features.widgets;
+      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, widgetsOn);
       await parts.supervisor.recover();
       startPolling(parts.supervisor, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
@@ -236,7 +235,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
         : GithubWatcher.handles(event.action)
           ? parts?.github?.onAction(event)
           : parts?.jira?.onAction(event)),
-    onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome()).catch(() => {})),
+    onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome(otherWork(parts.store, Date.now(), widgetsOn))).catch(() => {})),
     onRequest: (req) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.
       if (!parts) return log("request arrived before hello; ignored");

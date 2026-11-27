@@ -237,6 +237,10 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
   publishes for that owner only. If the worker is offline, the relay publishes a line saying so.
+  It lists all of the owner's work from the last week under **Waiting on you** (a question, or a
+  failure with Retry), **Running** (with Stop) and **Recent**: Jira tickets first when Jira is on,
+  then Slack conversations and `/cook` requests, each linking to its thread (and its PR). Without
+  Jira it shows just those (`src/worker/home.ts`).
 - **Link prompts:** a worker sends `relay.watchLinks {site, projects}` (its Jira site and watched
   projects; repeated every 10 minutes, since the relay keeps it in memory). When its owner posts a
   link to one of those tickets in a message not meant for the bot, the relay shows the owner alone a
