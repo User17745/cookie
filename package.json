@@ -11,6 +11,7 @@
     "start": "node src/index.ts",
     "pair": "node src/index.ts --pair",
     "doctor": "node src/index.ts --doctor",
+    "cleanup": "node src/index.ts --cleanup",
     "relay": "node src/relay/main.ts",
     "dev": "node --watch src/index.ts",
     "test": "vitest run",

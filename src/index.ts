@@ -3,6 +3,7 @@
 //   node src/index.ts          run (relay mode when RELAY_URL is set, otherwise standalone)
 //   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this)
 //   node src/index.ts --doctor check this machine's worker (read only) and say what to fix
+//   node src/index.ts --cleanup [--days N] [--yes]   preview (then remove) old inbox and outputs files
 //
 // Settings come from WORKER_ENV_FILE (default .env in the worker's home, see brand.ts), then the repo's .env.
 import { existsSync, readFileSync } from "node:fs";
@@ -33,6 +34,7 @@ import { stripMention } from "./shared/router.ts";
 import { JiraBridge } from "./jira/bridge.ts";
 import { JiraCli } from "./jira/cli.ts";
 import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
+import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The old home (before the rename) is read last, so an install the installer hasn't moved yet still starts.
@@ -338,8 +340,25 @@ async function doctor(cfg: Config): Promise<void> {
   process.exit(checks.some((c) => c.status === "fail") ? 1 : 0);
 }
 
+/** `--cleanup`: previews old inbox and outputs files; `--yes` removes them. */
+function cleanup(cfg: Config): void {
+  const i = process.argv.indexOf("--days");
+  const days = i > 0 ? Number(process.argv[i + 1]) : DEFAULT_RETENTION_DAYS;
+  if (!Number.isFinite(days) || days < 1) {
+    console.error("--days needs a whole number of days, 1 or more");
+    process.exit(1);
+  }
+  const store = new Store(cfg.dbPath);
+  const items = planCleanup(cfg.workspace, store, days);
+  const yes = process.argv.includes("--yes");
+  console.log(formatPlan(items, days, yes ? applyCleanup(items) : undefined));
+  store.close();
+}
+
 if (process.argv.includes("--doctor")) {
   void doctor(config);
+} else if (process.argv.includes("--cleanup")) {
+  cleanup(config);
 } else {
   if (!pairOnly) checkSkill();
   (config.relayUrl ? runRelayMode(config) : runStandalone(config)).catch((err) => {

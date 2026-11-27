@@ -163,6 +163,20 @@ It exits with 1 when something needs fixing. It asks the relay through `GET /me`
 it doesn't take over your worker's connection. A relay older than this check can't answer that
 part; the doctor says so as a warning.
 
+## Clearing old files: `cleanup`
+
+```sh
+node ~/.cookiebot/app/src/index.ts --cleanup            # preview
+node ~/.cookiebot/app/src/index.ts --cleanup --yes      # remove
+node ~/.cookiebot/app/src/index.ts --cleanup --days 30  # keep a month
+```
+
+Two folders in your workspace grow with every request: `inbox/` (files downloaded from Slack for
+the agent, **not masked**) and `runs/<request>/` (each request's outputs folder). `cleanup` lists
+what hasn't changed in 14 days (or `--days`), with sizes, and removes it only with `--yes`. A
+request that's still queued or running keeps its folder, and nothing in Slack, Jira, GitHub or T3 is
+touched. `doctor` suggests it once the inbox holds more than 500 batches.
+
 ## Logs
 
 | OS | Where |
