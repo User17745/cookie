@@ -18,7 +18,7 @@ import { Store } from "./store/db.ts";
 import { Supervisor } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
 import { BoltTransport } from "./slack/transport.ts";
-import { Worker } from "./worker/worker.ts";
+import { Worker, repeat } from "./worker/worker.ts";
 import { GithubWatcher } from "./github/watcher.ts";
 import { GhCli } from "./github/gh.ts";
 import { GithubApp } from "./github/app.ts";
@@ -164,12 +164,18 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   return { store, slack, supervisor, worker, github, jira };
 }
 
+/**
+ * Every poll on a timer (requests, GitHub, Jira, the private-value cleanup). Shutdown stops them all
+ * and waits for the ones in progress, which may be posting a reply or have just taken on work.
+ */
+let polls: Array<ReturnType<typeof repeat>> = [];
+
 /** Polls GitHub on its own timer, so slow `gh` calls never hold up Slack replies. */
 function startGithub(cfg: Config, github: GithubWatcher | null): void {
   if (!github) return;
   void github.viewer().then((login) => log(login ? `GitHub: watching as ${login}` : "GitHub: gh isn't signed in; GitHub support is idle"));
   if (process.env.GITHUB_REPOS?.trim()) log("GITHUB_REPOS is no longer used: /cook works in every repo your gh login can see. You can remove it.");
-  setInterval(() => void github.poll(), cfg.github.pollMs);
+  polls.push(repeat(() => github.poll(), cfg.github.pollMs, { onError: (err) => log("GitHub poll failed", err) }));
 }
 
 /** The Home tab of a worker without Jira: says what the tab is for. */
@@ -180,17 +186,16 @@ function plainHome() {
 /** Polls Jira on its own timer, so a slow Jira never holds up Slack replies. */
 function startJira(jira: JiraBridge | null, cfg: Config): void {
   if (!jira || !cfg.jira) return;
-  void jira.poll();
-  setInterval(() => void jira.poll(), cfg.jira.pollMs);
+  polls.push(repeat(() => jira.poll(), cfg.jira.pollMs, { now: true, onError: (err) => log("Jira poll failed", err) }));
   log(`jira on · ${[...cfg.jira.projects.keys()].join(", ")} · profile ${cfg.jira.profile}`);
 }
 
 let shutdownHooks: Array<() => Promise<void> | void> = [];
 
-/** The supervisor's poll timer, so shutdown can stop it and let a poll in progress finish. */
-let polling: { timer: NodeJS.Timeout; supervisor: Supervisor } | null = null;
-function startPolling(supervisor: Supervisor, ms: number): void {
-  polling = { timer: setInterval(() => void supervisor.tick(), ms), supervisor };
+/** The supervisor's poll, and the hourly cleanup of private values older than a day. */
+function startPolling(supervisor: Supervisor, worker: Worker, ms: number): void {
+  polls.push(repeat(() => supervisor.tick(), ms));
+  polls.push(repeat(() => worker.sweepSecrets(), 3600_000, { now: true, onError: (err) => log("cleaning up private values failed", err) }));
 }
 
 async function runRelayMode(cfg: Config): Promise<void> {
@@ -219,7 +224,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       started = true;
       parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, !!hello.features.widgets);
       await parts.supervisor.recover();
-      startPolling(parts.supervisor, cfg.pollIntervalMs);
+      startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
       startJira(parts.jira, cfg);
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
@@ -229,15 +234,17 @@ async function runRelayMode(cfg: Config): Promise<void> {
     onAction: (event) =>
       void (event.action === "run_stop" ? parts?.worker.onStopButton(event) : GithubWatcher.handles(event.action) ? parts?.github?.onAction(event) : parts?.jira?.onAction(event)),
     onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome()).catch(() => {})),
-    onRequest: (req) => {
+    onRequest: (req, saved) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.
       if (!parts) return log("request arrived before hello; ignored");
-      void parts.worker.handle(req);
+      // Acknowledged once saved, so a crash while picking it up doesn't lose it (the relay resends).
+      return parts.worker.handle(req, saved);
     },
     onFatal: (why) => {
       console.error(`${brand.tag} stopping: ${why}. Run \`node src/index.ts --pair\` to pair again.`);
-      // Requests already acknowledged finish being picked up (saved) before the process ends.
-      void (parts?.worker.settle(75_000) ?? Promise.resolve()).then(() => process.exit(pairOnly ? 1 : 0));
+      // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
+      // (saved) before the process ends.
+      void shutdown("relay closed the connection", pairOnly ? 1 : 0);
     },
     log: (m) => log(m),
   });
@@ -290,7 +297,7 @@ async function runStandalone(cfg: Config): Promise<void> {
 
   await app.start();
   await supervisor.recover();
-  startPolling(supervisor, cfg.pollIntervalMs);
+  startPolling(supervisor, worker, cfg.pollIntervalMs);
   startGithub(cfg, github);
   startJira(jira, cfg);
   log(`${brand.name} is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
@@ -302,17 +309,18 @@ async function runStandalone(cfg: Config): Promise<void> {
   });
 }
 
-async function shutdown(signal: string): Promise<void> {
+/** Set once shutdown starts: a signal while the relay's "closed for good" shutdown runs is ignored. */
+let stopping = false;
+async function shutdown(signal: string, code = 0): Promise<void> {
+  if (stopping) return;
+  stopping = true;
   log(`${signal}: finishing what's being picked up, then stopping`);
-  // No new polls; one in progress (it may be posting a reply) gets up to 15 s to finish.
-  if (polling) {
-    clearInterval(polling.timer);
-    await Promise.race([polling.supervisor.idle(), new Promise((r) => setTimeout(r, 15_000))]);
-    polling = null;
-  }
+  // No new polls (requests, GitHub, Jira); ones in progress (they may be posting a reply, or have
+  // just taken on work) get up to 15 s to finish before the database is closed.
+  await Promise.all(polls.splice(0).map((p) => p.stop(15_000)));
   for (const hook of shutdownHooks) await hook();
   shutdownHooks = [];
-  process.exit(0);
+  process.exit(code);
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));

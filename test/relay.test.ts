@@ -16,6 +16,7 @@ import { SlackAdapter } from "../src/slack/adapter.ts";
 import { Store } from "../src/store/db.ts";
 import type { T3Port, ThreadView } from "../src/agent/t3.ts";
 import type { WorkerRequest } from "../src/shared/protocol.ts";
+import { retryable, slackErrorCode } from "../src/slack/transport.ts";
 import { blockProblems, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WIDGET_OFFLINE, type WidgetEvent } from "../src/slack/widgets.ts";
 
 const BOT = "U0BOT001";
@@ -286,6 +287,17 @@ describe("relay", () => {
       expect(slack.of("reactions.add")).toEqual([]);
     });
 
+    it("forgets the day's 'once a day' notice markers once the day is over", async () => {
+      await dm(BHANU, DM_BHANU, "hello there.");
+      await waitFor(() => slack.of("chat.postEphemeral").length === 1);
+      expect(relay.noticeMarkers).toBe(1);
+      await relay.sweep();
+      expect(relay.noticeMarkers).toBe(1);
+      now += 24 * 3600_000;
+      await relay.sweep();
+      expect(relay.noticeMarkers).toBe(0);
+    });
+
     it("needs an @mention in a shared channel, but not in a solo one", async () => {
       const w = await pairPriya();
       await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: "just chatting.", ts: ts() });
@@ -351,6 +363,25 @@ describe("relay", () => {
       expect(next.got.requests[0]!.messages[0]!.text).toBe("arrived during shutdown.");
     });
 
+    it("resends a request the worker went away before saving (e.g. it crashed while picking it up)", async () => {
+      db.allow(PRIYA);
+      // This worker takes the request but never finishes picking it up.
+      const got: WorkerRequest[] = [];
+      const crashing = new RelayClient({ url, key: KEY_A, onPairCode: (code) => void dm(PRIYA, DM_PRIYA, `pair ${code}`), onHello: () => {}, onRequest: (r) => (got.push(r), new Promise(() => {})), log: () => {} });
+      clients.push(crashing);
+      crashing.start();
+      await waitFor(() => crashing.connected);
+      await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
+      await waitFor(() => got.length === 1);
+      // Picking up a big request can take a while: the 2-minute wait starts when the worker goes.
+      now += QUEUE_TTL_MS + 1;
+      crashing.stop();
+      const next = connect(KEY_A);
+      await waitFor(() => next.got.requests.length === 1);
+      expect(next.got.requests[0]!.messages[0]!.text).toBe("picked up, never saved.");
+      expect(slack.texts("chat.postEphemeral").some((t) => t.includes("wasn't delivered"))).toBe(false);
+    });
+
     it("holds requests while the worker is offline, delivers on reconnect, and drops them after 2 minutes", async () => {
       const w = await pairPriya();
       w.client.stop();
@@ -376,6 +407,32 @@ describe("relay", () => {
       await new Promise((r) => setTimeout(r, 50));
       expect(late.got.requests).toEqual([]);
     });
+
+    it("keeps a request queued while an older one's 'wasn't delivered' notice is being sent", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await new Promise((r) => setTimeout(r, 50));
+      await dm(PRIYA, DM_PRIYA, "first.");
+      await waitFor(() => slack.of("chat.postEphemeral").length === 1);
+      now += QUEUE_TTL_MS + 1;
+      // Slack is slow with the drop notice for "first.".
+      let release!: () => void;
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "chat.postEphemeral" && String(args.text).includes("wasn't delivered")) await new Promise<void>((r) => (release = r));
+        return realCall(method, args);
+      };
+      const sweeping = relay.sweep();
+      await waitFor(() => release);
+      // Meanwhile a new message is queued for the offline worker.
+      await dm(PRIYA, DM_PRIYA, "second.");
+      await new Promise((r) => setTimeout(r, 80));
+      release();
+      await sweeping;
+      const back = connect(KEY_A);
+      await waitFor(() => back.got.requests.length === 1);
+      expect(back.got.requests[0]!.messages[0]!.text).toBe("second.");
+    });
   });
 
   describe("the allow-list", () => {
@@ -390,6 +447,35 @@ describe("relay", () => {
       await expect(relay.callFor(PRIYA, "chat.getPermalink", { channel: SECRET, message_ts: ts() })).rejects.toThrow("not_in_channel");
       await expect(relay.callFor(PRIYA, "conversations.history", { channel: DM_BHANU })).rejects.toThrow("not_in_channel");
       await expect(relay.callFor(PRIYA, "conversations.history", { channel: CHAN })).resolves.toMatchObject({ ok: true });
+    });
+
+    it("when Slack won't say who's in a channel, refuses with an error the worker can retry, not not_in_channel", async () => {
+      const w = await pairPriya();
+      const FLAKY = "C0FLAKY01";
+      let failure: Error = Object.assign(new Error("internal_error"), { data: { error: "internal_error" } });
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "conversations.members" && args.channel === FLAKY) throw failure;
+        return realCall(method, args);
+      };
+      const posts = slack.of("chat.postMessage").length;
+      const err1 = await w.client.call("chat.postMessage", { channel: FLAKY, text: "the answer" }).catch((e: unknown) => e);
+      expect(slackErrorCode(err1)).toBe("internal_error");
+      expect(retryable(err1)).toBe(true);
+      // No Slack error code (the relay couldn't reach Slack): still one to try again.
+      failure = new Error("A request error occurred: ECONNRESET");
+      const err2 = await w.client.call("chat.postMessage", { channel: FLAKY, text: "the answer" }).catch((e: unknown) => e);
+      expect(retryable(err2)).toBe(true);
+      // Still refused (fail closed), and someone who really isn't a member still gets not_in_channel.
+      expect(slack.of("chat.postMessage")).toHaveLength(posts);
+      const err3 = await w.client.call("chat.postMessage", { channel: SECRET, text: "x" }).catch((e: unknown) => e);
+      expect(slackErrorCode(err3)).toBe("not_in_channel");
+      expect(retryable(err3)).toBe(false);
+      // A file shared in an unreadable channel and one she's in is still hers; a message there is still routed.
+      slack.files.F0000007 = { id: "F0000007", channels: [FLAKY, SOLO], url_private_download: "https://files.slack.com/f7", size: 10 };
+      expect((await fetch(`${url}/files/F0000007`, { headers: { Authorization: `Bearer ${KEY_A}` } })).status).toBe(200);
+      await relay.onSlackMessage({ channel: FLAKY, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
     });
 
     it("refuses posting with a user ID as the channel (a DM with anyone)", async () => {
@@ -614,6 +700,23 @@ describe("relay", () => {
       now += 2000; // past the window from the post, inside it from the update
       await inThread(PRIYA, "can you also check staging?");
       await waitFor(() => asks().length === 1);
+    });
+
+    it("an ask Slack didn't post isn't left open, so the next burst gets its own ask", async () => {
+      const w = await withFollowUps();
+      let failed = 0;
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "chat.postEphemeral" && args.blocks && !failed++) throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+        return realCall(method, args);
+      };
+      await inThread(PRIYA, "can you also check staging?");
+      await waitFor(() => failed === 1);
+      await inThread(PRIYA, "and prod please");
+      await waitFor(() => asks().length === 1);
+      expect(await relay.onFollowUpAnswer({ actionId: FOLLOW_UP_ACTIONS.yes, value: askId(), userId: PRIYA })).toContain("passed to your Cookie");
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages.map((m) => m.text)).toEqual(["and prod please"]);
     });
 
     it("a tag cancels the open ask, so nothing is sent twice", async () => {
@@ -1030,6 +1133,27 @@ describe("relay", () => {
       await waitFor(() => w.got.actions.length === 1);
       expect(w.got.actions[0]!.action).toBe("jira_take");
       expect(w.got.actions[0]!.ref).toMatch(/^build:BUG-12:C0000001:\d+\.\d+$/);
+    });
+
+    it("a link prompt Slack didn't post doesn't use up the day's prompt for that ticket", async () => {
+      const w = await pairPriya();
+      await w.client.call("relay.watchLinks", { site: "https://acme.atlassian.net", projects: ["BUG"] });
+      let failed = 0;
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "chat.postEphemeral" && !failed++) throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+        return realCall(method, args);
+      };
+      const say = (text: string) => relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text, ts: ts() });
+      await say("look at https://acme.atlassian.net/browse/BUG-12 please");
+      expect(failed).toBe(1);
+      expect(slack.of("chat.postEphemeral")).toHaveLength(0);
+      await say("https://acme.atlassian.net/browse/BUG-12 again");
+      expect(slack.of("chat.postEphemeral")).toHaveLength(1);
+      expect(slack.of("chat.postEphemeral")[0]!.args.text).toContain("BUG-12");
+      // Shown now: not again today.
+      await say("and once more https://acme.atlassian.net/browse/BUG-12");
+      expect(slack.of("chat.postEphemeral")).toHaveLength(1);
     });
 
     it("a link prompt clicked while the worker is offline says so and stays, so it can be clicked again", async () => {
