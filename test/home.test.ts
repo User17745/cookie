@@ -42,6 +42,10 @@ describe("Home tab: the owner's other conversations", () => {
     expect([...w.waiting, ...w.running, ...w.recent]).toEqual([]);
     const fresh = otherWork(rows(now), now, false);
     expect([...fresh.waiting, ...fresh.running].some((l) => l.widget)).toBe(false);
+    // An older relay: Stop still, no Retry.
+    const old = otherWork(rows(now), now, true, false);
+    expect(old.running[0]!.widget).toBeDefined();
+    expect(old.waiting.some((l) => l.widget)).toBe(false);
   });
 
   it("passes the relay's checks, without Jira and alongside it", () => {

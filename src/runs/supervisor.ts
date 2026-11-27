@@ -59,6 +59,8 @@ export interface NewRequestInput {
   /** Jira jobs: the ticket and the kind of job. */
   jiraKey?: string;
   jiraMode?: string;
+  /** The owner's attachments that didn't come through, already listed ("`a.pdf` (over 50 MB)"). */
+  missed?: string;
   /** Called as soon as the request exists, before its turn starts (GitHub ties its origin to it). */
   onCreated?: (row: RequestRow) => void;
 }
@@ -180,6 +182,8 @@ export interface SupervisorDeps {
   secretForm?: () => boolean;
   /** True when the relay renders buttons (src/slack/widgets.ts): the status line gets Stop and Open in T3. */
   widgets?: () => boolean;
+  /** True when the relay knows the Retry button (protocol 2+); an older one would refuse the post. */
+  retryButton?: () => boolean;
   /** The integrations' part in turns (GitHub, Jira; none when they're off). */
   hooks?: SupervisorHooks;
   now?: () => number;
@@ -217,6 +221,7 @@ export class Supervisor {
       waitingSecret: async () => null,
       secretForm: () => false,
       widgets: () => false,
+      retryButton: () => true,
       hooks: {},
       now: Date.now,
       usage: latestTurnUsage,
@@ -289,7 +294,7 @@ export class Supervisor {
     });
     input.onCreated?.(row);
     mkdirSync(this.outputsDir(id), { recursive: true });
-    const ctx = this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, history: input.history, attachments: input.attachments });
+    const ctx = this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, history: input.history, attachments: input.attachments, missed: input.missed });
     const prompt = input.prompt ? input.prompt(ctx) : buildInitialPrompt(ctx);
     row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.messages.join("\n") });
     await this.#queueNotice(row);
@@ -315,6 +320,8 @@ export class Supervisor {
     source: "slack" | "github" | "jira" | "secret" = "slack",
     /** A ready-made prompt (Jira messages); also skips the status-question and btw shortcuts. */
     custom?: (ctx: PromptContext) => string,
+    /** The owner's attachments that didn't come through, already listed. */
+    missed?: string,
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
     // The turn is still being handed to T3 (e.g. its thread is being created): wait, so this
@@ -322,27 +329,27 @@ export class Supervisor {
     const starting = this.#starting.get(row.id);
     if (starting) {
       await starting;
-      return this.submitFollowUp(store.get(row.id)!, requester, messages, attachments, since, source, custom);
+      return this.submitFollowUp(store.get(row.id)!, requester, messages, attachments, since, source, custom, missed);
     }
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
       if (source !== "github") this.#d.hooks.ownerJoined?.(row.id, source === "slack" ? messages : undefined);
     };
-    const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs });
+    const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs, missed });
     const prompt = custom ? custom(ctx) : buildFollowUpPrompt(ctx);
 
     if (row.status === "running" && row.t3ThreadId) {
       // A pure check-in ("how's it going?") gets the progress line and goes no further.
-      if (!custom && !attachments?.length && isStatusQuestion(messages)) {
+      if (!custom && !attachments?.length && !missed && isStatusQuestion(messages)) {
         await slack.post(row.channel, anchorOf(row), await this.#progressLine(row));
         return;
       }
       // A question while the agent is busy gets a quick answer from a side agent ("btw"); anything
       // that changes the work, or comes with files, waits for the busy agent.
-      if (!custom && !attachments?.length && (await this.#btw(row, messages, since))) return;
+      if (!custom && !attachments?.length && !missed && (await this.#btw(row, messages, since))) return;
       const current = store.get(row.id)!;
-      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source, custom);
+      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source, custom, missed);
       joined();
       // Counted before the send, so a poll that ends the current turn meanwhile keeps following it.
       store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt, followUpAt: this.#d.now() });
@@ -497,6 +504,8 @@ export class Supervisor {
       lastStatusText: null,
     });
     const prompt = row.pendingPrompt ?? row.lastPrompt ?? "";
+    // The outputs folder may have been cleared since the last turn (`--cleanup`): the prompt names it.
+    mkdirSync(this.outputsDir(row.id), { recursive: true });
     let handedOver!: () => void;
     const handover = new Promise<void>((r) => (handedOver = r));
     this.#starting.set(row.id, handover);
@@ -1063,7 +1072,7 @@ export class Supervisor {
 
   /** A Retry button on a failure message, bound to the turn that failed (none without buttons). */
   #retryWidget(row: RequestRow): { widget: Widget } | {} {
-    if (!this.#d.widgets()) return {};
+    if (!this.#d.widgets() || !this.#d.retryButton()) return {};
     return { widget: { buttons: [{ action: "run_retry", label: lines.retryButton, ref: turnRef("retry", row) }] } };
   }
 

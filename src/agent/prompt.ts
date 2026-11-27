@@ -16,6 +16,8 @@ export interface PromptContext {
   messages: string[];
   /** Files attached to those messages, downloaded locally (absolute paths). */
   attachments?: string[];
+  /** Files the owner attached that didn't come through, already listed with why. */
+  missed?: string;
   /** The conversation before the request (or, for a follow-up, what others posted since the last reply). */
   transcript?: Array<{ who: string; text: string }>;
   /** The transcript isn't everything: "partial" (more messages than were read) or "unavailable" (Slack couldn't be read). */
@@ -80,7 +82,12 @@ function transcriptLines(ctx: PromptContext): string[] {
 
 function forYouLines(ctx: PromptContext): string[] {
   const text = ctx.messages.length ? ctx.messages.join("\n\n") : "(see the attached files)";
-  return [text, ...(ctx.attachments?.length ? ["", "Attached files:", ...ctx.attachments.map((p) => `- ${p}`)] : [])];
+  return [
+    text,
+    ...(ctx.attachments?.length ? ["", "Attached files:", ...ctx.attachments.map((p) => `- ${p}`)] : []),
+    // Said as the person would: so an answer without these isn't taken as one that looked at them.
+    ...(ctx.missed ? ["", `These files I attached didn't come through: ${ctx.missed}. Ask me if you need them.`] : []),
+  ];
 }
 
 /**

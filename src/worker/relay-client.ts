@@ -59,7 +59,8 @@ export function backoffMs(attempt: number, rand: () => number = Math.random): nu
 export interface RelayClientOptions {
   url: string;
   key: string;
-  onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures }) => void;
+  /** `protocol`: the relay's revision (1 for relays from before revisions). */
+  onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures; protocol: number }) => void;
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
   onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
   onPairCode: (code: string, expiresAt: number) => void;
@@ -198,7 +199,7 @@ export class RelayClient implements SlackTransport {
         }
         this.#ready = true;
         this.#send({ type: "publicKey", key: this.#keys.publicKey });
-        this.#o.onHello({ botUserId: msg.botUserId, botHandle: msg.botHandle, owner: msg.owner, features: msg.features ?? {} });
+        this.#o.onHello({ botUserId: msg.botUserId, botHandle: msg.botHandle, owner: msg.owner, features: msg.features ?? {}, protocol: relaySpeaks });
         return;
       }
       case "secret":

@@ -28,7 +28,7 @@ import { GithubStore } from "./github/store.ts";
 import { combineHooks } from "./runs/supervisor.ts";
 import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
 import { Batcher, decide, mentionAddedByEdit, SeenEvents } from "./shared/router.ts";
-import { pickMessage } from "./shared/protocol.ts";
+import { PROTOCOL, REVISION, pickMessage } from "./shared/protocol.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.ts";
 import { stripMention } from "./shared/router.ts";
 import { JiraBridge } from "./jira/bridge.ts";
@@ -97,7 +97,8 @@ function githubApp(cfg: Config): GithubApp | undefined {
 }
 
 /** Wires the parts that are the same in both modes. */
-function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false, widgets = false) {
+function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false, widgets = false, relayProtocol: number = PROTOCOL.speaks) {
+  const retry = relayProtocol >= REVISION.retryButton;
   const store = new Store(cfg.dbPath);
   const gh = new GhCli(ghBin, undefined, cfg.github.account, githubApp(cfg), (msg, err) => log(msg, err));
   const prState = prStateVia(gh);
@@ -125,7 +126,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       prChanged: async (row, state) => jira?.hooks().prChanged?.(row, state),
     },
   );
-  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, widgets: () => widgets, hooks });
+  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, widgets: () => widgets, retryButton: () => retry, hooks });
   const gstore = cfg.github.enabled ? new GithubStore(cfg.dbPath) : null;
   if (cfg.github.enabled) {
     github = new GithubWatcher({
@@ -150,7 +151,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       ownerId: () => identity().ownerId,
       redact: !!cfg.relayUrl,
       widgets: () => widgets,
-      otherWork: () => otherWork(store, Date.now(), widgets),
+      otherWork: () => otherWork(store, Date.now(), widgets, retry),
       // The GitHub card's CI and review line (its second line), shown on the Jira card too.
       prLine: (id) => gstore?.watch(id)?.cardText?.split("\n")[1],
     });
@@ -200,6 +201,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
   let parts: ReturnType<typeof buildWorker> | null = null;
   let started = false;
   let widgetsOn = false;
+  let relayProtocol = 1;
 
   const client = new RelayClient({
     url: cfg.relayUrl!,
@@ -220,7 +222,9 @@ async function runRelayMode(cfg: Config): Promise<void> {
       if (started) return;
       started = true;
       widgetsOn = !!hello.features.widgets;
-      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, widgetsOn);
+      relayProtocol = hello.protocol;
+      if (relayProtocol < PROTOCOL.speaks) log(`the relay speaks protocol ${relayProtocol} (this worker ${PROTOCOL.speaks}): newer buttons are left off until it's updated`);
+      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, widgetsOn, relayProtocol);
       await parts.supervisor.recover();
       startPolling(parts.supervisor, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
@@ -235,7 +239,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
         : GithubWatcher.handles(event.action)
           ? parts?.github?.onAction(event)
           : parts?.jira?.onAction(event)),
-    onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome(otherWork(parts.store, Date.now(), widgetsOn))).catch(() => {})),
+    onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome(otherWork(parts.store, Date.now(), widgetsOn, relayProtocol >= REVISION.retryButton))).catch(() => {})),
     onRequest: (req) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.
       if (!parts) return log("request arrived before hello; ignored");

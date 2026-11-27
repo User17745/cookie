@@ -1,7 +1,7 @@
 // The Home tab's view of the owner's conversations that aren't Jira jobs (Slack requests, `/cook`
 // on GitHub): what's waiting on them, what's running, and what finished lately. Jira's own rows
 // come from src/jira/bridge.ts; both land under the same three headings.
-import type { RequestRow, Store } from "../store/db.ts";
+import type { HomeRow, Store } from "../store/db.ts";
 import type { HomeSpec, Widget } from "../slack/widgets.ts";
 import { turnRef } from "../runs/supervisor.ts";
 import { lines } from "../copy/lines.ts";
@@ -21,14 +21,14 @@ export interface OtherWork {
 const WEEK = 7 * 24 * 3600_000;
 const MAX_RECENT = 10;
 
-function where(row: RequestRow): string {
+function where(row: HomeRow): string {
   if (row.channelKind === "dm") return "DM";
   if (row.channelKind === "group_dm") return "group DM";
   return row.channelName ? `#${row.channelName}` : "a channel";
 }
 
 /** The request's first line, as a link to its thread: "*<link|Fix the footer>* · #web". */
-function title(row: RequestRow): string {
+function title(row: HomeRow): string {
   const first = (row.requestText ?? "").split("\n")[0]!.replace(/[<>|*_~`]/g, "").trim().slice(0, 80) || "(no text)";
   const head = row.permalink ? `*<${row.permalink}|${first}>*` : `*${first}*`;
   return `${head} · ${where(row)}${row.prUrl ? ` · <${row.prUrl}|PR>` : ""}`;
@@ -41,10 +41,12 @@ function minutesAgo(ms: number, now: number): string {
   return `${Math.round(m / 1440)} days ago`;
 }
 
-/** The owner's non-Jira conversations from the last week, sorted into the three Home sections. */
-export function otherWork(store: Pick<Store, "listByStatus">, now: number, widgets: boolean): OtherWork {
-  const rows = store.listByStatus("running", "queued", "needs_input", "failed", "done").filter((r) => !r.jiraKey && now - r.updatedAt <= WEEK);
-  rows.sort((a, b) => b.updatedAt - a.updatedAt);
+/**
+ * The owner's non-Jira conversations from the last week, sorted into the three Home sections.
+ * `retry`: the relay knows the Retry button (protocol 2+).
+ */
+export function otherWork(store: Pick<Store, "homeRows">, now: number, widgets: boolean, retry = true): OtherWork {
+  const rows = store.homeRows(now - WEEK);
   const out: OtherWork = { waiting: [], running: [], recent: [] };
   for (const row of rows) {
     const head = title(row);
@@ -59,7 +61,7 @@ export function otherWork(store: Pick<Store, "listByStatus">, now: number, widge
     } else if (row.status === "failed" && row.error !== "Stopped by you.") {
       out.waiting.push({
         text: `${head}\nFailed ${minutesAgo(row.updatedAt, now)}.`,
-        ...(widgets ? { widget: { buttons: [{ action: "run_retry", label: lines.retryButton, ref: turnRef("retry", row) }] } } : {}),
+        ...(widgets && retry ? { widget: { buttons: [{ action: "run_retry", label: lines.retryButton, ref: turnRef("retry", row) }] } } : {}),
       });
     } else if (out.recent.length < MAX_RECENT) {
       out.recent.push({ text: `${head}\n${row.status === "failed" ? "Stopped" : "Answered"} ${minutesAgo(row.updatedAt, now)}.` });

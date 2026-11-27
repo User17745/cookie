@@ -112,7 +112,8 @@ Use the 'slack-reply' skill to come up with the final response.
   this yet: when the thread can't be read, the "posted since" part is just left out.
 - **Attachment receipts.** A file the owner attached that didn't come through (over 50 MB, past
   10 per message, or the download failed) is named in a short note in the thread, and as a
-  first-person line in "For you", so the agent knows it's answering without it. Files from the
+  first-person line under "For you" (kept apart from the person's own words, which Jira and GitHub
+  copy onward), so the agent knows it's answering without it. Files from the
   surrounding conversation are capped on purpose and aren't reported. The same goes the other way:
   files the agent lists in `media` that can't be posted (missing, outside the outputs folder, past
   10, or the upload failed) are named in the thread.
@@ -121,7 +122,7 @@ Use the 'slack-reply' skill to come up with the final response.
   activity (`DM_SESSION_MIN`, 0 turns it off) continues the same T3 thread, so a chat
   keeps its memory and doesn't make one thread per message. It's answered like a new message
   (inline when short, else in a thread under it). After a longer gap a new thread starts.
-  Channels and group DMs aren't affected. **`new`** on its own (or "fresh start", "start over")
+  Channels and group DMs aren't affected. **`new`** on its own (or "new chat", "new conversation")
   ends the conversation in progress at once: the next message starts a new T3 thread. The old thread
   stays in T3 and nothing is pasted across.
 - **`usage`** on its own in the DM shows your own turns for the last 7 and 30 days, by model: how
@@ -365,7 +366,10 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   revision the code implements, `accepts` the oldest a peer may speak. The worker sends its
   `speaks` in the `x-relay-protocol` header when it connects; the relay sends its own in `hello`.
   Each side refuses a peer below its `accepts`: the relay closes with 4004 before pairing, and the
-  worker stops on `hello`. A peer from before revisions sends none and counts as 1. When a change
+  worker stops on `hello`. A peer from before revisions sends none and counts as 1. Revision 2
+  added the `run_retry` button, `/ready` and `GET /me`; a worker connected to a revision-1 relay
+  leaves the Retry button off (that relay would refuse the whole post) and says so once in its log
+  (`REVISION` in protocol.ts). When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
   teammates update their workers at different times, a relay sending something new should check the
   worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:

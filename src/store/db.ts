@@ -157,6 +157,9 @@ export interface TurnMetrics {
   prUrl?: string | null;
 }
 
+/** The columns the Home tab reads (see Store.homeRows). */
+export type HomeRow = Pick<RequestRow, "id" | "status" | "channelKind" | "channelName" | "permalink" | "prUrl" | "error" | "turns" | "turnStartedAt" | "updatedAt" | "requestText">;
+
 export type NewRequest = Pick<
   RequestRow,
   "id" | "channel" | "threadTs" | "requesterId" | "requesterName" | "channelKind" | "channelName" | "permalink"
@@ -371,6 +374,19 @@ export class Store {
     return this.#db
       .prepare(`SELECT * FROM requests WHERE requesterId = ? AND channel = ? AND status IN ('running','queued') ORDER BY updatedAt DESC LIMIT 1`)
       .get(requesterId, channel) as RequestRow | undefined;
+  }
+
+  /**
+   * Conversations that aren't Jira jobs, changed since `sinceMs`, newest first: only what the Home
+   * tab shows (no prompts), so publishing it stays cheap however long the history.
+   */
+  homeRows(sinceMs: number): HomeRow[] {
+    return this.#db
+      .prepare(
+        `SELECT id, status, channelKind, channelName, permalink, prUrl, error, turns, turnStartedAt, updatedAt, substr(requestText, 1, 200) AS requestText
+         FROM requests WHERE jiraKey IS NULL AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 200`,
+      )
+      .all(sinceMs) as unknown as HomeRow[];
   }
 
   countRunning(): number {

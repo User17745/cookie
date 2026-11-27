@@ -269,6 +269,21 @@ describe("Supervisor", () => {
     expect(store.get(row.id)!.status).toBe("done");
   });
 
+  it("tells the agent, in the owner's voice, which attached files didn't come through", async () => {
+    await sup.submitNew(input({ messages: ["see the logs"], missed: "`a.log` (over 50 MB)" }));
+    expect(t3.started[0]!.prompt).toContain("For you:\nsee the logs\n\nThese files I attached didn't come through: `a.log` (over 50 MB). Ask me if you need them.");
+  });
+
+  it("makes the outputs folder again for a later turn if it was cleaned up", async () => {
+    const { rmSync, existsSync } = await import("node:fs");
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", `ok${result({ status: "done" })}`);
+    await sup.tick();
+    rmSync(sup.outputsDir(row.id), { recursive: true });
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["and a screenshot please"]);
+    expect(existsSync(sup.outputsDir(row.id))).toBe(true);
+  });
+
   it("names the files it couldn't post, and why, instead of leaving them out silently", async () => {
     const row = await sup.submitNew(input());
     const out = sup.outputsDir(row.id);
@@ -414,6 +429,25 @@ describe("Supervisor", () => {
       await sup.onTurnButton(store.get(row.id)!, "retry", 0);
       expect(slack.last()).toContain("That Retry button was for an earlier turn");
       expect(t3.started).toHaveLength(1);
+    });
+
+    it("no Retry button for a relay too old to know it (it would refuse the whole post)", async () => {
+      sup = new Supervisor({
+        config: { botName: "Cookie", workspace, maxConcurrentRuns: 5, heartbeatMs: 180_000, longRunNoticeMs: 45 * 60_000, statusDelayMs: STATUS_DELAY, agent: { provider: "claudeAgent", model: "m" }, draftFollowUpMs: 4 * 3600_000 },
+        store,
+        t3,
+        slack,
+        usage: () => null,
+        sleep: async () => {},
+        now: () => now,
+        log: () => {},
+        widgets: () => true,
+        retryButton: () => false,
+      });
+      t3.startError = new Error("boom");
+      await sup.submitNew(input());
+      expect(slack.posts.at(-1)!.widget).toBeUndefined();
+      expect(slack.last()).toContain("<@U1>");
     });
 
     it("no Retry button without widgets", async () => {

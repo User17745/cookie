@@ -24,9 +24,9 @@ const SECRET_FILE_TTL_MS = 24 * 3600_000;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
 const STOP = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
 /** `usage` in a DM: the owner's own turn counts and tokens. */
-const USAGE = /^(usage|my usage|show usage|stats)\W*$/i;
+const USAGE = /^(usage|my usage)\W*$/i;
 /** A DM fresh start: the next top-level message begins a new agent conversation. */
-const FRESH = /^(new|new chat|new conversation|fresh start|start over|start fresh)\W*$/i;
+const FRESH = /^(new|new chat|new conversation)\W*$/i;
 /** Stands in for the request when someone only tagged the bot. Written as the person, like the rest of the prompt. */
 export const BARE_TAG = "(I only tagged you, with no message: my own message just before the tag, in the conversation above, is the request.)";
 
@@ -168,9 +168,11 @@ export class Worker {
     // conversation are capped on purpose and aren't reported.)
     const missed: MissedFile[] = [];
     const attachments = await slack.downloadFiles(expanded.flatMap((e) => e.files), inbox(), undefined, missed);
-    if (missed.length) {
-      const list = missedList(missed);
-      texts.push(`(${missed.length === 1 ? "One file I attached" : `${missed.length} files I attached`} didn't come through: ${list}. Ask me if you need ${missed.length === 1 ? "it" : "them"}.)`);
+    // Said in the prompt (PromptContext.missed), not added to the owner's words, which Jira and
+    // GitHub copy onward.
+    const missedText = missed.length ? missedList(missed) : undefined;
+    if (missedText) {
+      const list = missedText;
       await slack.post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(list)).catch((err) => this.#d.log("couldn't post the missed-files note", err));
     }
     let existing = store.findByThread(first.channel, anchor);
@@ -227,7 +229,7 @@ export class Worker {
       // A Jira job waiting on its questions: the reply is an answer, copied to the ticket too.
       const custom = existing.jiraKey && this.#d.jira ? await this.#d.jira.fromSlack(existing, requester, texts) : undefined;
       if (custom === "held") return;
-      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", custom);
+      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", custom, missedText);
       return;
     }
 
@@ -276,7 +278,7 @@ export class Worker {
       if (recent) {
         const row = store.update(recent.id, { chatTs: threadTs, topLevel: 1 });
         this.#d.log(`continuing DM conversation ${row.id}`);
-        await supervisor.submitFollowUp(row, requester, texts, attachments);
+        await supervisor.submitFollowUp(row, requester, texts, attachments, undefined, "slack", undefined, missedText);
         return;
       }
     }
@@ -301,6 +303,7 @@ export class Worker {
       transcript: convo.chat,
       history: convo.history,
       attachments,
+      missed: missedText,
     });
   }
 
