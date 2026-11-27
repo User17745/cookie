@@ -199,7 +199,7 @@ export class GithubWatcher implements SupervisorHooks {
       // does the reply; GitHub only hears "Answered in Slack". Only the ✍️ Answer form copies an
       // answer to GitHub (#answer), so that round's form is closed.
       this.#d.gstore.joinOrigin(requestId);
-      void this.#closeAsk(requestId, ghLines.answerInThread);
+      void this.#closeAsk(requestId, ghLines.answerInThread).catch((err) => this.#d.log(`couldn't close ${requestId}'s answer form`, err));
       return;
     }
     if (o.kind === "trigger") {
@@ -866,11 +866,10 @@ export class GithubWatcher implements SupervisorHooks {
     // Masked here too: the relay masks form values, and nothing unmasked should reach the agent or GitHub.
     const text = redactText(answerText(ask.questions, values));
     if (!text) return;
-    // Claimed first (synchronously), so a second send of this form is refused.
-    const closing = this.#closeAsk(row.id);
+    // Claimed first (the round closes before #closeAsk's first await), so a second send of this form is refused.
+    await this.#closeAsk(row.id);
     const { url, label } = this.#where(origin);
     const copied = await this.#postAnswer(cur, origin, ghLines.fromSlack(text), ghLines.answerSecretBlocked);
-    await closing;
     if (copied) await slack.post(row.channel, anchorOf(row), ghLines.formAnswer(url, label, cur.channelKind === "dm" ? text : undefined)).catch(() => {});
     const ownerId = this.#d.ownerId();
     // As "github": the turn stays this /cook's (not the owner joining it in Slack), so its reply goes to GitHub.

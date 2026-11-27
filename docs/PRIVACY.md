@@ -47,7 +47,7 @@ codes. No message text.
 | `requests` | Each conversation: channel, thread, who asked, T3 thread, status, PR link, the first messages (`requestText`), the prompts sent (`lastPrompt`, `pendingPrompt`), a short reply summary, progress notes | Relay mode: Slack text masked. Standalone: not masked. Agent replies are as written | Not cleaned up |
 | `turn_metrics` | Per turn: model, tokens, duration, PR link | No content | Not cleaned up |
 | `jira_seen`, `jira_state` | Jira event IDs handled; ticket statuses, sign-off state, question rounds and reports Cookie posted | Relay mode: text Cookie copied from Jira is masked; reports are the agent's | Not cleaned up |
-| `gh_*` | PRs being watched, `/cook` comments waiting their turn (`gh_pending`, the comment's text), GitHub replies waiting to post (`gh_outbox`), what happened to each AI review finding | Relay mode: `/cook` text is masked before the agent sees it, and replies before they're posted; `gh_pending` keeps it as GitHub sent it | Pending and outbox rows go once handled |
+| `gh_*` | PRs being watched, `/cook` comments waiting their turn (`gh_pending`, the comment's text), GitHub replies waiting to post (`gh_outbox`), what happened to each AI review finding, a `/cook` turn's open round of questions for the ✍️ Answer form (`gh_ask`, masked; the questions are cleared when the round closes) | Relay mode: `/cook` text is masked before the agent sees it, and replies before they're posted; `gh_pending` keeps it as GitHub sent it | Pending and outbox rows go once handled |
 
 **Files** in the workspace (`WORKER_WORKSPACE`):
 

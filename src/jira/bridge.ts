@@ -385,7 +385,7 @@ export class JiraBridge {
     const dm = await this.#d.slack.openDm(requester.id);
     if (!dm) throw new Error("couldn't open a DM with the owner");
     const summary = this.#clean(issue.summary);
-    const headerTs = await this.#d.slack.post(dm, null, jiraLines.header(issue.key, url, summary, m, opts.via));
+    const headerTs = await this.#d.slack.post(dm, null, jiraLines.header(issue.key, url, summary, m, opts.via, this.#w()));
     if (!headerTs) throw new Error("couldn't post the job's Slack thread");
     const permalink = await this.#d.slack.permalink(dm, headerTs);
     const buildRow = m === "build" ? undefined : store.findByJira(issue.key, "build");
