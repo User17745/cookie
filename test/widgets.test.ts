@@ -1,8 +1,8 @@
 // The widget kit (src/slack/widgets.ts) and Jira's widget builders (src/jira/widgets.ts): Slack's
 // limits, token checks, and the pure helpers. The relay end to end is in relay.test.ts.
 import { describe, expect, it } from "vitest";
-import { LIMITS, TOKEN_TTL_MS, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WidgetKit, blockProblems, cleanHome, cleanWidget, linkedTickets } from "../src/slack/widgets.ts";
-import { answerText, answerWidget, card, failedChecks, signOffWidget } from "../src/jira/widgets.ts";
+import { LIMITS, TOKEN_TTL_MS, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WidgetKit, answerText, answerWidget, blockProblems, cleanHome, cleanWidget, linkedTickets } from "../src/slack/widgets.ts";
+import { card, failedChecks, signOffWidget } from "../src/jira/widgets.ts";
 import type { RequestRow } from "../src/store/db.ts";
 
 const long = "x".repeat(5000);
@@ -104,13 +104,29 @@ describe("WidgetKit tokens", () => {
 
   it("a form's choices come back as the chosen text, never a forged one", () => {
     const kit = new WidgetKit();
-    const w = cleanWidget(answerWidget("row1:1", ["Colour?"], [["Blue", "Red"]]));
+    const w = cleanWidget(answerWidget("jira_answer", "row1:1", "Your answer is posted on the ticket.", ["Colour?"], [["Blue", "Red"]]));
     const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ action_id: string; value: string }> }>;
     const out = kit.click({ actionId: a!.elements[0]!.action_id, value: a!.elements[0]!.value, userId: "U1" }) as unknown as { view: { private_metadata: string } };
     const got = kit.submit({ privateMetadata: out.view.private_metadata, userId: "U1", state: { q0: { v: { selected_option: { value: "1" } } }, more: { v: { value: "" } } } });
     expect(got).toMatchObject({ kind: "deliver", event: { values: { q0: "Red" } } });
     const forged = kit.submit({ privateMetadata: out.view.private_metadata, userId: "U1", state: { q0: { v: { selected_option: { value: "9" } } } } });
     expect(forged).toMatchObject({ kind: "deliver", event: { values: {} } });
+  });
+});
+
+describe("the ✍️ Answer form (Jira and GitHub)", () => {
+  it("GitHub's form passes the check, and only its owner can open or send it", () => {
+    const kit = new WidgetKit();
+    const w = cleanWidget(answerWidget("gh_answer", "gh:mf1x2-a1b2c3:1", "Your answer is posted on the issue or PR, then sent to the agent.", ["Which browser?"]));
+    const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ action_id: string; value: string }> }>;
+    const b = a!.elements[0]!;
+    expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U2" })).toEqual({ kind: "notice", text: WIDGET_NOT_YOURS });
+    const out = kit.click({ actionId: b.action_id, value: b.value, userId: "U1", channel: "D1", ts: "1.2" }) as unknown as { kind: string; view: { private_metadata: string } };
+    expect(out.kind).toBe("form");
+    const state = { q0: { v: { value: "Safari" } }, more: { v: { value: "" } } };
+    // A form someone else got hold of is refused when sent.
+    expect(kit.submit({ privateMetadata: out.view.private_metadata, userId: "U2", state })).toMatchObject({ kind: "errors", errors: { q0: WIDGET_NOT_YOURS } });
+    expect(kit.submit({ privateMetadata: out.view.private_metadata, userId: "U1", state })).toMatchObject({ kind: "deliver", owner: "U1", event: { action: "gh_answer", ref: "gh:mf1x2-a1b2c3:1", values: { q0: "Safari" } } });
   });
 });
 

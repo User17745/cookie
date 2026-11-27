@@ -60,41 +60,6 @@ export function testWidget(rowId: string, key: string): Widget {
   };
 }
 
-/** One answer form for a round of questions (`ref` = `rowId:seq`). */
-export function answerWidget(ref: string, questions: string[], options: string[][] = []): Widget {
-  const qs = questions.length ? questions.slice(0, 9) : ["Your answer"];
-  return {
-    buttons: [
-      {
-        action: "jira_answer",
-        label: "✍️ Answer",
-        ref,
-        style: "primary",
-        form: {
-          title: "Answer",
-          submit: "Send answer",
-          intro: jiraLines.answerIntro,
-          fields: [
-            ...qs.map((q, i) => ({ id: `q${i}`, label: q, ...(options[i]?.length ? { choices: options[i] } : {}) })),
-            ...(questions.length ? [{ id: "more", label: "Anything else (optional)", optional: true }] : []),
-          ],
-        },
-      },
-    ],
-  };
-}
-
-/** The form's values as one answer, question by question, the way it's posted on the ticket. */
-export function answerText(questions: string[], values: Record<string, string>): string {
-  const parts = (questions.length ? questions.slice(0, 9) : [""]).map((q, i) => {
-    const a = values[`q${i}`]?.trim();
-    if (!a) return null;
-    return q ? `${q}\n→ ${a}` : a;
-  });
-  const more = values.more?.trim();
-  return [...parts.filter((p): p is string => !!p), ...(more ? [more] : [])].join("\n\n");
-}
-
 export interface CardInput {
   row: RequestRow;
   url: string;

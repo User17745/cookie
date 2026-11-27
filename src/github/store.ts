@@ -123,6 +123,18 @@ export interface Answered {
   origin: Origin;
 }
 
+/**
+ * The open round of a /cook turn's questions, for its ✍️ Answer form. `seq` counts rounds, so a form
+ * from an older round is refused. `message` is the Slack message holding the form, to take its
+ * button off when the round closes.
+ */
+export interface Ask {
+  seq: number;
+  questions: string[];
+  options: string[][];
+  message?: { channel: string; ts: string; text: string };
+}
+
 export interface FindingOutcome {
   url: string;
   prUrl: string;
@@ -189,6 +201,8 @@ export class GithubStore {
       kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, url TEXT, outcome TEXT,
       body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL,
       replied INTEGER NOT NULL DEFAULT 0, nextAt INTEGER NOT NULL DEFAULT 0`);
+    // A /cook turn's open round of questions (see Ask). `asked` is JSON, null once the round is closed.
+    this.#table("gh_ask", `requestId TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0, asked TEXT, message TEXT`);
     // What happened to each AI finding: kept for a later "which reviewer is worth it" count.
     this.#table("gh_findings", `url TEXT PRIMARY KEY, prUrl TEXT NOT NULL, bot TEXT NOT NULL,
       outcome TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL`);
@@ -281,6 +295,35 @@ export class GithubStore {
   answered(requestId: string): Answered | undefined {
     const row = this.#db.prepare(`SELECT * FROM gh_answered WHERE requestId = ?`).get(requestId) as (Omit<Answered, "origin"> & { origin: string }) | undefined;
     return row && { ...row, origin: JSON.parse(row.origin) as Origin };
+  }
+
+  /** Opens a new round of questions (closing any earlier one) and returns its number. */
+  openAsk(requestId: string, asked: { questions: string[]; options: string[][] }): number {
+    const prev = this.#db.prepare(`SELECT seq FROM gh_ask WHERE requestId = ?`).get(requestId) as { seq: number } | undefined;
+    const seq = (prev?.seq ?? 0) + 1;
+    this.#db.prepare(`INSERT OR REPLACE INTO gh_ask (requestId, seq, asked, message) VALUES (?, ?, ?, NULL)`).run(requestId, seq, JSON.stringify(asked));
+    return seq;
+  }
+
+  /** Remembers the Slack message that holds the round's form. */
+  setAskMessage(requestId: string, message: { channel: string; ts: string; text: string }): void {
+    this.#db.prepare(`UPDATE gh_ask SET message = ? WHERE requestId = ? AND asked IS NOT NULL`).run(JSON.stringify(message), requestId);
+  }
+
+  /** The open round, if any. */
+  ask(requestId: string): Ask | undefined {
+    const row = this.#db.prepare(`SELECT seq, asked, message FROM gh_ask WHERE requestId = ? AND asked IS NOT NULL`).get(requestId) as { seq: number; asked: string; message: string | null } | undefined;
+    if (!row) return undefined;
+    const asked = JSON.parse(row.asked) as { questions?: string[]; options?: string[][] };
+    return { seq: row.seq, questions: asked.questions ?? [], options: asked.options ?? [], ...(row.message ? { message: JSON.parse(row.message) as Ask["message"] } : {}) };
+  }
+
+  /** Closes the open round (its number is kept). Returns the message holding its form, if any. */
+  closeAsk(requestId: string): Ask["message"] | undefined {
+    const open = this.ask(requestId);
+    if (!open) return undefined;
+    this.#db.prepare(`UPDATE gh_ask SET asked = NULL, message = NULL WHERE requestId = ?`).run(requestId);
+    return open.message;
   }
 
   link(target: string, requestId: string): void {

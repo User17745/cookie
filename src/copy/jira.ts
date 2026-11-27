@@ -11,7 +11,7 @@ export const jiraLines = {
   /** The top of a Jira job's thread in the owner's DM. */
   header: (key: string, url: string, summary: string, m: string | undefined, via: string) =>
     `${m === "test" ? "🧪" : "📋"} *${link(url, key)}* · ${summary}\n` +
-    `${m === "test" ? "Test job" : m === "build" ? "Build job" : "Handed over"} in ${via}. Replies here go to the agent. Answers to its questions are copied to the ticket, and comments on the ticket are copied here.`,
+    `${m === "test" ? "Test job" : m === "build" ? "Build job" : "Handed over"} in ${via}. Replies here go to the agent and stay in Slack. Answers sent with ✍️ Answer are copied to the ticket, and comments on the ticket are copied here.`,
   /** In the Slack thread where `take` / `test` was typed. */
   startedElsewhere: (key: string, permalink: string | undefined) =>
     `On it: ${key} is being worked on in ${permalink ? `<${permalink}|your DM with me>` : "your DM with me"}, where the ticket's comments are copied.`,

@@ -279,10 +279,9 @@ export class Worker {
       const sinceTs = new Set(since.map((c) => c.ts));
       const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs) && (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
       attachments.push(...(await slack.downloadFiles(sinceFiles, inbox("-thread"))));
-      // A Jira job waiting on its questions: the reply is an answer, copied to the ticket too.
-      const custom = existing.jiraKey && this.#d.jira ? await this.#d.jira.fromSlack(existing, requester, texts) : undefined;
-      if (custom === "held") return;
-      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", custom, missedText);
+      // A plain reply reaches the agent but stays in Slack, even while a Jira or GitHub job waits on
+      // its questions: only the ✍️ Answer form copies an answer to the ticket, issue or PR.
+      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", undefined, missedText);
       return;
     }
 

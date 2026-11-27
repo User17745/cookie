@@ -138,6 +138,8 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       settings: cfg.github,
       ownerId: () => identity().ownerId,
       widgets: () => widgets,
+      // The ✍️ Answer form needs a relay that knows its action (an older one refuses the whole post).
+      answerForm: () => widgets && relayProtocol >= REVISION.answerForm,
     });
   }
   // Jira (docs/JIRA.md): on when JIRA_PROFILE and JIRA_PROJECTS are set.

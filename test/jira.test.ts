@@ -595,7 +595,7 @@ describe("JiraBridge", () => {
     expect(said).not.toContain("salary");
   });
 
-  it("an answer in Slack is copied to the ticket and the agent knows", async () => {
+  it("an answer from the form is copied to the ticket and the agent knows", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
@@ -626,7 +626,7 @@ describe("JiraBridge", () => {
     expect(slack.inThread(row.threadTs).join("\n")).toContain("Reply `test` here once it's deployed");
   });
 
-  it("the first reply goes on the ticket even as 'answered'; later Slack chat doesn't, answers do", async () => {
+  it("the first reply goes on the ticket even as 'answered'; later Slack chat doesn't, form answers do", async () => {
     const row = await handOver();
     let before = jira.posted.length;
     await agentSays("t1", "run:1", `Nothing to change: it's a sandbox ticket.${result({ status: "answered" })}`);
@@ -637,7 +637,7 @@ describe("JiraBridge", () => {
     await sup.submitFollowUp(store.get(row.id)!, owner, ["where's the auth code?"]);
     await agentSays("t1", "run:2", `In auth.ts.${result({ status: "answered" })}`);
     expect(jira.posted.length).toBe(before);
-    // A question, then an answer from Slack: both the answer and the reply after it go on the ticket.
+    // A question, then an answer from the ✍️ Answer form: both the answer and the reply after it go on the ticket.
     await sup.submitFollowUp(store.get(row.id)!, owner, ["should we close it?"]);
     await agentSays("t1", "run:3", `Which status?${result({ status: "needs_input" })}`);
     const custom = await bridge.fromSlack(store.get(row.id)!, owner, ["Tested and Closed"]);
@@ -645,6 +645,22 @@ describe("JiraBridge", () => {
     before = jira.posted.length;
     await agentSays("t1", "run:4", `Ok, it can go to Tested and Closed.${result({ status: "answered" })}`);
     expect(jira.posted.length).toBe(before + 1);
+  });
+
+  it("without buttons, a plain Slack reply to its questions isn't copied to the ticket, and nor is a chat reply to it", async () => {
+    const row = await handOver();
+    await agentSays("t1", "run:1", `Which colour?${result({ status: "needs_input", questions: ["Which colour?"] })}`);
+    // Widgets are off here (an older relay, or a standalone worker): no form, so nothing from Slack crosses over.
+    expect(slack.withWidget()).toBeUndefined();
+    const before = jira.posted.length;
+    // What the worker does with a plain reply in the job's thread: an ordinary follow-up, nothing copied.
+    await sup.submitFollowUp(store.get(row.id)!, owner, ["blue, I think: what would you pick?"]);
+    expect(t3.sent.at(-1)!.prompt).toContain("blue, I think");
+    expect(t3.sent.at(-1)!.prompt).not.toContain("already copied to the Jira ticket");
+    await agentSays("t1", "run:2", `Blue fits the brand.${result({ status: "answered" })}`);
+    expect(jira.posted.length).toBe(before);
+    expect(jira.text()).not.toContain("blue, I think");
+    expect(jira.text()).not.toContain("Blue fits the brand");
   });
 
   it("a test report goes on the ticket even when the agent calls it 'answered'", async () => {
@@ -779,7 +795,7 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("Not sent to the agent");
   });
 
-  it("an answer in Slack is confirmed in the thread", async () => {
+  it("an answer from the form is confirmed in the thread", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     await bridge.fromSlack(store.get(row.id)!, owner, ["4.2"]);
@@ -1155,7 +1171,7 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("A test is running");
   });
 
-  it("a Slack answer that can't be copied to the ticket isn't sent to the agent", async () => {
+  it("a form answer that can't be copied to the ticket isn't sent to the agent", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     jira.comment = async () => {
