@@ -1466,6 +1466,58 @@ describe("JiraBridge", () => {
     expect(t3.sent.at(-1)!.prompt).toContain("also cover tablets");
   });
 
+  it("an `@cookie` hand-over on the ticket and a `take BUG-1` in Slack at once start one job; the ticket's note goes to it", async () => {
+    const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
+    jira.say("BUG-1", OWNER, "@cookie start with the iOS app");
+    // The poll reads the comment while the Slack `take` is still starting its job.
+    await Promise.all([bridge.poll(), bridge.startFromSlack("take BUG-1", a)]);
+    expect(store.jiraJobs("BUG-1")).toHaveLength(1);
+    expect(t3.started).toHaveLength(1);
+    expect(slack.posts.filter((p) => p.channel === "D0OWNER1" && p.threadTs === null)).toHaveLength(1);
+    expect(t3.sent.at(-1)!.prompt).toContain("start with the iOS app");
+  });
+
+  it("a `take BUG-1` in Slack while the label's job is starting waits, then passes its note to that job", async () => {
+    const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
+    // The `take` arrives just as the label's job opens its DM thread.
+    let late: Promise<boolean> | undefined;
+    const openDm = slack.openDm.bind(slack);
+    slack.openDm = async () => {
+      late ??= bridge.startFromSlack("take BUG-1 also cover tablets", a);
+      return openDm();
+    };
+    jira.label("BUG-1", OWNER);
+    await bridge.poll();
+    expect(await late).toBe(true);
+    expect(store.jiraJobs("BUG-1")).toHaveLength(1);
+    expect(t3.started).toHaveLength(1);
+    expect(slack.posts.filter((p) => p.channel === a.channel).map((p) => p.text).join("\n")).toContain("already has a build job");
+    expect(t3.sent.at(-1)!.prompt).toContain("also cover tablets");
+  });
+
+  it("`test` in the build thread and `test BUG-1` in another thread at once start one test job", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", job: "build", prUrl: "https://github.com/org/app/pull/7" })}`);
+    const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
+    const [here] = await Promise.all([bridge.slackCommand(store.get(build.id)!, "test"), bridge.startFromSlack("test BUG-1 try the dark theme", a)]);
+    expect(here).toBe("done");
+    expect(store.jiraJobs("BUG-1").filter((r) => r.jiraMode === "test")).toHaveLength(1);
+    expect(t3.started).toHaveLength(2);
+    // The second finds the first one's test job running.
+    expect(slack.posts.filter((p) => p.channel === a.channel).map((p) => p.text)).toContain("A test is running; wait for its result.");
+  });
+
+  it("`test BUG-1` in another thread and then `test` in the build thread at once start one test job", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", job: "build", prUrl: "https://github.com/org/app/pull/7" })}`);
+    const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
+    const [, here] = await Promise.all([bridge.startFromSlack("test BUG-1", a), bridge.slackCommand(store.get(build.id)!, "test")]);
+    expect(here).toBe("refused");
+    expect(store.jiraJobs("BUG-1").filter((r) => r.jiraMode === "test")).toHaveLength(1);
+    expect(t3.started).toHaveLength(2);
+    expect(slack.inThread(build.threadTs!)).toContain("A test is running; wait for its result.");
+  });
+
   it("Jira jobs never join a DM conversation", async () => {
     const row = await handOver();
     expect(store.recentDm("U0OWNER1", row.channel, 0)).toBeUndefined();
