@@ -1117,6 +1117,13 @@ export class Relay {
       if (url.pathname === "/worker") return void res.writeHead(426).end("WebSocket only");
       const key = this.#keyOf(req);
       const owner = key ? this.#o.db.ownerOf(hashKey(key)) : undefined;
+      // A worker's own status, for `doctor`: is this key paired, and is a worker on it connected now?
+      // Only about the caller's own key; checking doesn't open a socket (that would replace the live one).
+      if (req.method === "GET" && url.pathname === "/me") {
+        if (!key) return void res.writeHead(401).end("unauthorized");
+        const body = owner ? { paired: true, online: this.#conns.has(owner), owner } : { paired: false, online: false };
+        return void res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+      }
       if (url.pathname.startsWith("/files/") || url.pathname === "/upload") {
         if (!owner) return void res.writeHead(401).end("unauthorized");
         if (req.method === "GET" && url.pathname.startsWith("/files/")) return await this.#download(owner, decodeURIComponent(url.pathname.slice(7)), res);

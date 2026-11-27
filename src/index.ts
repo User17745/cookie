@@ -2,6 +2,7 @@
 //
 //   node src/index.ts          run (relay mode when RELAY_URL is set, otherwise standalone)
 //   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this)
+//   node src/index.ts --doctor check this machine's worker (read only) and say what to fix
 //
 // Settings come from WORKER_ENV_FILE (default .env in the worker's home, see brand.ts), then the repo's .env.
 import { existsSync, readFileSync } from "node:fs";
@@ -31,6 +32,7 @@ import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.t
 import { stripMention } from "./shared/router.ts";
 import { JiraBridge } from "./jira/bridge.ts";
 import { JiraCli } from "./jira/cli.ts";
+import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The old home (before the rename) is read last, so an install the installer hasn't moved yet still starts.
@@ -325,8 +327,23 @@ async function shutdown(signal: string): Promise<void> {
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
-if (!pairOnly) checkSkill();
-(config.relayUrl ? runRelayMode(config) : runStandalone(config)).catch((err) => {
-  console.error(`${brand.tag} failed to start`, err);
-  process.exit(1);
-});
+/** `--doctor`: a read-only check of this worker; exits 1 when something needs fixing. */
+async function doctor(cfg: Config): Promise<void> {
+  const exec: DoctorExec = (bin, args) =>
+    new Promise((resolve) => execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : "")) })));
+  // Read, never created: the doctor changes nothing.
+  const key = cfg.relayUrl && existsSync(cfg.keyFile) ? readFileSync(cfg.keyFile, "utf8").trim() || undefined : undefined;
+  const checks = await runDoctor({ config: cfg, exec, key, ghBin, fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(10_000) }) });
+  console.log(formatDoctor(checks));
+  process.exit(checks.some((c) => c.status === "fail") ? 1 : 0);
+}
+
+if (process.argv.includes("--doctor")) {
+  void doctor(config);
+} else {
+  if (!pairOnly) checkSkill();
+  (config.relayUrl ? runRelayMode(config) : runStandalone(config)).catch((err) => {
+    console.error(`${brand.tag} failed to start`, err);
+    process.exit(1);
+  });
+}

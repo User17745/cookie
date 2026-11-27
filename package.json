@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/index.ts",
     "pair": "node src/index.ts --pair",
+    "doctor": "node src/index.ts --doctor",
     "relay": "node src/relay/main.ts",
     "dev": "node --watch src/index.ts",
     "test": "vitest run",

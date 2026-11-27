@@ -172,6 +172,18 @@ describe("relay", () => {
       expect(((await (await fetch(`${url}/ready`)).json()) as { workersConnected: number }).workersConnected).toBe(1);
     });
 
+    it("/me tells a worker about its own key only: paired, and connected now", async () => {
+      expect((await fetch(`${url}/me`)).status).toBe(401);
+      const me = async (key: string) => (await fetch(`${url}/me`, { headers: { Authorization: `Bearer ${key}` } })).json();
+      expect(await me(KEY_A)).toEqual({ paired: false, online: false });
+      const w = await pairPriya();
+      expect(await me(KEY_A)).toEqual({ paired: true, online: true, owner: PRIYA });
+      w.client.stop();
+      for (let i = 0; i < 100 && ((await me(KEY_A)) as { online: boolean }).online; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(await me(KEY_A)).toEqual({ paired: true, online: false, owner: PRIYA });
+      expect(await me(KEY_B)).toEqual({ paired: false, online: false });
+    });
+
     it("isn't ready while Slack is disconnected or the database is gone, and names no one", async () => {
       let up = false;
       const r2 = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {}, slackConnected: () => up });
