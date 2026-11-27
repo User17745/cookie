@@ -18,7 +18,8 @@ Slack ⇄ Socket Mode ⇄ relay (one process) ⇄ WebSocket + personal key ⇄ e
 ```
 
 The full design (rules, trust model, protocol, allow-list, build order) is in
-[docs/RELAY.md](docs/RELAY.md). Teammates install with [docs/INSTALL.md](docs/INSTALL.md).
+[docs/RELAY.md](docs/RELAY.md). Teammates install with [docs/INSTALL.md](docs/INSTALL.md). What's
+not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 
 ## How it behaves
 
