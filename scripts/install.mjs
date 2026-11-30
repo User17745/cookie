@@ -18,7 +18,7 @@
  *      for every profile and project unless a kept setting narrows it). An install under the old
  *      name (~/.slacko) is moved over first: see migrateOldInstall.
  *   2. App dependencies: `npm install --omit=dev` in the app folder.
- *   3. Team skills (skip with --no-skills): download the latest skill-issue release with gh,
+ *   3. Team skills (skip with --no-skills): download the latest skill-issue release (public, no login),
  *      extract it and run its install.mjs. A failure here only warns.
  *   4. Preferences: model, workspace folder, GitHub account (asked only on a terminal without
  *      --yes), and the optional GitHub App: its ID and private key, checked with GitHub. A key given
@@ -53,6 +53,8 @@ export const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 
 export const DEFAULT_RELAY_URL = "https://cookie.abhishekaggarwal.com";
 export const DEFAULT_MODEL = "claude-opus-5-5";
+/** The team skills: the latest release of this public repo (see installSkills). */
+export const SKILLS_RELEASE_API = "https://api.github.com/repos/User17745/skill-issue/releases/latest";
 export const SERVICE_LABEL = `com.${SLUG}.worker`;
 /** The service label before the rename, stopped and removed when an old install is moved over. */
 export const OLD_SERVICE_LABEL = `com.${OLD_SLUG}.worker`;
@@ -583,7 +585,7 @@ export async function install(opts) {
     log("\n3. Team skills: skipped (--no-skills)");
   } else {
     log("\n3. Installing the team skills (latest skill-issue release)");
-    const ok = await installSkills({ dry, act, log, yes: args.yes, nodePath });
+    const ok = await installSkills({ dry, act, log, yes: args.yes, nodePath, fetch: /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch) });
     if (!ok) log("  warning: team skills were not installed. Re-run the installer later, or use --no-skills.");
   }
 
@@ -919,23 +921,35 @@ function writeBackup(envFile, dir, date) {
 
 /**
  * Step 3: download, extract and run the latest skill-issue release. Returns false on failure.
- * @param {{ dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string }} o
+ * The repo is public, so this needs no GitHub login: one API call finds the release's .tar.gz.
+ * @param {{ dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
  */
-async function installSkills({ dry, act, log, yes, nodePath }) {
+async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
   if (dry) {
     const tmp = path.join(os.tmpdir(), `${SLUG}-skills-XXXXXX`);
-    await act("gh", ["release", "download", "-R", "User17745/skill-issue", "--pattern", "*.tar.gz", "--clobber", "-D", tmp]);
+    log(`  [dry-run] would download the latest release from ${SKILLS_RELEASE_API} into ${tmp}`);
     await act("tar", ["-xzf", path.join(tmp, "<release>.tar.gz"), "-C", tmp]);
     await act(nodePath, [path.join(tmp, "skill-issue-*", "install.mjs"), ...(yes ? ["--yes"] : [])]);
     return true;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `${SLUG}-skills-`));
   try {
-    const dl = await act("gh", ["release", "download", "-R", "User17745/skill-issue", "--pattern", "*.tar.gz", "--clobber", "-D", tmp]);
-    if (dl.code !== 0) return warn(log, `gh release download failed (exit ${dl.code}). ${dl.stderr}`);
-    const tarball = fs.readdirSync(tmp).find((f) => f.endsWith(".tar.gz"));
-    if (!tarball) return warn(log, "the release has no .tar.gz file");
-    const tar = await act("tar", ["-xzf", path.join(tmp, tarball), "-C", tmp]);
+    /** @type {{ name: string, browser_download_url: string } | undefined} */
+    let asset;
+    try {
+      const res = await fetch(SKILLS_RELEASE_API, { headers: { accept: "application/vnd.github+json" } });
+      if (!res.ok) return warn(log, `couldn't read the latest skills release (HTTP ${res.status})`);
+      const release = /** @type {{ assets?: Array<{ name: string, browser_download_url: string }> }} */ (await res.json());
+      asset = release.assets?.find((a) => a.name.endsWith(".tar.gz"));
+      if (!asset) return warn(log, "the release has no .tar.gz file");
+      log(`  downloading ${asset.browser_download_url}`);
+      const file = await fetch(asset.browser_download_url);
+      if (!file.ok) return warn(log, `the skills download failed (HTTP ${file.status})`);
+      fs.writeFileSync(path.join(tmp, asset.name), Buffer.from(await file.arrayBuffer()));
+    } catch (err) {
+      return warn(log, `the skills download failed: ${err instanceof Error ? err.message : err}`);
+    }
+    const tar = await act("tar", ["-xzf", path.join(tmp, asset.name), "-C", tmp]);
     if (tar.code !== 0) return warn(log, `tar failed (exit ${tar.code}). ${tar.stderr}`);
     const dir = fs.readdirSync(tmp).find((f) => f.startsWith("skill-issue-") && fs.statSync(path.join(tmp, f)).isDirectory());
     if (!dir || !fs.existsSync(path.join(tmp, dir, "install.mjs"))) return warn(log, "the release has no skill-issue-*/install.mjs");

@@ -33,8 +33,8 @@ already exists.
 2. **Install these:**
    - **Node 24 or newer** (`node --version`). https://nodejs.org
    - **git.**
-   - **GitHub CLI**, signed in: `gh auth login`, then check with `gh auth status`. Your account needs
-     read access to `User17745/skill-issue` (the team skills).
+   - **GitHub CLI**, signed in: `gh auth login`, then check with `gh auth status`. The worker uses
+     it for GitHub issues and PRs.
    - **T3 Code**, from https://t3.codes. Open it once (that installs its `t3` command) and sign in
      to Claude with your own seat. On a Linux server with no desktop, install the CLI with
      `npm i -g t3` and keep `t3 serve` running (for example as a systemd user service).
