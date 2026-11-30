@@ -32,6 +32,8 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
   `@<bot>` in one thread each get their own agent.
 - **Follow-ups without a tag:** an untagged reply in a thread soon after your worker answered
   gets a private "were those for me?" with Yes / No buttons. Nothing runs unless you click Yes.
+- **No accidental @here:** an `@here`, `@channel`, `@everyone` or user-group mention in anything
+  the bot posts is shown as text and notifies nobody.
 - **Personal details are masked:** emails, phone numbers, card, Aadhaar and PAN numbers are replaced
   (e.g. `[email]`) before a request reaches anyone's agent, and in what it posts back. Files aren't masked.
   [PRIVACY.md](docs/PRIVACY.md) lists everything kept, where, for how long, and what isn't masked.
@@ -96,6 +98,10 @@ pnpm relay allow U0123ABCD   # let a teammate pair (their Slack member ID)
 pnpm relay revoke U0123ABCD  # remove them and disconnect their worker
 pnpm relay list
 ```
+
+While it runs, the admin page at `http://127.0.0.1:8788` (this machine only) shows who's set up,
+what each worker is doing, what's waiting, the settings and recent activity, with allow, revoke,
+pause and drop. See [docs/RELAY.md](docs/RELAY.md#admin-page).
 
 The Slack app comes from [slack-manifest.yaml](slack-manifest.yaml). The tunnel setup is in
 [docs/RELAY.md](docs/RELAY.md#tunnel-setup). Since v0.17.0 the manifest turns on the Home tab and the

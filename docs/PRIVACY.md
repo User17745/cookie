@@ -22,6 +22,7 @@ Cookie sends nothing to any service of its own: no telemetry, no analytics. It t
 | `workers` | Each person's connection: online, since, last seen, worker version, protocol, why it closed | Overwritten on each connect |
 | `audit` | Admin changes: allow, revoke, pair, unpair, pause, resume; who, when, a short note | Not cleaned up |
 | `pauses` | Channels where new requests are held back, the admin's reason | Until `relay resume` |
+| `runs` | Each worker's requests as it reports them: request ID, state, Slack channel and permalink, status-line ts, times, turn count. No text | Replaced on each report; a finished request is reported for a day; deleted on revoke or `unpair` |
 
 **In memory only** (gone on restart):
 

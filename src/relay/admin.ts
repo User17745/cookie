@@ -1,0 +1,168 @@
+// The relay's admin page: who's set up, what each worker is doing, what's waiting for a worker, the
+// settings and recent activity, with allow, revoke, pause, resume and drop. It has its own port on
+// 127.0.0.1 (RELAY_ADMIN_PORT, default 8788; 0 turns it off), so the tunnel never reaches it. On a
+// server, open it through an SSH tunnel. See docs/RELAY.md, "Admin page".
+//
+// Guards, since anything on this machine and any web page in the admin's browser can reach it:
+// - the Host header must be this port on 127.0.0.1 or localhost (so DNS rebinding can't reach it);
+// - a change must be a JSON POST with the x-relay-admin header (a web page can't send that to another
+//   origin without a CORS preflight, which this server never allows), from this page's own origin;
+// - the page only ever puts text in with textContent, and its CSP allows only its own script.
+import { readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Relay } from "./relay.ts";
+import type { RelayDb } from "./db.ts";
+import { PROTOCOL } from "../shared/protocol.ts";
+import { VERSION } from "../version.ts";
+
+export const ADMIN_HEADER = "x-relay-admin";
+/** Who the audit log says made a change from the page. */
+export const ADMIN_ACTOR = "admin page";
+
+const USER = /^[UW][A-Z0-9]{6,}$/;
+const SCOPE = /^(?:[CGD][A-Z0-9]{6,}|all)$/;
+const MAX_BODY = 10_000;
+const ACTIVE = new Set(["queued", "running", "needs_input"]);
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ASSETS: Record<string, { file: string; type: string }> = {
+  "/": { file: "admin.html", type: "text/html; charset=utf-8" },
+  "/admin.js": { file: "admin.js", type: "text/javascript; charset=utf-8" },
+  "/admin.css": { file: "admin.css", type: "text/css; charset=utf-8" },
+};
+
+export interface AdminOptions {
+  relay: Relay;
+  db: RelayDb;
+  /** The relay's settings as shown on the page. Secrets are shown only as "set" or "missing". */
+  settings: Array<{ key: string; value: string }>;
+  startedAt: number;
+  /** The relay's latest log lines, oldest first. */
+  recentLog: () => string[];
+  now?: () => number;
+}
+
+/** The admin page's http server (not listening yet). */
+export function adminServer(o: AdminOptions): Server {
+  const server: Server = createServer((req, res) => {
+    handle(o, server, req, res).catch((err) => {
+      if (!res.headersSent) json(res, 500, { error: (err as Error).message ?? "error" });
+      else res.destroy();
+    });
+  });
+  return server;
+}
+
+async function handle(o: AdminOptions, server: Server, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const port = (server.address() as AddressInfo | null)?.port;
+  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (!port || !hosts.includes(req.headers.host ?? "")) return void res.writeHead(421).end("wrong host");
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  const url = new URL(req.url ?? "/", "http://admin");
+
+  if (req.method === "GET") {
+    const asset = ASSETS[url.pathname];
+    if (asset) return void res.writeHead(200, { "Content-Type": asset.type }).end(readFileSync(path.join(here, "admin", asset.file)));
+    if (url.pathname === "/api/state") return json(res, 200, await state(o));
+    return void res.writeHead(404).end("not found");
+  }
+  if (req.method !== "POST" || !url.pathname.startsWith("/api/")) return void res.writeHead(405).end("not allowed");
+
+  const origin = req.headers.origin;
+  if (req.headers[ADMIN_HEADER] !== "1" || !String(req.headers["content-type"]).startsWith("application/json") || (origin && !hosts.some((h) => origin === `http://${h}`))) {
+    return json(res, 403, { error: "changes come from the admin page only" });
+  }
+  const body = await readJson(req);
+  if (!body) return json(res, 400, { error: "bad request body" });
+  const str = (k: string) => (typeof body[k] === "string" ? (body[k] as string).trim() : "");
+
+  switch (url.pathname) {
+    case "/api/allow": {
+      const user = str("user");
+      if (!USER.test(user)) return json(res, 400, { error: "a Slack member ID looks like U0123ABCD" });
+      o.db.allow(user, ADMIN_ACTOR);
+      return json(res, 200, { ok: true });
+    }
+    case "/api/revoke": {
+      const user = str("user");
+      if (!USER.test(user)) return json(res, 400, { error: "bad member ID" });
+      o.relay.revoke(user, ADMIN_ACTOR);
+      return json(res, 200, { ok: true });
+    }
+    case "/api/pause":
+    case "/api/resume": {
+      const scope = str("scope");
+      if (!SCOPE.test(scope)) return json(res, 400, { error: `a channel ID looks like C0123ABCD, or use "all"` });
+      const key = scope === "all" ? "*" : scope;
+      if (url.pathname === "/api/pause") o.db.pause(key, str("reason").slice(0, 200) || undefined, ADMIN_ACTOR);
+      else o.db.resume(key, ADMIN_ACTOR);
+      return json(res, 200, { ok: true });
+    }
+    case "/api/drop": {
+      const owner = str("owner");
+      const id = str("id");
+      if (!USER.test(owner) || !id) return json(res, 400, { error: "bad request" });
+      const dropped = await o.relay.dropHeld(owner, id, ADMIN_ACTOR);
+      return json(res, dropped ? 200 : 404, dropped ? { ok: true } : { error: "it isn't waiting any more" });
+    }
+    default:
+      return json(res, 404, { error: "unknown action" });
+  }
+}
+
+/** Everything the page shows, in one read. Message text is never part of it: the relay doesn't keep any. */
+export async function state(o: AdminOptions) {
+  const now = (o.now ?? Date.now)();
+  const view = o.relay.adminView();
+  const roster = o.db.roster();
+  const runs = o.db.runs();
+  const users = new Set([...roster.map((r) => r.user), ...runs.map((r) => r.owner), ...view.held.map((h) => h.owner)]);
+  const names: Record<string, string> = {};
+  await Promise.all([...users].map(async (u) => (names[u] = await o.relay.nameOf(u).catch(() => u))));
+  const conns = new Map(view.connected.map((c) => [c.owner, c]));
+  return {
+    now,
+    relay: { version: VERSION, protocol: PROTOCOL, startedAt: o.startedAt, ...view.readiness, delivering: view.delivering, pairingWaiting: view.pairingWaiting },
+    names,
+    people: roster.map((r) => ({
+      ...r,
+      connected: conns.has(r.user),
+      unacked: conns.get(r.user)?.unacked ?? 0,
+      live: runs.filter((x) => x.owner === r.user && ACTIVE.has(x.status)).length,
+      held: view.held.filter((h) => h.owner === r.user).length,
+    })),
+    runs,
+    held: view.held,
+    pauses: o.db.pauses(),
+    audit: o.db.auditLog(100),
+    settings: o.settings,
+    log: o.recentLog().slice(-200),
+  };
+}
+
+function json(res: ServerResponse, code: number, body: unknown): void {
+  res.writeHead(code, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | null> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > MAX_BODY) return null;
+    chunks.push(chunk as Buffer);
+  }
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}

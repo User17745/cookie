@@ -8,7 +8,7 @@ import { createReadStream, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { App } from "@slack/bolt";
 import type { SlackFileRef } from "../shared/protocol.ts";
-import { withFooter } from "./blocks.ts";
+import { defuseBroadcasts, withFooter } from "./blocks.ts";
 import { brand } from "../brand.ts";
 
 export interface SlackTransport {
@@ -84,6 +84,8 @@ export class BoltTransport implements SlackTransport {
 
   async #post(method: string, args: Record<string, unknown>) {
     const { footer, ...rest } = args;
+    // An @here or @channel the agent copied from somewhere doesn't ping the whole channel.
+    if (typeof rest.text === "string") rest.text = defuseBroadcasts(rest.text);
     const base = {
       ...rest,
       ...(method === "chat.postMessage" ? { unfurl_links: false } : {}),

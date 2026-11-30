@@ -53,6 +53,22 @@ export function chunkText(text: string, limit = SECTION_LIMIT): string[] {
   return chunks;
 }
 
+const WORD_JOINER = "⁠";
+
+/**
+ * Stops a posted message from notifying a whole channel, the workspace or a user group. Slack turns
+ * a typed @here, @channel or @everyone in a block's text into a real broadcast, even inside code
+ * (checked against Slack on 2026-11-30), so an invisible word joiner goes after the @. The
+ * `<!here>`-style tokens become the same plain text. A reply can still say "@here"; it just
+ * doesn't ping anyone.
+ */
+export function defuseBroadcasts(text: string): string {
+  return text
+    .replace(/<!(here|channel|everyone)(?:\|[^>]*)?>/gi, (_m, word: string) => `@${WORD_JOINER}${word.toLowerCase()}`)
+    .replace(/<!subteam\^[A-Z0-9]+(?:\|@?([^>]*))?>/gi, (_m, name?: string) => `@${WORD_JOINER}${name || "group"}`)
+    .replace(/(?<![\w.])@(here|channel|everyone)\b/gi, `@${WORD_JOINER}$1`);
+}
+
 /** Slack's table block limits (docs.slack.dev, "Table block"). */
 const TABLE_MAX_ROWS = 100;
 const TABLE_MAX_COLUMNS = 20;

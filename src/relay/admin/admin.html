@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relay admin</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="title">
+      <h1>Relay admin</h1>
+      <span id="version" class="muted"></span>
+    </div>
+    <div id="health" class="pills" aria-live="polite"></div>
+    <div class="refresh"><span id="updated" class="muted"></span></div>
+  </header>
+  <p id="error" class="banner" hidden></p>
+
+  <nav class="tabs" aria-label="Sections">
+    <a href="#people">People</a>
+    <a href="#requests">Requests</a>
+    <a href="#waiting">Waiting</a>
+    <a href="#pauses">Pauses</a>
+    <a href="#settings">Settings</a>
+    <a href="#activity">Activity</a>
+  </nav>
+
+  <main>
+    <section id="people">
+      <div class="head">
+        <h2>People</h2>
+        <form id="allow-form" class="inline">
+          <input name="user" placeholder="Slack member ID, e.g. U0123ABCD" autocomplete="off" aria-label="Slack member ID to allow">
+          <button type="submit">Allow</button>
+        </form>
+      </div>
+      <p class="hint">Allowed people can pair a machine. Revoking someone removes their pairing and disconnects their worker at once.</p>
+      <div class="scroll"><table id="people-table"></table></div>
+    </section>
+
+    <section id="requests">
+      <div class="head">
+        <h2>Requests</h2>
+        <label class="check"><input type="checkbox" id="live-only"> Live only</label>
+      </div>
+      <p class="hint">As each worker reports them: live ones, then those that changed in the last day. Workers on protocol 3 or older don't report.</p>
+      <div class="scroll"><table id="runs-table"></table></div>
+    </section>
+
+    <section id="waiting">
+      <h2>Waiting for a worker</h2>
+      <p class="hint">Requests whose worker is offline. Each waits 2 minutes, then the person is told it wasn't delivered.</p>
+      <div class="scroll"><table id="held-table"></table></div>
+    </section>
+
+    <section id="pauses">
+      <div class="head">
+        <h2>Pauses</h2>
+        <form id="pause-form" class="inline">
+          <input name="scope" placeholder="Channel ID, or all" autocomplete="off" aria-label="Channel ID to pause, or all">
+          <input name="reason" placeholder="Reason (shown to people)" autocomplete="off" aria-label="Reason">
+          <button type="submit">Pause</button>
+        </form>
+      </div>
+      <p class="hint">New requests in a paused channel are held back and the sender is told why. Runs already going carry on.</p>
+      <div class="scroll"><table id="pauses-table"></table></div>
+    </section>
+
+    <section id="settings">
+      <h2>Settings</h2>
+      <p class="hint">From the relay's <code>.env</code>, read at start. Tokens show only whether they're set. Change them in <code>.env</code> and restart the relay.</p>
+      <div class="scroll"><table id="settings-table"></table></div>
+    </section>
+
+    <section id="activity">
+      <h2>Activity</h2>
+      <h3>Admin changes</h3>
+      <div class="scroll"><table id="audit-table"></table></div>
+      <h3>Relay log <span class="muted">(latest lines since it started)</span></h3>
+      <pre id="log" class="log"></pre>
+    </section>
+  </main>
+</body>
+</html>

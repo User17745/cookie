@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { splitTables, withFooter } from "../src/slack/blocks.ts";
+import { defuseBroadcasts, splitTables, withFooter } from "../src/slack/blocks.ts";
 
 const table = ["| App | Auth | Risk |", "|---|:---:|---:|", "| `rtr-web` | **Cognito** | Low |", "| api | | High |"].join("\n");
 
@@ -30,5 +30,22 @@ describe("tables", () => {
   it("can build the plain-text version (the fallback if Slack ever rejects a table)", () => {
     const blocks = withFooter(table, "", { tables: false }) as Array<{ type: string }>;
     expect(blocks.map((b) => b.type)).toEqual(["section"]);
+  });
+});
+
+describe("broadcast mentions", () => {
+  const J = "\u2060";
+  it("turns @here, @channel, @everyone and group tokens into text that doesn't notify", () => {
+    expect(defuseBroadcasts("<!here> <!channel> <!everyone|everyone> <!subteam^S0123|@devs> <!subteam^S0456>")).toBe(`@${J}here @${J}channel @${J}everyone @${J}devs @${J}group`);
+    expect(defuseBroadcasts("ping @here, @Channel and @everyone.")).toBe(`ping @${J}here, @${J}Channel and @${J}everyone.`);
+  });
+
+  it("covers code too, since Slack parses mentions inside it", () => {
+    expect(defuseBroadcasts("`@here` and\n```\n@channel\n```")).toBe(`\`@${J}here\` and\n\`\`\`\n@${J}channel\n\`\`\``);
+  });
+
+  it("leaves people, addresses, longer words and already-safe text alone", () => {
+    const same = ["<@U0123ABCD> said hi", "mail me@here.com", "@heretic @channels", `@${J}here`, "&lt;!here&gt;", "<!date^1392734382^{date}|Feb 18>"];
+    for (const t of same) expect(defuseBroadcasts(t)).toBe(t);
   });
 });

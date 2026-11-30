@@ -268,6 +268,12 @@ Workers can only make these calls, each checked against the key's owner (`O`):
   was posted just before them in the same thread (within 10 minutes, nobody else's in between). The one
   exception is the owner's own 1:1 DM with the bot, where only they can see the message, so the
   name is left out (otherwise every short inline bubble would carry it).
+- **No broadcasts.** Slack turns a typed `@here`, `@channel` or `@everyone` in a block's text into a
+  real broadcast, even inside code (checked 2026-11-30). The relay puts an invisible word joiner
+  after the @ in those, and turns `<!here>`-style and user-group tokens into the same plain text,
+  in message text, button labels and the private-value ask (`defuseBroadcasts` in
+  `src/slack/blocks.ts`; a standalone worker does the same). Plain `@group` handles weren't
+  checked: the test workspace has no user groups.
 - Every call is rebuilt from an explicit list of arguments per method. Nothing else the worker
   sends (`username`, `icon_url`, `blocks`, `as_user`…) is passed on. Buttons come only from a
   `widget` the relay checks and renders itself (see "Widgets").
@@ -333,6 +339,39 @@ replaces the old key.
   aren't held back. **`pnpm relay resume <channel ID | all>`** undoes it. No pairing, allow-list
   entry or run is touched, so it's safe to use while sorting out a noisy channel.
 
+## Admin page
+
+The relay serves a page at `http://127.0.0.1:8788` (`RELAY_ADMIN_PORT`; `0` turns it off), on its
+own port and on this machine only, so the tunnel never reaches it. On a server, open it through an
+SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds and shows:
+
+- **People:** everyone allowed, whether their machine is paired and online, its version and protocol,
+  their live and waiting requests. Allow someone, or revoke them (which disconnects their worker at
+  once, unlike `pnpm relay revoke`, which runs in another process).
+- **Requests:** what each worker reports (protocol 4, below): state, Slack or Jira, where, when it
+  started and last changed, turns, and whether its status line is on hold. Workers on protocol 3 or
+  older don't report, so they show none.
+- **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told).
+- **Pauses**, with pause and resume; **Settings** from `.env` (tokens only as set or missing); and
+  **Activity**: the audit log and the relay's latest 300 log lines.
+
+It shows no message text, since the relay keeps none. Guards, as any page in the admin's browser can
+send requests to localhost: the Host header must be this port on 127.0.0.1 or localhost (against
+DNS rebinding); changes must be JSON POSTs with an `x-relay-admin: 1` header from the page's own
+origin (another site can't send that header without a CORS preflight, which is never allowed);
+the page adds text only with `textContent`, under a CSP that allows only its own script. Changes
+from the page show in the audit log as by `admin page`.
+
+**Security log lines.** Every audited change is also logged as one line, e.g. `security revoke
+target=U0123 actor=admin page`, as are refusals: `pair_refused` (not allowed, or a bad code),
+`pairing_limited`, `revoked_key_used` and `worker_refused` (protocol too old). The audit table only
+shows up when someone queries it; a log line can be alerted on.
+
+**Runs on hold.** When a worker has been offline for 15 minutes (`OFFLINE_HOLD_MS`), the relay edits
+the ⏳ line of each of its queued or running requests to say it's on hold until the machine is back,
+and removes its buttons. It only edits a line the database says that worker posted. When the
+worker reconnects it writes its status lines again on the next poll.
+
 ## Keys and connections
 
 - The relay stores key hashes, allowed Slack IDs and pairing codes in SQLite (`relay.db`).
@@ -374,7 +413,10 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   leaves the Retry button off (that relay would refuse the whole post) and says so once in its log
   (`REVISION` in protocol.ts). Revision 3 added the `gh_answer` button (the ✍️ Answer form for a
   GitHub `/cook` turn's questions); a worker on an older relay leaves that form off, so nothing from
-  Slack is copied to GitHub. When a change
+  Slack is copied to GitHub. Revision 4 added the `runs` message: the worker sends its live
+  requests and those finished in the last day (state, place and times, no text) on each hello and
+  whenever they change; the relay checks every field (`cleanRunReports`) and keeps them for the
+  admin page and the on-hold check. An older relay ignores the message. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
   teammates update their workers at different times, a relay sending something new should check the
   worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:
@@ -414,7 +456,7 @@ probably need to cache history and members; that stays inside the relay, with no
 
 | Where | Setting |
 | --- | --- |
-| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_SLACK_ID` |
+| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_PORT` (8788, the admin page; 0 = off), `RELAY_ADMIN_SLACK_ID` |
 | Worker `~/.cookiebot/.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `WORKER_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.cookiebot/key` |
 
 New dependency: `ws` (both sides). New Slack scopes: `im:read`, `mpim:read` (membership checks for DMs

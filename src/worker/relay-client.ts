@@ -9,7 +9,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
 import { VERSION } from "../version.ts";
-import { CLOSE, peerRevision, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayFeatures, type RelayToWorker, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
+import { CLOSE, peerRevision, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayFeatures, type RelayToWorker, type RunReport, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
 import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
@@ -266,6 +266,11 @@ export class RelayClient implements SlackTransport {
     if (!this.#ws || this.#ws.readyState !== WebSocket.OPEN) return false;
     this.#ws.send(JSON.stringify(msg));
     return true;
+  }
+
+  /** Sends the worker's run reports (protocol revision 4). False when not connected. */
+  report(runs: RunReport[]): boolean {
+    return this.#send({ type: "runs", runs });
   }
 
   /** A Slack call made by the relay on the owner's behalf. Rejects like Slack's client does. */

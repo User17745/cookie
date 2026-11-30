@@ -9,8 +9,8 @@
 //   pnpm relay resume <C…|all>    let them through again
 //
 // Settings come from the repo's .env: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID,
-// and optionally RELAY_PORT (8787), RELAY_DB, RELAY_GUIDE_URL, BOT_DISPLAY_NAME, BOT_ICON_URL,
-// BOT_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
+// and optionally RELAY_PORT (8787), RELAY_ADMIN_PORT (8788, the admin page on 127.0.0.1; 0 turns it
+// off), RELAY_DB, RELAY_GUIDE_URL, BOT_DISPLAY_NAME, BOT_ICON_URL, BOT_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
 // relay.ts to change that); both need the Slack app's interactivity on, see slack-manifest.yaml.
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
@@ -24,6 +24,7 @@ import { WIDGET_ACTION_ID, WIDGET_VIEW } from "../slack/widgets.ts";
 import { logRateLimits } from "../slack/transport.ts";
 import { expandHome } from "../config.ts";
 import { OLD_SLUG, brand, relayHome } from "../brand.ts";
+import { adminServer } from "./admin.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
@@ -45,14 +46,27 @@ function need(key: string): string {
   return v;
 }
 
+/** The relay's latest log lines, for the admin page. */
+const recentLog: string[] = [];
+const RECENT_LOG_LINES = 300;
+
+/** Writes a relay log line, and keeps it for the admin page. */
+function log(message: string, err?: unknown): void {
+  const extra = err === undefined || err === "" ? "" : ` ${err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err)}`;
+  recentLog.push(`${new Date().toISOString().slice(0, 19).replace("T", " ")}  ${message}${extra}`);
+  if (recentLog.length > RECENT_LOG_LINES) recentLog.splice(0, recentLog.length - RECENT_LOG_LINES);
+  console.log(`[relay] ${message}`, err ?? "");
+}
+
 async function start(): Promise<void> {
+  const startedAt = Date.now();
   const adminId = need("RELAY_ADMIN_SLACK_ID");
   const app = new bolt.App({ token: need("SLACK_BOT_TOKEN"), appToken: need("SLACK_APP_TOKEN"), socketMode: true, logLevel: bolt.LogLevel.INFO });
-  logRateLimits(app.client, (m) => console.log(`[relay] ${m}`));
+  logRateLimits(app.client, (m) => log(m));
   const auth = await app.client.auth.test();
   // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).
   if (auth.user && !env.BOT_HANDLE) env.BOT_HANDLE = auth.user;
-  const db = new RelayDb(dbPath);
+  const db = new RelayDb(dbPath, Date.now, (line) => log(line));
   const token = need("SLACK_BOT_TOKEN");
   // The Socket Mode connection's state, for /ready. Bolt keeps the client on its receiver; if a
   // Bolt update moves it, /ready falls back to "connected once app.start() returned".
@@ -61,6 +75,7 @@ async function start(): Promise<void> {
   socket?.on?.("connected", () => (slackUp = true));
   for (const e of ["disconnected", "reconnecting"]) socket?.on?.(e, () => (slackUp = false));
   const relay = new Relay({
+    log,
     slackConnected: () => slackUp,
     db,
     botUserId: auth.user_id ?? "",
@@ -139,19 +154,49 @@ async function start(): Promise<void> {
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   await app.start();
   if (!socket?.on) slackUp = true;
-  console.log(`[relay] up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
+  log(`up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
+
+  // The admin page, on its own port on this machine only (never behind the tunnel).
+  const adminPort = env.RELAY_ADMIN_PORT?.trim() ? Number(env.RELAY_ADMIN_PORT) : 8788;
+  const admin = adminPort > 0 ? adminServer({ relay, db, startedAt, recentLog: () => recentLog, settings: settings(port, adminPort, adminId) }) : null;
+  if (admin) {
+    admin.on("error", (err) => log(`the admin page couldn't start on 127.0.0.1:${adminPort}`, err));
+    admin.listen(adminPort, "127.0.0.1", () => log(`admin page on http://127.0.0.1:${adminPort}`));
+  }
 
   const stop = async (signal: string) => {
     console.log(`[relay] ${signal}: stopping`);
     // Sends batches still being collected before anything closes (sending needs Slack and the db).
     await relay.stop();
     server.close();
+    admin?.close();
     await app.stop();
     db.close();
     process.exit(0);
   };
   process.on("SIGINT", () => void stop("SIGINT"));
   process.on("SIGTERM", () => void stop("SIGTERM"));
+}
+
+/** The settings the admin page shows. Tokens show only whether they're set. */
+function settings(port: number, adminPort: number, adminId: string): Array<{ key: string; value: string }> {
+  const set = (k: string) => (env[k]?.trim() ? "set" : "missing");
+  const opt = (k: string, fallback: string) => env[k]?.trim() || `${fallback} (default)`;
+  return [
+    { key: "SLACK_BOT_TOKEN", value: set("SLACK_BOT_TOKEN") },
+    { key: "SLACK_APP_TOKEN", value: set("SLACK_APP_TOKEN") },
+    { key: "RELAY_ADMIN_SLACK_ID", value: adminId },
+    { key: "RELAY_PORT", value: String(port) },
+    { key: "RELAY_ADMIN_PORT", value: String(adminPort) },
+    { key: "RELAY_DB", value: dbPath },
+    { key: "RELAY_GUIDE_URL", value: opt("RELAY_GUIDE_URL", "the install guide on GitHub") },
+    { key: "BOT_HANDLE", value: env.BOT_HANDLE?.trim() || "" },
+    { key: "BOT_DISPLAY_NAME", value: opt("BOT_DISPLAY_NAME", brand.name) },
+    { key: "BOT_ICON_URL", value: opt("BOT_ICON_URL", "none") },
+    { key: "BOT_EMOJI", value: opt("BOT_EMOJI", "cookie") },
+    { key: "BURST_QUIET_MS", value: opt("BURST_QUIET_MS", "15000") },
+    { key: "Follow-up ask, private-value form, buttons", value: "on (set in relay.ts)" },
+  ];
 }
 
 function admin(cmd: string, args: string[]): void {

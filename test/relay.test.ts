@@ -7,7 +7,10 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Relay, QUEUE_TTL_MS, SECRET_ACK_MS, SECRET_ACTION, SECRET_TTL_MS, FOLLOW_UP_ACTIONS, FOLLOW_UP_TTL_MS, FOLLOW_UP_WINDOW_MS, type RelaySlack } from "../src/relay/relay.ts";
+import { request as httpRequest } from "node:http";
+import { adminServer, ADMIN_HEADER } from "../src/relay/admin.ts";
+import { relayLines } from "../src/copy/lines.ts";
+import { Relay, OFFLINE_HOLD_MS, QUEUE_TTL_MS, SECRET_ACK_MS, SECRET_ACTION, SECRET_TTL_MS, FOLLOW_UP_ACTIONS, FOLLOW_UP_TTL_MS, FOLLOW_UP_WINDOW_MS, type RelaySlack } from "../src/relay/relay.ts";
 import { RelayDb, CODE_TTL_MS, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
@@ -197,6 +200,189 @@ describe("relay", () => {
       expect(r3.readiness()).toMatchObject({ ready: false, checks: { db: false } });
       await r2.stop();
       await r3.stop();
+    });
+  });
+
+  /** One run report as a worker sends it. */
+  const run = (id: string, extra: Record<string, unknown> = {}) => ({ id, status: "running", source: "slack", channel: CHAN, updatedAt: now, turns: 0, ...extra });
+
+  describe("broadcast mentions", () => {
+    it("a worker's post, buttons or private-value ask can't ping a whole channel or group", async () => {
+      await pairPriya();
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "From the thread: <!channel> freeze, then @here and <!subteam^S0123|@devs>. Mail me@here.com", widget: { buttons: [], links: [{ label: "@everyone docs", url: "https://x.dev" }] } });
+      const post = slack.of("chat.postMessage").at(-1)!.args;
+      const shown = JSON.stringify(post.blocks);
+      expect(post.text).toBe("From the thread: @\u2060channel freeze, then @\u2060here and @\u2060devs. Mail [email]");
+      expect(shown).not.toMatch(/<!|"@here|@everyone/);
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, requestId: "r1", label: "the key @channel uses" });
+      expect(slack.of("chat.postMessage").at(-1)!.args.text).toContain("*the key @\u2060channel uses*");
+    });
+  });
+
+  describe("security log lines", () => {
+    it("writes each admin change and each refused pairing as one line", async () => {
+      const lines: string[] = [];
+      const logged = new RelayDb(":memory:", () => now, (l) => lines.push(l));
+      const r2 = new Relay({ db: logged, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: (m) => lines.push(m) });
+      await r2.onSlackMessage({ channel: DM_BHANU, channel_type: "im", user: BHANU, text: "pair 1234-5678", ts: ts() });
+      logged.allow(BHANU, "admin");
+      await r2.onSlackMessage({ channel: DM_BHANU, channel_type: "im", user: BHANU, text: "pair 1234-5678", ts: ts() });
+      logged.pause(CHAN, "release freeze", "admin");
+      expect(lines.filter((l) => l.startsWith("security"))).toEqual([
+        `security pair_refused user=${BHANU} reason="not allowed"`,
+        `security allow target=${BHANU} actor=admin`,
+        `security pair_refused user=${BHANU} reason="unknown code"`,
+        `security pause target=${CHAN} actor=admin detail="release freeze"`,
+      ]);
+      await r2.stop();
+    });
+  });
+
+  describe("run reports (protocol 4)", () => {
+    it("keeps a worker's reports, checked, and drops them when its owner unpairs", async () => {
+      const w = await pairPriya();
+      w.client.report([
+        run("r1", { startedAt: now - 60_000, link: "https://x.slack.com/archives/C0000001/p1", statusTs: "1700000000.000100" }),
+        run("r2", { link: "javascript:alert(1)", statusTs: "<img>" }),
+        run("bad id with spaces"),
+        run("r3", { status: "hacked" }),
+        run("r4", { channel: "#general" }),
+      ] as never);
+      await waitFor(() => db.runs().length === 2);
+      const [a, b] = db.runs().sort((x, y) => x.id.localeCompare(y.id));
+      expect(a).toMatchObject({ owner: PRIYA, id: "r1", status: "running", link: "https://x.slack.com/archives/C0000001/p1", statusTs: "1700000000.000100", heldAt: null });
+      expect(b).toEqual({ owner: PRIYA, id: "r2", status: "running", source: "slack", channel: CHAN, updatedAt: now, turns: 0, reportedAt: now, heldAt: null });
+      // A later report replaces the earlier one whole.
+      w.client.report([run("r1", { status: "done" })] as never);
+      await waitFor(() => db.runs().length === 1 && db.runs()[0]!.status === "done");
+      await dm(PRIYA, DM_PRIYA, "unpair");
+      await waitFor(() => db.runs().length === 0);
+    });
+
+    it("puts a run's status line on hold once its worker has been offline a while, and only a line that worker posted", async () => {
+      const w = await pairPriya();
+      const line = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ running the tests", thread_ts: "1700000000.000001" })) as { ts: string };
+      w.client.report([run("mine", { statusTs: line.ts }), run("notmine", { statusTs: "1700000000.000999" }), run("waiting", { status: "needs_input", statusTs: line.ts })] as never);
+      await waitFor(() => db.runs().length === 3);
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      const edits = () => slack.of("chat.update").filter((c) => c.args.text === relayLines.onHold);
+      now += OFFLINE_HOLD_MS - 1000;
+      await relay.sweep();
+      expect(edits()).toEqual([]);
+      now += 2000;
+      await relay.sweep();
+      expect(edits().map((c) => c.args.ts)).toEqual([line.ts]);
+      expect(JSON.stringify(edits()[0]!.args.blocks)).toContain("for Priya");
+      // Marked, so it isn't edited again (nor is the line another worker posted ever tried).
+      await relay.sweep();
+      expect(edits()).toHaveLength(1);
+      expect(db.runs().filter((r) => r.heldAt).map((r) => r.id).sort()).toEqual(["mine", "notmine"]);
+      // Back online: its next report clears the mark.
+      const again = connect(KEY_A);
+      await waitFor(() => again.got.hello);
+      again.client.report([run("mine", { statusTs: line.ts })] as never);
+      await waitFor(() => db.runs().length === 1 && db.runs()[0]!.heldAt === null);
+    });
+  });
+
+  describe("admin page", () => {
+    let admin: Server;
+    let base: string;
+    let port: number;
+    const logLines = ["2026-11-30 10:00:00  worker connected for U0000001"];
+
+    beforeEach(async () => {
+      admin = adminServer({ relay, db, startedAt: now - 60_000, recentLog: () => logLines, settings: [{ key: "SLACK_BOT_TOKEN", value: "set" }], now: () => now });
+      await new Promise<void>((r) => admin.listen(0, "127.0.0.1", r));
+      port = (admin.address() as AddressInfo).port;
+      base = `http://127.0.0.1:${port}`;
+    });
+    afterEach(async () => {
+      await new Promise((r) => admin.close(r));
+    });
+
+    const change = (action: string, body: unknown, headers: Record<string, string> = { [ADMIN_HEADER]: "1" }) =>
+      fetch(`${base}/api/${action}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+    /** A GET with a chosen Host header (fetch always sends the real one). */
+    const withHost = (host: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = httpRequest({ host: "127.0.0.1", port, path: "/api/state", headers: { host } }, (res) => {
+          res.resume();
+          resolve(res.statusCode!);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    it("shows people, runs, settings and the log, with no keys in it", async () => {
+      const w = await pairPriya();
+      w.client.report([run("r1", { startedAt: now })] as never);
+      await waitFor(() => db.runs().length === 1);
+      const page = await fetch(`${base}/`);
+      expect(page.headers.get("content-security-policy")).toContain("script-src 'self'");
+      expect(await page.text()).toContain('<script src="/admin.js"');
+      expect((await fetch(`${base}/admin.js`)).headers.get("content-type")).toContain("javascript");
+      const s = (await (await fetch(`${base}/api/state`)).json()) as Record<string, any>;
+      expect(s.people.find((p: any) => p.user === PRIYA)).toMatchObject({ paired: true, connected: true, live: 1, held: 0 });
+      expect(s.names[PRIYA]).toBe("Priya");
+      expect(s.runs[0]).toMatchObject({ owner: PRIYA, id: "r1", status: "running" });
+      expect(s.relay).toMatchObject({ protocol: PROTOCOL, ready: true });
+      expect(s.settings).toEqual([{ key: "SLACK_BOT_TOKEN", value: "set" }]);
+      expect(s.log).toEqual(logLines);
+      expect(JSON.stringify(s)).not.toContain(KEY_A);
+    });
+
+    it("answers only to its own host name, so another site can't reach it by DNS rebinding", async () => {
+      expect(await withHost(`127.0.0.1:${port}`)).toBe(200);
+      expect(await withHost(`localhost:${port}`)).toBe(200);
+      expect(await withHost(`evil.example:${port}`)).toBe(421);
+    });
+
+    it("refuses a change without its header, or from another page's origin", async () => {
+      expect((await change("allow", { user: BHANU }, {})).status).toBe(403);
+      expect((await change("allow", { user: BHANU }, { [ADMIN_HEADER]: "1", Origin: "https://evil.example" })).status).toBe(403);
+      expect(db.isAllowed(BHANU)).toBe(false);
+      expect((await change("allow", { user: "not-an-id" })).status).toBe(400);
+      expect((await change("allow", { user: BHANU }, { [ADMIN_HEADER]: "1", Origin: base })).status).toBe(200);
+      expect(db.isAllowed(BHANU)).toBe(true);
+      expect(db.auditLog()[0]).toMatchObject({ action: "allow", target: BHANU, actor: "admin page" });
+    });
+
+    it("revokes someone and disconnects their worker at once", async () => {
+      const w = await pairPriya();
+      expect((await change("revoke", { user: PRIYA })).status).toBe(200);
+      await waitFor(() => w.got.fatal);
+      expect(db.isAllowed(PRIYA)).toBe(false);
+      expect(db.hasKey(PRIYA)).toBe(false);
+    });
+
+    it("pauses and resumes a channel or everywhere", async () => {
+      expect((await change("pause", { scope: CHAN, reason: "release freeze" })).status).toBe(200);
+      expect(db.pausedFor(CHAN)).toEqual({ scope: CHAN, reason: "release freeze" });
+      expect((await change("pause", { scope: "all" })).status).toBe(200);
+      expect((await change("resume", { scope: "all" })).status).toBe(200);
+      expect((await change("resume", { scope: CHAN })).status).toBe(200);
+      expect(db.pauses()).toEqual([]);
+      expect((await change("pause", { scope: "general" })).status).toBe(400);
+    });
+
+    it("drops a request waiting for an offline worker, telling the sender", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      await dm(PRIYA, DM_PRIYA, "deploy it.");
+      let held: Array<{ owner: string; id: string }> = [];
+      for (let i = 0; i < 200 && !held.length; i++) {
+        held = ((await (await fetch(`${base}/api/state`)).json()) as { held: typeof held }).held;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(held).toHaveLength(1);
+      expect((await change("drop", held[0]!)).status).toBe(200);
+      expect(slack.texts("chat.postEphemeral")).toContain(relayLines.droppedByAdmin);
+      expect((await change("drop", held[0]!)).status).toBe(404);
+      expect(relay.adminView().held).toEqual([]);
     });
   });
 

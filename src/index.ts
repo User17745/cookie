@@ -226,6 +226,8 @@ function startJira(jira: JiraSites | null, cfg: Config): void {
 }
 
 let shutdownHooks: Array<() => Promise<void> | void> = [];
+/** Finished requests are reported to the relay (protocol revision 4) for a day after they last changed. */
+const RUN_REPORT_WINDOW_MS = 24 * 3600_000;
 
 /** The supervisor's poll, and the hourly cleanup of private values older than a day. */
 function startPolling(supervisor: Supervisor, worker: Worker, ms: number): void {
@@ -241,6 +243,14 @@ async function runRelayMode(cfg: Config): Promise<void> {
   let started = false;
   let widgetsOn = false;
   let relayProtocol = 1;
+  /** The run reports last sent, so an unchanged set isn't sent again. Cleared on each hello. */
+  let reported = "";
+  const reportRuns = () => {
+    if (!parts || relayProtocol < REVISION.runReports) return;
+    const runs = parts.store.runReports(Date.now() - RUN_REPORT_WINDOW_MS);
+    const json = JSON.stringify(runs);
+    if (json !== reported && client.report(runs)) reported = json;
+  };
 
   const client = new RelayClient({
     url: cfg.relayUrl!,
@@ -258,16 +268,24 @@ async function runRelayMode(cfg: Config): Promise<void> {
         client.stop();
         process.exit(0);
       }
-      if (started) return;
+      // Every hello, not only the first: the relay may have been updated while the worker ran.
+      relayProtocol = hello.protocol;
+      reported = "";
+      if (started) {
+        // The relay may have put a status line on hold while this worker was away: write them again.
+        parts?.store.forgetStatusText();
+        return reportRuns();
+      }
       started = true;
       widgetsOn = !!hello.features.widgets;
-      relayProtocol = hello.protocol;
       if (relayProtocol < PROTOCOL.speaks) log(`the relay speaks protocol ${relayProtocol} (this worker ${PROTOCOL.speaks}): newer buttons are left off until it's updated`);
       parts = buildWorker(cfg, client, () => identity, jiraOn, !!hello.features.secretForm, widgetsOn, relayProtocol);
       await parts.supervisor.recover();
       startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
       startJira(parts.jira, cfg);
+      parts.store.forgetStatusText();
+      polls.push(repeat(reportRuns, cfg.pollIntervalMs, { now: true, onError: (err) => log("reporting runs to the relay failed", err) }));
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
     },
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
@@ -299,6 +317,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
     // already taken finish being picked up.
     client.drain();
     await parts?.worker.settle(75_000);
+    // A last report, so the relay's admin page doesn't show runs this worker no longer follows.
+    reportRuns();
     client.stop();
     parts?.store.close();
   });

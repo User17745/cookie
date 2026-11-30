@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ChannelKind } from "../agent/prompt.ts";
+import { MAX_RUN_REPORTS, type RunReport } from "../shared/protocol.ts";
 
 export type RequestStatus = "queued" | "running" | "done" | "needs_input" | "failed";
 
@@ -444,6 +445,38 @@ export class Store {
          FROM requests WHERE jiraKey IS NULL AND updatedAt >= ? ORDER BY updatedAt DESC LIMIT 200`,
       )
       .all(sinceMs) as unknown as HomeRow[];
+  }
+
+  /**
+   * What the relay is told about this worker's requests (protocol revision 4): every live one, and
+   * the ones that changed since `sinceMs`, newest first. Pointers and state only, no text.
+   */
+  runReports(sinceMs: number): RunReport[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT id, status, channel, statusMsgTs, turnStartedAt, updatedAt, turns, permalink, jiraKey FROM requests
+         WHERE status IN ('queued','running','needs_input') OR updatedAt >= ? ORDER BY updatedAt DESC LIMIT ${MAX_RUN_REPORTS}`,
+      )
+      .all(sinceMs) as unknown as Array<Pick<RequestRow, "id" | "status" | "channel" | "statusMsgTs" | "turnStartedAt" | "updatedAt" | "turns" | "permalink" | "jiraKey">>;
+    return rows.map((r) => ({
+      id: r.id,
+      status: r.status,
+      source: r.jiraKey ? "jira" : "slack",
+      channel: r.channel,
+      updatedAt: r.updatedAt,
+      turns: r.turns,
+      ...(r.statusMsgTs && (r.status === "running" || r.status === "queued") ? { statusTs: r.statusMsgTs } : {}),
+      ...(r.turnStartedAt ? { startedAt: r.turnStartedAt } : {}),
+      ...(r.permalink ? { link: r.permalink } : {}),
+    }));
+  }
+
+  /**
+   * Forgets the text last written on each live status line, so the next poll writes it again. Used
+   * after a reconnect: the relay may have changed the line meanwhile (on hold while offline).
+   */
+  forgetStatusText(): void {
+    this.#db.prepare(`UPDATE requests SET lastStatusText = NULL WHERE status IN ('queued','running')`).run();
   }
 
   countRunning(): number {
