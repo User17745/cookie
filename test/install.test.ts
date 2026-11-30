@@ -541,14 +541,15 @@ describe("install() failures", () => {
     for (const name of ["jira", "ntn", "aws"]) expect(output).toMatch(new RegExp(`warning: ${name} .* not found`));
   });
 
-  it("missing or signed-out gh fails", async () => {
+  it("missing or signed-out gh only warns (GitHub is off) and leaves GITHUB_ACCOUNT unset", async () => {
+    const missing = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"], fakeRunner({ onPath: [] }));
+    expect(missing.code).toBe(0);
+    expect(missing.output).toMatch(/warning: GitHub CLI \(gh\) not found, so GitHub issues and PRs are off/);
     const home = tempHome("darwin");
-    const missing = await runInstall("darwin", home, ["--yes"], fakeRunner({ onPath: [] }));
-    expect(missing.code).toBe(1);
-    expect(missing.output).toContain("GitHub CLI (gh) is missing");
-    const signedOut = await runInstall("darwin", home, ["--yes"], fakeRunner({ ghAuthCode: 1 }));
-    expect(signedOut.code).toBe(1);
-    expect(signedOut.output).toContain("gh auth login");
+    const signedOut = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner({ ghAuthCode: 1 }));
+    expect(signedOut.code).toBe(0);
+    expect(signedOut.output).toMatch(/warning: gh is not signed in.*gh auth login/);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain("GITHUB_ACCOUNT");
   });
 
   it("Node 23 fails", async () => {

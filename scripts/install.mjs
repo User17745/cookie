@@ -497,14 +497,16 @@ export async function install(opts) {
 
   /** @type {string | undefined} */
   let ghActive;
+  // gh is only needed for GitHub issues and PRs (the worker idles that part without it), so
+  // it's a warning: Slack and Jira work, and re-running the installer later turns GitHub on.
   if (!(await onPath("gh"))) {
-    rows.push({ name: "gh", status: "missing", note: hint(GH_HINT) });
-    problems.push(`GitHub CLI (gh) is missing. Get it: ${hint(GH_HINT)}`);
+    rows.push({ name: "gh (GitHub)", status: "missing", note: hint(GH_HINT) });
+    warnings.push(`GitHub CLI (gh) not found, so GitHub issues and PRs are off. Get it: ${hint(GH_HINT)}`);
   } else if ((await exec("gh", ["auth", "status"], { stdio: "pipe" })).code !== 0) {
-    rows.push({ name: "gh", status: "signed out", note: "run: gh auth login" });
-    problems.push("gh is not signed in. Run: gh auth login");
+    rows.push({ name: "gh (GitHub)", status: "signed out", note: "run: gh auth login" });
+    warnings.push("gh is not signed in, so GitHub issues and PRs are off. Run: gh auth login");
   } else {
-    rows.push({ name: "gh", status: "found", note: "signed in" });
+    rows.push({ name: "gh (GitHub)", status: "found", note: "signed in" });
     // gh prints the status on stdout or stderr depending on its version.
     const active = await exec("gh", ["auth", "status", "--active", "--hostname", "github.com"], { stdio: "pipe" });
     ghActive = active.code === 0 ? activeGhAccount(`${active.stdout}\n${active.stderr}`) : undefined;
