@@ -200,7 +200,8 @@ function settings(port: number, adminPort: number, adminId: string): Array<{ key
 }
 
 function admin(cmd: string, args: string[]): void {
-  const db = new RelayDb(dbPath);
+  // Changes from the command line are logged as security lines too (to this terminal).
+  const db = new RelayDb(dbPath, Date.now, (line) => console.log(`[relay] ${line}`));
   const [user, ...rest] = args;
   try {
     if (cmd === "list") {

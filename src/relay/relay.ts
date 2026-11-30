@@ -539,7 +539,7 @@ export class Relay {
       // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
       // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
       const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
-      const foot = footerOf(typeof footer === "string" ? footer : undefined, label);
+      const foot = footerOf(typeof footer === "string" ? defuseBroadcasts(footer) : undefined, label);
       let res;
       let shown = controls;
       try {
@@ -1148,8 +1148,8 @@ export class Relay {
       // Marked first, so a line that can't be edited isn't tried again every sweep.
       this.#o.db.markHeld(r.owner, r.id);
       if (this.#conns.has(r.owner) || this.#o.db.postOwner(r.channel, r.statusTs) !== r.owner) continue;
-      const label = ownDm(r.channel) ? "" : `for ${await this.#name(r.owner)}`;
       try {
+        const label = ownDm(r.channel) ? "" : `for ${await this.#name(r.owner)}`;
         await this.#o.slack.call("chat.update", { channel: r.channel, ts: r.statusTs, text: relayLines.onHold, blocks: withFooter(relayLines.onHold, label) });
         // Its Stop and Open in T3 buttons went with the edit.
         this.#kit.shown(`${r.channel}:${r.statusTs}`, []);

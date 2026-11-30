@@ -89,7 +89,7 @@ export class BoltTransport implements SlackTransport {
     const base = {
       ...rest,
       ...(method === "chat.postMessage" ? { unfurl_links: false } : {}),
-      ...(typeof footer === "string" && footer ? { blocks: withFooter(String(rest.text ?? ""), footer) } : {}),
+      ...(typeof footer === "string" && footer ? { blocks: withFooter(String(rest.text ?? ""), defuseBroadcasts(footer)) } : {}),
     };
     if (this.#persona && method === "chat.postMessage") {
       try {
