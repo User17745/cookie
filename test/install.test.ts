@@ -313,6 +313,18 @@ describe("install() real run with a fake runner", () => {
     expect(calls.some((c) => c.cmd === "/usr/bin/t3" && c.args.includes("thread"))).toBe(true);
   });
 
+  it("counts a running T3 with no project yet as found, but warns when the server isn't running", async () => {
+    const noProject = fakeRunner();
+    const run = noProject.run;
+    noProject.run = async (cmd, args, opts) =>
+      args.includes("thread") ? { code: 1, stdout: "", stderr: "No T3 Code project matches '.'. Pass a project id or a path inside a project." } : run(cmd, args, opts);
+    const fresh = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"], noProject);
+    expect(fresh.output).not.toContain("`t3 thread list` failed");
+
+    const down = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"], fakeRunner({ t3Code: 1 }));
+    expect(down.output).toContain("`t3 thread list` failed");
+  });
+
   it("stops when T3 is neither installed by the app nor on PATH", async () => {
     const home = tempHome(null);
     const { code, output } = await runInstall("linux", home, ["--yes"], fakeRunner({ onPath: ["gh"] }));

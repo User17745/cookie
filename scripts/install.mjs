@@ -515,11 +515,16 @@ export async function install(opts) {
   if (t3Bin === appT3 && !fs.existsSync(appT3)) {
     rows.push({ name: "T3 Code CLI", status: "missing", note: T3_HINT });
     problems.push(`T3 Code CLI not found at ${appT3} or on PATH: ${T3_HINT}`);
-  } else if ((await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" })).code !== 0) {
-    rows.push({ name: "T3 Code CLI", status: "found", note: "`t3 thread list` failed: is T3 Code open and signed in?" });
-    warnings.push("`t3 thread list --json` failed. Open T3 Code and sign in to Claude, or the worker can't start agents.");
   } else {
-    rows.push({ name: "T3 Code CLI", status: "found", note: t3Bin });
+    // A running T3 with no project for the current folder (normal on a fresh install) still fails
+    // `thread list`, with "No T3 Code project matches"; the worker adds its project itself.
+    const list = await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" });
+    if (list.code === 0 || /No T3 Code project matches/i.test(`${list.stdout}\n${list.stderr}`)) {
+      rows.push({ name: "T3 Code CLI", status: "found", note: t3Bin });
+    } else {
+      rows.push({ name: "T3 Code CLI", status: "found", note: "`t3 thread list` failed: is T3 Code open and signed in?" });
+      warnings.push("`t3 thread list --json` failed. Open T3 Code (the desktop app, or `t3 serve` on a server) and sign in to Claude, or the worker can't start agents.");
+    }
   }
 
   for (const cli of OPTIONAL_CLIS) {
