@@ -30,7 +30,7 @@ already exists.
    pnpm relay allow U0123ABCD
    ```
 
-2. **What you need.** The installer offers to install the first two (macOS / Linux):
+2. **What you need.** The installer installs the first two when they're missing (macOS / Linux):
    - **git** and **Node 24 or newer.** Missing Node goes in `~/.cookiebot/node`, just for this
      app. On Windows, install them first: `winget install Git.Git OpenJS.NodeJS`.
    - **T3 Code**, signed in to Claude with your own seat. On macOS and Windows, install the app
@@ -62,13 +62,13 @@ This downloads the app into `~/.cookiebot/app` (or updates it), then runs the in
 options: `curl … | sh -s -- --yes` on macOS / Linux, or `$env:INSTALL_ARGS="--yes"` before the
 command on Windows.
 
-The installer checks your tools (offering to install what's missing), installs the worker's
+The installer checks your tools (installing what's missing, leaving the rest alone), installs the worker's
 dependencies and the team skills, asks one question (your workspace folder, first install only),
 writes `~/.cookiebot/.env`, pairs you with Slack and starts the worker as a background service.
 The model and GitHub account have defaults; change `AGENT_MODEL` or `GITHUB_ACCOUNT` in the `.env`
 and run the install again.
 
-Options: `--yes` (no questions: install what's missing and use the defaults), `--dry-run` (show what it would do, change nothing),
+Options: `--yes` (no questions: use the default workspace folder), `--dry-run` (show what it would do, change nothing),
 `--no-skills`, `--no-service`, `--relay <url>`.
 
 ## Your workspace folder

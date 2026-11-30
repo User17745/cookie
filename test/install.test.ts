@@ -392,20 +392,6 @@ describe("install() real run with a fake runner", () => {
     expect(fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot-t3.service"), "utf8")).toContain('ExecStart="/usr/bin/t3" serve');
   });
 
-  it("stops when T3 is missing and the person says no to installing it", async () => {
-    const home = tempHome(null);
-    const fake = fakeRunner({ onPath: ["gh"] });
-    const lines: string[] = [];
-    const code = await install({
-      home, platform: "linux", argv: ["--no-skills", "--no-service"], run: fake.run, log: (l: string) => lines.push(l),
-      prompt: async (q: string) => (q.startsWith("T3 Code isn't set up") ? "n" : ""), interactive: true,
-      nodePath: NODE, nodeVersion: "24.1.0", appDir: APP,
-    });
-    expect(code).toBe(1);
-    expect(lines.join("\n")).toContain("or on PATH");
-    expect(fake.calls.some((c) => c.cmd === "npm")).toBe(false);
-  });
-
   it("macOS without T3, unattended: stops with the link (the desktop app can't be installed for you)", async () => {
     const { code, output } = await runInstall("darwin", tempHome(null), ["--yes"], fakeRunner({ onPath: ["gh"] }));
     expect(code).toBe(1);

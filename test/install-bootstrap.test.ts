@@ -78,7 +78,7 @@ describe("one-line installers", () => {
   it("install Node 24 into the worker folder when it's missing, checked against the SHA-256 list", () => {
     const r = runSh({ git: GIT_CLONE }, { env: { NODE_DIST: fakeNodeDist() } });
     expect(r.code).toBe(0);
-    expect(r.out).toMatch(/Node 24 isn't installed\. Install Node 24 just for this app, in .*\/\.cookiebot\/node\? yes/);
+    expect(r.out).toMatch(/Node 24 isn't installed: installing Node 24 just for this app, in .*\/\.cookiebot\/node/);
     expect(r.out).toContain("Downloading node-v24.9.0-linux-x64.tar.gz");
     expect(fs.existsSync(path.join(r.home, ".cookiebot", "node", "bin", "node"))).toBe(true);
     // The installer then runs on the Node it just installed.

@@ -466,9 +466,6 @@ export async function install(opts) {
   };
   /** Asks a question when someone's at a terminal and --yes wasn't given; else false. */
   const ask = !args.yes && (opts.interactive ?? false) && opts.prompt;
-  /** A yes/no question, default yes. Unattended (--yes, or no terminal) the answer is yes. */
-  // The prompt shows the default itself: "Install …? [yes]: ".
-  const confirm = async (/** @type {string} */ q) => (ask ? !/^n/i.test((await ask(q, "yes")).trim()) : true);
   const sleep = opts.sleep ?? ((/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms)));
   /** Finds a program on PATH (read-only, so it also runs in dry-run). */
   const onPath = async (/** @type {string} */ name) => (await whereIs(name)) !== undefined;
@@ -541,9 +538,10 @@ export async function install(opts) {
     const list = await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" });
     return list.code === 0 || /No T3 Code project matches/i.test(`${list.stdout}\n${list.stderr}`);
   };
-  // Linux has no desktop app to install: offer the T3 CLI (and Claude Code, which T3 runs) and a
-  // background `t3 serve`. Signing in to Claude still needs the person.
-  if (platform === "linux" && (t3Missing || !(await t3Up())) && (await confirm("T3 Code isn't set up. Install the T3 CLI and run it in the background?"))) {
+  // Linux has no desktop app to install: set up the T3 CLI (and Claude Code, which T3 runs) and a
+  // background `t3 serve`, keeping whatever is already there. Signing in to Claude needs the person.
+  if (platform === "linux" && (t3Missing || !(await t3Up()))) {
+    log("  T3 Code isn't set up: installing what's missing and running it in the background");
     const t3 = await setUpT3Linux({ t3Bin: t3Missing ? undefined : t3Bin, home, workerDir, nodePath, npm, dry, act, exec, log, onPath, write, sleep });
     if (t3) [t3Bin, t3Missing] = [t3, false];
   }
