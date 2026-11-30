@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Relay admin</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/login.js" defer></script>
+</head>
+<body class="login-page">
+  <main class="login">
+    <form id="login-form" class="login-card" novalidate>
+      <div class="login-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>
+      </div>
+      <h1>Relay admin</h1>
+      <p class="muted">Enter the admin password to continue.</p>
+
+      <label for="password">Password</label>
+      <div class="password-field">
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus aria-describedby="login-message">
+        <button type="button" id="toggle" class="ghost" aria-controls="password" aria-pressed="false">Show</button>
+      </div>
+      <p id="caps" class="login-note" hidden>Caps Lock is on.</p>
+      <p id="login-message" class="login-error" role="alert" aria-live="assertive"></p>
+
+      <button type="submit" id="submit" class="primary">Sign in</button>
+      <p class="login-foot muted">The password is <code>RELAY_ADMIN_PASSWORD</code> in the relay's <code>.env</code>. Sessions last 12 hours.</p>
+    </form>
+  </main>
+</body>
+</html>

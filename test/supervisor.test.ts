@@ -769,6 +769,26 @@ describe("Supervisor", () => {
     expect(slack.last()).toBe("⏳ _Making new After screenshots._ (4 min)\n_Done so far, latest first:_\n✅ All checks green, running the code review.");
   });
 
+  it("writes an unchanged status line again after a reconnect (the relay may have put it on hold)", async () => {
+    await sup.submitNew(input());
+    t3.view = { ...t3.view, status: "running", latestRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: "Running the tests." }] };
+    now += STATUS_DELAY + 1000;
+    await sup.tick();
+    const edits = () => slack.updates.length + slack.posts.filter((p) => p.text.startsWith("⏳")).length;
+    const before = edits();
+    expect(before).toBeGreaterThan(0);
+    // Same text: nothing is written.
+    now += 31_000;
+    await sup.tick();
+    expect(edits()).toBe(before);
+    // After a reconnect the worker forgets what it wrote, so the same text goes out again.
+    store.forgetStatusText();
+    now += 31_000;
+    await sup.tick();
+    expect(edits()).toBe(before + 1);
+    expect(slack.updates.at(-1)!.text).toContain("Running the tests.");
+  });
+
   it("shows a long progress note whole up to the limit, and marks a cut instead of stopping mid-word", async () => {
     await sup.submitNew(input());
     // The note from the real run that showed up as "…since throwing would bloc".

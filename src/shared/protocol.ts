@@ -61,7 +61,67 @@ export type WorkerToRelay =
   /** This worker's public key for sealed values (new each time it starts). */
   | { type: "publicKey"; key: string }
   /** A sealed value was opened and saved (ok), or couldn't be (the owner is asked to try again). */
-  | { type: "secretAck"; id: string; ok: boolean };
+  | { type: "secretAck"; id: string; ok: boolean }
+  /** Revision 4: the worker's live and recent requests, sent whole whenever they change. */
+  | { type: "runs"; runs: RunReport[] };
+
+export const RUN_STATUSES = ["queued", "running", "needs_input", "done", "failed"] as const;
+
+/**
+ * One of a worker's requests, as the relay's admin page and its offline check see it: where it is,
+ * what state it's in and when, never what was asked or answered.
+ */
+export interface RunReport {
+  id: string;
+  status: (typeof RUN_STATUSES)[number];
+  /** Where it came from: a Jira ticket, or Slack (GitHub `/cook` requests have a Slack thread too). */
+  source: "slack" | "jira";
+  /** The Slack conversation its thread is in. */
+  channel: string;
+  /** The live status line (⏳), while there is one. */
+  statusTs?: string;
+  /** When the current turn started. */
+  startedAt?: number;
+  updatedAt: number;
+  /** Finished turns so far. */
+  turns: number;
+  /** The Slack thread's permalink. */
+  link?: string;
+}
+
+/** Most reports kept per worker; a worker sends its live requests and the latest finished ones. */
+export const MAX_RUN_REPORTS = 100;
+
+/**
+ * A worker's run reports, checked field by field: the relay stores them, shows them on its admin
+ * page and may edit a status line they name, so nothing passes unchecked. Bad rows are dropped.
+ */
+export function cleanRunReports(raw: unknown): RunReport[] {
+  if (!Array.isArray(raw)) return [];
+  const time = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
+  const out: RunReport[] = [];
+  for (const r of raw.slice(0, MAX_RUN_REPORTS) as Array<Record<string, unknown>>) {
+    if (!r || typeof r !== "object") continue;
+    const { id, status, source, channel, statusTs, link, turns } = r;
+    const updatedAt = time(r.updatedAt);
+    if (typeof id !== "string" || !/^[\w.:-]{1,100}$/.test(id)) continue;
+    if (!RUN_STATUSES.includes(status as RunReport["status"]) || (source !== "slack" && source !== "jira")) continue;
+    if (typeof channel !== "string" || !/^[CGD][A-Z0-9]{6,}$/.test(channel) || !updatedAt) continue;
+    const startedAt = time(r.startedAt);
+    out.push({
+      id,
+      status: status as RunReport["status"],
+      source,
+      channel,
+      updatedAt,
+      turns: typeof turns === "number" && Number.isSafeInteger(turns) && turns >= 0 && turns < 100_000 ? turns : 0,
+      ...(typeof statusTs === "string" && /^\d{10}\.\d{6}$/.test(statusTs) ? { statusTs } : {}),
+      ...(startedAt ? { startedAt } : {}),
+      ...(typeof link === "string" && link.length <= 500 && /^https:\/\/[^\s"<>]+$/.test(link) ? { link } : {}),
+    });
+  }
+  return out;
+}
 
 /** What this relay supports, sent in hello so a worker only tells its agent about what works. */
 export interface RelayFeatures {
@@ -77,14 +137,16 @@ export interface RelayFeatures {
  * peer may speak and still work with this code. Bump `speaks` when a message is added or changed;
  * raise `accepts` only when support for older peers is dropped.
  */
-export const PROTOCOL = { speaks: 3, accepts: 1 } as const;
+export const PROTOCOL = { speaks: 4, accepts: 1 } as const;
 
 /**
  * What each revision added, for a worker deciding what an older relay can take:
  * 2: the `run_retry` widget action (a relay before it refuses the whole post), `GET /me`, `/ready`.
  * 3: the `gh_answer` widget action, the ✍️ Answer form for a GitHub `/cook` turn's questions.
+ * 4: the `runs` message: a worker reports its requests' state (for the admin page, and so the relay
+ *    can mark a status line on hold when the worker goes offline). An older relay ignores it.
  */
-export const REVISION = { retryButton: 2, answerForm: 3 } as const;
+export const REVISION = { retryButton: 2, answerForm: 3, runReports: 4 } as const;
 
 /** The header a worker sends its `speaks` revision in when it connects. */
 export const PROTOCOL_HEADER = "x-relay-protocol";

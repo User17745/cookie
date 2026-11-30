@@ -1053,3 +1053,30 @@ describe("logRateLimits", () => {
     }
   });
 });
+
+describe("run reports from the store (protocol 4)", () => {
+  it("reports live requests and recent ones, with pointers and state but no text", () => {
+    let now = 1_000_000;
+    const store = new Store(":memory:", () => now);
+    const make = (id: string, status: "running" | "done" | "queued", patch: Record<string, unknown> = {}) => {
+      store.create({ id, channel: "C0000001", threadTs: `100.${id}`, requesterId: "U1", requesterName: "Priya", channelKind: "channel", channelName: "general", permalink: "https://x.slack.com/archives/C0000001/p1" });
+      store.update(id, { status, requestText: "secret plans", ...patch } as never);
+    };
+    make("old", "done");
+    now += 2 * 86_400_000;
+    make("live", "running", { statusMsgTs: "1700000000.000100", turnStartedAt: now - 5000, turns: 2, lastStatusText: "⏳ running tests" });
+    make("jira", "queued", { jiraKey: "BUG-1", statusMsgTs: "1700000000.000200" });
+    make("fresh", "done", { statusMsgTs: "1700000000.000300" });
+    const runs = store.runReports(now - 86_400_000);
+    expect(runs.map((r) => r.id).sort()).toEqual(["fresh", "jira", "live"]);
+    expect(runs.find((r) => r.id === "live")).toEqual({ id: "live", status: "running", source: "slack", channel: "C0000001", updatedAt: now, turns: 2, statusTs: "1700000000.000100", startedAt: now - 5000, link: "https://x.slack.com/archives/C0000001/p1" });
+    expect(runs.find((r) => r.id === "jira")).toMatchObject({ source: "jira", statusTs: "1700000000.000200" });
+    // A finished request's old status line isn't offered for the relay to edit.
+    expect(runs.find((r) => r.id === "fresh")!.statusTs).toBeUndefined();
+    expect(JSON.stringify(runs)).not.toContain("secret plans");
+    // After a reconnect the live line is written again, even if its text hasn't changed.
+    store.forgetStatusText();
+    expect(store.get("live")!.lastStatusText).toBeNull();
+    store.close();
+  });
+});

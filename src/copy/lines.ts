@@ -220,6 +220,13 @@ export const relayLines = {
   get dropped() {
     return `Your ${brand.name} didn't come back online in time, so this wasn't delivered. Send it again once it's running.`;
   },
+  get droppedByAdmin() {
+    return `This request was removed before it reached your ${brand.name}. Send it again if you still need it.`;
+  },
+  /** Replaces a run's ⏳ line once its worker has been offline a while; the worker rewrites it when back. */
+  get onHold() {
+    return `⏸ Your ${brand.name} went offline (your machine may be asleep), so this is on hold. It carries on once it's back.`;
+  },
   get paired() {
     return `Paired. Your ${brand.name} is connected: DM me or tag @${brand.handle} anywhere to use it.`;
   },

@@ -5,14 +5,14 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
-import { RelayDb, hashKey } from "./db.ts";
+import { RelayDb, securityLine, hashKey } from "./db.ts";
 import { PolicyError, vetCall } from "./policy.ts";
 import { redactDeep, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
-import { CLOSE, peerRevision, pickMessage, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
-import { footerOf, withFooter, withWidget } from "../slack/blocks.ts";
+import { CLOSE, cleanRunReports, peerRevision, pickMessage, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
+import { defuseBroadcasts, footerOf, withFooter, withWidget } from "../slack/blocks.ts";
 import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
@@ -91,6 +91,8 @@ export const SECRET_MAX_CHARS = 3000;
 /** Someone other than the bot is addressed: a user, a user group, @here, @channel or @everyone. */
 const ADDRESSES_OTHERS = (botUserId: string) => new RegExp(`<@(?!${botUserId}>)[UW][A-Z0-9]+>|<!(here|channel|everyone)\\b|<!subteam\\^`);
 const MEMBERS_TTL_MS = 2 * 60_000;
+/** How long a worker is offline before its runs' status lines are marked on hold. */
+export const OFFLINE_HOLD_MS = 15 * 60_000;
 const SOLO_TTL_MS = 10 * 60_000;
 const PING_MS = 30_000;
 /** On shutdown, how long to wait for batches still being sent before closing worker connections. */
@@ -272,6 +274,55 @@ export class Relay {
     return { ready: slack && db, checks: { slack, db }, workersConnected: this.#conns.size };
   }
 
+  // ---- Admin page (src/relay/admin.ts) --------------------------------------------------------
+
+  /** What only the running relay knows: live connections and requests waiting for a worker. No text. */
+  adminView(): {
+    readiness: Readiness;
+    connected: Array<{ owner: string; unacked: number }>;
+    held: Array<{ owner: string; id: string; at: number; channel: string; trigger: Trigger; messages: number }>;
+    delivering: number;
+    pairingWaiting: number;
+  } {
+    return {
+      readiness: this.readiness(),
+      connected: [...this.#conns.values()].map((c) => ({ owner: c.owner, unacked: c.unacked.size })),
+      held: [...this.#queue].flatMap(([owner, items]) =>
+        items.map((h) => ({ owner, id: h.req.id, at: h.at, channel: h.req.messages.at(-1)?.channel ?? "", trigger: h.req.trigger, messages: h.req.messages.length })),
+      ),
+      delivering: this.#delivering.size,
+      pairingWaiting: this.#pairing.size,
+    };
+  }
+
+  /** A person's display name (cached), for the admin page. */
+  nameOf(user: string): Promise<string> {
+    return this.#name(user);
+  }
+
+  /** Drops a request waiting for its worker, telling the person. False when it isn't waiting. */
+  async dropHeld(owner: string, id: string, actor: string): Promise<boolean> {
+    const items = this.#queue.get(owner) ?? [];
+    const held = items.find((h) => h.req.id === id);
+    if (!held) return false;
+    const rest = items.filter((h) => h !== held);
+    if (rest.length) this.#queue.set(owner, rest);
+    else this.#queue.delete(owner);
+    this.#o.db.audit("drop", owner, actor, `request ${id}`);
+    await this.#notice(owner, held.req.messages.at(-1)!, relayLines.droppedByAdmin);
+    return true;
+  }
+
+  /** Revokes a person and closes their worker's connection now (the command line can't reach it). */
+  revoke(user: string, actor: string): void {
+    this.#o.db.revoke(user, actor);
+    const conn = this.#conns.get(user);
+    if (conn) {
+      conn.closeWhy = "key revoked";
+      conn.ws.close(CLOSE.revoked, "key revoked");
+    }
+  }
+
   /** Worker sockets the WebSocket server still tracks (for tests: closed ones must not stay). */
   get openSockets(): number {
     return this.#wss.clients.size;
@@ -299,7 +350,7 @@ export class Relay {
     this.#wss.handleUpgrade(req, socket, head, (ws) => {
       // Too old to talk to: refused before pairing or delivery, with a close code the worker reports.
       if (speaks < PROTOCOL.accepts) {
-        this.#o.log(`refused a worker on protocol ${speaks} (this relay accepts ${PROTOCOL.accepts} and up)`);
+        this.#o.log(securityLine("worker_refused", { reason: `protocol ${speaks} is older than ${PROTOCOL.accepts}` }));
         return void ws.close(CLOSE.outdated, `protocol ${speaks} is too old; this relay accepts ${PROTOCOL.accepts} and up`);
       }
       const v = req.headers[VERSION_HEADER];
@@ -327,6 +378,7 @@ export class Relay {
     if (live) return void this.#awaitPairing(ws, keyHash, live, peer);
     const recent = (this.#pairAttempts.get(ip) ?? []).filter((t) => now - t < PAIR_WINDOW_MS);
     if (recent.length >= PAIR_PER_IP || this.#o.db.pendingCodes() >= MAX_PENDING_CODES) {
+      this.#o.log(securityLine("pairing_limited", { reason: recent.length >= PAIR_PER_IP ? "too many attempts from one address" : "too many codes waiting" }));
       ws.close(1008, "too many pairing attempts; try again later");
       return;
     }
@@ -429,6 +481,7 @@ export class Relay {
   /** Re-checks a connection's key on every use, so `revoke` and `unpair` take effect at once. */
   #stillValid(conn: Conn): boolean {
     if (this.#o.db.ownerOf(conn.keyHash) === conn.owner) return true;
+    this.#o.log(securityLine("revoked_key_used", { user: conn.owner }));
     conn.closeWhy = "key revoked";
     conn.ws.close(CLOSE.revoked, "key revoked");
     return false;
@@ -451,6 +504,7 @@ export class Relay {
       return;
     }
     if (msg.type === "secretAck") return void this.#onSecretAck(conn.owner, String(msg.id), msg.ok === true);
+    if (msg.type === "runs") return void this.#o.db.replaceRuns(conn.owner, cleanRunReports(msg.runs));
     if (msg.type !== "call" || typeof msg.id !== "string" || typeof msg.method !== "string") return;
     try {
       const data = await this.callFor(conn.owner, msg.method, msg.args);
@@ -479,12 +533,13 @@ export class Relay {
       // Buttons only when they're on; tokens are made fresh for each post or edit. An edit without a
       // widget removes the buttons (that's how a worker retires them).
       const controls = this.#o.widgets && widget ? this.#kit.blocks(owner, widget as Widget) : [];
-      // Personal details are masked on the way out too, so an agent can't post them to Slack.
-      rest.text = redactText(String(rest.text));
+      // Personal details are masked on the way out too, so an agent can't post them to Slack, and
+      // an @here or @channel the agent copied from somewhere doesn't ping the whole channel.
+      rest.text = defuseBroadcasts(redactText(String(rest.text)));
       // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
       // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
       const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
-      const foot = footerOf(typeof footer === "string" ? footer : undefined, label);
+      const foot = footerOf(typeof footer === "string" ? defuseBroadcasts(footer) : undefined, label);
       let res;
       let shown = controls;
       try {
@@ -749,7 +804,7 @@ export class Relay {
     const channel = typeof a.channel === "string" && CONVERSATION.test(a.channel) ? a.channel : "";
     const thread = typeof a.thread_ts === "string" && TS.test(a.thread_ts) ? a.thread_ts : undefined;
     const requestId = typeof a.requestId === "string" && /^[\w.:-]{1,100}$/.test(a.requestId) ? a.requestId : "";
-    const label = redactText(typeof a.label === "string" ? a.label.replace(/\s+/g, " ").trim().slice(0, 140) : "");
+    const label = defuseBroadcasts(redactText(typeof a.label === "string" ? a.label.replace(/\s+/g, " ").trim().slice(0, 140) : ""));
     if (!channel || !requestId || !label) throw new PolicyError("invalid_arguments");
     if (!(await this.isMember(owner, channel))) throw new PolicyError("not_in_channel");
     const id = randomUUID();
@@ -1070,6 +1125,7 @@ export class Relay {
     // Post → thread entries only matter while a run may still update its posts. A hard cap keeps
     // the map small; losing an entry only means one status update doesn't extend the window.
     if (this.#postThread.size > 10_000) this.#postThread.clear();
+    await this.#holdOfflineRuns(now);
     // The queue is changed before any notice is sent: a request queued while a notice is on its way
     // must not be overwritten by this pass's older copy of the queue.
     const dropped: Array<{ owner: string; held: Held }> = [];
@@ -1080,6 +1136,28 @@ export class Relay {
       else this.#queue.delete(owner);
     }
     for (const { owner, held } of dropped) await this.#notice(owner, held.req.messages.at(-1)!, relayLines.dropped);
+  }
+
+  /**
+   * A run's ⏳ line would say it's working for ever if its worker went offline (the machine asleep, or
+   * gone): once the worker has been away for OFFLINE_HOLD_MS, the line says the run is on hold. The
+   * worker writes it again when it's back. Only a line the relay saw that worker post is touched.
+   */
+  async #holdOfflineRuns(now: number): Promise<void> {
+    for (const r of this.#o.db.runsToHold(now - OFFLINE_HOLD_MS)) {
+      // Marked first, so a line that can't be edited isn't tried again every sweep.
+      this.#o.db.markHeld(r.owner, r.id);
+      if (this.#conns.has(r.owner) || this.#o.db.postOwner(r.channel, r.statusTs) !== r.owner) continue;
+      try {
+        const label = ownDm(r.channel) ? "" : `for ${await this.#name(r.owner)}`;
+        await this.#o.slack.call("chat.update", { channel: r.channel, ts: r.statusTs, text: relayLines.onHold, blocks: withFooter(relayLines.onHold, label) });
+        // Its Stop and Open in T3 buttons went with the edit.
+        this.#kit.shown(`${r.channel}:${r.statusTs}`, []);
+        this.#o.log(`put ${r.owner}'s run ${r.id} on hold: their worker is offline`);
+      } catch (err) {
+        this.#o.log(`couldn't put ${r.owner}'s run ${r.id} on hold`, slackErrorCode(err) ?? err);
+      }
+    }
   }
 
   async #noticeOnce(user: string, kind: string, where: SlackMessage, text: string): Promise<void> {
@@ -1105,9 +1183,15 @@ export class Relay {
 
   async #pair(m: SlackMessage, code: string): Promise<void> {
     const user = m.user!;
-    if (!this.#o.db.isAllowed(user)) return this.#reply(m, relayLines.notAllowed(this.#o.adminId));
+    if (!this.#o.db.isAllowed(user)) {
+      this.#o.log(securityLine("pair_refused", { user, reason: "not allowed" }));
+      return this.#reply(m, relayLines.notAllowed(this.#o.adminId));
+    }
     const r = this.#o.db.redeem(code, user);
-    if (!r.ok) return this.#reply(m, relayLines.badCode);
+    if (!r.ok) {
+      this.#o.log(securityLine("pair_refused", { user, reason: `${r.reason} code` }));
+      return this.#reply(m, relayLines.badCode);
+    }
     // Pairing again replaces the old key: close the old machine's connection.
     const old = this.#conns.get(user);
     const replaced = !!old && old.keyHash !== r.keyHash;
