@@ -47,7 +47,7 @@ Jira  ⇄  jira CLI (owner's login)  ⇄  worker  ⇄  T3 Code
 
 ### Cookie's identity in Jira
 
-Checked on the RTR site (2026-11-26): the users assignable in `BUG` include three app accounts
+Checked on a Jira Cloud site (2026-11-26): the users assignable in a project include three app accounts
 (Atlassian's own "Jira Coding / Delivery / Triage Agent"), so Jira lets an app account be an
 assignee. A third-party one needs an Atlassian Connect or Forge app; whether that works without a
 paid seat is **unverified**. So for now there is **no Cookie user in Jira**, and the trigger is

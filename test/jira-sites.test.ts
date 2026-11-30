@@ -259,6 +259,16 @@ describe("several Jira sites", () => {
     expect(await sites.startFromSlack("take SHA-256 out of the hasher", { channel: "C0TEAM01", threadTs: "1.3" })).toBe(false);
   });
 
+  it("`take` still finds the site while Jira can't list projects, from the last list it gave", async () => {
+    expect(await sites.startFromSlack("take SHA-256 out", { channel: "C0TEAM01", threadTs: "1.0" })).toBe(false); // lists each site's projects
+    now += 2 * 3600_000; // the list is due again, and Jira can't give it
+    fakes["site-b"]!.projects = async () => {
+      throw new Error("503 from Jira");
+    };
+    expect(await sites.startFromSlack("take OPS-7", { channel: "C0TEAM01", threadTs: "1.1" })).toBe(true);
+    expect(store.jira("site-b").findByJira("OPS-7")).toBeDefined();
+  });
+
   it("pasted-link prompts are for the first site only (the relay keeps one per owner), and its buttons start jobs there", async () => {
     await pollAll();
     expect(slack.watched).toEqual([{ site: "https://a.example.atlassian.net", projects: ["BUG", "RD"] }]);

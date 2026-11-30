@@ -129,6 +129,8 @@ export class JiraBridge {
       try {
         this.#projects = { keys: await this.#d.jira.projects(), at: now };
       } catch (err) {
+        // Jira can't say right now: the last list it gave, else the listed projects as they are.
+        if (this.#projects) return listed.length ? listed.filter((p) => this.#projects!.keys.includes(p)) : this.#projects.keys;
         if (!listed.length) throw err;
         return listed;
       }
