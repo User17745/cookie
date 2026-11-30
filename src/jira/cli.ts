@@ -1,5 +1,5 @@
 // The only module that calls the `jira` CLI (CLI Toolkit for Jira). Every call runs as the worker's
-// owner, through the profile in JIRA_PROFILE, so Cookie can do on Jira exactly what they can.
+// owner, through one of their CLI profiles (one site each), so Cookie can do on Jira exactly what they can.
 // Writes are sent once and never retried here: a doubled comment is worse than a missing one, and
 // the caller reports failures.
 import { execFile } from "node:child_process";
@@ -63,11 +63,13 @@ export interface JiraPort {
   /** The signed-in account (the worker's owner) and the site's base URL. */
   me(): Promise<JiraUser & { site: string }>;
   /**
-   * Issues in these projects updated in the last `minutes` that could hold an event for this
-   * worker: they carry the trigger label, a comment mentions the trigger word, or they have a job
-   * (`keys`). With their changelog, every page.
+   * Issues in these projects (an empty list: every project the login can see) updated in the last
+   * `minutes` that could hold an event for this worker: they carry the trigger label, a comment
+   * mentions the trigger word, or they have a job (`keys`). With their changelog, every page.
    */
   updatedIssues(projects: string[], minutes: number, opts: { words: string[]; label: string; keys: string[] }): Promise<JiraIssue[]>;
+  /** The keys of every project the login can see. */
+  projects(): Promise<string[]>;
   issue(key: string): Promise<JiraIssue>;
   /** The newest comments, oldest first. */
   comments(key: string, max?: number): Promise<JiraComment[]>;
@@ -134,7 +136,10 @@ export class JiraCli implements JiraPort {
       ...opts.words.map((w) => `comment ~ ${q(w)}`),
       ...(opts.keys.length ? [`key in (${opts.keys.join(", ")})`] : []),
     ];
-    const jql = `project in (${projects.map(q).join(", ")}) AND updated >= -${Math.max(1, Math.ceil(minutes))}m AND (${which.join(" OR ")}) ORDER BY updated ASC`;
+    // No project list: every project the login can see. The label / comment / key filter and the
+    // time window keep the search small either way.
+    const scope = projects.length ? `project in (${projects.map(q).join(", ")}) AND ` : "";
+    const jql = `${scope}updated >= -${Math.max(1, Math.ceil(minutes))}m AND (${which.join(" OR ")}) ORDER BY updated ASC`;
     const out: JiraIssue[] = [];
     let nextPageToken: string | undefined;
     // Every page, so a busy night isn't cut off at the first 50 (bounded at 1000 tickets).
@@ -145,6 +150,11 @@ export class JiraCli implements JiraPort {
       if (!nextPageToken || res?.isLast) break;
     }
     return out;
+  }
+
+  async projects(): Promise<string[]> {
+    const res = await this.#json(["project", "list", "--all", "--json"]);
+    return ((Array.isArray(res) ? res : (res?.values ?? [])) as any[]).map((p) => String(p?.key ?? "")).filter((k) => /^[A-Z][A-Z0-9_]+$/.test(k));
   }
 
   async issue(key: string): Promise<JiraIssue> {
@@ -176,6 +186,42 @@ export class JiraCli implements JiraPort {
   async upload(key: string, files: string[]): Promise<void> {
     if (files.length) await this.#run(["issue", "attachment", "upload", key, ...files, "--json"]);
   }
+}
+
+/** A `jira` CLI profile: a name and the site it signs in to. */
+export interface JiraProfile {
+  name: string;
+  site: string;
+}
+
+/**
+ * The profiles to watch: every profile `jira profile list` shows (`all`), or only those named in
+ * JIRA_PROFILE (`wanted`), in that order. Never throws: a missing CLI, or one with no profiles, gives
+ * none, and `note` says why (one log line; Jira then stays off). Reads no secrets.
+ */
+export async function jiraProfiles(bin: string, wanted: string[], run?: (args: string[]) => Promise<string>): Promise<{ profiles: JiraProfile[]; all: JiraProfile[]; note?: string }> {
+  const exec =
+    run ??
+    ((args: string[]) =>
+      new Promise<string>((resolve, reject) =>
+        execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) => (err ? reject(new JiraCliError((stderr || err.message).trim().slice(0, 300))) : resolve(stdout))),
+      ));
+  let all: JiraProfile[];
+  try {
+    const res = JSON.parse((await exec(["profile", "list", "--json", "--no-input"])) || "{}");
+    all = ((res?.profiles ?? []) as any[])
+      .map((p) => ({ name: String(p?.name ?? ""), site: String(p?.site ?? "").replace(/\/$/, "") }))
+      .filter((p) => /^[\w.-]+$/.test(p.name));
+  } catch (err) {
+    const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT" || /ENOENT|not found/i.test(String((err as Error)?.message));
+    return { profiles: [], all: [], note: missing ? `no jira CLI (${bin}), so Jira is off` : `couldn't list the jira CLI's profiles, so Jira is off: ${String((err as Error)?.message ?? err).slice(0, 200)}` };
+  }
+  if (!all.length) return { profiles: [], all, note: "the jira CLI has no profiles, so Jira is off" };
+  if (!wanted.length) return { profiles: all, all };
+  const profiles = wanted.map((w) => all.find((p) => p.name === w)).filter((p): p is JiraProfile => !!p);
+  const unknown = wanted.filter((w) => !all.some((p) => p.name === w));
+  const note = unknown.length ? `JIRA_PROFILE names ${unknown.join(", ")}, which the jira CLI doesn't have (it has ${all.map((p) => p.name).join(", ")})${profiles.length ? "" : ", so Jira is off"}` : undefined;
+  return { profiles, all, ...(note ? { note } : {}) };
 }
 
 function user(u: any): JiraUser | undefined {

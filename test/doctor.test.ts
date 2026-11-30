@@ -5,7 +5,16 @@ import { describe, expect, it } from "vitest";
 import { formatDoctor, requiredSkills, runDoctor, type DoctorDeps, type DoctorExec } from "../src/worker/doctor.ts";
 import type { Config } from "../src/config.ts";
 
-function setup(over: { relay?: Record<string, { status: number; body: unknown }>; exec?: Record<string, { code: number; stdout?: string; stderr?: string }>; skills?: string[]; jira?: boolean; keyMode?: number } = {}) {
+/** What `jira profile list --json` prints, with two generic profiles on two sites. */
+const PROFILES = JSON.stringify({
+  active_profile: "site-b",
+  profiles: [
+    { name: "site-a", site: "https://a.example.atlassian.net", project: "BUG" },
+    { name: "site-b", site: "https://b.example.atlassian.net/", project: "OPS" },
+  ],
+});
+
+function setup(over: { relay?: Record<string, { status: number; body: unknown }>; exec?: Record<string, { code: number; stdout?: string; stderr?: string }>; skills?: string[]; jira?: boolean | { profiles?: string[]; projects?: string[] }; keyMode?: number } = {}) {
   const home = mkdtempSync(path.join(os.tmpdir(), "doctor-"));
   const workspace = path.join(home, "ws");
   mkdirSync(path.join(workspace, "inbox"), { recursive: true });
@@ -22,14 +31,17 @@ function setup(over: { relay?: Record<string, { status: number; body: unknown }>
     workspace,
     t3Bin: "t3",
     github: { enabled: true },
-    jira: over.jira ? { bin: "jira", profile: "work" } : undefined,
+    jira: over.jira
+      ? { bin: "jira", profiles: (typeof over.jira === "object" && over.jira.profiles) || [], projects: new Map(((typeof over.jira === "object" && over.jira.projects) || []).map((p) => [p, {}])) }
+      : undefined,
   } as unknown as Config;
   const calls: string[] = [];
   const exec: DoctorExec = async (bin, args) => {
     const k = `${bin} ${args.join(" ")}`;
     calls.push(k);
     const hit = Object.entries(over.exec ?? {}).find(([p]) => k.startsWith(p))?.[1];
-    return { code: hit?.code ?? 0, stdout: hit?.stdout ?? (bin === "launchctl" ? "state = running" : ""), stderr: hit?.stderr ?? "" };
+    const fallback = bin === "launchctl" ? "state = running" : k.startsWith("jira profile list") ? PROFILES : k.startsWith("jira auth status") ? '{"authenticated": true}' : "";
+    return { code: hit?.code ?? 0, stdout: hit?.stdout ?? fallback, stderr: hit?.stderr ?? "" };
   };
   const relay = { "/ready": { status: 200, body: { ready: true, checks: { slack: true, db: true } } }, "/me": { status: 200, body: { paired: true, online: true } }, ...over.relay };
   const fetched: Array<{ url: string; auth?: string }> = [];
@@ -106,6 +118,32 @@ describe("doctor", () => {
     const checks = await runDoctor(deps);
     expect(checks.find((c) => c.name === "Jira login")).toMatchObject({ status: "warn" });
     expect(checks.find((c) => c.name === "Skills")!.detail).toContain("missing: jira-build-support, jira-test-support");
+  });
+
+  it("shows which Jira profiles and projects are watched: all by default, narrowed by settings", async () => {
+    const all = await runDoctor(setup({ jira: true, skills: ["slack-reply", "jira-build-support", "jira-test-support", "github-issue-support", "github-pr-support"] }).deps);
+    expect(all.find((c) => c.name === "Jira")).toMatchObject({ status: "ok", detail: "watching profiles site-a, site-b (all projects)" });
+    expect(all.filter((c) => c.name === "Jira login").map((c) => c.detail)).toEqual(["profile site-a (https://a.example.atlassian.net)", "profile site-b (https://b.example.atlassian.net)"]);
+    expect(all.find((c) => c.name === "Skills")).toMatchObject({ status: "ok" });
+
+    const narrow = await runDoctor(setup({ jira: { profiles: ["site-b"], projects: ["OPS", "RD"] } }).deps);
+    expect(narrow.find((c) => c.name === "Jira")!.detail).toBe("watching profiles site-b (projects OPS, RD)");
+    expect(narrow.filter((c) => c.name === "Jira login")).toHaveLength(1);
+
+    const unknown = await runDoctor(setup({ jira: { profiles: ["nope"] } }).deps);
+    expect(unknown.find((c) => c.name === "Jira")).toMatchObject({ status: "warn" });
+    expect(unknown.find((c) => c.name === "Jira")!.detail).toContain("nope");
+  });
+
+  it("Jira without a jira CLI, or set off, is off quietly and needs no Jira skills", async () => {
+    const { deps } = setup({ jira: true, exec: { "jira profile": { code: 127, stderr: "spawn jira ENOENT" } } });
+    const checks = await runDoctor(deps);
+    expect(checks.find((c) => c.name === "Jira")).toMatchObject({ status: "ok" });
+    expect(checks.find((c) => c.name === "Jira")!.detail).toMatch(/no jira CLI.*off/);
+    expect(checks.some((c) => c.name === "Jira login")).toBe(false);
+    expect(checks.find((c) => c.name === "Skills")).toMatchObject({ status: "ok" });
+    const off = await runDoctor(setup().deps);
+    expect(off.find((c) => c.name === "Jira")).toMatchObject({ status: "ok", detail: "off (JIRA=off)" });
   });
 
   it("checks systemd on Linux and the scheduled task on Windows", async () => {

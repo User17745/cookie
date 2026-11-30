@@ -19,6 +19,13 @@ any of them would be re-implemented, not ported, because of its licence.
 - **Pairing confirmation.** Not specified yet; Switch has it.
 - **T3 approvals and interrupt** from Slack. These are blocked until the `t3` CLI supports them.
 
+From v0.30.0 (Jira on every `jira` CLI profile):
+
+- **Link prompts on every site.** The relay keeps one Jira site per person (`relay.watchLinks`), so
+  a pasted ticket link prompts only for the first profile's site. Several sites need a relay change.
+- **`take BUG-1` when two sites have `BUG`.** Cookie asks you to hand it over on the ticket instead.
+  A way to name the site in Slack (say, a pasted link) would settle it.
+
 From `RELAY.md`, "Build order":
 
 - **Onboard a second person.** Only the admin's worker is paired so far.

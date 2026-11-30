@@ -13,18 +13,21 @@ export interface AgentModel {
   model: string;
 }
 
-/** Jira (docs/JIRA.md). Present only when JIRA_PROFILE and JIRA_PROJECTS are set. */
+/**
+ * Jira (docs/JIRA.md). On by default: present unless JIRA=off. Which `jira` CLI profiles it watches
+ * is worked out when the worker starts (see `jiraProfiles` in src/jira/cli.ts), since that needs the CLI.
+ */
 export interface JiraConfig {
-  /** The `jira` CLI profile (the owner's own login). */
-  profile: string;
+  /** The `jira` CLI profiles named in JIRA_PROFILE; empty means every profile the CLI has. */
+  profiles: string[];
   bin: string;
-  /** Watched projects, each with an optional repository and QA URL. */
+  /** Projects named in JIRA_PROJECTS, each with an optional repository and QA URL; empty means every project. */
   projects: Map<string, { repo?: string; qaUrl?: string }>;
   /** Label and comment prefix that hand a ticket over (`@cookie`, `/cookie`, `cookie:`). */
   trigger: string;
-  /** Statuses that make a job a test job. */
+  /** Statuses that make a job a test job (on every profile). */
   qaStatuses: string[];
-  /** Moves made by the worker (a transition or status name each), when set and available. */
+  /** Moves made by the worker (a transition or status name each), when set and available, on every profile. */
   moves: { start?: string; pr?: string; merge?: string; pass?: string; fail?: string };
   pollMs: number;
 }
@@ -43,16 +46,19 @@ export function parseJiraProjects(raw: string): Map<string, { repo?: string; qaU
   return out;
 }
 
+/** True for the off switch: `JIRA=off` (or `false`, `no`, `0`). */
+export function jiraOff(env: NodeJS.ProcessEnv): boolean {
+  return /^(off|false|no|0)$/i.test(env.JIRA?.trim() ?? "");
+}
+
 function loadJira(env: NodeJS.ProcessEnv): JiraConfig | undefined {
-  const profile = env.JIRA_PROFILE?.trim();
-  const projects = env.JIRA_PROJECTS?.trim();
-  if (!profile && !projects) return undefined;
-  if (!profile || !projects) throw new Error("Jira needs both JIRA_PROFILE and JIRA_PROJECTS (or neither, to turn it off)");
+  if (jiraOff(env)) return undefined;
   const opt = (k: string) => env[k]?.trim() || undefined;
+  const profiles = (env.JIRA_PROFILE ?? "").split(",").map((p) => p.trim()).filter(Boolean);
   return {
-    profile,
+    profiles: profiles.filter((p, i) => profiles.indexOf(p) === i),
     bin: expandHome(env.JIRA_BIN?.trim() || "jira"),
-    projects: parseJiraProjects(projects),
+    projects: parseJiraProjects(env.JIRA_PROJECTS ?? ""),
     trigger: (env.JIRA_TRIGGER?.trim() || brand.name.toLowerCase()).replace(/^[@/]/, ""),
     qaStatuses: (env.JIRA_QA_STATUSES ?? "Ready for QA").split(",").map((s) => s.trim()).filter(Boolean),
     moves: { start: opt("JIRA_ON_START"), pr: opt("JIRA_ON_PR"), merge: opt("JIRA_ON_MERGE"), pass: opt("JIRA_QA_PASS"), fail: opt("JIRA_QA_FAIL") },

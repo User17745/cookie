@@ -13,8 +13,10 @@
  *
  * Steps, in order:
  *   1. Checks: Node >= 24, gh signed in, T3 Code CLI present (and `t3 thread list` works),
- *      optional CLIs (jira, ntn, aws). Missing required tools stop the install. An install under
- *      the old name (~/.slacko) is moved over first: see migrateOldInstall.
+ *      optional CLIs (jira, ntn, aws). Missing required tools stop the install. With the jira CLI,
+ *      it says which profiles and projects Jira will watch (it writes no JIRA_* setting: Jira is on
+ *      for every profile and project unless a kept setting narrows it). An install under the old
+ *      name (~/.slacko) is moved over first: see migrateOldInstall.
  *   2. App dependencies: `npm install --omit=dev` in the app folder.
  *   3. Team skills (skip with --no-skills): download the latest skill-issue release with gh,
  *      extract it and run its install.mjs. A failure here only warns.
@@ -515,9 +517,23 @@ export async function install(opts) {
     if (!found) warnings.push(`${cli.name} (${cli.what}) not found; agents won't be able to use it. ${cli.hint}`);
   }
 
+  // Jira needs no settings: it watches every profile the jira CLI has, every project, unless a
+  // JIRA_* setting kept from the old file narrows it or turns it off (`jira profile list` reads no secrets).
+  /** @type {string | undefined} */
+  let jiraLine;
+  if (rows.some((r) => r.name.startsWith("jira ") && r.status === "found")) {
+    const listed = await exec("jira", ["profile", "list", "--json", "--no-input"], { stdio: "pipe" });
+    jiraLine = jiraSummary(listed.code === 0 ? listed.stdout : "", {
+      off: currentSetting(envFile, "JIRA"),
+      profiles: currentSetting(envFile, "JIRA_PROFILE"),
+      projects: currentSetting(envFile, "JIRA_PROJECTS"),
+    });
+  } else jiraLine = "Jira: off (no jira CLI)";
+
   const width = Math.max(...rows.map((r) => r.name.length));
   for (const r of rows) log(`  ${r.name.padEnd(width)}  ${r.status.padEnd(10)}  ${r.note}`);
   for (const w of warnings) log(`  warning: ${w}`);
+  log(`  ${jiraLine}`);
   if (problems.length > 0) {
     for (const p of problems) log(`  missing: ${p}`);
     if (!dry) {
@@ -737,6 +753,33 @@ export function currentWorkspace(envFile) {
   if (!fs.existsSync(envFile)) return undefined;
   const m = fs.readFileSync(envFile, "utf8").match(/^(?:WORKER|SLACKO)_WORKSPACE=(.*)$/m);
   return m?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2") || undefined;
+}
+
+/**
+ * What Jira will watch, in one line ("Jira: on for profiles a, b (all projects)"), from
+ * `jira profile list --json` output and the JIRA_* settings kept from an older env file. The worker
+ * works it out the same way when it starts (src/jira/cli.ts, jiraProfiles).
+ * @param {string} profileListJson
+ * @param {{ off?: string, profiles?: string, projects?: string }} settings
+ * @returns {string}
+ */
+export function jiraSummary(profileListJson, settings) {
+  if (/^(off|false|no|0)$/i.test(settings.off ?? "")) return "Jira: off (JIRA=off)";
+  /** @type {string[]} */
+  let all = [];
+  try {
+    const parsed = JSON.parse(profileListJson || "{}");
+    all = (Array.isArray(parsed?.profiles) ? parsed.profiles : []).map((/** @type {any} */ p) => String(p?.name ?? "")).filter((/** @type {string} */ n) => /^[\w.-]+$/.test(n));
+  } catch {
+    // Unreadable output counts as no profiles.
+  }
+  if (!all.length) return "Jira: off (the jira CLI has no profiles yet; sign in with it, then restart)";
+  const split = (/** @type {string | undefined} */ v) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  const wanted = split(settings.profiles);
+  const profiles = wanted.length ? wanted.filter((w) => all.includes(w)) : all;
+  const projects = split(settings.projects).map((p) => p.split("=")[0]?.trim());
+  if (!profiles.length) return `Jira: off (JIRA_PROFILE names ${wanted.join(", ")}, but the jira CLI has ${all.join(", ")})`;
+  return `Jira: on for profiles ${profiles.join(", ")} (${projects.length ? `projects ${projects.join(", ")}` : "all projects"})`;
 }
 
 /**

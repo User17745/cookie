@@ -37,6 +37,9 @@ already exists.
    - **T3 Code**, from https://t3.codes. Open it once (that installs its `t3` command) and sign in
      to Claude with your own seat.
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
+     With the `jira` CLI signed in, Jira works with no settings: the installer reports what it
+     will watch, e.g. "Jira: on for profiles <name>, <name> (all projects)" (see
+     [JIRA.md](JIRA.md#scope-profiles-and-projects)).
 
 ## Install
 
@@ -117,7 +120,9 @@ On Linux, then run `systemctl --user restart cookiebot.service`. On Windows, sig
 The installer writes the settings it manages (`RELAY_URL`, `AGENT_MODEL`, `WORKER_WORKSPACE`,
 `T3_BIN`, `GITHUB_ACCOUNT` and the GitHub App's two settings) and carries every other line over as
 it was, under "Kept from the previous file", for example `GITHUB_AUTO_REVIEW=on` or `JIRA_*`. The
-old file is still backed up first, as `.env.<date>-<time>`.
+old file is still backed up first, as `.env.<date>-<time>`. It writes no `JIRA_*` setting itself:
+Jira watches every `jira` CLI profile and project unless you add `JIRA_PROFILE` or `JIRA_PROJECTS`
+to narrow it, or `JIRA=off`.
 
 ## Cookie's GitHub App (optional)
 
@@ -148,7 +153,8 @@ node ~/.cookiebot/app/src/index.ts --doctor
 It checks this machine's worker and changes nothing: the version, the workspace folder, the key
 (and that only you can read it), the relay (up, and connected to Slack), whether this key is paired
 and a worker is connected with it now, the background service, T3 Code (running, and the workspace is
-a project), the team skills, and the `gh` and `jira` logins it uses. Anything that isn't right comes
+a project), the team skills, which `jira` profiles and projects Jira is watching, and the `gh` and
+`jira` logins it uses. Anything that isn't right comes
 with the one thing to do next:
 
 ```

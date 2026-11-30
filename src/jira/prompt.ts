@@ -8,6 +8,8 @@ import type { JobMode } from "./events.ts";
 
 export interface TicketContext {
   key: string;
+  /** The `jira` CLI profile the ticket is on: the owner may have several sites, and a key can be on more than one. */
+  profile: string;
   url: string;
   /** Set when it was asked for in so many words (`take` / `test` in Slack, a Test button); else the agent decides. */
   mode?: JobMode;
@@ -22,14 +24,19 @@ export interface TicketContext {
 
 const SKILLS = "Use the 'jira-build-support' or 'jira-test-support' skill, whichever fits the request.";
 
-/** Repeated on every turn: an agent thread keeps the skills it loaded first. */
-export function jiraRules(key: string): string[] {
-  return [`This conversation is about the Jira ticket ${key}. ${SKILLS}`];
+/** Which `jira` CLI profile to use for the ticket, as the user would say it. */
+export function profileHint(profile: string): string {
+  return `(jira profile: ${profile})`;
 }
 
-function ask(key: string, mode: JobMode | undefined, again = false): string {
+/** Repeated on every turn: an agent thread keeps the skills it loaded first. */
+export function jiraRules(key: string, profile: string): string[] {
+  return [`This conversation is about the Jira ticket ${key} ${profileHint(profile)}. ${SKILLS}`];
+}
+
+function ask(key: string, profile: string, mode: JobMode | undefined, again = false): string {
   const verb = mode === "test" ? "test" : mode === "build" ? "work on" : "check";
-  return `Can you please ${verb} the Jira ticket ${key} from the ${key.split("-")[0]} project${again ? " again" : ""}?`;
+  return `Can you please ${verb} the Jira ticket ${key} from the ${key.split("-")[0]} project${again ? " again" : ""}? ${profileHint(profile)}`;
 }
 
 function forYou(note: string | undefined): string[] {
@@ -39,7 +46,7 @@ function forYou(note: string | undefined): string[] {
 /** The first message of a Jira job's T3 thread. */
 export function buildTicketPrompt(t: TicketContext, ctx: PromptContext): string {
   return [
-    ask(t.key, t.mode),
+    ask(t.key, t.profile, t.mode),
     t.url,
     ...(t.repo ? [`Repository: ${t.repo}`] : []),
     ...(t.qaUrl ? [`QA URL: ${t.qaUrl}`] : []),
@@ -70,8 +77,8 @@ export function buildJiraFollowUp(
 }
 
 /** A re-test in an existing test job, against the build job's current PR. */
-export function buildRetest(key: string, prUrl: string | undefined, ctx: PromptContext, note?: string): string {
-  return [ask(key, "test", true), ...(prUrl ? [`PR: ${prUrl} (its latest commits)`] : []), ...forYou(note), "", ...footerLines(ctx)].join("\n");
+export function buildRetest(key: string, profile: string, prUrl: string | undefined, ctx: PromptContext, note?: string): string {
+  return [ask(key, profile, "test", true), ...(prUrl ? [`PR: ${prUrl} (its latest commits)`] : []), ...forYou(note), "", ...footerLines(ctx)].join("\n");
 }
 
 /** A test result sent back by the owner: the report, word for word, for the build job to fix. */

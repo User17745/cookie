@@ -8,6 +8,7 @@ import type { Config } from "../config.ts";
 import { SLUG, brand } from "../brand.ts";
 import { VERSION } from "../version.ts";
 import { relayAddresses } from "./relay-client.ts";
+import { jiraProfiles } from "../jira/cli.ts";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -35,11 +36,14 @@ export interface DoctorDeps {
   ghBin?: string;
 }
 
-/** The skills Cookie's prompts name: always slack-reply, plus Jira's and GitHub's when they're on. */
-export function requiredSkills(config: Pick<Config, "jira" | "github">): string[] {
+/**
+ * The skills Cookie's prompts name: always slack-reply, plus Jira's and GitHub's when they're on.
+ * `jiraOn`: Jira is watching at least one profile (it's off without a jira CLI, even when not set off).
+ */
+export function requiredSkills(config: Pick<Config, "jira" | "github">, jiraOn = !!config.jira): string[] {
   return [
     "slack-reply",
-    ...(config.jira ? ["jira-build-support", "jira-test-support"] : []),
+    ...(config.jira && jiraOn ? ["jira-build-support", "jira-test-support"] : []),
     ...(config.github.enabled ? ["github-issue-support", "github-pr-support"] : []),
   ];
 }
@@ -119,20 +123,39 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
     }
   }
 
+  // Jira: which profiles (sites) and projects it's watching, as the worker works it out at start.
+  const jira = config.jira
+    ? await jiraProfiles(config.jira.bin, config.jira.profiles, async (args) => {
+        const r = await exec(config.jira!.bin, args);
+        if (r.code !== 0) throw Object.assign(new Error((r.stderr || r.stdout || `exit ${r.code}`).trim()), { code: r.code === null || /ENOENT/.test(r.stderr) ? "ENOENT" : undefined });
+        return r.stdout;
+      })
+    : undefined;
+  const jiraOn = !!jira?.profiles.length;
+
   // The skills the prompts name.
-  const missing = requiredSkills(config).filter((s) => ![".agents", ".claude"].some((dir) => existsSync(path.join(home, dir, "skills", s, "SKILL.md"))));
-  add(missing.length ? { name: "Skills", status: "fail", detail: `missing: ${missing.join(", ")}`, fix: "Re-run the installer (it installs the team skills)" } : { name: "Skills", status: "ok", detail: requiredSkills(config).join(", ") });
+  const missing = requiredSkills(config, jiraOn).filter((s) => ![".agents", ".claude"].some((dir) => existsSync(path.join(home, dir, "skills", s, "SKILL.md"))));
+  add(missing.length ? { name: "Skills", status: "fail", detail: `missing: ${missing.join(", ")}`, fix: "Re-run the installer (it installs the team skills)" } : { name: "Skills", status: "ok", detail: requiredSkills(config, jiraOn).join(", ") });
 
   // Logins the agent uses through its own CLIs.
   if (config.github.enabled) {
     const gh = await exec(d.ghBin ?? "gh", ["auth", "status"]);
     add(gh.code === 0 ? { name: "GitHub login", status: "ok", detail: "gh is signed in" } : { name: "GitHub login", status: "warn", detail: "gh isn't signed in (or isn't installed)", fix: "Run `gh auth login`" });
   }
-  if (config.jira) {
-    // The same call the worker makes (JiraCli.me).
-    const jira = await exec(config.jira.bin, ["auth", "status", "--json", "--profile", config.jira.profile, "--no-input"]);
-    const signedIn = jira.code === 0 && /"authenticated"\s*:\s*true/.test(jira.stdout);
-    add(signedIn ? { name: "Jira login", status: "ok", detail: `profile ${config.jira.profile}` } : { name: "Jira login", status: "warn", detail: `the jira CLI can't sign in with profile ${config.jira.profile}`, fix: "Run the jira CLI's login for that profile" });
+  if (!config.jira || !jira) {
+    add({ name: "Jira", status: "ok", detail: "off (JIRA=off)" });
+  } else {
+    const projects = config.jira.projects.size ? `projects ${[...config.jira.projects.keys()].join(", ")}` : "all projects";
+    if (!jira.profiles.length) add({ name: "Jira", status: jira.all.length ? "warn" : "ok", detail: jira.note ?? "off", ...(jira.all.length ? { fix: "Fix JIRA_PROFILE, or remove it to watch every profile" } : {}) });
+    else {
+      add({ name: "Jira", status: jira.note ? "warn" : "ok", detail: `watching profiles ${jira.profiles.map((p) => p.name).join(", ")} (${projects})${jira.note ? `; ${jira.note}` : ""}` });
+      // The same call the worker makes (JiraCli.me), per profile.
+      for (const p of jira.profiles) {
+        const r = await exec(config.jira.bin, ["auth", "status", "--json", "--profile", p.name, "--no-input"]);
+        const signedIn = r.code === 0 && /"authenticated"\s*:\s*true/.test(r.stdout);
+        add(signedIn ? { name: "Jira login", status: "ok", detail: `profile ${p.name} (${p.site})` } : { name: "Jira login", status: "warn", detail: `the jira CLI can't sign in with profile ${p.name}`, fix: `Run the jira CLI's login for that profile, or leave it out of JIRA_PROFILE` });
+      }
+    }
   }
 
   // Downloaded files pile up in the inbox; `--cleanup` clears old ones.

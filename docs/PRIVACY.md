@@ -46,7 +46,7 @@ codes. No message text.
 | --- | --- | --- | --- |
 | `requests` | Each conversation: channel, thread, who asked, T3 thread, status, PR link, the first messages (`requestText`), the prompts sent (`lastPrompt`, `pendingPrompt`), a short reply summary, progress notes | Relay mode: Slack text masked. Standalone: not masked. Agent replies are as written | Not cleaned up |
 | `turn_metrics` | Per turn: model, tokens, duration, PR link | No content | Not cleaned up |
-| `jira_seen`, `jira_state` | Jira event IDs handled; ticket statuses, sign-off state, question rounds and reports Cookie posted | Relay mode: text Cookie copied from Jira is masked; reports are the agent's | Not cleaned up |
+| `jira_profile_seen`, `jira_profile_state` | Per `jira` CLI profile (site): Jira event IDs handled; ticket statuses, sign-off state, question rounds and reports Cookie posted. (Before v0.30.0, `jira_seen` and `jira_state`, moved over on first start) | Relay mode: text Cookie copied from Jira is masked; reports are the agent's | Not cleaned up |
 | `gh_*` | PRs being watched, `/cook` comments waiting their turn (`gh_pending`, the comment's text), GitHub replies waiting to post (`gh_outbox`), what happened to each AI review finding, a `/cook` turn's open round of questions for the ✍️ Answer form (`gh_ask`, masked; the questions are cleared when the round closes) | Relay mode: `/cook` text is masked before the agent sees it, and replies before they're posted; `gh_pending` keeps it as GitHub sent it | Pending and outbox rows go once handled |
 
 **Files** in the workspace (`WORKER_WORKSPACE`):
@@ -76,5 +76,12 @@ masked in relay mode) and everything the agent did and wrote. Cookie never delet
 - **What the agent fetches itself.** It reads Jira tickets with the `jira` CLI and GitHub with `gh`,
   under the owner's own logins; that text isn't masked (AGENTS.md, principle 8). Anything Cookie
   posts back to Slack is masked again on the way out.
+- **Which Jira tickets the worker reads.** Since v0.30.0, with no `JIRA_PROFILE` or `JIRA_PROJECTS`,
+  the worker searches every site the owner's `jira` CLI is signed in to, across every project their
+  login can see, for tickets updated lately that carry the trigger label or word or already have a
+  job, and reads those tickets' comments. It also lists the project keys each login can see (for
+  `take KEY` and link prompts). Only the owner's own label or comment starts anything, and other
+  comments only reach Slack for a ticket that already has a job. `JIRA_PROFILE` and `JIRA_PROJECTS`
+  narrow this; `JIRA=off` stops it.
 - **Standalone mode.** No relay, so no masking anywhere.
 - **The relay host** sees every message it routes, in memory, before masking.
