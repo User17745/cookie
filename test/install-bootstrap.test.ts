@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,61 +17,97 @@ afterEach(() => {
   for (const d of temps.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-/** Runs install.sh with a PATH that holds only the given fake programs, and returns exit code and output. */
-function runSh(fakes: Record<string, string>): { code: number; out: string } {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-test-"));
-  temps.push(bin);
-  for (const [name, body] of Object.entries(fakes)) {
-    fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-  }
-  // dirname and mkdir are needed by the script itself; link the real ones in.
-  for (const tool of ["dirname", "mkdir"]) {
+/** Real tools install.sh needs, linked into the fake PATH (sha256sum is faked on macOS below). */
+const REAL_TOOLS = ["dirname", "mkdir", "mktemp", "curl", "grep", "head", "tar", "rm", "mv", "cat", "gzip"];
+
+/**
+ * Runs install.sh with a PATH that holds only the given fake programs plus REAL_TOOLS, as a Linux
+ * x64 machine (uname is faked), and returns exit code and output.
+ */
+function runSh(fakes: Record<string, string>, opts: { args?: string[]; env?: Record<string, string> } = {}): { code: number; out: string; home: string } {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-test-"));
+  temps.push(home);
+  const bin = path.join(home, "bin");
+  fs.mkdirSync(bin);
+  const sha = fs.existsSync("/usr/bin/sha256sum") ? '/usr/bin/sha256sum "$@"' : '/usr/bin/shasum -a 256 "$@"';
+  const all = { uname: 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac', sha256sum: sha, ...fakes };
+  for (const [name, body] of Object.entries(all)) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  for (const tool of REAL_TOOLS) {
     const real = execFileSync("/bin/sh", ["-c", `command -v ${tool}`]).toString().trim();
-    fs.symlinkSync(real, path.join(bin, tool));
+    if (!fs.existsSync(path.join(bin, tool))) fs.symlinkSync(real, path.join(bin, tool));
   }
   try {
-    const out = execFileSync("/bin/sh", [path.join(root, "install.sh")], {
-      env: { PATH: bin, HOME: bin },
+    const out = execFileSync("/bin/sh", [path.join(root, "install.sh"), ...(opts.args ?? ["--yes"])], {
+      env: { PATH: bin, HOME: home, ...opts.env },
       stdio: ["ignore", "pipe", "pipe"],
     }).toString();
-    return { code: 0, out };
+    return { code: 0, out, home };
   } catch (e) {
     const err = e as { status: number; stdout: Buffer; stderr: Buffer };
-    return { code: err.status, out: `${err.stdout}${err.stderr}` };
+    return { code: err.status, out: `${err.stdout}${err.stderr}`, home };
   }
 }
 
+/** A fake nodejs.org folder with one Node 24 build whose `node` reports 24, and its SHA-256 list. */
+function fakeNodeDist(opts: { badSum?: boolean } = {}): string {
+  const dist = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-dist-"));
+  temps.push(dist);
+  const name = "node-v24.9.0-linux-x64";
+  fs.mkdirSync(path.join(dist, name, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(dist, name, "bin", "node"), '#!/bin/sh\ncase "$1" in -p) echo 24;; *) echo "node $*";; esac\n', { mode: 0o755 });
+  execFileSync("tar", ["-czf", `${name}.tar.gz`, name], { cwd: dist });
+  const sum = createHash("sha256").update(fs.readFileSync(path.join(dist, `${name}.tar.gz`))).digest("hex");
+  fs.writeFileSync(path.join(dist, "SHASUMS256.txt"), `${opts.badSum ? "0".repeat(64) : sum}  ${name}.tar.gz\n${"1".repeat(64)}  node-v24.9.0-darwin-arm64.tar.gz\n`);
+  return `file://${dist}`;
+}
+
+const GIT_CLONE = 'echo "git $*"; [ "$1" = clone ] && mkdir -p "$6/scripts"; exit 0';
+
 describe("one-line installers", () => {
   it("install into the worker folder named by SLUG", () => {
-    expect(sh).toContain(`APP_DIR="$HOME/.${SLUG}/app"`);
+    expect(sh).toContain(`HOME_DIR="$HOME/.${SLUG}"`);
     expect(ps1).toContain(`".${SLUG}\\app"`);
   });
 
-  it("stop with a clear message when git is missing", () => {
-    const r = runSh({ node: 'echo 24' });
+  it("stop with a clear message when git is missing and there's no package manager to install it", () => {
+    const r = runSh({ node: "echo 24" });
     expect(r.code).toBe(1);
-    expect(r.out).toMatch(/git is missing/);
+    expect(r.out).toMatch(/git is missing. Install it with your package manager/);
   });
 
-  it("stop with a clear message when node is missing", () => {
-    const r = runSh({ git: "exit 0" });
-    expect(r.code).toBe(1);
-    expect(r.out).toMatch(/Node 24 or newer is missing/);
+  it("install Node 24 into the worker folder when it's missing, checked against the SHA-256 list", () => {
+    const r = runSh({ git: GIT_CLONE }, { env: { NODE_DIST: fakeNodeDist() } });
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/Node 24 isn't installed: installing Node 24 just for this app, in .*\/\.cookiebot\/node/);
+    expect(r.out).toContain("Downloading node-v24.9.0-linux-x64.tar.gz");
+    expect(fs.existsSync(path.join(r.home, ".cookiebot", "node", "bin", "node"))).toBe(true);
+    // The installer then runs on the Node it just installed.
+    expect(r.out).toMatch(/node .*\/\.cookiebot\/app\/scripts\/install\.mjs --yes/);
   });
 
-  it("stop when node is older than 24", () => {
-    const r = runSh({ git: "exit 0", node: 'case "$1" in -p) echo 22;; *) echo v22.1.0;; esac' });
-    expect(r.code).toBe(1);
+  it("replace a Node older than 24 the same way", () => {
+    const r = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 22;; *) echo v22.1.0;; esac' }, { env: { NODE_DIST: fakeNodeDist() } });
+    expect(r.code).toBe(0);
     expect(r.out).toMatch(/Node v22\.1\.0 is too old/);
   });
 
+  it("install nothing when the download doesn't match its checksum", () => {
+    const r = runSh({ git: GIT_CLONE }, { env: { NODE_DIST: fakeNodeDist({ badSum: true }) } });
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/didn't match its checksum; nothing was installed/);
+    expect(fs.existsSync(path.join(r.home, ".cookiebot", "node"))).toBe(false);
+  });
+
+  it("say where to get Node when it can't be downloaded", () => {
+    const r = runSh({ git: GIT_CLONE }, { env: { NODE_DIST: "file:///nonexistent-node-dist" } });
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/Couldn't reach .* to download Node/);
+  });
+
   it("clone main by default, then run the installer with the options given", () => {
-    const r = runSh({
-      git: 'echo "git $*"; [ "$1" = clone ] && mkdir -p "$6/scripts"; exit 0',
-      node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac',
-    });
+    const r = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac' });
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/git clone --quiet --branch main https:\/\/github\.com\/User17745\/cookie\.git .*\/\.cookiebot\/app/);
-    expect(r.out).toMatch(/node .*\/\.cookiebot\/app\/scripts\/install\.mjs/);
+    expect(r.out).toMatch(/node .*\/\.cookiebot\/app\/scripts\/install\.mjs --yes/);
   });
 });

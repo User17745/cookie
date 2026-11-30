@@ -289,7 +289,7 @@ describe("install() dry run", () => {
   const cases: Array<[string, string[]]> = [
     ["darwin", ["npm install", "tar -xzf", "node", "node", "launchctl bootstrap"]],
     ["linux", ["npm install", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user", "systemctl --user", "loginctl enable-linger"]],
-    ["win32", ["npm.cmd install", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /Run"]],
+    ["win32", ["npm.cmd install", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /End", "schtasks /Run"]],
   ];
   for (const [platform, expected] of cases) {
     it(`prints the plan and writes nothing on ${platform}`, async () => {
@@ -355,11 +355,66 @@ describe("install() real run with a fake runner", () => {
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("GITHUB_ACCOUNT=octo-cat");
   });
 
-  it("stops when T3 is neither installed by the app nor on PATH", async () => {
+  it("Linux without T3: installs Claude Code and the T3 CLI, runs `t3 serve` as a user service, and uses it", async () => {
     const home = tempHome(null);
-    const { code, output } = await runInstall("linux", home, ["--yes"], fakeRunner({ onPath: ["gh"] }));
+    const { code, output, calls } = await runInstall("linux", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh"] }));
+    expect(code).toBe(0);
+    const own = path.join(home, ".cookiebot", "t3", "bin", "t3");
+    expect(short(mutating(calls)).slice(0, 6)).toEqual([
+      "sh -c curl -fsSL https://claude.ai/install.sh | bash",
+      "npm install --global",
+      "systemctl --user daemon-reload",
+      "systemctl --user enable",
+      "systemctl --user restart",
+      "loginctl enable-linger",
+    ]);
+    const unit = fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot-t3.service"), "utf8");
+    expect(calls.find((c) => c.args.includes("--global"))!.args).toEqual(["install", "--global", "--prefix", path.join(home, ".cookiebot", "t3"), "t3"]);
+    expect(calls.filter((c) => c.cmd === "systemctl").map((c) => c.args.at(-1))).toContain("cookiebot-t3.service");
+    expect(unit).toContain(`ExecStart="${own}" serve --no-browser "${home}"`);
+    expect(unit).toContain(path.join(home, ".local", "bin"));
+    // Uninstalling stops it too (its files are in the folder that's removed).
+    expect(output).toContain("systemctl --user disable --now cookiebot-t3.service");
+    expect(output).toContain("sign in to Claude once");
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain(`T3_BIN=${own}`);
+  });
+
+  it("Linux: a T3 already on PATH but not running gets only the service, not a second install", async () => {
+    const home = tempHome(null);
+    const fake = fakeRunner({ onPath: ["gh", "t3", "claude"], paths: { t3: "/usr/bin/t3" } });
+    const run = fake.run;
+    let listed = 0;
+    fake.run = async (cmd, args, opts) =>
+      cmd === "/usr/bin/t3" && args.includes("thread") && listed++ === 0 ? { code: 1, stdout: "", stderr: "No running T3 Code server uses ~/.t3." } : run(cmd, args, opts);
+    const { code, calls } = await runInstall("linux", home, ["--yes", "--no-skills", "--no-service"], fake);
+    expect(code).toBe(0);
+    expect(calls.some((c) => c.args.includes("--global") || c.cmd === "sh")).toBe(false);
+    expect(fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot-t3.service"), "utf8")).toContain('ExecStart="/usr/bin/t3" serve');
+  });
+
+  it("macOS without T3, unattended: stops with the link (the desktop app can't be installed for you)", async () => {
+    const { code, output } = await runInstall("darwin", tempHome(null), ["--yes"], fakeRunner({ onPath: ["gh"] }));
     expect(code).toBe(1);
-    expect(output).toContain("or on PATH");
+    expect(output).toContain("install T3 Code from https://t3.codes");
+  });
+
+  it("macOS without T3, at a terminal: opens the download page and carries on once T3 appears", async () => {
+    const home = tempHome(null);
+    const fake = fakeRunner({ onPath: ["gh"] });
+    const appT3 = t3Path("darwin", home);
+    let waits = 0;
+    const code = await install({
+      home, platform: "darwin", argv: ["--no-skills", "--no-service"], run: fake.run, log: () => {},
+      prompt: async (_q: string, d: string) => d, interactive: true,
+      // The person installs T3 while the installer waits.
+      sleep: async () => {
+        if (++waits === 3) (fs.mkdirSync(path.dirname(appT3), { recursive: true }), fs.writeFileSync(appT3, ""));
+      },
+      nodePath: NODE, nodeVersion: "24.1.0", appDir: APP,
+    });
+    expect(code).toBe(0);
+    expect(fake.calls.some((c) => c.cmd === "open" && c.args[0] === "https://t3.codes")).toBe(true);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain(`T3_BIN=${appT3}`);
   });
 
   it("macOS: writes the env file and plist under the temp home and records launchctl calls", async () => {
@@ -470,6 +525,7 @@ describe("install() real run with a fake runner", () => {
     expect(fs.readFileSync(launcher, "utf8")).toContain("worker.log");
     const create = calls.find((c) => c.args[0] === "/Create")!;
     expect(create.args).toEqual(["/Create", "/SC", "ONLOGON", "/TN", "cookiebot", "/TR", `"${launcher}"`, "/F"]);
+    expect(calls.at(-2)!.args).toEqual(["/End", "/TN", "cookiebot"]);
     expect(calls.at(-1)!.args).toEqual(["/Run", "/TN", "cookiebot"]);
     const npm = calls.find((c) => c.args.includes('"--omit=dev"'))!;
     expect(npm).toMatchObject({ cmd: '"npm.cmd"', opts: { shell: true } });
@@ -527,28 +583,34 @@ describe("install() real run with a fake runner", () => {
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("RELAY_URL=https://relay.example\n");
   });
 
-  it("asks for preferences only when interactive and not --yes", async () => {
+  it("asks only for the workspace, only on a first install, and only when interactive", async () => {
     const home = tempHome("darwin");
     const asked: string[] = [];
-    const fake = fakeRunner();
-    const code = await install({
-      home,
-      platform: "darwin",
-      argv: ["--no-skills", "--no-service"],
-      run: fake.run,
-      log: () => {},
-      prompt: async (q: string) => (asked.push(q), q === "Model" ? "claude-sonnet-x" : q === "GitHub account" ? "work-login" : q.startsWith("GitHub App ID") ? "" : "~/ws"),
-      interactive: true,
-      nodePath: NODE,
-      nodeVersion: "24.0.0",
-      appDir: APP,
-    });
-    expect(code).toBe(0);
-    expect(asked).toEqual(["Model", "Workspace folder", "GitHub account", "GitHub App ID (blank for none)"]);
+    const fake = fakeRunner({ ghActive: "work-login" });
+    const run = (argv: string[]) =>
+      install({
+        home,
+        platform: "darwin",
+        argv,
+        run: fake.run,
+        log: () => {},
+        prompt: async (q: string) => (asked.push(q), "~/ws"),
+        interactive: true,
+        nodePath: NODE,
+        nodeVersion: "24.0.0",
+        appDir: APP,
+      });
+    expect(await run(["--no-skills", "--no-service"])).toBe(0);
+    expect(asked).toEqual(["Workspace folder (where your repos are)"]);
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
-    expect(env).toContain("AGENT_MODEL=claude-sonnet-x");
+    expect(env).toContain("AGENT_MODEL=claude-opus-5-5");
     expect(env).toContain("GITHUB_ACCOUNT=work-login\n");
     expect(env).toContain(`WORKER_WORKSPACE=${path.join(home, "ws")}`);
+
+    // An update asks nothing and keeps the folder.
+    expect(await run(["--no-skills", "--no-service"])).toBe(0);
+    expect(asked).toHaveLength(1);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain(`WORKER_WORKSPACE=${path.join(home, "ws")}`);
   });
 
   it("running twice is safe", async () => {

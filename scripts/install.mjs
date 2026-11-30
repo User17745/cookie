@@ -391,7 +391,10 @@ export function uninstallCommands(platform, home) {
   if (platform === "win32") {
     return [`schtasks /End /TN ${TASK_NAME}`, `schtasks /Delete /TN ${TASK_NAME} /F`, `Remove-Item -Recurse -Force "${dir}"`];
   }
-  return [`systemctl --user disable --now ${SLUG}.service`, `rm "${file}"`, "systemctl --user daemon-reload", `rm -rf "${dir}"`];
+  // The T3 server the installer set up (Linux, no desktop app) lives in the same folder: stop it too.
+  const t3Unit = path.join(home, ".config", "systemd", "user", T3_SERVICE);
+  const t3 = fs.existsSync(t3Unit) ? [`systemctl --user disable --now ${T3_SERVICE}`, `rm "${t3Unit}"`] : [];
+  return [`systemctl --user disable --now ${SLUG}.service`, `rm "${file}"`, ...t3, "systemctl --user daemon-reload", `rm -rf "${dir}"`];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -423,6 +426,7 @@ export function uninstallCommands(platform, home) {
  *   uid?: number,
  *   interactive?: boolean,
  *   fetch?: ConstructorParameters<typeof GithubApp>[2],
+ *   sleep?: (ms: number) => Promise<void>,
  * }} opts
  * @returns {Promise<number>}
  */
@@ -460,6 +464,9 @@ export async function install(opts) {
     fs.writeFileSync(file, content, mode === undefined ? undefined : { mode });
     log(`  wrote ${file}`);
   };
+  /** Asks a question when someone's at a terminal and --yes wasn't given; else false. */
+  const ask = !args.yes && (opts.interactive ?? false) && opts.prompt;
+  const sleep = opts.sleep ?? ((/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms)));
   /** Finds a program on PATH (read-only, so it also runs in dry-run). */
   const onPath = async (/** @type {string} */ name) => (await whereIs(name)) !== undefined;
   /** The full path of a program on PATH, or undefined (read-only, so it also runs in dry-run). */
@@ -523,15 +530,36 @@ export async function install(opts) {
   // The desktop app writes its launcher to ~/.t3/bin; without the app (e.g. a Linux server running
   // `t3 serve`), the `t3` CLI from npm is on PATH instead.
   const appT3 = t3Path(platform, home);
-  const t3Bin = fs.existsSync(appT3) ? appT3 : (await whereIs("t3")) ?? appT3;
-  if (t3Bin === appT3 && !fs.existsSync(appT3)) {
+  const ownT3 = path.join(workerDir, "t3", "bin", "t3");
+  let t3Bin = fs.existsSync(appT3) ? appT3 : fs.existsSync(ownT3) ? ownT3 : (await whereIs("t3")) ?? appT3;
+  let t3Missing = t3Bin === appT3 && !fs.existsSync(appT3);
+  /** `t3 thread list` answers (a fresh T3 with no project for this folder says so, and that's fine). */
+  const t3Up = async () => {
+    const list = await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" });
+    return list.code === 0 || /No T3 Code project matches/i.test(`${list.stdout}\n${list.stderr}`);
+  };
+  // Linux has no desktop app to install: set up the T3 CLI (and Claude Code, which T3 runs) and a
+  // background `t3 serve`, keeping whatever is already there. Signing in to Claude needs the person.
+  if (platform === "linux" && (t3Missing || !(await t3Up()))) {
+    log("  T3 Code isn't set up: installing what's missing and running it in the background");
+    const t3 = await setUpT3Linux({ t3Bin: t3Missing ? undefined : t3Bin, home, workerDir, nodePath, npm, dry, act, exec, log, onPath, write, sleep });
+    if (t3) [t3Bin, t3Missing] = [t3, false];
+  }
+  // macOS and Windows: T3 is a desktop app. Open its page and wait for it when someone's there.
+  if (t3Missing && platform !== "linux" && ask) {
+    log(`  T3 Code isn't installed. Opening https://t3.codes: install it, open it once and sign in to Claude.`);
+    if (!dry) await exec(platform === "darwin" ? "open" : "cmd", platform === "darwin" ? ["https://t3.codes"] : ["/c", "start", "https://t3.codes"], { stdio: "pipe" });
+    log("  Waiting for T3 Code to be installed (press Ctrl+C to stop)…");
+    for (let i = 0; i < 900 && !dry && !fs.existsSync(appT3); i++) await sleep(1000);
+    if (fs.existsSync(appT3)) [t3Bin, t3Missing] = [appT3, false];
+  }
+  if (t3Missing) {
     rows.push({ name: "T3 Code CLI", status: "missing", note: T3_HINT });
     problems.push(`T3 Code CLI not found at ${appT3} or on PATH: ${T3_HINT}`);
   } else {
     // A running T3 with no project for the current folder (normal on a fresh install) still fails
     // `thread list`, with "No T3 Code project matches"; the worker adds its project itself.
-    const list = await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" });
-    if (list.code === 0 || /No T3 Code project matches/i.test(`${list.stdout}\n${list.stderr}`)) {
+    if (await t3Up()) {
       rows.push({ name: "T3 Code CLI", status: "found", note: t3Bin });
     } else {
       rows.push({ name: "T3 Code CLI", status: "found", note: "`t3 thread list` failed: is T3 Code open and signed in?" });
@@ -595,19 +623,19 @@ export async function install(opts) {
 
   // 4. Preferences ------------------------------------------------------------------------------
   log("\n4. Preferences");
-  const ask = !args.yes && (opts.interactive ?? false) && opts.prompt;
   // Re-running (which is how people update) keeps the relay and model already set.
   const relayUrl = args.relay ?? currentSetting(envFile, "RELAY_URL") ?? DEFAULT_RELAY_URL;
-  const defaultModel = currentSetting(envFile, "AGENT_MODEL") ?? DEFAULT_MODEL;
-  const model = (ask ? await ask("Model", defaultModel) : defaultModel).trim() || defaultModel;
+  // The only question is the workspace folder, and only on a first install: the model and GitHub
+  // account have good defaults (change them in the .env), and an update asks nothing.
+  const model = currentSetting(envFile, "AGENT_MODEL") ?? DEFAULT_MODEL;
   // Re-running keeps the workspace already set; a new install defaults to one in the worker home.
   // (A dry run doesn't move an old install, so its settings are still in the old home.)
-  const defaultWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env")) ?? `~/.${SLUG}/workspace`;
-  const workspaceRaw = (ask ? await ask("Workspace folder", defaultWorkspace) : defaultWorkspace).trim() || defaultWorkspace;
+  const setWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env"));
+  const defaultWorkspace = setWorkspace ?? `~/.${SLUG}/workspace`;
+  const workspaceRaw = (ask && !setWorkspace ? await ask("Workspace folder (where your repos are)", defaultWorkspace) : defaultWorkspace).trim() || defaultWorkspace;
   const workspace = expandHome(workspaceRaw, home);
   // Re-running keeps an account already set (the owner may have changed it); else gh's active one.
-  const defaultAccount = currentSetting(envFile, "GITHUB_ACCOUNT") ?? ghActive ?? "";
-  const accountRaw = (ask ? await ask("GitHub account", defaultAccount) : defaultAccount).trim();
+  const accountRaw = (currentSetting(envFile, "GITHUB_ACCOUNT") ?? ghActive ?? "").trim();
   const githubAccount = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(accountRaw) ? accountRaw : undefined;
   log(`  relay:     ${relayUrl}`);
   log(`  model:     ${model}`);
@@ -687,6 +715,9 @@ export async function install(opts) {
       write(svc.file, windowsCmd(svcOpts));
       const created = await act("schtasks", ["/Create", "/SC", "ONLOGON", "/TN", TASK_NAME, "/TR", `"${svc.file}"`, "/F"]);
       if (created.code !== 0) return failService(log, `schtasks /Create failed (exit ${created.code}). ${created.stderr}`.trim());
+      // On an update the old worker is still running the old code: end it first, so /Run starts
+      // the new one (there's nothing to end on a first install; that failure is fine).
+      await act("schtasks", ["/End", "/TN", TASK_NAME], { stdio: "pipe" });
       const started = await act("schtasks", ["/Run", "/TN", TASK_NAME]);
       if (started.code !== 0) return failService(log, `schtasks /Run failed (exit ${started.code}). ${started.stderr}`.trim());
     } else {
@@ -723,7 +754,8 @@ export async function install(opts) {
  * The optional GitHub App (docs/GITHUB.md, "Posting as Cookie"): its ID and private key, checked
  * with GitHub. Returns the settings to write, or undefined for none (posts then go out as the owner).
  *
- * - The ID comes from --github-app-id, else the old .env, else a question (blank: no App).
+ * - The ID comes from --github-app-id, else the old .env (none: no App). It isn't asked: few
+ *   people have one, and they get the flag from their admin.
  * - The key comes from --github-app-key (copied to <worker home>/github-app.pem, owner-only, an
  *   older one backed up first), else the old .env's GITHUB_APP_KEY_FILE, else that default file.
  * - Both or neither are written: the worker won't start with only one.
@@ -732,7 +764,7 @@ export async function install(opts) {
  */
 async function setUpGithubApp(o) {
   const defaultId = o.args.githubAppId ?? currentSetting(o.envFile, "GITHUB_APP_ID") ?? "";
-  const id = (o.ask && !o.args.githubAppId ? await o.ask("GitHub App ID (blank for none)", defaultId) : defaultId).trim();
+  const id = defaultId.trim();
   if (!id) {
     if (o.args.githubAppKey) o.log("  warning: --github-app-key was given without an App ID (--github-app-id); not used.");
     return undefined;
@@ -941,6 +973,77 @@ function writeBackup(envFile, dir, date) {
   for (let n = 2; fs.existsSync(backup); n++) backup = `${base}-${n}`;
   fs.copyFileSync(envFile, backup);
   return backup;
+}
+
+/** T3's own background service on Linux (the worker's is `${SLUG}.service`). */
+export const T3_SERVICE = `${SLUG}-t3.service`;
+
+/**
+ * Linux without the T3 desktop app: installs what T3 needs and keeps `t3 serve` running.
+ * - Claude Code (T3 runs it), with Anthropic's installer, when `claude` isn't found.
+ * - The T3 CLI from npm into <worker home>/t3, when there's no `t3` yet (no sudo needed).
+ * - A systemd user unit for `t3 serve`, started now and at login.
+ * Returns the `t3` path once it answers, else undefined (the caller reports T3 as missing).
+ * Signing in to Claude is left to the person (`claude`, once).
+ * @param {{ t3Bin?: string, home: string, workerDir: string, nodePath: string, npm: string, dry: boolean,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   log: (line: string) => void, onPath: (name: string) => Promise<boolean>,
+ *   write: (file: string, content: string, mode?: number) => void, sleep: (ms: number) => Promise<void> }} o
+ * @returns {Promise<string | undefined>}
+ */
+async function setUpT3Linux(o) {
+  const localBin = path.join(o.home, ".local", "bin");
+  if (!(await o.onPath("claude")) && !fs.existsSync(path.join(localBin, "claude"))) {
+    const claude = await o.act("sh", ["-c", "curl -fsSL https://claude.ai/install.sh | bash"], { stdio: "pipe" });
+    if (claude.code !== 0) o.log(`  warning: installing Claude Code failed (exit ${claude.code}); install it from https://claude.com/claude-code`);
+  }
+  let t3Bin = o.t3Bin;
+  if (!t3Bin) {
+    const prefix = path.join(o.workerDir, "t3");
+    const res = await o.act(o.npm, ["install", "--global", "--prefix", prefix, "t3"], { stdio: "pipe" });
+    if (res.code !== 0) {
+      o.log(`  warning: installing the T3 CLI failed (exit ${res.code}). ${res.stderr}`.trim());
+      return undefined;
+    }
+    t3Bin = path.join(prefix, "bin", "t3");
+  }
+  // T3 starts `claude`, so the service needs Claude Code's folder and this Node on its PATH.
+  const pathDirs = [path.dirname(o.nodePath), localBin, path.dirname(t3Bin), "/usr/local/bin", "/usr/bin", "/bin"];
+  const unit = [
+    "[Unit]",
+    "Description=T3 Code server (for the coding agent)",
+    "",
+    "[Service]",
+    `Environment="PATH=${[...new Set(pathDirs)].join(":")}"`,
+    `ExecStart="${t3Bin}" serve --no-browser "${o.home}"`,
+    "Restart=on-failure",
+    "",
+    "[Install]",
+    "WantedBy=default.target",
+    "",
+  ].join("\n");
+  o.write(path.join(o.home, ".config", "systemd", "user", T3_SERVICE), unit);
+  for (const step of [["daemon-reload"], ["enable", T3_SERVICE], ["restart", T3_SERVICE]]) {
+    const r = await o.act("systemctl", ["--user", ...step], { stdio: "pipe" });
+    if (r.code !== 0) {
+      o.log(`  warning: systemctl --user ${step.join(" ")} failed (exit ${r.code}). ${r.stderr}`.trim());
+      return undefined;
+    }
+  }
+  await o.act("loginctl", ["enable-linger"], { stdio: "pipe" });
+  if (o.dry) return t3Bin;
+  // It takes a few seconds to come up.
+  for (let i = 0; i < 30; i++) {
+    const list = await o.exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" });
+    if (list.code === 0 || /No T3 Code project matches/i.test(`${list.stdout}\n${list.stderr}`)) {
+      o.log(`  T3 Code is running (${T3_SERVICE}). If you haven't yet, sign in to Claude once: run \`claude\``);
+      return t3Bin;
+    }
+    await o.sleep(1000);
+  }
+  o.log(`  warning: T3 Code didn't start. See: journalctl --user -u ${T3_SERVICE}`);
+  return undefined;
 }
 
 /**
