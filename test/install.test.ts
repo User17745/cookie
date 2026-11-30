@@ -373,6 +373,8 @@ describe("install() real run with a fake runner", () => {
     expect(calls.filter((c) => c.cmd === "systemctl").map((c) => c.args.at(-1))).toContain("cookiebot-t3.service");
     expect(unit).toContain(`ExecStart="${own}" serve --no-browser "${home}"`);
     expect(unit).toContain(path.join(home, ".local", "bin"));
+    // Uninstalling stops it too (its files are in the folder that's removed).
+    expect(output).toContain("systemctl --user disable --now cookiebot-t3.service");
     expect(output).toContain("sign in to Claude once");
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain(`T3_BIN=${own}`);
   });

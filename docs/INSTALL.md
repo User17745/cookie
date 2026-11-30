@@ -207,6 +207,9 @@ Linux:
 ```sh
 systemctl --user disable --now cookiebot.service
 rm ~/.config/systemd/user/cookiebot.service
+# Only if the installer set up T3 for you:
+systemctl --user disable --now cookiebot-t3.service
+rm ~/.config/systemd/user/cookiebot-t3.service
 systemctl --user daemon-reload
 rm -rf ~/.cookiebot
 ```

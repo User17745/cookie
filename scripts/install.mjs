@@ -391,7 +391,10 @@ export function uninstallCommands(platform, home) {
   if (platform === "win32") {
     return [`schtasks /End /TN ${TASK_NAME}`, `schtasks /Delete /TN ${TASK_NAME} /F`, `Remove-Item -Recurse -Force "${dir}"`];
   }
-  return [`systemctl --user disable --now ${SLUG}.service`, `rm "${file}"`, "systemctl --user daemon-reload", `rm -rf "${dir}"`];
+  // The T3 server the installer set up (Linux, no desktop app) lives in the same folder: stop it too.
+  const t3Unit = path.join(home, ".config", "systemd", "user", T3_SERVICE);
+  const t3 = fs.existsSync(t3Unit) ? [`systemctl --user disable --now ${T3_SERVICE}`, `rm "${t3Unit}"`] : [];
+  return [`systemctl --user disable --now ${SLUG}.service`, `rm "${file}"`, ...t3, "systemctl --user daemon-reload", `rm -rf "${dir}"`];
 }
 
 // ---------------------------------------------------------------------------------------------
