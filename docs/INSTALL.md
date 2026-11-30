@@ -30,14 +30,15 @@ already exists.
    pnpm relay allow U0123ABCD
    ```
 
-2. **Install these:**
-   - **Node 24 or newer** (`node --version`). https://nodejs.org
-   - **git.**
-   - **GitHub CLI**, signed in (`gh auth login`), for GitHub issues and PRs. Without it the install
-     still works and GitHub stays off; sign in later and run the install again to turn it on.
-   - **T3 Code**, from https://t3.codes. Open it once (that installs its `t3` command) and sign in
-     to Claude with your own seat. On a Linux server with no desktop, install the CLI with
-     `npm i -g t3` and keep `t3 serve` running (for example as a systemd user service).
+2. **What you need.** The installer offers to install the first two (macOS / Linux):
+   - **git** and **Node 24 or newer.** Missing Node goes in `~/.cookiebot/node`, just for this
+     app. On Windows, install them first: `winget install Git.Git OpenJS.NodeJS`.
+   - **T3 Code**, signed in to Claude with your own seat. On macOS and Windows, install the app
+     from https://t3.codes and open it once (the installer opens the page and waits for it). On
+     Linux, the installer sets up the `t3` CLI, Claude Code and a background `t3 serve`; then
+     run `claude` once to sign in.
+   - Optional: the **GitHub CLI**, signed in (`gh auth login`), for GitHub issues and PRs.
+     Without it GitHub stays off; sign in later and run the install again to turn it on.
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
      With the `jira` CLI signed in, Jira works with no settings: the installer reports what it
      will watch, e.g. "Jira: on for profiles <name>, <name> (all projects)" (see
@@ -61,11 +62,13 @@ This downloads the app into `~/.cookiebot/app` (or updates it), then runs the in
 options: `curl … | sh -s -- --yes` on macOS / Linux, or `$env:INSTALL_ARGS="--yes"` before the
 command on Windows.
 
-The installer checks your tools, installs the worker's dependencies and the team skills, asks for
-your model and workspace folder, writes `~/.cookiebot/.env`, pairs you with Slack and starts the
-worker as a background service.
+The installer checks your tools (offering to install what's missing), installs the worker's
+dependencies and the team skills, asks one question (your workspace folder, first install only),
+writes `~/.cookiebot/.env`, pairs you with Slack and starts the worker as a background service.
+The model and GitHub account have defaults; change `AGENT_MODEL` or `GITHUB_ACCOUNT` in the `.env`
+and run the install again.
 
-Options: `--yes` (no questions, use defaults), `--dry-run` (show what it would do, change nothing),
+Options: `--yes` (no questions: install what's missing and use the defaults), `--dry-run` (show what it would do, change nothing),
 `--no-skills`, `--no-service`, `--relay <url>`.
 
 ## Your workspace folder
