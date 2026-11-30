@@ -497,14 +497,18 @@ export async function install(opts) {
 
   /** @type {string | undefined} */
   let ghActive;
+  let ghSignedIn = false;
+  // gh is only needed for GitHub issues and PRs (the worker idles that part without it), so
+  // it's a warning: Slack and Jira work, and re-running the installer later turns GitHub on.
   if (!(await onPath("gh"))) {
-    rows.push({ name: "gh", status: "missing", note: hint(GH_HINT) });
-    problems.push(`GitHub CLI (gh) is missing. Get it: ${hint(GH_HINT)}`);
+    rows.push({ name: "gh (GitHub)", status: "missing", note: hint(GH_HINT) });
+    warnings.push(`GitHub CLI (gh) not found, so GitHub issues and PRs are off. Get it: ${hint(GH_HINT)}`);
   } else if ((await exec("gh", ["auth", "status"], { stdio: "pipe" })).code !== 0) {
-    rows.push({ name: "gh", status: "signed out", note: "run: gh auth login" });
-    problems.push("gh is not signed in. Run: gh auth login");
+    rows.push({ name: "gh (GitHub)", status: "signed out", note: "run: gh auth login" });
+    warnings.push("gh is not signed in, so GitHub issues and PRs are off. Run: gh auth login");
   } else {
-    rows.push({ name: "gh", status: "found", note: "signed in" });
+    rows.push({ name: "gh (GitHub)", status: "found", note: "signed in" });
+    ghSignedIn = true;
     // gh prints the status on stdout or stderr depending on its version.
     const active = await exec("gh", ["auth", "status", "--active", "--hostname", "github.com"], { stdio: "pipe" });
     ghActive = active.code === 0 ? activeGhAccount(`${active.stdout}\n${active.stderr}`) : undefined;
@@ -592,8 +596,10 @@ export async function install(opts) {
   // 4. Preferences ------------------------------------------------------------------------------
   log("\n4. Preferences");
   const ask = !args.yes && (opts.interactive ?? false) && opts.prompt;
-  const relayUrl = args.relay ?? DEFAULT_RELAY_URL;
-  const model = (ask ? await ask("Model", DEFAULT_MODEL) : DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+  // Re-running (which is how people update) keeps the relay and model already set.
+  const relayUrl = args.relay ?? currentSetting(envFile, "RELAY_URL") ?? DEFAULT_RELAY_URL;
+  const defaultModel = currentSetting(envFile, "AGENT_MODEL") ?? DEFAULT_MODEL;
+  const model = (ask ? await ask("Model", defaultModel) : defaultModel).trim() || defaultModel;
   // Re-running keeps the workspace already set; a new install defaults to one in the worker home.
   // (A dry run doesn't move an old install, so its settings are still in the old home.)
   const defaultWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env")) ?? `~/.${SLUG}/workspace`;
@@ -606,7 +612,7 @@ export async function install(opts) {
   log(`  relay:     ${relayUrl}`);
   log(`  model:     ${model}`);
   log(`  workspace: ${workspace}`);
-  log(`  GitHub:    ${githubAccount ?? "(gh's active account)"}`);
+  log(`  GitHub:    ${githubAccount ?? (ghSignedIn ? "(gh's active account)" : "off (gh isn't signed in)")}`);
   const githubApp = await setUpGithubApp({ args, ask, envFile, workerDir, home, dry, log, now, fetch: opts.fetch, platform });
 
   // 5. Env file ---------------------------------------------------------------------------------
@@ -630,16 +636,29 @@ export async function install(opts) {
       }
       write(envFile, content, 0o600);
     }
+    // The worker starts every request in the workspace, so make it a T3 project now (the worker
+    // would do it on the first request otherwise). Skipped when it already is one, or T3 is down.
+    const listed = await exec(t3Bin, ["thread", "list", "--project", workspace, "--json"], { stdio: "pipe" });
+    if (listed.code !== 0 && /No T3 Code project matches/i.test(`${listed.stdout}\n${listed.stderr}`)) {
+      const added = await act(t3Bin, ["project", "add", workspace], { stdio: "pipe" });
+      if (added.code !== 0) log(`  warning: couldn't add ${workspace} to T3 Code; the first request will try again`);
+    }
   }
 
   // 6. Pairing ----------------------------------------------------------------------------------
   log("\n6. Pairing with Slack");
   const pairCmd = `node "${path.join(appDir, "src", "index.ts")}" --pair`;
-  const pair = await act(nodePath, [path.join(appDir, "src", "index.ts"), "--pair"], {
-    cwd: appDir,
-    env: { WORKER_ENV_FILE: envFile },
-    stdio: "inherit",
-  });
+  // A re-run (an update) is usually already paired. Pairing again would open a second connection
+  // with the same key, and the relay would close the running worker's one, stopping it.
+  const keyFile = expandHome(currentSetting(envFile, "WORKER_KEY") ?? path.join(workerDir, "key"), home);
+  const pairedAs = dry ? undefined : await pairedOwner(relayUrl, keyFile, /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch));
+  const pair = pairedAs
+    ? (log(`  already paired as ${pairedAs}`), { code: 0, stdout: "", stderr: "" })
+    : await act(nodePath, [path.join(appDir, "src", "index.ts"), "--pair"], {
+        cwd: appDir,
+        env: { WORKER_ENV_FILE: envFile },
+        stdio: "inherit",
+      });
   if (pair.code !== 0) {
     log(`\nPairing failed (exit ${pair.code}). Check that your admin has allowed your Slack ID, then retry with:`);
     log(`  ${withEnvFile(platform, envFile, pairCmd)}`);
@@ -674,9 +693,14 @@ export async function install(opts) {
       write(svc.file, systemdUnit(svcOpts));
       const reload = await act("systemctl", ["--user", "daemon-reload"]);
       if (reload.code !== 0) return failService(log, `systemctl --user daemon-reload failed (exit ${reload.code}). ${reload.stderr}`.trim());
-      const enable = await act("systemctl", ["--user", "enable", "--now", `${SLUG}.service`]);
+      const enable = await act("systemctl", ["--user", "enable", `${SLUG}.service`]);
       if (enable.code !== 0) return failService(log, `systemctl --user enable failed (exit ${enable.code}). ${enable.stderr}`.trim());
-      log(`  To keep ${brand.name} running when you're logged out, run once: loginctl enable-linger $USER`);
+      // restart (not start): on a re-run the worker is already running the old code.
+      const restart = await act("systemctl", ["--user", "restart", `${SLUG}.service`]);
+      if (restart.code !== 0) return failService(log, `systemctl --user restart failed (exit ${restart.code}). ${restart.stderr}`.trim());
+      // Keep it running while logged out. Most distros let a user turn this on for themselves.
+      const linger = await act("loginctl", ["enable-linger"], { stdio: "pipe" });
+      if (linger.code !== 0) log(`  To keep ${brand.name} running when you're logged out, run once: sudo loginctl enable-linger $USER`);
     }
   }
 
@@ -917,6 +941,31 @@ function writeBackup(envFile, dir, date) {
   for (let n = 2; fs.existsSync(backup); n++) backup = `${base}-${n}`;
   fs.copyFileSync(envFile, backup);
   return backup;
+}
+
+/**
+ * Who this machine's key is paired to, asked over the relay's `GET /me` (which, unlike pairing,
+ * doesn't open a connection). Undefined when there's no key, it isn't paired, or the relay can't
+ * say; the caller then pairs as usual.
+ * @param {string} relayUrl RELAY_URL (https://, http://, wss:// or ws://)
+ * @param {string} keyFile
+ * @param {typeof globalThis.fetch} fetch
+ * @returns {Promise<string | undefined>}
+ */
+export async function pairedOwner(relayUrl, keyFile, fetch) {
+  try {
+    if (!fs.existsSync(keyFile)) return undefined;
+    const key = fs.readFileSync(keyFile, "utf8").trim();
+    if (!key) return undefined;
+    const u = new URL(relayUrl);
+    const secure = u.protocol === "https:" || u.protocol === "wss:";
+    const res = await fetch(`${secure ? "https" : "http"}://${u.host}/me`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) return undefined;
+    const me = /** @type {{ paired?: boolean, owner?: string }} */ (await res.json());
+    return me.paired ? me.owner || "you" : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

@@ -229,7 +229,8 @@ describe("env file", () => {
     expect(first.code).toBe(0);
     const backup = path.join(home, ".cookiebot", ".env.20261121-014905");
     expect(fs.readFileSync(backup, "utf8")).toBe("RELAY_URL=old\n");
-    expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=https://cookie.abhishekaggarwal.com");
+    expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=old\n");
+    expect(fs.readFileSync(envFile, "utf8")).toContain("# Written by scripts/install.mjs");
     expect(fs.statSync(path.join(home, ".cookiebot")).mode & 0o777).toBe(0o700);
 
     // Second run: same content, so no new backup and nothing lost.
@@ -287,7 +288,7 @@ describe("service files", () => {
 describe("install() dry run", () => {
   const cases: Array<[string, string[]]> = [
     ["darwin", ["npm install", "tar -xzf", "node", "node", "launchctl bootstrap"]],
-    ["linux", ["npm install", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user"]],
+    ["linux", ["npm install", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user", "systemctl --user", "loginctl enable-linger"]],
     ["win32", ["npm.cmd install", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /Run"]],
   ];
   for (const [platform, expected] of cases) {
@@ -404,9 +405,61 @@ describe("install() real run with a fake runner", () => {
     const { code, calls, output } = await runInstall("linux", home, ["--yes", "--no-skills"]);
     expect(code).toBe(0);
     expect(fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot.service"), "utf8")).toContain("Restart=on-failure");
-    expect(short(mutating(calls)).slice(-2)).toEqual(["systemctl --user daemon-reload", "systemctl --user enable"]);
-    expect(output).toContain("loginctl enable-linger $USER");
-    expect(calls.some((c) => c.cmd === "loginctl")).toBe(false);
+    // restart, not start: a re-run (an update) has the old code running.
+    expect(short(mutating(calls)).slice(-4)).toEqual(["systemctl --user daemon-reload", "systemctl --user enable", "systemctl --user restart", "loginctl enable-linger"]);
+    expect(output).not.toContain("sudo loginctl");
+  });
+
+  it("linux: says how to keep it running after logout when it can't turn linger on itself", async () => {
+    const fake = fakeRunner();
+    const run = fake.run;
+    fake.run = async (cmd, args, opts) => (cmd === "loginctl" ? { code: 1, stdout: "", stderr: "Access denied" } : run(cmd, args, opts));
+    const { code, output } = await runInstall("linux", tempHome("linux"), ["--yes", "--no-skills"], fake);
+    expect(code).toBe(0);
+    expect(output).toContain("sudo loginctl enable-linger $USER");
+  });
+
+  it("skips pairing when the relay says this key is already paired (a re-run mustn't knock the worker off)", async () => {
+    const home = tempHome("linux");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", "key"), "k-123\n");
+    const auth: string[] = [];
+    const me = (async (url: string | URL | Request, init?: RequestInit) => {
+      expect(String(url)).toBe("https://relay.example/me");
+      auth.push(new Headers(init?.headers).get("authorization") ?? "");
+      return Response.json({ paired: true, online: true, owner: "U0OWNER" });
+    }) as Parameters<typeof install>[0]["fetch"];
+    const { code, output, calls } = await runInstall("linux", home, ["--yes", "--no-skills", "--relay", "wss://relay.example"], fakeRunner(), me);
+    expect(code).toBe(0);
+    expect(auth).toEqual(["Bearer k-123"]);
+    expect(output).toContain("already paired as U0OWNER");
+    expect(calls.some((c) => c.args.includes("--pair"))).toBe(false);
+  });
+
+  it("adds the workspace as a T3 project when it isn't one yet, and leaves it when it is", async () => {
+    const fresh = fakeRunner();
+    const run = fresh.run;
+    fresh.run = async (cmd, args, opts) =>
+      args.includes("thread") && args.includes("--project") ? { code: 1, stdout: "", stderr: "No T3 Code project matches '/w'." } : run(cmd, args, opts);
+    const home = tempHome("linux");
+    const a = await runInstall("linux", home, ["--yes", "--no-skills", "--no-service"], fresh);
+    expect(a.code).toBe(0);
+    const add = a.calls.find((c) => c.args[0] === "project");
+    expect(add?.args).toEqual(["project", "add", path.join(home, ".cookiebot", "workspace")]);
+
+    const b = await runInstall("linux", tempHome("linux"), ["--yes", "--no-skills", "--no-service"]);
+    expect(b.calls.some((c) => c.args[0] === "project")).toBe(false);
+  });
+
+  it("pairs as usual when the key isn't paired or the relay can't be asked", async () => {
+    for (const answer of [() => Response.json({ paired: false }), () => new Response("old relay", { status: 404 }), () => { throw new TypeError("fetch failed"); }]) {
+      const home = tempHome("linux");
+      fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".cookiebot", "key"), "k-123\n");
+      const f = (async () => answer()) as Parameters<typeof install>[0]["fetch"];
+      const { calls } = await runInstall("linux", home, ["--yes", "--no-skills", "--relay", "https://relay.example"], fakeRunner(), f);
+      expect(calls.some((c) => c.args.includes("--pair"))).toBe(true);
+    }
   });
 
   it("windows: writes the launcher, registers and starts the task, spawns .cmd via the shell", async () => {
@@ -540,14 +593,16 @@ describe("install() failures", () => {
     for (const name of ["jira", "ntn", "aws"]) expect(output).toMatch(new RegExp(`warning: ${name} .* not found`));
   });
 
-  it("missing or signed-out gh fails", async () => {
+  it("missing or signed-out gh only warns (GitHub is off) and leaves GITHUB_ACCOUNT unset", async () => {
+    const missing = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"], fakeRunner({ onPath: [] }));
+    expect(missing.code).toBe(0);
+    expect(missing.output).toMatch(/warning: GitHub CLI \(gh\) not found, so GitHub issues and PRs are off/);
     const home = tempHome("darwin");
-    const missing = await runInstall("darwin", home, ["--yes"], fakeRunner({ onPath: [] }));
-    expect(missing.code).toBe(1);
-    expect(missing.output).toContain("GitHub CLI (gh) is missing");
-    const signedOut = await runInstall("darwin", home, ["--yes"], fakeRunner({ ghAuthCode: 1 }));
-    expect(signedOut.code).toBe(1);
-    expect(signedOut.output).toContain("gh auth login");
+    const signedOut = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner({ ghAuthCode: 1 }));
+    expect(signedOut.code).toBe(0);
+    expect(signedOut.output).toMatch(/warning: gh is not signed in.*gh auth login/);
+    expect(signedOut.output).toContain("GitHub:    off (gh isn't signed in)");
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain("GITHUB_ACCOUNT");
   });
 
   it("Node 23 fails", async () => {
@@ -610,6 +665,22 @@ describe("settings kept on a re-run", () => {
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env.match(/GITHUB_AUTO_REVIEW=on/g)).toHaveLength(1);
     expect(env).toContain("# Kept from the previous file:\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=site-a\n");
+  });
+
+  it("keeps the relay and model already set (a re-run is how people update), unless --relay is given", async () => {
+    const home = tempHome("darwin");
+    const envFile = path.join(home, ".cookiebot", ".env");
+    fs.mkdirSync(path.dirname(envFile), { recursive: true });
+    fs.writeFileSync(envFile, "RELAY_URL=ws://127.0.0.1:8787\nAGENT_MODEL=claude-sonnet-5-5\n");
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"])).code).toBe(0);
+    let env = fs.readFileSync(envFile, "utf8");
+    expect(env).toContain("RELAY_URL=ws://127.0.0.1:8787\n");
+    expect(env).toContain("AGENT_MODEL=claude-sonnet-5-5\n");
+
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--relay", "https://relay.example"])).code).toBe(0);
+    env = fs.readFileSync(envFile, "utf8");
+    expect(env).toContain("RELAY_URL=https://relay.example\n");
+    expect(env).toContain("AGENT_MODEL=claude-sonnet-5-5\n");
   });
 });
 
