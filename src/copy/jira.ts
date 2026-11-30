@@ -12,7 +12,7 @@ export const jiraLines = {
   /** `form`: the ✍️ Answer form is on (the relay's buttons); without it, answers are given on the ticket. */
   header: (key: string, url: string, summary: string, m: string | undefined, via: string, form = false) =>
     `${m === "test" ? "🧪" : "📋"} *${link(url, key)}* · ${summary}\n` +
-    `${m === "test" ? "Test job" : m === "build" ? "Build job" : "Handed over"} in ${via}. Replies here go to the agent and stay in Slack. ${form ? "Answers sent with ✍️ Answer are copied to the ticket" : "Answer its questions on the ticket to have them copied"}, and comments on the ticket are copied here.`,
+    `${m === "test" ? "Test job" : m === "build" ? "Build job" : "Handed over"} in ${via}. Replies here go to the agent and stay in Slack. ${form ? "Answers sent with *Answer* are copied to the ticket" : "Answer its questions on the ticket to have them copied"}, and comments on the ticket are copied here.`,
   /** In the Slack thread where `take` / `test` was typed. */
   startedElsewhere: (key: string, permalink: string | undefined) =>
     `On it: ${key} is being worked on in ${permalink ? `<${permalink}|your DM with me>` : "your DM with me"}, where the ticket's comments are copied.`,

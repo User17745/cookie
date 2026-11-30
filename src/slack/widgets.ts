@@ -478,7 +478,7 @@ export function answerWidget(action: "jira_answer" | "gh_answer", ref: string, i
     buttons: [
       {
         action,
-        label: "✍️ Answer",
+        label: "Answer",
         ref,
         style: "primary",
         form: {
