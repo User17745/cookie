@@ -1,13 +1,15 @@
 // The relay's admin page: who's set up, what each worker is doing, what's waiting for a worker, the
 // settings and recent activity, with allow, revoke, pause, resume and drop. It has its own port on
-// 127.0.0.1 (RELAY_ADMIN_PORT, default 8788; 0 turns it off), so the tunnel never reaches it. On a
-// server, open it through an SSH tunnel. See docs/RELAY.md, "Admin page".
+// 127.0.0.1 (RELAY_ADMIN_PORT, default 8788; 0 turns it off), so the tunnel never reaches it. To
+// open it from elsewhere, put an HTTPS proxy in front (`tailscale serve`, an SSH tunnel) and list
+// its host name in RELAY_ADMIN_HOSTS. See docs/RELAY.md, "Admin page".
 //
 // Guards, since anything on this machine and any web page in the admin's browser can reach it:
 // - a password (RELAY_ADMIN_PASSWORD in the relay's .env; without one the page stays off). Signing
 //   in gives a random session cookie (HttpOnly, SameSite=Strict) kept in memory for 12 hours; a
 //   restart signs everyone out. After 5 wrong tries, sign-in is locked for a minute;
-// - the Host header must be this port on 127.0.0.1 or localhost (so DNS rebinding can't reach it);
+// - the Host header must be this port on 127.0.0.1 or localhost, or a host listed in
+//   RELAY_ADMIN_HOSTS (so DNS rebinding can't reach it);
 // - a change must be a JSON POST with the x-relay-admin header (a web page can't send that to another
 //   origin without a CORS preflight, which this server never allows), from this page's own origin;
 // - the page only ever puts text in with textContent, and its CSP allows only its own script.
@@ -56,6 +58,11 @@ export interface AdminOptions {
   recentLog: () => string[];
   /** The admin password (RELAY_ADMIN_PASSWORD). */
   password: string;
+  /**
+   * Extra host names (with port, as the browser sends them) the page answers to over HTTPS, from a
+   * proxy in front of it, e.g. `office-mac.tail1234.ts.net:8446` for `tailscale serve`.
+   */
+  hosts?: string[];
   /** Where sign-ins and refused ones are logged as security lines. */
   log?: (line: string) => void;
   now?: () => number;
@@ -100,8 +107,12 @@ function sessionOf(req: IncomingMessage, gate: Gate, now: number): string | null
 
 async function handle(o: AdminOptions, gate: Gate, server: Server, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const port = (server.address() as AddressInfo | null)?.port;
-  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-  if (!port || !hosts.includes(req.headers.host ?? "")) return void res.writeHead(421).end("wrong host");
+  const local = [`127.0.0.1:${port}`, `localhost:${port}`];
+  const proxied = o.hosts ?? [];
+  const host = req.headers.host ?? "";
+  if (!port || (!local.includes(host) && !proxied.includes(host))) return void res.writeHead(421).end("wrong host");
+  // Through an HTTPS proxy the cookie is marked Secure, so it's never sent over plain http.
+  const secure = proxied.includes(host) ? "; Secure" : "";
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
@@ -112,7 +123,8 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
   const log = o.log ?? (() => {});
   const session = sessionOf(req, gate, now);
   const origin = req.headers.origin;
-  const fromPage = req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || hosts.some((h) => origin === `http://${h}`));
+  const origins = [...local.map((h) => `http://${h}`), ...proxied.map((h) => `https://${h}`)];
+  const fromPage = req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || origins.includes(origin));
 
   if (req.method === "POST" && url.pathname === "/login") {
     if (!fromPage) return json(res, 403, { error: "sign in from the admin page" });
@@ -135,13 +147,13 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
     const token = randomBytes(32).toString("base64url");
     gate.sessions.set(token, now + SESSION_MS);
     log(securityLine("admin_login", {}));
-    res.setHeader("Set-Cookie", `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}`);
+    res.setHeader("Set-Cookie", `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}`);
     return json(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/logout") {
     if (!fromPage) return json(res, 403, { error: "sign out from the admin page" });
     if (session) gate.sessions.delete(session);
-    res.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+    res.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}`);
     return json(res, 200, { ok: true });
   }
 

@@ -342,7 +342,15 @@ replaces the old key.
 ## Admin page
 
 The relay serves a page at `http://127.0.0.1:8788` (`RELAY_ADMIN_PORT`; `0` turns it off), on its
-own port and on this machine only, so the tunnel never reaches it. It needs a password,
+own port and on this machine only, so the tunnel never reaches it. To open it from your other
+devices, serve it on your tailnet and list that host name (with its port) in `RELAY_ADMIN_HOSTS`:
+
+```bash
+tailscale serve --bg --https=8446 http://127.0.0.1:8788    # tailnet only, not public
+# .env: RELAY_ADMIN_HOSTS=<machine>.<tailnet>.ts.net:8446
+```
+
+There the session cookie is marked `Secure`. It needs a password,
 `RELAY_ADMIN_PASSWORD` in the relay's `.env`, at least 12 characters; without one the page stays
 off and the relay logs why. Signing in gives a random session cookie (HttpOnly, SameSite=Strict),
 kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords in a row, sign-in

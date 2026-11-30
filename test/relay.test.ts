@@ -299,7 +299,7 @@ describe("relay", () => {
 
     beforeEach(async () => {
       security.length = 0;
-      admin = adminServer({ relay, db, password: PASSWORD, log: (l) => security.push(l), startedAt: now - 60_000, recentLog: () => logLines, settings: [{ key: "SLACK_BOT_TOKEN", value: "set" }], now: () => now });
+      admin = adminServer({ relay, db, password: PASSWORD, hosts: ["office-mac.tail1234.ts.net:8446"], log: (l) => security.push(l), startedAt: now - 60_000, recentLog: () => logLines, settings: [{ key: "SLACK_BOT_TOKEN", value: "set" }], now: () => now });
       await new Promise<void>((r) => admin.listen(0, "127.0.0.1", r));
       port = (admin.address() as AddressInfo).port;
       base = `http://127.0.0.1:${port}`;
@@ -386,6 +386,30 @@ describe("relay", () => {
       expect(await withHost(`127.0.0.1:${port}`)).toBe(200);
       expect(await withHost(`localhost:${port}`)).toBe(200);
       expect(await withHost(`evil.example:${port}`)).toBe(421);
+      // A proxy host listed in RELAY_ADMIN_HOSTS (tailscale serve) is let in, with its port only.
+      expect(await withHost("office-mac.tail1234.ts.net:8446")).toBe(200);
+      expect(await withHost("office-mac.tail1234.ts.net")).toBe(421);
+    });
+
+    it("behind tailscale serve: accepts the https origin and marks the cookie Secure", async () => {
+      const viaProxy = (origin: string) =>
+        new Promise<{ status: number; cookie: string }>((resolve, reject) => {
+          const req = httpRequest(
+            { host: "127.0.0.1", port, method: "POST", path: "/login", headers: { host: "office-mac.tail1234.ts.net:8446", origin, "content-type": "application/json", [ADMIN_HEADER]: "1" } },
+            (res) => {
+              res.resume();
+              resolve({ status: res.statusCode!, cookie: String(res.headers["set-cookie"] ?? "") });
+            },
+          );
+          req.on("error", reject);
+          req.end(JSON.stringify({ password: PASSWORD }));
+        });
+      const ok = await viaProxy("https://office-mac.tail1234.ts.net:8446");
+      expect(ok.status).toBe(200);
+      expect(ok.cookie).toContain("; Secure");
+      expect((await viaProxy("http://office-mac.tail1234.ts.net:8446")).status).toBe(403);
+      // Straight on localhost the cookie isn't Secure (it's plain http there).
+      expect((await signIn(PASSWORD)).headers.get("set-cookie")).not.toContain("Secure");
     });
 
     it("refuses a change without its header, or from another page's origin", async () => {

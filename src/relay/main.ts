@@ -10,7 +10,8 @@
 //
 // Settings come from the repo's .env: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID,
 // and optionally RELAY_PORT (8787), RELAY_ADMIN_PORT (8788, the admin page on 127.0.0.1; 0 turns it
-// off; it also needs RELAY_ADMIN_PASSWORD, 12+ characters), RELAY_DB, RELAY_GUIDE_URL, BOT_DISPLAY_NAME, BOT_ICON_URL, BOT_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
+// off; it also needs RELAY_ADMIN_PASSWORD, 12+ characters; RELAY_ADMIN_HOSTS adds proxy host names
+// such as tailscale serve's), RELAY_DB, RELAY_GUIDE_URL, BOT_DISPLAY_NAME, BOT_ICON_URL, BOT_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
 // relay.ts to change that); both need the Slack app's interactivity on, see slack-manifest.yaml.
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
@@ -164,10 +165,11 @@ async function start(): Promise<void> {
   const password = env.RELAY_ADMIN_PASSWORD ?? "";
   const passwordOk = password.length >= MIN_ADMIN_PASSWORD;
   if (adminPort > 0 && !passwordOk) log(`admin page is off: set RELAY_ADMIN_PASSWORD (${MIN_ADMIN_PASSWORD}+ characters) in .env and restart`);
-  const admin = adminPort > 0 && passwordOk ? adminServer({ relay, db, startedAt, password, log: (line) => log(line), recentLog: () => recentLog, settings: settings(port, adminPort, adminId) }) : null;
+  const adminHosts = (env.RELAY_ADMIN_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const admin = adminPort > 0 && passwordOk ? adminServer({ relay, db, startedAt, password, hosts: adminHosts, log: (line) => log(line), recentLog: () => recentLog, settings: settings(port, adminPort, adminId) }) : null;
   if (admin) {
     admin.on("error", (err) => log(`the admin page couldn't start on 127.0.0.1:${adminPort}`, err));
-    admin.listen(adminPort, "127.0.0.1", () => log(`admin page on http://127.0.0.1:${adminPort}`));
+    admin.listen(adminPort, "127.0.0.1", () => log(`admin page on http://127.0.0.1:${adminPort}${adminHosts.map((h) => ` and https://${h}`).join("")}`));
   }
 
   const stop = async (signal: string) => {
@@ -193,6 +195,7 @@ function settings(port: number, adminPort: number, adminId: string): Array<{ key
     { key: "SLACK_APP_TOKEN", value: set("SLACK_APP_TOKEN") },
     { key: "RELAY_ADMIN_SLACK_ID", value: adminId },
     { key: "RELAY_ADMIN_PASSWORD", value: set("RELAY_ADMIN_PASSWORD") },
+    { key: "RELAY_ADMIN_HOSTS", value: env.RELAY_ADMIN_HOSTS?.trim() || "none" },
     { key: "RELAY_PORT", value: String(port) },
     { key: "RELAY_ADMIN_PORT", value: String(adminPort) },
     { key: "RELAY_DB", value: dbPath },
