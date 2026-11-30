@@ -1,9 +1,11 @@
 // The relay's own state, in SQLite (relay.db): who may use the bot, each person's key hash,
-// pairing codes, and which worker posted which message. No message content is stored.
+// pairing codes, which worker posted which message, and the state of each worker's requests as it
+// reports them (where and when, for the admin page). No message content is stored.
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { createHash, randomInt } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import type { RunReport } from "../shared/protocol.ts";
 
 /** Pairing codes work once and expire after this long. */
 export const CODE_TTL_MS = 10 * 60_000;
@@ -31,16 +33,25 @@ export function rosterLine(r: ReturnType<RelayDb["roster"]>[number], now = Date.
   return `${r.user}  offline · last seen ${ago(r.lastSeen, now)}${r.closeReason ? ` (${r.closeReason})` : ""}${version}`;
 }
 
+/** One `security <action> key=value …` log line; values with spaces are quoted. */
+export function securityLine(action: string, fields: Record<string, string>): string {
+  const parts = Object.entries(fields).map(([k, v]) => `${k}=${/^[\w.:@^-]+$/.test(v) ? v : JSON.stringify(v)}`);
+  return ["security", action, ...parts].join(" ");
+}
+
 export type RedeemResult = { ok: true; keyHash: string } | { ok: false; reason: "unknown" | "expired" | "used" };
 
 export class RelayDb {
   readonly #db: DatabaseSync;
   readonly #now: () => number;
+  readonly #log: (line: string) => void;
 
-  constructor(file: string, now: () => number = Date.now) {
+  /** `log`: where each admin change is also written as one line, for a log that alerts on it. */
+  constructor(file: string, now: () => number = Date.now, log: (line: string) => void = () => {}) {
     if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
     this.#db = new DatabaseSync(file);
     this.#now = now;
+    this.#log = log;
     this.#db.exec(`PRAGMA journal_mode = WAL;`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS allowed (user TEXT PRIMARY KEY, addedAt INTEGER NOT NULL);`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS keys (user TEXT PRIMARY KEY, keyHash TEXT NOT NULL UNIQUE, pairedAt INTEGER NOT NULL);`);
@@ -56,6 +67,66 @@ export class RelayDb {
     this.#db.exec(`CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT);`);
     // Channels (or "*" for everywhere) where new requests are held back for now. See `relay pause`.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS pauses (scope TEXT PRIMARY KEY, reason TEXT, at INTEGER NOT NULL);`);
+    // Each worker's requests as it last reported them (protocol revision 4): state, place and times,
+    // no text. Replaced whole on each report; a worker reports a finished one for a day. `heldAt`:
+    // when the relay marked its status line on hold because the worker had gone offline.
+    this.#db.exec(
+      `CREATE TABLE IF NOT EXISTS runs (owner TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, channel TEXT NOT NULL, statusTs TEXT, startedAt INTEGER, updatedAt INTEGER NOT NULL, turns INTEGER NOT NULL, link TEXT, reportedAt INTEGER NOT NULL, heldAt INTEGER, PRIMARY KEY (owner, id));`,
+    );
+  }
+
+  // ---- Run reports -----------------------------------------------------------------------------
+
+  /** Replaces a worker's reported requests with its latest report (already checked by cleanRunReports). */
+  replaceRuns(owner: string, runs: RunReport[]): void {
+    const now = this.#now();
+    this.#db.exec("BEGIN");
+    try {
+      this.#db.prepare(`DELETE FROM runs WHERE owner = ?`).run(owner);
+      const add = this.#db.prepare(`INSERT OR REPLACE INTO runs (owner, id, status, source, channel, statusTs, startedAt, updatedAt, turns, link, reportedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const r of runs) add.run(owner, r.id, r.status, r.source, r.channel, r.statusTs ?? null, r.startedAt ?? null, r.updatedAt, r.turns, r.link ?? null, now);
+      this.#db.exec("COMMIT");
+    } catch (err) {
+      this.#db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Every reported request, live ones first, then the most recently changed. */
+  runs(): Array<RunReport & { owner: string; reportedAt: number; heldAt: number | null }> {
+    return (this.#db
+      .prepare(`SELECT * FROM runs ORDER BY status IN ('queued','running','needs_input') DESC, updatedAt DESC LIMIT 500`)
+      .all() as Array<Record<string, unknown>>).map((r) => ({
+      owner: String(r.owner),
+      id: String(r.id),
+      status: r.status as RunReport["status"],
+      source: r.source as RunReport["source"],
+      channel: String(r.channel),
+      updatedAt: Number(r.updatedAt),
+      turns: Number(r.turns),
+      reportedAt: Number(r.reportedAt),
+      heldAt: (r.heldAt as number | null) ?? null,
+      ...(r.statusTs ? { statusTs: String(r.statusTs) } : {}),
+      ...(r.startedAt ? { startedAt: Number(r.startedAt) } : {}),
+      ...(r.link ? { link: String(r.link) } : {}),
+    }));
+  }
+
+  /**
+   * Queued or running requests with a status line, not yet marked on hold, whose worker has been
+   * offline since `offlineBefore` or earlier.
+   */
+  runsToHold(offlineBefore: number): Array<{ owner: string; id: string; channel: string; statusTs: string }> {
+    return this.#db
+      .prepare(
+        `SELECT r.owner, r.id, r.channel, r.statusTs FROM runs r JOIN workers w ON w.user = r.owner
+         WHERE r.status IN ('queued','running') AND r.statusTs IS NOT NULL AND r.heldAt IS NULL AND w.online = 0 AND w.since <= ?`,
+      )
+      .all(offlineBefore) as never;
+  }
+
+  markHeld(owner: string, id: string): void {
+    this.#db.prepare(`UPDATE runs SET heldAt = ? WHERE owner = ? AND id = ?`).run(this.#now(), owner, id);
   }
 
   /** `actor`: who did it ("admin" for the command line, else a Slack ID). */
@@ -73,9 +144,14 @@ export class RelayDb {
 
   // ---- Audit trail ------------------------------------------------------------------------------
 
-  /** Records an admin change. `detail` is a short plain note (never a key or message text). */
+  /**
+   * Records an admin change, and writes it as one `security` log line too: the table only shows up
+   * when someone queries it. `detail` is a short plain note (never a key or message text).
+   */
   audit(action: string, target: string, actor: string, detail?: string): void {
-    this.#db.prepare(`INSERT INTO audit (at, action, target, actor, detail) VALUES (?, ?, ?, ?, ?)`).run(this.#now(), action, target, actor, detail?.slice(0, 200) ?? null);
+    const note = detail?.slice(0, 200);
+    this.#db.prepare(`INSERT INTO audit (at, action, target, actor, detail) VALUES (?, ?, ?, ?, ?)`).run(this.#now(), action, target, actor, note ?? null);
+    this.#log(securityLine(action, { target, actor, ...(note ? { detail: note } : {}) }));
   }
 
   /** The latest admin changes, newest first. */
@@ -165,6 +241,8 @@ export class RelayDb {
 
   /** Drops the person's key. Returns true if they had one. */
   unpair(user: string): boolean {
+    // Their worker's reports go too: nothing of theirs is shown once they've no paired machine.
+    this.#db.prepare(`DELETE FROM runs WHERE owner = ?`).run(user);
     return Number(this.#db.prepare(`DELETE FROM keys WHERE user = ?`).run(user).changes) > 0;
   }
 
