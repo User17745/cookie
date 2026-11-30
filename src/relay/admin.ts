@@ -4,17 +4,21 @@
 // server, open it through an SSH tunnel. See docs/RELAY.md, "Admin page".
 //
 // Guards, since anything on this machine and any web page in the admin's browser can reach it:
+// - a password (RELAY_ADMIN_PASSWORD in the relay's .env; without one the page stays off). Signing
+//   in gives a random session cookie (HttpOnly, SameSite=Strict) kept in memory for 12 hours; a
+//   restart signs everyone out. After 5 wrong tries, sign-in is locked for a minute;
 // - the Host header must be this port on 127.0.0.1 or localhost (so DNS rebinding can't reach it);
 // - a change must be a JSON POST with the x-relay-admin header (a web page can't send that to another
 //   origin without a CORS preflight, which this server never allows), from this page's own origin;
 // - the page only ever puts text in with textContent, and its CSP allows only its own script.
 import { readFileSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Relay } from "./relay.ts";
-import type { RelayDb } from "./db.ts";
+import { securityLine, type RelayDb } from "./db.ts";
 import { PROTOCOL } from "../shared/protocol.ts";
 import { VERSION } from "../version.ts";
 
@@ -26,13 +30,21 @@ const USER = /^[UW][A-Z0-9]{6,}$/;
 const SCOPE = /^(?:[CGD][A-Z0-9]{6,}|all)$/;
 const MAX_BODY = 10_000;
 const ACTIVE = new Set(["queued", "running", "needs_input"]);
+const COOKIE = "relay_admin";
+export const SESSION_MS = 12 * 3600_000;
+/** Wrong passwords in a row before sign-in is locked, and for how long. */
+export const MAX_TRIES = 5;
+export const LOCK_MS = 60_000;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ASSETS: Record<string, { file: string; type: string }> = {
   "/": { file: "admin.html", type: "text/html; charset=utf-8" },
   "/admin.js": { file: "admin.js", type: "text/javascript; charset=utf-8" },
   "/admin.css": { file: "admin.css", type: "text/css; charset=utf-8" },
+  "/login.js": { file: "login.js", type: "text/javascript; charset=utf-8" },
 };
+/** What a visitor without a session may load: the sign-in page and what it needs. */
+const PUBLIC = new Set(["/admin.css", "/login.js"]);
 
 export interface AdminOptions {
   relay: Relay;
@@ -42,13 +54,26 @@ export interface AdminOptions {
   startedAt: number;
   /** The relay's latest log lines, oldest first. */
   recentLog: () => string[];
+  /** The admin password (RELAY_ADMIN_PASSWORD). */
+  password: string;
+  /** Where sign-ins and refused ones are logged as security lines. */
+  log?: (line: string) => void;
   now?: () => number;
+}
+
+/** Sessions and the wrong-password count: per server, in memory. */
+interface Gate {
+  sessions: Map<string, number>;
+  wrong: number;
+  lockedUntil: number;
 }
 
 /** The admin page's http server (not listening yet). */
 export function adminServer(o: AdminOptions): Server {
+  if (!o.password) throw new Error("the admin page needs a password (RELAY_ADMIN_PASSWORD)");
+  const gate: Gate = { sessions: new Map(), wrong: 0, lockedUntil: 0 };
   const server: Server = createServer((req, res) => {
-    handle(o, server, req, res).catch((err) => {
+    handle(o, gate, server, req, res).catch((err) => {
       if (!res.headersSent) json(res, 500, { error: (err as Error).message ?? "error" });
       else res.destroy();
     });
@@ -56,7 +81,24 @@ export function adminServer(o: AdminOptions): Server {
   return server;
 }
 
-async function handle(o: AdminOptions, server: Server, req: IncomingMessage, res: ServerResponse): Promise<void> {
+/** Same length, compared in constant time, so the answer's timing gives nothing away. */
+function samePassword(given: string, real: string): boolean {
+  const h = (v: string) => createHash("sha256").update(v).digest();
+  return timingSafeEqual(h(given), h(real));
+}
+
+function sessionOf(req: IncomingMessage, gate: Gate, now: number): string | null {
+  const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{20,100})`).exec(req.headers.cookie ?? "");
+  if (!m) return null;
+  const until = gate.sessions.get(m[1]!);
+  if (!until || until < now) {
+    gate.sessions.delete(m[1]!);
+    return null;
+  }
+  return m[1]!;
+}
+
+async function handle(o: AdminOptions, gate: Gate, server: Server, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const port = (server.address() as AddressInfo | null)?.port;
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
   if (!port || !hosts.includes(req.headers.host ?? "")) return void res.writeHead(421).end("wrong host");
@@ -66,6 +108,49 @@ async function handle(o: AdminOptions, server: Server, req: IncomingMessage, res
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
   const url = new URL(req.url ?? "/", "http://admin");
+  const now = (o.now ?? Date.now)();
+  const log = o.log ?? (() => {});
+  const session = sessionOf(req, gate, now);
+  const origin = req.headers.origin;
+  const fromPage = req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || hosts.some((h) => origin === `http://${h}`));
+
+  if (req.method === "POST" && url.pathname === "/login") {
+    if (!fromPage) return json(res, 403, { error: "sign in from the admin page" });
+    if (gate.lockedUntil > now) return json(res, 429, { error: "locked", retryInMs: gate.lockedUntil - now });
+    const body = await readJson(req);
+    const given = typeof body?.password === "string" ? body.password : "";
+    if (!given || !samePassword(given, o.password)) {
+      gate.wrong++;
+      log(securityLine("admin_login_refused", { tries: String(gate.wrong) }));
+      if (gate.wrong >= MAX_TRIES) {
+        gate.wrong = 0;
+        gate.lockedUntil = now + LOCK_MS;
+        log(securityLine("admin_login_locked", { forSeconds: String(LOCK_MS / 1000) }));
+        return json(res, 429, { error: "locked", retryInMs: LOCK_MS });
+      }
+      return json(res, 401, { error: "wrong password", triesLeft: MAX_TRIES - gate.wrong });
+    }
+    gate.wrong = 0;
+    for (const [t, until] of gate.sessions) if (until < now) gate.sessions.delete(t);
+    const token = randomBytes(32).toString("base64url");
+    gate.sessions.set(token, now + SESSION_MS);
+    log(securityLine("admin_login", {}));
+    res.setHeader("Set-Cookie", `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}`);
+    return json(res, 200, { ok: true });
+  }
+  if (req.method === "POST" && url.pathname === "/logout") {
+    if (!fromPage) return json(res, 403, { error: "sign out from the admin page" });
+    if (session) gate.sessions.delete(session);
+    res.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+    return json(res, 200, { ok: true });
+  }
+
+  // Not signed in: the sign-in page (any page path), its files, and nothing else.
+  if (!session) {
+    if (req.method === "GET" && PUBLIC.has(url.pathname)) return asset(res, url.pathname);
+    if (req.method === "GET" && !url.pathname.startsWith("/api/")) return void res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(readFileSync(path.join(here, "admin", "login.html")));
+    return json(res, 401, { error: "signed out" });
+  }
 
   if (req.method === "GET") {
     const asset = ASSETS[url.pathname];
@@ -75,8 +160,7 @@ async function handle(o: AdminOptions, server: Server, req: IncomingMessage, res
   }
   if (req.method !== "POST" || !url.pathname.startsWith("/api/")) return void res.writeHead(405).end("not allowed");
 
-  const origin = req.headers.origin;
-  if (req.headers[ADMIN_HEADER] !== "1" || !String(req.headers["content-type"]).startsWith("application/json") || (origin && !hosts.some((h) => origin === `http://${h}`))) {
+  if (!fromPage) {
     return json(res, 403, { error: "changes come from the admin page only" });
   }
   const body = await readJson(req);
@@ -145,6 +229,11 @@ export async function state(o: AdminOptions) {
     settings: o.settings,
     log: o.recentLog().slice(-200),
   };
+}
+
+function asset(res: ServerResponse, pathname: string): void {
+  const a = ASSETS[pathname]!;
+  res.writeHead(200, { "Content-Type": a.type }).end(readFileSync(path.join(here, "admin", a.file)));
 }
 
 function json(res: ServerResponse, code: number, body: unknown): void {

@@ -342,7 +342,11 @@ replaces the old key.
 ## Admin page
 
 The relay serves a page at `http://127.0.0.1:8788` (`RELAY_ADMIN_PORT`; `0` turns it off), on its
-own port and on this machine only, so the tunnel never reaches it. On a server, open it through an
+own port and on this machine only, so the tunnel never reaches it. It needs a password,
+`RELAY_ADMIN_PASSWORD` in the relay's `.env`, at least 12 characters; without one the page stays
+off and the relay logs why. Signing in gives a random session cookie (HttpOnly, SameSite=Strict),
+kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords in a row, sign-in
+is locked for a minute. Sign-ins, wrong passwords and locks are logged as security lines. On a server, open it through an
 SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds and shows:
 
 - **People:** everyone allowed, whether their machine is paired and online, its version and protocol,
@@ -355,8 +359,8 @@ SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds
 - **Pauses**, with pause and resume; **Settings** from `.env` (tokens only as set or missing); and
   **Activity**: the audit log and the relay's latest 300 log lines.
 
-It shows no message text, since the relay keeps none. Guards, as any page in the admin's browser can
-send requests to localhost: the Host header must be this port on 127.0.0.1 or localhost (against
+It shows no message text, since the relay keeps none. Guards beyond the password, as any page in
+the admin's browser can send requests to localhost: the Host header must be this port on 127.0.0.1 or localhost (against
 DNS rebinding); changes must be JSON POSTs with an `x-relay-admin: 1` header from the page's own
 origin (another site can't send that header without a CORS preflight, which is never allowed);
 the page adds text only with `textContent`, under a CSP that allows only its own script. Changes

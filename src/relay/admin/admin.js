@@ -78,6 +78,10 @@ async function post(action, body, confirmText) {
       body: JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      window.location.replace("/");
+      return false;
+    }
     if (!res.ok) throw new Error(data.error || `${res.status}`);
     showError("");
     ok = true;
@@ -215,6 +219,8 @@ function draw(s) {
 async function refresh() {
   try {
     const res = await fetch("/api/state");
+    // Signed out (the session ended, or the relay restarted): back to the sign-in page.
+    if (res.status === 401) return window.location.replace("/");
     if (!res.ok) throw new Error(`${res.status}`);
     draw(await res.json());
     if ($("error").textContent.startsWith("Can't reach")) showError("");
@@ -246,6 +252,10 @@ document.addEventListener("DOMContentLoaded", () => {
       f.scope.value = "";
       f.reason.value = "";
     });
+  });
+  $("logout").addEventListener("click", async () => {
+    await fetch("/logout", { method: "POST", headers: { "Content-Type": "application/json", "x-relay-admin": "1" }, body: "{}" }).catch(() => {});
+    window.location.replace("/");
   });
   $("live-only").addEventListener("change", () => last && drawRuns(last));
   document.addEventListener("visibilitychange", () => {

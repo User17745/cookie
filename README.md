@@ -99,7 +99,8 @@ pnpm relay revoke U0123ABCD  # remove them and disconnect their worker
 pnpm relay list
 ```
 
-While it runs, the admin page at `http://127.0.0.1:8788` (this machine only) shows who's set up,
+While it runs, the admin page at `http://127.0.0.1:8788` (this machine only, behind
+`RELAY_ADMIN_PASSWORD` from `.env`) shows who's set up,
 what each worker is doing, what's waiting, the settings and recent activity, with allow, revoke,
 pause and drop. See [docs/RELAY.md](docs/RELAY.md#admin-page).
 
