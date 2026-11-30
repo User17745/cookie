@@ -32,10 +32,12 @@ already exists.
 
 2. **Install these:**
    - **Node 24 or newer** (`node --version`). https://nodejs.org
+   - **git.**
    - **GitHub CLI**, signed in: `gh auth login`, then check with `gh auth status`. Your account needs
-     read access to `User17745/cookie` and `User17745/skill-issue`.
+     read access to `User17745/skill-issue` (the team skills).
    - **T3 Code**, from https://t3.codes. Open it once (that installs its `t3` command) and sign in
-     to Claude with your own seat.
+     to Claude with your own seat. On a Linux server with no desktop, install the CLI with
+     `npm i -g t3` and keep `t3 serve` running (for example as a systemd user service).
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
      With the `jira` CLI signed in, Jira works with no settings: the installer reports what it
      will watch, e.g. "Jira: on for profiles <name>, <name> (all projects)" (see
@@ -43,27 +45,21 @@ already exists.
 
 ## Install
 
-The repo is private, so `git` needs your GitHub login to clone it. `gh auth setup-git` (once)
-lets `git` use the account `gh` is signed in to.
-
 macOS / Linux:
 
 ```sh
-gh auth setup-git
-git clone https://github.com/User17745/cookie.git "$HOME/.cookiebot/app"
-node "$HOME/.cookiebot/app/scripts/install.mjs"
+curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-gh auth setup-git
-git clone https://github.com/User17745/cookie.git "$env:USERPROFILE\.cookiebot\app"
-node "$env:USERPROFILE\.cookiebot\app\scripts\install.mjs"
+irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex
 ```
 
-If the clone says "Repository not found", the account `gh` is signed in to doesn't have access
-yet: check `gh auth status` and ask the admin to add it.
+This downloads the app into `~/.cookiebot/app` (or updates it), then runs the installer. To pass
+options: `curl … | sh -s -- --yes` on macOS / Linux, or `$env:INSTALL_ARGS="--yes"` before the
+command on Windows.
 
 The installer checks your tools, installs the worker's dependencies and the team skills, asks for
 your model and workspace folder, writes `~/.cookiebot/.env`, pairs you with Slack and starts the
@@ -107,10 +103,7 @@ your old `.env` first and keeps the settings you added.
 
 ## Updating
 
-```sh
-git -C ~/.cookiebot/app pull
-node ~/.cookiebot/app/scripts/install.mjs
-```
+Run the same one-line install again: it pulls the latest version and re-runs the installer.
 
 On Linux, then run `systemctl --user restart cookiebot.service`. On Windows, sign out and back in
 (or end and re-run the `cookiebot` task) so the new code is picked up.
