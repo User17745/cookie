@@ -467,7 +467,8 @@ export async function install(opts) {
   /** Asks a question when someone's at a terminal and --yes wasn't given; else false. */
   const ask = !args.yes && (opts.interactive ?? false) && opts.prompt;
   /** A yes/no question, default yes. Unattended (--yes, or no terminal) the answer is yes. */
-  const confirm = async (/** @type {string} */ q) => (ask ? !/^n/i.test((await ask(`${q} [Y/n]`, "Y")).trim()) : true);
+  // The prompt shows the default itself: "Install …? [yes]: ".
+  const confirm = async (/** @type {string} */ q) => (ask ? !/^n/i.test((await ask(q, "yes")).trim()) : true);
   const sleep = opts.sleep ?? ((/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms)));
   /** Finds a program on PATH (read-only, so it also runs in dry-run). */
   const onPath = async (/** @type {string} */ name) => (await whereIs(name)) !== undefined;
