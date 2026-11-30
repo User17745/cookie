@@ -33,8 +33,8 @@ already exists.
 2. **Install these:**
    - **Node 24 or newer** (`node --version`). https://nodejs.org
    - **git.**
-   - **GitHub CLI**, signed in: `gh auth login`, then check with `gh auth status`. The worker uses
-     it for GitHub issues and PRs.
+   - **GitHub CLI**, signed in (`gh auth login`), for GitHub issues and PRs. Without it the install
+     still works and GitHub stays off; sign in later and run the install again to turn it on.
    - **T3 Code**, from https://t3.codes. Open it once (that installs its `t3` command) and sign in
      to Claude with your own seat. On a Linux server with no desktop, install the CLI with
      `npm i -g t3` and keep `t3 serve` running (for example as a systemd user service).
@@ -103,10 +103,9 @@ your old `.env` first and keeps the settings you added.
 
 ## Updating
 
-Run the same one-line install again: it pulls the latest version and re-runs the installer.
-
-On Linux, then run `systemctl --user restart cookiebot.service`. On Windows, sign out and back in
-(or end and re-run the `cookiebot` task) so the new code is picked up.
+Run the same one-line install again: it pulls the latest version, re-runs the installer (keeping
+your settings and pairing) and restarts the worker on macOS and Linux. On Windows, sign out and
+back in (or end and re-run the `cookiebot` task) so the new code is picked up.
 
 ### Settings you added are kept
 
@@ -184,8 +183,8 @@ touched. `doctor` suggests it once the inbox holds more than 500 batches.
 | Linux | `journalctl --user -u cookiebot -f` |
 | Windows | `%USERPROFILE%\.cookiebot\worker.log` |
 
-On Linux, run `loginctl enable-linger $USER` once if the worker should keep running while you're
-logged out.
+On Linux, the installer turns on `loginctl enable-linger` so the worker keeps running while you're
+logged out. If your system doesn't allow that, it says to run `sudo loginctl enable-linger $USER`.
 
 ## Uninstall
 
