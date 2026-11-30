@@ -18,7 +18,7 @@
  *      for every profile and project unless a kept setting narrows it). An install under the old
  *      name (~/.slacko) is moved over first: see migrateOldInstall.
  *   2. App dependencies: `npm install --omit=dev` in the app folder.
- *   3. Team skills (skip with --no-skills): download the latest skill-issue release with gh,
+ *   3. Team skills (skip with --no-skills): download the latest skill-issue release (public, no login),
  *      extract it and run its install.mjs. A failure here only warns.
  *   4. Preferences: model, workspace folder, GitHub account (asked only on a terminal without
  *      --yes), and the optional GitHub App: its ID and private key, checked with GitHub. A key given
@@ -53,6 +53,8 @@ export const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 
 export const DEFAULT_RELAY_URL = "https://cookie.abhishekaggarwal.com";
 export const DEFAULT_MODEL = "claude-opus-5-5";
+/** The team skills: the latest release of this public repo (see installSkills). */
+export const SKILLS_RELEASE_API = "https://api.github.com/repos/User17745/skill-issue/releases/latest";
 export const SERVICE_LABEL = `com.${SLUG}.worker`;
 /** The service label before the rename, stopped and removed when an old install is moved over. */
 export const OLD_SERVICE_LABEL = `com.${OLD_SLUG}.worker`;
@@ -459,7 +461,15 @@ export async function install(opts) {
     log(`  wrote ${file}`);
   };
   /** Finds a program on PATH (read-only, so it also runs in dry-run). */
-  const onPath = async (/** @type {string} */ name) => (await run(platform === "win32" ? "where" : "which", [name], { stdio: "pipe" })).code === 0;
+  const onPath = async (/** @type {string} */ name) => (await whereIs(name)) !== undefined;
+  /** The full path of a program on PATH, or undefined (read-only, so it also runs in dry-run). */
+  async function whereIs(/** @type {string} */ name) {
+    const res = await run(platform === "win32" ? "where" : "which", [name], { stdio: "pipe" });
+    if (res.code !== 0) return undefined;
+    // `where` lists every match; the first is the one the shell would run. Fall back to the bare
+    // name when the runner gives no output.
+    return String(res.stdout ?? "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? name;
+  }
 
   if (args.help) {
     log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>]");
@@ -497,18 +507,32 @@ export async function install(opts) {
     rows.push({ name: "gh", status: "found", note: "signed in" });
     // gh prints the status on stdout or stderr depending on its version.
     const active = await exec("gh", ["auth", "status", "--active", "--hostname", "github.com"], { stdio: "pipe" });
-    ghActive = activeGhAccount(`${active.stdout}\n${active.stderr}`);
+    ghActive = active.code === 0 ? activeGhAccount(`${active.stdout}\n${active.stderr}`) : undefined;
+    // Older gh has no --active (Ubuntu 24.04's gh 2.45 package doesn't): ask GitHub instead.
+    if (!ghActive) {
+      const user = await exec("gh", ["api", "user", "--jq", ".login"], { stdio: "pipe" });
+      const login = user.code === 0 ? String(user.stdout).trim() : "";
+      if (/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login)) ghActive = login;
+    }
   }
 
-  const t3Bin = t3Path(platform, home);
-  if (!fs.existsSync(t3Bin)) {
+  // The desktop app writes its launcher to ~/.t3/bin; without the app (e.g. a Linux server running
+  // `t3 serve`), the `t3` CLI from npm is on PATH instead.
+  const appT3 = t3Path(platform, home);
+  const t3Bin = fs.existsSync(appT3) ? appT3 : (await whereIs("t3")) ?? appT3;
+  if (t3Bin === appT3 && !fs.existsSync(appT3)) {
     rows.push({ name: "T3 Code CLI", status: "missing", note: T3_HINT });
-    problems.push(`T3 Code CLI not found at ${t3Bin}: ${T3_HINT}`);
-  } else if ((await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" })).code !== 0) {
-    rows.push({ name: "T3 Code CLI", status: "found", note: "`t3 thread list` failed: is T3 Code open and signed in?" });
-    warnings.push("`t3 thread list --json` failed. Open T3 Code and sign in to Claude, or the worker can't start agents.");
+    problems.push(`T3 Code CLI not found at ${appT3} or on PATH: ${T3_HINT}`);
   } else {
-    rows.push({ name: "T3 Code CLI", status: "found", note: t3Bin });
+    // A running T3 with no project for the current folder (normal on a fresh install) still fails
+    // `thread list`, with "No T3 Code project matches"; the worker adds its project itself.
+    const list = await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" });
+    if (list.code === 0 || /No T3 Code project matches/i.test(`${list.stdout}\n${list.stderr}`)) {
+      rows.push({ name: "T3 Code CLI", status: "found", note: t3Bin });
+    } else {
+      rows.push({ name: "T3 Code CLI", status: "found", note: "`t3 thread list` failed: is T3 Code open and signed in?" });
+      warnings.push("`t3 thread list --json` failed. Open T3 Code (the desktop app, or `t3 serve` on a server) and sign in to Claude, or the worker can't start agents.");
+    }
   }
 
   for (const cli of OPTIONAL_CLIS) {
@@ -561,7 +585,7 @@ export async function install(opts) {
     log("\n3. Team skills: skipped (--no-skills)");
   } else {
     log("\n3. Installing the team skills (latest skill-issue release)");
-    const ok = await installSkills({ dry, act, log, yes: args.yes, nodePath });
+    const ok = await installSkills({ dry, act, log, yes: args.yes, nodePath, fetch: /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch) });
     if (!ok) log("  warning: team skills were not installed. Re-run the installer later, or use --no-skills.");
   }
 
@@ -897,23 +921,35 @@ function writeBackup(envFile, dir, date) {
 
 /**
  * Step 3: download, extract and run the latest skill-issue release. Returns false on failure.
- * @param {{ dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string }} o
+ * The repo is public, so this needs no GitHub login: one API call finds the release's .tar.gz.
+ * @param {{ dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
  */
-async function installSkills({ dry, act, log, yes, nodePath }) {
+async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
   if (dry) {
     const tmp = path.join(os.tmpdir(), `${SLUG}-skills-XXXXXX`);
-    await act("gh", ["release", "download", "-R", "User17745/skill-issue", "--pattern", "*.tar.gz", "--clobber", "-D", tmp]);
+    log(`  [dry-run] would download the latest release from ${SKILLS_RELEASE_API} into ${tmp}`);
     await act("tar", ["-xzf", path.join(tmp, "<release>.tar.gz"), "-C", tmp]);
     await act(nodePath, [path.join(tmp, "skill-issue-*", "install.mjs"), ...(yes ? ["--yes"] : [])]);
     return true;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `${SLUG}-skills-`));
   try {
-    const dl = await act("gh", ["release", "download", "-R", "User17745/skill-issue", "--pattern", "*.tar.gz", "--clobber", "-D", tmp]);
-    if (dl.code !== 0) return warn(log, `gh release download failed (exit ${dl.code}). ${dl.stderr}`);
-    const tarball = fs.readdirSync(tmp).find((f) => f.endsWith(".tar.gz"));
-    if (!tarball) return warn(log, "the release has no .tar.gz file");
-    const tar = await act("tar", ["-xzf", path.join(tmp, tarball), "-C", tmp]);
+    /** @type {{ name: string, browser_download_url: string } | undefined} */
+    let asset;
+    try {
+      const res = await fetch(SKILLS_RELEASE_API, { headers: { accept: "application/vnd.github+json" } });
+      if (!res.ok) return warn(log, `couldn't read the latest skills release (HTTP ${res.status})`);
+      const release = /** @type {{ assets?: Array<{ name: string, browser_download_url: string }> }} */ (await res.json());
+      asset = release.assets?.find((a) => a.name.endsWith(".tar.gz"));
+      if (!asset) return warn(log, "the release has no .tar.gz file");
+      log(`  downloading ${asset.browser_download_url}`);
+      const file = await fetch(asset.browser_download_url);
+      if (!file.ok) return warn(log, `the skills download failed (HTTP ${file.status})`);
+      fs.writeFileSync(path.join(tmp, asset.name), Buffer.from(await file.arrayBuffer()));
+    } catch (err) {
+      return warn(log, `the skills download failed: ${err instanceof Error ? err.message : err}`);
+    }
+    const tar = await act("tar", ["-xzf", path.join(tmp, asset.name), "-C", tmp]);
     if (tar.code !== 0) return warn(log, `tar failed (exit ${tar.code}). ${tar.stderr}`);
     const dir = fs.readdirSync(tmp).find((f) => f.startsWith("skill-issue-") && fs.statSync(path.join(tmp, f)).isDirectory());
     if (!dir || !fs.existsSync(path.join(tmp, dir, "install.mjs"))) return warn(log, "the release has no skill-issue-*/install.mjs");

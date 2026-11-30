@@ -21,6 +21,7 @@ const {
   systemdUnit,
   windowsCmd,
   install,
+  SKILLS_RELEASE_API,
 } = installer;
 
 interface Call {
@@ -32,6 +33,8 @@ interface Call {
 interface FakeOptions {
   /** Programs `which`/`where` reports as installed. */
   onPath?: string[];
+  /** What `which`/`where` prints for a program on PATH (default: nothing). */
+  paths?: Record<string, string>;
   ghAuthCode?: number;
   t3Code?: number;
   pairCode?: number;
@@ -54,17 +57,11 @@ function fakeRunner(o: FakeOptions = {}) {
     calls.push({ cmd, args, opts });
     const ok = { code: 0, stdout: "", stderr: "" };
     const fail = (code: number) => ({ code, stdout: "", stderr: "boom" });
-    if (cmd === "which" || cmd === "where") return onPath.has(args[0]!) ? ok : fail(1);
+    if (cmd === "which" || cmd === "where") return onPath.has(args[0]!) ? { ...ok, stdout: o.paths?.[args[0]!] ? `${o.paths[args[0]!]}\n` : "" } : fail(1);
     if (cmd === "gh" && args[0] === "auth") {
       if (o.ghAuthCode) return fail(o.ghAuthCode);
       // Recent gh versions print the status on stderr.
       if (args.includes("--active") && o.ghActive) return { ...ok, stderr: `github.com\n  ✓ Logged in to github.com account ${o.ghActive} (keyring)\n  - Active account: true\n` };
-      return ok;
-    }
-    if (cmd === "gh" && args[0] === "release") {
-      // Pretend the download happened so the extract step has something to find.
-      const dir = args[args.indexOf("-D") + 1]!;
-      fs.writeFileSync(path.join(dir, "skill-issue-1.0.0.tar.gz"), "fake");
       return ok;
     }
     if (cmd === "tar") {
@@ -106,10 +103,30 @@ function listTree(dir: string): string[] {
 const APP = "/opt/cookiebot-app";
 const NODE = "/usr/local/bin/node";
 
-async function runInstall(platform: string, home: string, argv: string[], fake = fakeRunner(), fetchFn?: Parameters<typeof install>[0]["fetch"]) {
+/** URLs the fake fetch was asked for, in order (reset per runInstall). */
+let fetched: string[] = [];
+const SKILLS_ASSET = "https://github.com/User17745/skill-issue/releases/download/v1.0.0/skill-issue-1.0.0.tar.gz";
+
+/**
+ * A fetch that answers the skills release API and its download, and hands anything else to
+ * `rest` (the GitHub App tests' fake). `release` overrides the API answer.
+ */
+function fakeFetch(rest?: Parameters<typeof install>[0]["fetch"], release?: () => Response): typeof globalThis.fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    fetched.push(url);
+    if (url === SKILLS_RELEASE_API) return release?.() ?? Response.json({ assets: [{ name: "skill-issue-1.0.0.tar.gz", browser_download_url: SKILLS_ASSET }] });
+    if (url === SKILLS_ASSET) return new Response("fake");
+    if (rest) return (rest as typeof globalThis.fetch)(input, init);
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof globalThis.fetch;
+}
+
+async function runInstall(platform: string, home: string, argv: string[], fake = fakeRunner(), fetchFn?: Parameters<typeof install>[0]["fetch"], release?: () => Response) {
   const lines: string[] = [];
+  fetched = [];
   const code: number = await install({
-    fetch: fetchFn,
+    fetch: fakeFetch(fetchFn, release) as Parameters<typeof install>[0]["fetch"],
     home,
     platform,
     argv,
@@ -129,7 +146,7 @@ function mutating(calls: Call[]) {
   return calls.filter(
     (c) =>
       !(c.cmd === "which" || c.cmd === "where") &&
-      !(c.cmd === "gh" && c.args[0] === "auth") &&
+      !(c.cmd === "gh" && (c.args[0] === "auth" || (c.args[0] === "api" && c.args[1] === "user"))) &&
       !(c.cmd === "jira" && c.args[0] === "profile" && c.args[1] === "list") &&
       !c.args.some((a) => a.replace(/"/g, "") === "thread") &&
       !(c.cmd === "launchctl" && c.args[0] === "print"),
@@ -269,9 +286,9 @@ describe("service files", () => {
 
 describe("install() dry run", () => {
   const cases: Array<[string, string[]]> = [
-    ["darwin", ["npm install", "gh release", "tar -xzf", "node", "node", "launchctl bootstrap"]],
-    ["linux", ["npm install", "gh release", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user"]],
-    ["win32", ["npm.cmd install", "gh release", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /Run"]],
+    ["darwin", ["npm install", "tar -xzf", "node", "node", "launchctl bootstrap"]],
+    ["linux", ["npm install", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user"]],
+    ["win32", ["npm.cmd install", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /Run"]],
   ];
   for (const [platform, expected] of cases) {
     it(`prints the plan and writes nothing on ${platform}`, async () => {
@@ -282,7 +299,7 @@ describe("install() dry run", () => {
       expect(listTree(home)).toEqual(before);
       // Only read-only detection commands reached the runner.
       expect(mutating(calls)).toEqual([]);
-      // First word (basename) plus the second word unless it's a path, e.g. "gh release", "node".
+      // First word (basename) plus the second word unless it's a path, e.g. "tar -xzf", "node".
       const planned = [...output.matchAll(/would run: (\S+) ?(\S*)/g)].map((m) =>
         [path.basename(m[1]!), /^\/.+\//.test(m[2]!) ? "" : m[2]].filter(Boolean).join(" "),
       );
@@ -302,6 +319,48 @@ describe("install() dry run", () => {
 });
 
 describe("install() real run with a fake runner", () => {
+  it("Linux without the desktop app: uses the t3 CLI found on PATH", async () => {
+    const home = tempHome(null);
+    const { code, output, calls } = await runInstall("linux", home, ["--yes", "--no-service"], fakeRunner({ onPath: ["gh", "t3"], paths: { t3: "/usr/bin/t3" } }));
+    expect(code).toBe(0);
+    expect(output).toMatch(/T3 Code CLI\s+found\s+\/usr\/bin\/t3/);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("T3_BIN=/usr/bin/t3");
+    expect(calls.some((c) => c.cmd === "/usr/bin/t3" && c.args.includes("thread"))).toBe(true);
+  });
+
+  it("counts a running T3 with no project yet as found, but warns when the server isn't running", async () => {
+    const noProject = fakeRunner();
+    const run = noProject.run;
+    noProject.run = async (cmd, args, opts) =>
+      args.includes("thread") ? { code: 1, stdout: "", stderr: "No T3 Code project matches '.'. Pass a project id or a path inside a project." } : run(cmd, args, opts);
+    const fresh = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"], noProject);
+    expect(fresh.output).not.toContain("`t3 thread list` failed");
+
+    const down = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"], fakeRunner({ t3Code: 1 }));
+    expect(down.output).toContain("`t3 thread list` failed");
+  });
+
+  it("finds the GitHub login through the API when gh is too old for `auth status --active`", async () => {
+    const oldGh = fakeRunner();
+    const run = oldGh.run;
+    oldGh.run = async (cmd, args, opts) => {
+      if (cmd === "gh" && args.includes("--active")) return { code: 1, stdout: "", stderr: "unknown flag: --active" };
+      if (cmd === "gh" && args[0] === "api" && args[1] === "user") return { code: 0, stdout: "octo-cat\n", stderr: "" };
+      return run(cmd, args, opts);
+    };
+    const home = tempHome("darwin");
+    const { code } = await runInstall("darwin", home, ["--yes", "--no-service"], oldGh);
+    expect(code).toBe(0);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("GITHUB_ACCOUNT=octo-cat");
+  });
+
+  it("stops when T3 is neither installed by the app nor on PATH", async () => {
+    const home = tempHome(null);
+    const { code, output } = await runInstall("linux", home, ["--yes"], fakeRunner({ onPath: ["gh"] }));
+    expect(code).toBe(1);
+    expect(output).toContain("or on PATH");
+  });
+
   it("macOS: writes the env file and plist under the temp home and records launchctl calls", async () => {
     const home = tempHome("darwin");
     const fake = fakeRunner({ loadedCode: 0 });
@@ -312,13 +371,14 @@ describe("install() real run with a fake runner", () => {
     expect(env).toContain(`WORKER_WORKSPACE=${path.join(home, ".cookiebot", "workspace")}`);
     expect(env).toContain(`T3_BIN=${t3Path("darwin", home)}`);
     expect(fs.existsSync(path.join(home, ".cookiebot", "workspace"))).toBe(true);
+    // The desktop app's launcher wins over a `t3` on PATH.
+    expect(calls.some((c) => c.cmd === "which" && c.args[0] === "t3")).toBe(false);
     expect(fs.existsSync(path.join(home, ".cookiebot", "key"))).toBe(false);
     const plist = path.join(home, "Library", "LaunchAgents", "com.cookiebot.worker.plist");
     expect(fs.readFileSync(plist, "utf8")).toContain(APP);
 
     expect(short(mutating(calls))).toEqual([
       "npm install --omit=dev",
-      "gh release download",
       "tar -xzf " + calls.find((c) => c.cmd === "tar")!.args[1],
       "node " + calls.find((c) => c.args.some((a) => a.endsWith("install.mjs")))!.args[0] + " --yes",
       `node ${path.join(APP, "src", "index.ts")} --pair`,
@@ -375,7 +435,29 @@ describe("install() real run with a fake runner", () => {
   it("--no-skills skips the skills download", async () => {
     const home = tempHome("darwin");
     const { calls } = await runInstall("darwin", home, ["--yes", "--no-skills"]);
+    expect(fetched).toEqual([]);
+    expect(calls.some((c) => c.cmd === "tar")).toBe(false);
+  });
+
+  it("downloads the skills from the public release with no gh command", async () => {
+    const home = tempHome("darwin");
+    const { code, calls } = await runInstall("darwin", home, ["--yes", "--no-service"]);
+    expect(code).toBe(0);
+    expect(fetched).toEqual([SKILLS_RELEASE_API, SKILLS_ASSET]);
     expect(calls.some((c) => c.cmd === "gh" && c.args[0] === "release")).toBe(false);
+    expect(calls.find((c) => c.cmd === "tar")!.args[1]).toMatch(/skill-issue-1\.0\.0\.tar\.gz$/);
+  });
+
+  it.each([
+    ["the API errors", () => new Response("rate limited", { status: 403 }), "HTTP 403"],
+    ["the release has no tarball", () => Response.json({ assets: [] }), "no .tar.gz"],
+    ["the network is down", () => { throw new TypeError("fetch failed"); }, "fetch failed"],
+  ])("only warns when %s", async (_why, release, says) => {
+    const home = tempHome("darwin");
+    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner(), undefined, release);
+    expect(code).toBe(0);
+    expect(output).toContain(says);
+    expect(output).toContain("team skills were not installed");
     expect(calls.some((c) => c.cmd === "tar")).toBe(false);
   });
 
