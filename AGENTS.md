@@ -30,7 +30,8 @@ Their agent has the same skills, tools and logins it would have if they were wor
    - Good: "please re-test, the tab title counts as the heading" leads to a test job.
    - Bad: a parser that only looks for `test` as the first word, and sends that request to a build job.
 7. **Ask, don't guess.** When something is missing (which repo, which QA URL), the agent asks. The
-   question goes to both sides, and an answer on either side is copied to the other.
+   question goes to both sides. An answer given through Slack's ✍️ Answer form, or on the ticket or
+   PR, is copied to the other side. A plain Slack reply reaches the agent but stays in Slack.
    - Good: the agent asks which QA URL to use, on the ticket and in Slack, and carries on with the
      first answer that arrives.
    - Bad: guessing the URL from the ticket's title. (A default in Cookie's settings is fine to pass

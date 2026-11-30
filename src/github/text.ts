@@ -336,8 +336,21 @@ export const ghLines = {
       ? `${who} I couldn't post my answer on <${url}|GitHub> (GitHub kept refusing for hours). It's here in Slack only.`
       : `${who} a reply on a review comment wasn't posted on <${url}|the PR> (GitHub kept refusing for hours). The fix itself was pushed; the thread just has no answer.`,
   answeredInSlack: "Answered in Slack, where the conversation continued.",
-  /** The owner's answer in Slack to a question the agent asked here. */
+  /** The owner's answer from the ✍️ Answer form to a question the agent asked here. */
   fromSlack: (text: string) => `Answered in Slack:\n\n${text.replace(/^/gm, "> ")}`,
+  /** Under the agent's questions in Slack: the ✍️ Answer form, the only answer copied to GitHub. */
+  answerOffer: (url: string, label: string) =>
+    `✍️ To answer on <${url}|${label}> as well, use *Answer*. A plain reply here goes to the agent but stays in Slack.`,
+  answerIntro: "Your answer is posted on the issue or PR, then sent to the agent.",
+  /** After the form: what was sent (quoted in a DM; a channel gets only the link, as for the questions). */
+  formAnswer: (url: string, label: string, text?: string) =>
+    `✍️ Answered with the form, sent to the agent and copied to <${url}|${label}>.${text ? `\n${text.replace(/^/gm, "> ")}` : ""}`,
+  answerSecretBlocked: (who: string, url: string) =>
+    `${who} I didn't copy your answer to <${url}|GitHub>: it looked like it contained a token or key. The agent still got it.`,
+  /** The form's message, once its round is over. */
+  answerClosed: "_Answered._",
+  answerInThread: "_Answered here in Slack, so nothing was copied to GitHub._",
+  staleAsk: "Those questions were already answered, or replaced by newer ones.",
   answeredOnGithub: (url: string, label: string) => `↪️ Answered on GitHub: <${url}|${label}>.`,
   linkOnly: (url: string, label: string, failed: boolean) =>
     failed ? `I couldn't answer your \`/cook\` on <${url}|${label}>. Reply \`retry\` here to try again.` : `I need something from you to answer your \`/cook\`: see <${url}|${label}>.`,

@@ -15,8 +15,8 @@ import { mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, type JiraEvent, type JobMode } from "./events.ts";
 import { buildJiraFollowUp, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
-import type { HomeSpec, Widget, WidgetEvent } from "../slack/widgets.ts";
-import { answerText, answerWidget, card, failedChecks, homeSpec, signOffWidget, testWidget, type HomeItem } from "./widgets.ts";
+import { answerText, answerWidget, type HomeSpec, type Widget, type WidgetEvent } from "../slack/widgets.ts";
+import { card, failedChecks, homeSpec, signOffWidget, testWidget, type HomeItem } from "./widgets.ts";
 
 /** The Slack calls the bridge makes (SlackAdapter has them all). */
 export interface JiraSlack {
@@ -385,7 +385,7 @@ export class JiraBridge {
     const dm = await this.#d.slack.openDm(requester.id);
     if (!dm) throw new Error("couldn't open a DM with the owner");
     const summary = this.#clean(issue.summary);
-    const headerTs = await this.#d.slack.post(dm, null, jiraLines.header(issue.key, url, summary, m, opts.via));
+    const headerTs = await this.#d.slack.post(dm, null, jiraLines.header(issue.key, url, summary, m, opts.via, this.#w()));
     if (!headerTs) throw new Error("couldn't post the job's Slack thread");
     const permalink = await this.#d.slack.permalink(dm, headerTs);
     const buildRow = m === "build" ? undefined : store.findByJira(issue.key, "build");
@@ -526,7 +526,8 @@ export class JiraBridge {
    * "refused" when it was a command that couldn't run (the reason is posted in this thread), false
    * when it isn't a command here and goes to the agent as an ordinary message.
    *
-   * - While a job waits on its questions, every reply is an answer, even "approve".
+   * - While a job waits on its questions, every reply goes to the agent, even "approve" (it stays in
+   *   Slack: only the ✍️ Answer form copies an answer to the ticket).
    * - Sign-off (`approve`, `send back`) only in a test job's thread; in a build thread it points there.
    * - `test` in a build thread starts the test job, or re-tests in it; in an idle test thread it re-tests.
    */
@@ -600,9 +601,10 @@ export class JiraBridge {
   }
 
   /**
-   * The owner replied in a job's thread. While the agent is waiting on its questions, the reply is
-   * an answer: it's copied to the ticket, and the agent is told so. Returns the prompt to use, or
-   * undefined for an ordinary follow-up.
+   * The owner's answer from the ✍️ Answer form (the only Slack answer that crosses over; a plain
+   * reply in the thread stays in Slack). While the agent is waiting on its questions, it's copied to
+   * the ticket, and the agent is told so. Returns the prompt to use, "held" when it couldn't be
+   * copied, or undefined when the job isn't waiting on questions.
    */
   async fromSlack(row: RequestRow, requester: Requester, texts: string[]): Promise<((ctx: PromptContext) => string) | "held" | undefined> {
     if (!row.jiraKey || row.status !== "needs_input" || this.#unwatched(row.jiraKey)) return undefined;
@@ -815,7 +817,7 @@ export class JiraBridge {
       const options = (info.result.options ?? []).map((o) => o.map((c) => this.#clean(c)));
       store.setJiraState(`askSeq:${row.id}`, String(seq));
       store.setJiraState(`askQs:${row.id}`, JSON.stringify({ questions, options }));
-      widget = answerWidget(`${row.id}:${seq}`, questions, options);
+      widget = answerWidget("jira_answer", `${row.id}:${seq}`, jiraLines.answerIntro, questions, options);
       remember = `ask:${row.id}`;
     }
     await this.#postW(row.channel, row.threadTs, jiraLines.posted(key, this.#url(key), extra) + tail, widget, remember);
@@ -1164,7 +1166,7 @@ export class JiraBridge {
         }
         // The form only for an open round (a private-value ask, for one, has none).
         const seq = open ? store.jiraState(`askSeq:${row.id}`) : undefined;
-        waiting.push(item(row, jiraLines.homeWaitingAsk(asked.questions?.length || 1), seq ? answerWidget(`${row.id}:${seq}`, asked.questions ?? [], asked.options) : undefined));
+        waiting.push(item(row, jiraLines.homeWaitingAsk(asked.questions?.length || 1), seq ? answerWidget("jira_answer", `${row.id}:${seq}`, jiraLines.answerIntro, asked.questions ?? [], asked.options) : undefined));
         seen.add(row.id);
         continue;
       }

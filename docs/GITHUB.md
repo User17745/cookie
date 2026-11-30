@@ -114,8 +114,16 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      status line.
    - The answer then replaces that comment, so a `/cook` leaves one comment. Slack gets it too.
      - If the turn fails or you stop it, the comment says so. `retry` edits the same comment again.
-     - If the agent asks you something, the question replaces the comment. Your answer and the
-       next reply are new comments.
+     - If the agent asks you something, the question replaces the comment, and the Slack thread
+       gets a **✍️ Answer** button. Its form has a field per question (a pick list where the agent
+       gave `options`, as for Jira). What you send there is copied to the issue or PR ("Answered in
+       Slack:", masked) and sent to the agent, and the next reply goes to GitHub too. Your answer and
+       that reply are new comments. A second send of the same form, or one from an older round of
+       questions, is refused.
+     - A plain reply in the Slack thread goes to the agent but isn't copied, and the agent's reply
+       stays in Slack: GitHub only gets "Answered in Slack", so the question doesn't look ignored.
+       The form is closed then. Without the button (a standalone worker, or a relay from before
+       protocol revision 3), nothing you write in Slack is copied; answer with `/cook` on GitHub.
      - If the answer looks like it holds a token, the comment says it stayed in Slack.
      - If you joined in Slack, the comment says "Answered in Slack". For a requested review, it
        says the review continues in Slack instead.
@@ -219,9 +227,11 @@ Everything else is ignored, trigger or not. Also:
   - The worker makes every GitHub post. The agent is told not to comment, reply or resolve threads
     itself.
   - An answer goes to GitHub only when GitHub started that turn. A Slack conversation is never copied
-    there, with one exception: when a `/cook` turn asks you something, your answer in Slack is
-    copied to the issue or PR ("Answered in Slack:"), and the reply goes there too. A value you
-    enter in the private form is never copied. The `github-issue-support` and `github-pr-support` skills tell the agent to quote
+    there, with one exception: when a `/cook` turn asks you something, an answer you send with the
+    ✍️ Answer form in Slack is copied to the issue or PR ("Answered in Slack:"), and the reply goes
+    there too. A plain reply in the thread isn't copied. If the form's answer looks like it holds a
+    token, it isn't copied either (the agent still gets it). A value you enter in the private form
+    is never copied. The `github-issue-support` and `github-pr-support` skills tell the agent to quote
     nothing from Slack in an answer that goes to GitHub.
   - What's posted has personal details masked, using the same rules the relay uses for Slack. So
     is your `/cook` note in the prompt. Text the agent reads itself with `gh` isn't masked (see
@@ -327,8 +337,16 @@ relay, and there's no public endpoint.
   - If you write in Slack while a `/cook` turn runs, your message joins that turn, so its reply may
     use what you wrote. The reply stays in Slack, and GitHub gets only "Answered in Slack".
   - If a `/cook` turn never finishes and you then write in Slack, the later reply stays in Slack.
-  - If a `/cook` turn asks you something, your next Slack message is the answer: it's copied to
-    GitHub, and the reply goes to both places (in a channel, GitHub plus a link).
+  - If a `/cook` turn asks you something, only the ✍️ Answer form's answer is copied to GitHub,
+    and that turn's reply goes to both places (in a channel, GitHub plus a link). The form is sent to
+    the agent as the `/cook`'s own turn (`submitFollowUp` with source `"github"`), so it doesn't count
+    as you joining in Slack. Your next plain Slack message joins the turn instead: nothing is copied
+    and the reply stays in Slack, as above.
+  - Each round of questions is a row in `gh_ask`: its number (the form's ref is `gh:<conversation>:<round>`),
+    the questions and options, and the Slack message holding the form. The round closes when the
+    form is sent (before anything is posted, so a second send is refused), when you reply in the
+    thread, or when the turn ends; its button comes off then. The form needs a relay that knows the
+    `gh_answer` action (protocol revision 3); with an older relay the worker leaves it off.
   - When a turn's answer is handed to GitHub, its destination is kept in `gh_answered` until the
     turn's end is saved. If the worker stops in between, the restarted worker sees the same run
     again but handles it once only: nothing more goes on GitHub, and an answered turn posts nothing

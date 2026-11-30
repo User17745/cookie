@@ -372,7 +372,9 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   worker stops on `hello`. A peer from before revisions sends none and counts as 1. Revision 2
   added the `run_retry` button, `/ready` and `GET /me`; a worker connected to a revision-1 relay
   leaves the Retry button off (that relay would refuse the whole post) and says so once in its log
-  (`REVISION` in protocol.ts). When a change
+  (`REVISION` in protocol.ts). Revision 3 added the `gh_answer` button (the ✍️ Answer form for a
+  GitHub `/cook` turn's questions); a worker on an older relay leaves that form off, so nothing from
+  Slack is copied to GitHub. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
   teammates update their workers at different times, a relay sending something new should check the
   worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:

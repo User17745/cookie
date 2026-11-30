@@ -24,6 +24,8 @@ export const WIDGET_ACTIONS = [
   "gh_rerun",
   "gh_ready",
   "gh_retry",
+  // The ✍️ Answer form for a /cook turn's questions (protocol revision 3; see REVISION.answerForm).
+  "gh_answer",
   // The status line of a running request (src/runs/supervisor.ts): the same as replying `stop`.
   "run_stop",
   // A failure message's Retry (src/runs/supervisor.ts): the same as replying `retry`, for that turn only.
@@ -462,6 +464,46 @@ function tokenIds(blocks: unknown[]): string[] {
 
 function confirmObject(c: { title: string; text: string; yes: string }) {
   return { title: plain(c.title, LIMITS.confirmTitle), text: plain(c.text, LIMITS.confirmText), confirm: plain(c.yes, LIMITS.confirmButton), deny: plain("Cancel", LIMITS.confirmButton) };
+}
+
+/**
+ * The ✍️ Answer form for one round of the agent's questions, shared by Jira and GitHub: a field per
+ * question (a pick list when the agent gave `options` for it), plus "Anything else". Only an answer
+ * sent with this form is copied to the ticket, issue or PR; a plain Slack reply stays in Slack.
+ * `action` says whose form it is, `ref` names the round, `intro` says where the answer goes.
+ */
+export function answerWidget(action: "jira_answer" | "gh_answer", ref: string, intro: string, questions: string[], options: string[][] = []): Widget {
+  const qs = questions.length ? questions.slice(0, 9) : ["Your answer"];
+  return {
+    buttons: [
+      {
+        action,
+        label: "✍️ Answer",
+        ref,
+        style: "primary",
+        form: {
+          title: "Answer",
+          submit: "Send answer",
+          intro,
+          fields: [
+            ...qs.map((q, i) => ({ id: `q${i}`, label: q, ...(options[i]?.length ? { choices: options[i] } : {}) })),
+            ...(questions.length ? [{ id: "more", label: "Anything else (optional)", optional: true }] : []),
+          ],
+        },
+      },
+    ],
+  };
+}
+
+/** The answer form's values as one answer, question by question, the way it's copied to the other side. */
+export function answerText(questions: string[], values: Record<string, string>): string {
+  const parts = (questions.length ? questions.slice(0, 9) : [""]).map((q, i) => {
+    const a = values[`q${i}`]?.trim();
+    if (!a) return null;
+    return q ? `${q}\n→ ${a}` : a;
+  });
+  const more = values.more?.trim();
+  return [...parts.filter((p): p is string => !!p), ...(more ? [more] : [])].join("\n\n");
 }
 
 /**

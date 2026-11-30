@@ -77,13 +77,14 @@ export interface RelayFeatures {
  * peer may speak and still work with this code. Bump `speaks` when a message is added or changed;
  * raise `accepts` only when support for older peers is dropped.
  */
-export const PROTOCOL = { speaks: 2, accepts: 1 } as const;
+export const PROTOCOL = { speaks: 3, accepts: 1 } as const;
 
 /**
  * What each revision added, for a worker deciding what an older relay can take:
  * 2: the `run_retry` widget action (a relay before it refuses the whole post), `GET /me`, `/ready`.
+ * 3: the `gh_answer` widget action, the ✍️ Answer form for a GitHub `/cook` turn's questions.
  */
-export const REVISION = { retryButton: 2 } as const;
+export const REVISION = { retryButton: 2, answerForm: 3 } as const;
 
 /** The header a worker sends its `speaks` revision in when it connects. */
 export const PROTOCOL_HEADER = "x-relay-protocol";

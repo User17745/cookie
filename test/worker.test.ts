@@ -8,6 +8,7 @@ import { logRateLimits, retryable, slackErrorCode, type SlackTransport } from ".
 import { EventEmitter } from "node:events";
 import { Store } from "../src/store/db.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
+import type { JiraBridge } from "../src/jira/bridge.ts";
 import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
 import { botAuthor } from "../src/slack/adapter.ts";
 import { WebSocket, WebSocketServer } from "ws";
@@ -33,7 +34,7 @@ class FakeTransport implements SlackTransport {
   async upload() {}
 }
 
-function setup(opts: { dmSessionMs?: number; now?: () => number; command?: never; onStop?: (row: { id: string }) => void } = {}) {
+function setup(opts: { dmSessionMs?: number; now?: () => number; command?: never; onStop?: (row: { id: string }) => void; jira?: JiraBridge } = {}) {
   const t = new FakeTransport();
   const store = new Store(":memory:", opts.now);
   const calls: Array<{ kind: string; args: unknown[] }> = [];
@@ -59,6 +60,30 @@ function setup(opts: { dmSessionMs?: number; now?: () => number; command?: never
 }
 
 describe("Worker", () => {
+  it("a plain reply to a Jira job's questions reaches the agent but isn't copied to the ticket", async () => {
+    // Only the ✍️ Answer form copies an answer (JiraBridge.fromSlack); a typed reply stays in Slack.
+    const ticket: string[] = [];
+    const jira = {
+      slackCommand: async () => false,
+      startFromSlack: async () => false,
+      fromSlack: async (_row: unknown, _who: unknown, texts: string[]) => {
+        ticket.push(...texts);
+        return () => "copied";
+      },
+    } as unknown as JiraBridge;
+    const { worker, store, calls } = setup({ jira });
+    store.create({ id: "j1", channel: "D0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "dm", channelName: null, permalink: null, status: "needs_input" });
+    store.update("j1", { jiraKey: "BUG-1" });
+    await worker.handle({ id: "r", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "use the blue one", ts: "1700000000.000009", thread_ts: "1700000000.000001" }] });
+    expect(ticket).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.kind).toBe("followUp");
+    expect(calls[0]!.args[2]).toEqual(["use the blue one"]);
+    expect(calls[0]!.args[5]).toBe("slack");
+    // An ordinary follow-up, not the "already copied to the ticket" answer prompt.
+    expect(calls[0]!.args[6]).toBeUndefined();
+  });
+
   it("acts only on its owner's messages, even if handed someone else's", async () => {
     const { worker, calls } = setup();
     await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", user: "U0000009", text: "do my thing", ts: "1700000000.000001" }] });

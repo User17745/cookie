@@ -11,9 +11,10 @@ Hand a Jira ticket to your own coding agent from inside Jira, and get the work b
   comments on the ticket and moves it.
 - **Test (QA):** for a ticket waiting for QA, it tests each acceptance criterion, attaches
   screenshots or a video, comments pass or fail for each one, and moves the ticket once you sign off.
-- **Slack stays in step:** every Jira job has a thread in your DM with the bot. Questions, answers
-  and comments are copied between the ticket and that thread by plain copy-paste (no AI), so both
-  read the same.
+- **Slack stays in step:** every Jira job has a thread in your DM with the bot. Questions, comments,
+  and answers given with the ✍️ Answer form are copied between the ticket and that thread by plain
+  copy-paste (no AI), so both read the same. A plain reply in the thread goes to the agent but stays
+  in Slack.
 
 Same rule as Slack: a ticket only runs on the machine, seat and logins of the person who handed it
 over. Nobody's subscription serves anyone else's requests.
@@ -33,8 +34,8 @@ Jira  ⇄  jira CLI (owner's login)  ⇄  worker  ⇄  T3 Code
 - **No relay code changes.** The relay never calls Jira and holds no Jira credentials. Each worker
   knows its owner's Jira account from `jira auth status`, so no Jira → Slack identity table is needed.
 - **Data flow (asked for by the owner, 2026-11-26):** Jira comments on a ticket with a job, and the
-  agent's replies, now reach Slack through the relay (the owner's DM only), and Slack answers reach
-  the ticket. Text is masked for personal details by the worker in both directions (relay mode), the
+  agent's replies, now reach Slack through the relay (the owner's DM only), and answers sent with
+  Slack's ✍️ Answer form reach the ticket. Text is masked for personal details by the worker in both directions (relay mode), the
   same rules as Slack.
 - **Why polling, not a webhook:** a webhook needs a Jira admin, a public endpoint and Jira
   credentials on the relay, and an account mapping. Polling needs none of these; it costs up to a
@@ -123,7 +124,7 @@ move that isn't available is reported in Slack with the moves that are:
 
 | Setting | When | BUG example |
 | --- | --- | --- |
-| `JIRA_ON_START` | A build job starts work: when an answer to its questions arrives, or a turn ends without questions (not at pickup, so a ticket it's still asking about doesn't look in progress) | `In Progress` |
+| `JIRA_ON_START` | A build job starts work: when an answer to its questions arrives (from the form or the ticket), or a turn ends without questions (not at pickup, so a ticket it's still asking about doesn't look in progress) | `In Progress` |
 | `JIRA_ON_PR` | The build job's PR is opened | `Development Done` |
 | `JIRA_ON_MERGE` | That PR is merged | `Ready for QA` |
 | `JIRA_QA_PASS` | You `approve` a test result | `Tested and Closed` |
@@ -170,10 +171,11 @@ announced or watched again.
 | Someone moves the ticket | "🔀 BUG-123 was moved to X by Name" (+ "reply `test`" for a QA status) | — |
 | Ticket closed (by anyone, including the worker's own sign-off move), or label removed | One line; running jobs stop, and nothing more is posted on the ticket. `approve` / `send back` / `test` in its threads then say so instead of writing | — |
 
-`retry`, `stop`, "how's it going?" and ordinary Slack chat in the thread aren't copied to Jira.
+`retry`, `stop`, "how's it going?", ordinary Slack chat in the thread and plain replies to the
+agent's questions aren't copied to Jira.
 
-**Command words in Slack threads:** while a job waits on its questions, every reply is an answer,
-even "approve". Otherwise `approve` / `send back` sign off only in the thread of the job holding the
+**Command words in Slack threads:** while a job waits on its questions, every reply goes to the
+agent (and stays in Slack), even "approve". Otherwise `approve` / `send back` sign off only in the thread of the job holding the
 result (elsewhere they point there), and `test` works as above. `test` in a thread, `test BUG-123` and
 the Test button wait while a test is running or the build job is still making its fix, and say so. On
 Jira, `@cookie …` is never parsed for "test": it's the next message to the ticket's latest job, and
@@ -184,12 +186,17 @@ can't run, the reason is posted in the thread you typed in.
 
 While the agent waits on its questions (the job is `needs_input`):
 
-- **Your answer in Slack** (a reply in the job's thread) is copied to the ticket as "Answer from
+- **Your answer in Slack, through the ✍️ Answer form,** is copied to the ticket as "Answer from
   <you> (in Slack): …" and sent to the agent. If it can't be copied, it isn't sent either (both sides
   stay the same) and you're asked to send it again; the job keeps waiting. Once Jira has confirmed
   the copy, the answer goes to the agent even if Slack is down. If the worker stops after that, the
   same answer sent again (the relay resends it) goes to the agent without a second copy on the
   ticket.
+- **A plain reply in the job's thread** goes to the agent as an ordinary message and isn't copied
+  to the ticket. Nor is the agent's chat reply to it (`answered`); finished work, new questions and
+  failures still go on the ticket, as for any turn. You can't always tell a reply meant as the
+  answer from one that wasn't, so only the form crosses over. Without buttons (an older relay, or a
+  standalone worker), nothing from Slack is copied: answer on the ticket instead.
 - **An answer on the ticket** is copied to the Slack thread and sent to the agent, but only when it's
   from the **reporter or you** (not the assignee: anyone who can assign can make themselves it). Anyone else's comment is copied to Slack only, with a
   note that it wasn't passed on; you can pass it on by replying.
@@ -240,7 +247,7 @@ The two integrations meet without depending on each other (the full hook contrac
   GitHub integration's review and CI fix turns).
 - **Wiring:** one `SupervisorHooks` interface. `src/index.ts` passes GitHub's hooks, then Jira's, to
   `combineHooks(...)`, which concatenates `notes` and calls every `afterReply` and `prChanged`.
-- **Messages from Jira count as the owner's:** a follow-up from a Jira comment or a Slack answer joins
+- **Messages from Jira count as the owner's:** a follow-up from a Jira comment or a form answer joins
   the turn like a Slack message (`submitFollowUp`'s `source` is `"jira"`), so an automatic GitHub
   turn that's running stops being quiet and its reply reaches the ticket.
 
@@ -266,7 +273,7 @@ message, with a short note of what happened.
 | --- | --- | --- |
 | Under a test result | **✅ Approve → *status*** · **↩️ Send back…** | Signs off *that* result: a button on an older result says it was replaced. **Send back…** opens a form whose reason starts as the failed checks, editable |
 | Under "merged" / "moved to Ready for QA" | **🧪 Test now** · **⏰ Remind me in 1h** | Starts or re-runs the test job. The reminder posts the offer again in the thread an hour later (kept in the worker's database, so it survives a restart; if Slack can't take it then, it's tried again on the next poll). Starting a test any other way first cancels it, and so does a new pass or fail result, which also takes the buttons off an offer still open. **Remind me** on an offer that's done with says so and sets nothing |
-| Under the agent's questions | **✍️ Answer** | One form, a field per question. A question the agent gave `options` for is a pick list. The answer is copied to the ticket and the thread, and sent to the agent, like a typed answer. Each round of questions has its own form: once it's answered (anywhere) or the agent's turn ends, that form is closed, here and on the Home tab, and a click on it is refused. Not shown for a private-value ask, which has its own form, nor for questions that couldn't be posted on the ticket |
+| Under the agent's questions | **✍️ Answer** | One form, a field per question. A question the agent gave `options` for is a pick list. The answer is copied to the ticket and the thread, and sent to the agent. It's the only way an answer from Slack reaches the ticket: a typed reply in the thread goes to the agent but stays in Slack. Each round of questions has its own form: once it's answered (anywhere) or the agent's turn ends, that form is closed, here and on the Home tab, and a click on it is refused. Not shown for a private-value ask, which has its own form, nor for questions that couldn't be posted on the ticket |
 | The job's first message: a live card | Status, progress (Picked up › PR › Merged › Tested › Signed off), the PR with its CI and AI-review line from the GitHub card, **🧪 Test**, **Stop following** (asks first), **Open in Jira**, **Move to…** (asks first) | Edited in place as things happen. Once the ticket is closed or unfollowed, only **Open in Jira** stays |
 | Cookie's **Home tab** | *Waiting on you* (questions, sign-offs, ready to test), *Running*, *Recent* (7 days), each with the same buttons | Published when the owner opens the tab, and refreshed while the worker runs |
 | A Jira link pasted in a channel (not to the bot) | A private **Build it** · **Test it** · **Not now** | Same as `take` / `test` in that thread. At most once a day per ticket, only for the owner's own message and only for their watched projects; nothing reaches the worker unless they click |
@@ -283,7 +290,8 @@ message, with a short note of what happened.
   question) to its reply-result block.
 - **The card and the GitHub card:** the Jira card shows the GitHub card's CI and review line, taken
   when the Jira card is next updated. The GitHub card is still its own message.
-- **Standalone workers** have no buttons (typed replies only): buttons need the relay.
+- **Standalone workers** have no buttons (typed replies only): buttons need the relay. So nothing
+  from Slack is copied to the ticket there; answer the agent's questions on the ticket.
 
 ## Not in this version (and why)
 - **Pinging the reporter in Slack** when the agent has a question: needs the relay to DM someone other

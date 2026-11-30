@@ -577,7 +577,7 @@ describe("GithubWatcher", () => {
   let row: RequestRow;
 
   // (Repos used to be listed; /cook now works in any repo, so the argument is ignored.)
-  const make = (_repos: string[] = []) =>
+  const make = (_repos: string[] = [], ui: { widgets?: () => boolean; answerForm?: () => boolean } = {}) =>
     new GithubWatcher({
       gh,
       gstore,
@@ -588,6 +588,7 @@ describe("GithubWatcher", () => {
       ownerId: () => "U1",
       now: () => now,
       log: () => {},
+      ...ui,
     });
   const idle = () => store.update(row.id, { status: "done" });
   const minutes = (n: number) => (now += n * 60_000);
@@ -1930,25 +1931,136 @@ describe("GithubWatcher", () => {
       expect(runs.prompts[1]).toMatch(/^Can you please check this GitHub issue\? \S+\n\nUse the 'github-issue-support' skill\./);
     });
 
-    it("copies the owner's Slack answer to a /cook question onto GitHub, and answers there too", async () => {
+    it("a plain Slack reply to a /cook question reaches the agent but copies nothing to GitHub", async () => {
       w = make(["acme/app"]);
       gh.comments_ = [comment()];
       await w.poll();
       store.update("new1", { status: "needs_input" });
       await w.afterReply(store.get("new1")!, { reply: "Which browser version?", result: { status: "needs_input" } });
       expect(gh.postedNow.at(-1)!.body).toContain("Which browser version?");
-      // Answered in Slack: copied to the issue (masked), and the next turn's reply goes there as well.
-      // Both are new comments: the question stays as it was.
+      const before = gh.posted.length;
+      // The owner replies in the Slack thread: nothing goes on GitHub.
       w.ownerJoined("new1", ["Safari 17, ask jane@example.com"]);
       await new Promise((r) => setTimeout(r, 0));
-      expect(gh.postedNow[0]!.body).toContain("Which browser version?");
-      const copied = gh.posted.at(-1)!.body;
-      expect(copied).toContain("Answered in Slack:\n\n> Safari 17, ask [email]");
-      expect(copied).not.toContain("jane@example.com");
-      expect(copied).toContain(MARKER);
+      expect(gh.posted).toHaveLength(before);
+      // The reply to it stays in Slack too: GitHub only hears it was answered there.
       store.update("new1", { status: "running" });
       await w.afterReply(store.get("new1")!, { reply: "Fixed for Safari 17.", result: { status: "answered" } });
-      expect(gh.posted.at(-1)!.body).toContain("Fixed for Safari 17.");
+      const bodies = gh.postedNow.map((p) => p.body).join("\n");
+      expect(gh.posted.at(-1)!.body).toContain(ghLines.answeredInSlack);
+      expect(bodies).not.toContain("Safari 17");
+      expect(bodies).not.toContain("jane");
+    });
+
+    describe("the ✍️ Answer form", () => {
+      const asked = async (ui = { widgets: () => true, answerForm: () => true }, extra: Record<string, unknown> = {}) => {
+        w = make(["acme/app"], ui);
+        gh.comments_ = [comment()];
+        await w.poll();
+        store.update("new1", { status: "needs_input" });
+        await w.afterReply(store.get("new1")!, { reply: "Two questions.", result: { status: "needs_input", questions: ["Which browser?", "Which page?"], options: [["Safari", "Chrome"], []], ...extra } });
+        return slack.posts.find((p) => p.opts.widget?.buttons?.[0]?.action === "gh_answer");
+      };
+
+      it("is offered under a /cook turn's questions, built like Jira's", async () => {
+        const form = await asked();
+        expect(form!.text).toContain("<https://github.com/acme/app/issues/3|acme/app#3>");
+        const b = form!.opts.widget!.buttons![0]!;
+        expect(b.ref).toBe("gh:new1:1");
+        expect(b.form!.fields.map((f) => f.label)).toEqual(["Which browser?", "Which page?", "Anything else (optional)"]);
+        expect(b.form!.fields[0]!.choices).toEqual(["Safari", "Chrome"]);
+      });
+
+      it("copies the answer to GitHub (masked), sends it to the agent, and the reply goes to GitHub too", async () => {
+        const form = await asked();
+        const ref = form!.opts.widget!.buttons![0]!.ref;
+        await w.onAction({ action: "gh_answer", ref, values: { q0: "Safari", q1: "Login", more: "ask jane@example.com" }, channel: "D1" });
+        const copied = gh.posted.at(-1)!.body;
+        expect(copied).toContain("Answered in Slack:\n\n> Which browser?\n> → Safari");
+        expect(copied).toContain("[email]");
+        expect(copied).not.toContain("jane@example.com");
+        expect(copied).toContain(MARKER);
+        // Sent to the agent as the /cook's own turn (not the owner joining in Slack), masked.
+        expect(runs.followUps.at(-1)).toEqual({ id: "new1", messages: [expect.stringContaining("Which page?\n→ Login")] });
+        expect(runs.followUps.at(-1)!.messages[0]).not.toContain("jane@example.com");
+        expect(runs.sources.at(-1)).toBe("github");
+        // The form is closed, and the thread says where the answer went.
+        expect(slack.updates.find((u) => u.ts === form!.ts)!.text).toContain(ghLines.answerClosed);
+        expect(slack.posts.at(-1)!.text).toContain("copied to <https://github.com/acme/app/issues/3|acme/app#3>");
+        // The agent's reply to it goes to GitHub as well.
+        store.update("new1", { status: "running" });
+        await w.afterReply(store.get("new1")!, { reply: "Fixed for Safari.", result: { status: "answered" } });
+        expect(gh.posted.at(-1)!.body).toContain("Fixed for Safari.");
+      });
+
+      it("refuses a second send of the same form, and a form from an older round", async () => {
+        const form = await asked();
+        const ref = form!.opts.widget!.buttons![0]!.ref;
+        await w.onAction({ action: "gh_answer", ref, values: { q0: "Safari", q1: "Login" } });
+        const posted = gh.posted.length;
+        await w.onAction({ action: "gh_answer", ref, values: { q0: "Chrome", q1: "Home" } });
+        expect(gh.posted).toHaveLength(posted);
+        expect(runs.followUps).toHaveLength(1);
+        expect(slack.posts.at(-1)!.text).toBe(ghLines.staleAsk);
+        // A new round of questions: the first round's form stays refused.
+        await w.afterReply(store.get("new1")!, { reply: "One more: which OS?", result: { status: "needs_input", questions: ["Which OS?"] } });
+        await w.onAction({ action: "gh_answer", ref, values: { q0: "macOS" } });
+        expect(runs.followUps).toHaveLength(1);
+        expect(slack.posts.at(-1)!.text).toBe(ghLines.staleAsk);
+        const second = slack.posts.filter((p) => p.opts.widget?.buttons?.[0]?.action === "gh_answer").at(-1)!;
+        expect(second.opts.widget!.buttons![0]!.ref).toBe("gh:new1:2");
+      });
+
+      it("a plain Slack reply closes the form: a later send is refused and nothing is copied", async () => {
+        const form = await asked();
+        const ref = form!.opts.widget!.buttons![0]!.ref;
+        const posted = gh.posted.length;
+        w.ownerJoined("new1", ["Safari, on the login page"]);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(slack.updates.find((u) => u.ts === form!.ts)!.text).toContain(ghLines.answerInThread);
+        await w.onAction({ action: "gh_answer", ref, values: { q0: "Safari", q1: "Login" } });
+        expect(gh.posted).toHaveLength(posted);
+        expect(runs.followUps).toHaveLength(0);
+        expect(slack.posts.at(-1)!.text).toBe(ghLines.staleAsk);
+      });
+
+      it("ignores a press on someone else's conversation", async () => {
+        const form = await asked();
+        store.update("new1", { requesterId: "U2" });
+        await w.onAction({ action: "gh_answer", ref: form!.opts.widget!.buttons![0]!.ref, values: { q0: "Safari", q1: "Login" } });
+        expect(runs.followUps).toHaveLength(0);
+      });
+
+      it("isn't offered with an older relay, a standalone worker, or a private-value ask; then nothing is copied", async () => {
+        // A relay with buttons but from before the form (revision 2), and a standalone worker (no buttons).
+        for (const ui of [{ widgets: () => true, answerForm: () => false }, {}]) {
+          gh = new FakeGh();
+          slack = new FakeSlack();
+          store = new Store(":memory:", () => now);
+          gstore = new GithubStore(":memory:", () => now);
+          runs = new FakeRuns(store);
+          expect(await asked(ui as never)).toBeUndefined();
+          const before = gh.posted.length;
+          w.ownerJoined("new1", ["Safari"]);
+          await new Promise((r) => setTimeout(r, 0));
+          expect(gh.posted).toHaveLength(before);
+        }
+        gh = new FakeGh();
+        slack = new FakeSlack();
+        store = new Store(":memory:", () => now);
+        gstore = new GithubStore(":memory:", () => now);
+        runs = new FakeRuns(store);
+        expect(await asked(undefined, { secret: { label: "Staging password" } })).toBeUndefined();
+      });
+
+      it("an answer that looks like a token isn't copied, but still reaches the agent", async () => {
+        const form = await asked();
+        const posted = gh.posted.length;
+        await w.onAction({ action: "gh_answer", ref: form!.opts.widget!.buttons![0]!.ref, values: { q0: "Safari", q1: "use ghp_abcdefghijklmnopqrstuvwxyz0123456789" } });
+        expect(gh.posted).toHaveLength(posted);
+        expect(slack.posts.some((p) => p.text.includes("I didn't copy your answer"))).toBe(true);
+        expect(runs.followUps).toHaveLength(1);
+      });
     });
 
     it("never copies a private-form value to GitHub, but still answers there", async () => {

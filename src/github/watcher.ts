@@ -18,7 +18,8 @@ import { AUTO_REVIEW_ASK, autoReviewHead, cardControls, ciPrompt, ghLines, githu
 import type { PromptContext } from "../agent/prompt.ts";
 import { lines, renderTimeline } from "../copy/lines.ts";
 import { GH_BUTTONS, type GhCommand, type Signer } from "./text.ts";
-import type { Widget, WidgetAction, WidgetEvent } from "../slack/widgets.ts";
+import { answerText, answerWidget, type Widget, type WidgetAction, type WidgetEvent } from "../slack/widgets.ts";
+import { redactText } from "../relay/redact.ts";
 import { brand } from "../brand.ts";
 
 export interface GithubSettings {
@@ -60,6 +61,11 @@ export interface WatcherDeps {
   ownerId: () => string;
   /** True when the relay renders buttons (src/slack/widgets.ts); otherwise typed replies only. */
   widgets?: () => boolean;
+  /**
+   * True when the relay also knows the ✍️ Answer form's action (protocol revision 3): a /cook turn's
+   * questions get the form. Without it, nothing the owner says in Slack is copied to GitHub.
+   */
+  answerForm?: () => boolean;
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -113,7 +119,7 @@ export class GithubWatcher implements SupervisorHooks {
   readonly #stepsShown = new Set<number>();
 
   constructor(deps: WatcherDeps) {
-    this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), widgets: () => false, ...deps };
+    this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), widgets: () => false, answerForm: () => false, ...deps };
   }
 
   /** The owner's GitHub login (cached once known). */
@@ -187,11 +193,13 @@ export class GithubWatcher implements SupervisorHooks {
     const o = this.#d.gstore.origin(requestId);
     if (!o) return;
     if (o.kind === "trigger" && !o.joined && this.#d.store.get(requestId)?.status === "needs_input") {
-      // The owner answering in Slack what a /cook turn asked (on GitHub too): their answer is copied
-      // there, and the turn it starts answers on GitHub as well. A private-form value is never copied.
-      const text = (said ?? []).join("\n\n").trim();
-      const row = this.#d.store.get(requestId)!;
-      if (text) void this.#postAnswer(row, o, ghLines.fromSlack(text)).catch((err) => this.#d.log(`copying ${requestId}'s Slack answer to GitHub failed`, err));
+      // A private-form value (no `said`): never copied, and the next reply still answers on GitHub.
+      if (!said) return;
+      // A plain Slack reply to what a /cook turn asked: it reaches the agent but stays in Slack, and so
+      // does the reply; GitHub only hears "Answered in Slack". Only the ✍️ Answer form copies an
+      // answer to GitHub (#answer), so that round's form is closed.
+      this.#d.gstore.joinOrigin(requestId);
+      void this.#closeAsk(requestId, ghLines.answerInThread).catch((err) => this.#d.log(`couldn't close ${requestId}'s answer form`, err));
       return;
     }
     if (o.kind === "trigger") {
@@ -228,6 +236,8 @@ export class GithubWatcher implements SupervisorHooks {
     // This run's end was handled already, and the worker stopped before the supervisor saved it: the
     // answer is in the outbox and the budget booked, so nothing is done twice.
     if (info.runId && gstore.answered(row.id)?.runId === info.runId) return;
+    // The turn has ended, so its round of questions is over; a new one opens below, if any.
+    await this.#closeAsk(row.id);
     if (!gstore.origin(row.id)) return;
     // Who posts are signed as is looked up before the origin is cleared (a GitHub call, the first
     // time). From the clear below until a /cook answer is in the outbox nothing waits on the network,
@@ -303,8 +313,11 @@ export class GithubWatcher implements SupervisorHooks {
     if (origin.kind === "trigger" && info.result && info.result.status !== "failed" && info.reply.trim()) {
       // A question asked on GitHub stays tied to it, so an answer from Slack is copied there (ownerJoined).
       // The question replaces the "working on it" comment, so a later answer is a new comment.
-      if (info.result.status === "needs_input" && !origin.joined) gstore.setOrigin({ ...origin, progressId: null, progressKind: null });
-      await this.#postAnswer(row, origin, origin.joined ? ghLines.answeredInSlack : info.reply);
+      const asks = info.result.status === "needs_input" && !origin.joined;
+      if (asks) gstore.setOrigin({ ...origin, progressId: null, progressKind: null });
+      const posted = await this.#postAnswer(row, origin, origin.joined ? ghLines.answeredInSlack : info.reply);
+      // Questions now on GitHub get the ✍️ Answer form in Slack (not a private-value ask: that has its own form).
+      if (asks && posted && !info.result.secret) await this.#offerAnswer(row, origin, info.result);
       if (info.quiet) {
         const where = origin.commentKind === "review" ? `https://github.com/${origin.repo}/pull/${origin.number}` : `https://github.com/${origin.repo}/issues/${origin.number}`;
         await this.#d.slack.post(row.channel, anchorOf(row), ghLines.answeredOnGithub(where, `${origin.repo}#${origin.number}`)).catch(() => {});
@@ -430,13 +443,16 @@ export class GithubWatcher implements SupervisorHooks {
   async onAction(ev: WidgetEvent): Promise<void> {
     const m = /^gh:([\w-]{1,64}):(\d{1,9})$/.exec(ev.ref);
     const command = ev.action.slice(ACTION_PREFIX.length) as GhCommand;
+    const answer = ev.action === "gh_answer";
     const row = m ? this.#d.store.get(m[1]!) : undefined;
-    if (!m || !row || !Object.hasOwn(GH_BUTTONS, command) || row.requesterId !== this.#d.ownerId() || (ev.channel && ev.channel !== row.channel)) {
+    if (!m || !row || (!answer && !Object.hasOwn(GH_BUTTONS, command)) || row.requesterId !== this.#d.ownerId() || (ev.channel && ev.channel !== row.channel)) {
       this.#d.log(`ignored a button (${ev.action} ${ev.ref}): not one of this owner's conversations`);
       return;
     }
+    // The ✍️ Answer form's ref is `gh:<conversation>:<round>`; the card's is `gh:<conversation>:<PR number>`.
+    const act = () => (answer ? this.#answer(row, Number(m[2]), ev.values ?? {}) : this.#press(row, command, Number(m[2]), ev.ts));
     const prev = this.#lanes.get(row.id) ?? Promise.resolve();
-    const run = prev.then(() => this.#press(row, command, Number(m[2]), ev.ts)).catch((err) => this.#d.log(`button ${command} on ${row.id} failed`, err));
+    const run = prev.then(act).catch((err) => this.#d.log(`button ${command} on ${row.id} failed`, err));
     this.#lanes.set(row.id, run);
     await run;
     if (this.#lanes.get(row.id) === run) this.#lanes.delete(row.id);
@@ -778,23 +794,86 @@ export class GithubWatcher implements SupervisorHooks {
   }
 
   /** A /cook answer, queued for where it was asked. */
-  async #postAnswer(row: RequestRow, origin: Origin, reply: string): Promise<void> {
+  /**
+   * Posts on GitHub where the /cook was written (through the outbox). False when it looked like it
+   * held a token and wasn't posted: Slack is told with `blocked` (the agent's answer by default).
+   */
+  async #postAnswer(row: RequestRow, origin: Origin, reply: string, blocked = ghLines.secretBlocked): Promise<boolean> {
     const body = githubBody(reply, await this.#sign(), { autoReview: !!origin.auto && !origin.joined });
     if (!body) {
       const where = `https://github.com/${origin.repo}/issues/${origin.number}`;
-      await this.#d.slack.post(row.channel, anchorOf(row), ghLines.secretBlocked(`<@${row.requesterId}>`, where)).catch(() => {});
+      await this.#d.slack.post(row.channel, anchorOf(row), blocked(`<@${row.requesterId}>`, where)).catch(() => {});
       await this.#editProgress(row, origin, progressLines.secret);
-      return;
+      return false;
     }
     // The answer replaces the "working on it" comment.
     if (origin.progressId) {
       this.#d.gstore.enqueue({ requestId: row.id, kind: origin.progressKind === "review" ? "edit-review" : "edit-issue", repo: origin.repo, number: origin.number, commentId: origin.progressId, url: null, outcome: null, body });
       await this.#flush();
-      return;
+      return true;
     }
     const inThread = origin.commentKind === "review" && !!origin.commentId;
     this.#d.gstore.enqueue({ requestId: row.id, kind: inThread ? "reply" : "comment", repo: origin.repo, number: origin.number, commentId: inThread ? origin.commentId : null, url: null, outcome: null, body });
     await this.#flush();
+    return true;
+  }
+
+  // ---- The ✍️ Answer form for a /cook turn's questions -----------------------------------------
+
+  /** Where a /cook was written, as a link and a label ("acme/app#3"). */
+  #where(origin: Origin): { url: string; label: string } {
+    const url = origin.commentKind === "review" ? `https://github.com/${origin.repo}/pull/${origin.number}` : `https://github.com/${origin.repo}/issues/${origin.number}`;
+    return { url, label: `${origin.repo}#${origin.number}` };
+  }
+
+  /** A /cook turn asked something on GitHub: a new round of questions, with its form in the Slack thread. */
+  async #offerAnswer(row: RequestRow, origin: Origin, result: AgentResult): Promise<void> {
+    if (!this.#d.answerForm()) return;
+    const questions = (result.questions ?? []).map((q) => redactText(q));
+    const options = (result.options ?? []).map((o) => o.map((c) => redactText(c)));
+    const seq = this.#d.gstore.openAsk(row.id, { questions, options });
+    const { url, label } = this.#where(origin);
+    const text = ghLines.answerOffer(url, label);
+    const widget = answerWidget("gh_answer", `gh:${row.id}:${seq}`, ghLines.answerIntro, questions, options);
+    const ts = await this.#d.slack.post(row.channel, anchorOf(row), text, { widget }).catch((err) => this.#d.log(`couldn't post the answer form on ${row.id}`, err));
+    if (ts) this.#d.gstore.setAskMessage(row.id, { channel: row.channel, ts, text });
+  }
+
+  /**
+   * Closes a conversation's round of questions: a click on its form is refused from now on, and the
+   * form's button comes off (with `note`). The round is closed before the first await.
+   */
+  async #closeAsk(requestId: string, note = ghLines.answerClosed): Promise<void> {
+    const m = this.#d.gstore.closeAsk(requestId);
+    if (!m) return;
+    await this.#d.slack.update(m.channel, m.ts, `${m.text}\n${note}`).catch((err) => this.#d.log(`couldn't close the answer form on ${requestId}`, err));
+  }
+
+  /**
+   * The owner sent the ✍️ Answer form: copied to GitHub (masked; not if it looks like a token) and
+   * sent to the agent, whose reply goes to GitHub too. Only the open round's form counts: one
+   * already sent, replaced by newer questions, or answered in Slack is refused.
+   */
+  async #answer(row: RequestRow, seq: number, values: Record<string, string>): Promise<void> {
+    const { gstore, store, slack } = this.#d;
+    const cur = store.get(row.id) ?? row;
+    const origin = gstore.origin(row.id);
+    const ask = gstore.ask(row.id);
+    if (!origin || origin.kind !== "trigger" || origin.joined || cur.status !== "needs_input" || !ask || ask.seq !== seq) {
+      await slack.post(row.channel, anchorOf(row), ghLines.staleAsk).catch(() => {});
+      return;
+    }
+    // Masked here too: the relay masks form values, and nothing unmasked should reach the agent or GitHub.
+    const text = redactText(answerText(ask.questions, values));
+    if (!text) return;
+    // Claimed first (the round closes before #closeAsk's first await), so a second send of this form is refused.
+    await this.#closeAsk(row.id);
+    const { url, label } = this.#where(origin);
+    const copied = await this.#postAnswer(cur, origin, ghLines.fromSlack(text), ghLines.answerSecretBlocked);
+    if (copied) await slack.post(row.channel, anchorOf(row), ghLines.formAnswer(url, label, cur.channelKind === "dm" ? text : undefined)).catch(() => {});
+    const ownerId = this.#d.ownerId();
+    // As "github": the turn stays this /cook's (not the owner joining it in Slack), so its reply goes to GitHub.
+    await this.#d.runs.submitFollowUp(store.get(row.id) ?? cur, { id: ownerId, name: await slack.userName(ownerId) }, [text], undefined, undefined, "github");
   }
 
   /** Replaces the "working on it" comment's text (no-op when there's none). */
