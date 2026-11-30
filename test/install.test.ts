@@ -229,7 +229,8 @@ describe("env file", () => {
     expect(first.code).toBe(0);
     const backup = path.join(home, ".cookiebot", ".env.20261121-014905");
     expect(fs.readFileSync(backup, "utf8")).toBe("RELAY_URL=old\n");
-    expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=https://cookie.abhishekaggarwal.com");
+    expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=old\n");
+    expect(fs.readFileSync(envFile, "utf8")).toContain("# Written by scripts/install.mjs");
     expect(fs.statSync(path.join(home, ".cookiebot")).mode & 0o777).toBe(0o700);
 
     // Second run: same content, so no new backup and nothing lost.
@@ -610,6 +611,22 @@ describe("settings kept on a re-run", () => {
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env.match(/GITHUB_AUTO_REVIEW=on/g)).toHaveLength(1);
     expect(env).toContain("# Kept from the previous file:\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=site-a\n");
+  });
+
+  it("keeps the relay and model already set (a re-run is how people update), unless --relay is given", async () => {
+    const home = tempHome("darwin");
+    const envFile = path.join(home, ".cookiebot", ".env");
+    fs.mkdirSync(path.dirname(envFile), { recursive: true });
+    fs.writeFileSync(envFile, "RELAY_URL=ws://127.0.0.1:8787\nAGENT_MODEL=claude-sonnet-5-5\n");
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"])).code).toBe(0);
+    let env = fs.readFileSync(envFile, "utf8");
+    expect(env).toContain("RELAY_URL=ws://127.0.0.1:8787\n");
+    expect(env).toContain("AGENT_MODEL=claude-sonnet-5-5\n");
+
+    expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--relay", "https://relay.example"])).code).toBe(0);
+    env = fs.readFileSync(envFile, "utf8");
+    expect(env).toContain("RELAY_URL=https://relay.example\n");
+    expect(env).toContain("AGENT_MODEL=claude-sonnet-5-5\n");
   });
 });
 

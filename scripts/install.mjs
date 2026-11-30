@@ -592,8 +592,10 @@ export async function install(opts) {
   // 4. Preferences ------------------------------------------------------------------------------
   log("\n4. Preferences");
   const ask = !args.yes && (opts.interactive ?? false) && opts.prompt;
-  const relayUrl = args.relay ?? DEFAULT_RELAY_URL;
-  const model = (ask ? await ask("Model", DEFAULT_MODEL) : DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+  // Re-running (which is how people update) keeps the relay and model already set.
+  const relayUrl = args.relay ?? currentSetting(envFile, "RELAY_URL") ?? DEFAULT_RELAY_URL;
+  const defaultModel = currentSetting(envFile, "AGENT_MODEL") ?? DEFAULT_MODEL;
+  const model = (ask ? await ask("Model", defaultModel) : defaultModel).trim() || defaultModel;
   // Re-running keeps the workspace already set; a new install defaults to one in the worker home.
   // (A dry run doesn't move an old install, so its settings are still in the old home.)
   const defaultWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env")) ?? `~/.${SLUG}/workspace`;
