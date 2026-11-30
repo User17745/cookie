@@ -32,6 +32,8 @@ interface Call {
 interface FakeOptions {
   /** Programs `which`/`where` reports as installed. */
   onPath?: string[];
+  /** What `which`/`where` prints for a program on PATH (default: nothing). */
+  paths?: Record<string, string>;
   ghAuthCode?: number;
   t3Code?: number;
   pairCode?: number;
@@ -54,7 +56,7 @@ function fakeRunner(o: FakeOptions = {}) {
     calls.push({ cmd, args, opts });
     const ok = { code: 0, stdout: "", stderr: "" };
     const fail = (code: number) => ({ code, stdout: "", stderr: "boom" });
-    if (cmd === "which" || cmd === "where") return onPath.has(args[0]!) ? ok : fail(1);
+    if (cmd === "which" || cmd === "where") return onPath.has(args[0]!) ? { ...ok, stdout: o.paths?.[args[0]!] ? `${o.paths[args[0]!]}\n` : "" } : fail(1);
     if (cmd === "gh" && args[0] === "auth") {
       if (o.ghAuthCode) return fail(o.ghAuthCode);
       // Recent gh versions print the status on stderr.
@@ -302,6 +304,22 @@ describe("install() dry run", () => {
 });
 
 describe("install() real run with a fake runner", () => {
+  it("Linux without the desktop app: uses the t3 CLI found on PATH", async () => {
+    const home = tempHome(null);
+    const { code, output, calls } = await runInstall("linux", home, ["--yes", "--no-service"], fakeRunner({ onPath: ["gh", "t3"], paths: { t3: "/usr/bin/t3" } }));
+    expect(code).toBe(0);
+    expect(output).toMatch(/T3 Code CLI\s+found\s+\/usr\/bin\/t3/);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("T3_BIN=/usr/bin/t3");
+    expect(calls.some((c) => c.cmd === "/usr/bin/t3" && c.args.includes("thread"))).toBe(true);
+  });
+
+  it("stops when T3 is neither installed by the app nor on PATH", async () => {
+    const home = tempHome(null);
+    const { code, output } = await runInstall("linux", home, ["--yes"], fakeRunner({ onPath: ["gh"] }));
+    expect(code).toBe(1);
+    expect(output).toContain("or on PATH");
+  });
+
   it("macOS: writes the env file and plist under the temp home and records launchctl calls", async () => {
     const home = tempHome("darwin");
     const fake = fakeRunner({ loadedCode: 0 });
@@ -312,6 +330,8 @@ describe("install() real run with a fake runner", () => {
     expect(env).toContain(`WORKER_WORKSPACE=${path.join(home, ".cookiebot", "workspace")}`);
     expect(env).toContain(`T3_BIN=${t3Path("darwin", home)}`);
     expect(fs.existsSync(path.join(home, ".cookiebot", "workspace"))).toBe(true);
+    // The desktop app's launcher wins over a `t3` on PATH.
+    expect(calls.some((c) => c.cmd === "which" && c.args[0] === "t3")).toBe(false);
     expect(fs.existsSync(path.join(home, ".cookiebot", "key"))).toBe(false);
     const plist = path.join(home, "Library", "LaunchAgents", "com.cookiebot.worker.plist");
     expect(fs.readFileSync(plist, "utf8")).toContain(APP);

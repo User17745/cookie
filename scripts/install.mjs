@@ -459,7 +459,15 @@ export async function install(opts) {
     log(`  wrote ${file}`);
   };
   /** Finds a program on PATH (read-only, so it also runs in dry-run). */
-  const onPath = async (/** @type {string} */ name) => (await run(platform === "win32" ? "where" : "which", [name], { stdio: "pipe" })).code === 0;
+  const onPath = async (/** @type {string} */ name) => (await whereIs(name)) !== undefined;
+  /** The full path of a program on PATH, or undefined (read-only, so it also runs in dry-run). */
+  async function whereIs(/** @type {string} */ name) {
+    const res = await run(platform === "win32" ? "where" : "which", [name], { stdio: "pipe" });
+    if (res.code !== 0) return undefined;
+    // `where` lists every match; the first is the one the shell would run. Fall back to the bare
+    // name when the runner gives no output.
+    return String(res.stdout ?? "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? name;
+  }
 
   if (args.help) {
     log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>]");
@@ -500,10 +508,13 @@ export async function install(opts) {
     ghActive = activeGhAccount(`${active.stdout}\n${active.stderr}`);
   }
 
-  const t3Bin = t3Path(platform, home);
-  if (!fs.existsSync(t3Bin)) {
+  // The desktop app writes its launcher to ~/.t3/bin; without the app (e.g. a Linux server running
+  // `t3 serve`), the `t3` CLI from npm is on PATH instead.
+  const appT3 = t3Path(platform, home);
+  const t3Bin = fs.existsSync(appT3) ? appT3 : (await whereIs("t3")) ?? appT3;
+  if (t3Bin === appT3 && !fs.existsSync(appT3)) {
     rows.push({ name: "T3 Code CLI", status: "missing", note: T3_HINT });
-    problems.push(`T3 Code CLI not found at ${t3Bin}: ${T3_HINT}`);
+    problems.push(`T3 Code CLI not found at ${appT3} or on PATH: ${T3_HINT}`);
   } else if ((await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" })).code !== 0) {
     rows.push({ name: "T3 Code CLI", status: "found", note: "`t3 thread list` failed: is T3 Code open and signed in?" });
     warnings.push("`t3 thread list --json` failed. Open T3 Code and sign in to Claude, or the worker can't start agents.");
