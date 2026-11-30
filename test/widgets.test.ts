@@ -128,6 +128,12 @@ describe("the ✍️ Answer form (Jira and GitHub)", () => {
     expect(kit.submit({ privateMetadata: out.view.private_metadata, userId: "U2", state })).toMatchObject({ kind: "errors", errors: { q0: WIDGET_NOT_YOURS } });
     expect(kit.submit({ privateMetadata: out.view.private_metadata, userId: "U1", state })).toMatchObject({ kind: "deliver", owner: "U1", event: { action: "gh_answer", ref: "gh:mf1x2-a1b2c3:1", values: { q0: "Safari" } } });
   });
+
+  it("the button reads plain 'Answer': the line above it already has the ✍️", () => {
+    const w = cleanWidget(answerWidget("gh_answer", "gh:mf1x2-a1b2c3:1", "Your answer is posted on the issue or PR.", ["Which browser?"]));
+    const [a] = new WidgetKit().blocks("U1", w) as Array<{ elements: Array<{ text: { text: string } }> }>;
+    expect(a!.elements[0]!.text.text).toBe("Answer");
+  });
 });
 
 describe("Jira widget helpers", () => {

@@ -115,7 +115,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    - The answer then replaces that comment, so a `/cook` leaves one comment. Slack gets it too.
      - If the turn fails or you stop it, the comment says so. `retry` edits the same comment again.
      - If the agent asks you something, the question replaces the comment, and the Slack thread
-       gets a **✍️ Answer** button. Its form has a field per question (a pick list where the agent
+       gets an **Answer** button. Its form has a field per question (a pick list where the agent
        gave `options`, as for Jira). What you send there is copied to the issue or PR ("Answered in
        Slack:", masked) and sent to the agent, and the next reply goes to GitHub too. Your answer and
        that reply are new comments. A second send of the same form, or one from an older round of
