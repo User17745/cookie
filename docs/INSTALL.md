@@ -103,10 +103,9 @@ your old `.env` first and keeps the settings you added.
 
 ## Updating
 
-Run the same one-line install again: it pulls the latest version and re-runs the installer.
-
-On Linux, then run `systemctl --user restart cookiebot.service`. On Windows, sign out and back in
-(or end and re-run the `cookiebot` task) so the new code is picked up.
+Run the same one-line install again: it pulls the latest version, re-runs the installer (keeping
+your settings and pairing) and restarts the worker on macOS and Linux. On Windows, sign out and
+back in (or end and re-run the `cookiebot` task) so the new code is picked up.
 
 ### Settings you added are kept
 
@@ -184,8 +183,8 @@ touched. `doctor` suggests it once the inbox holds more than 500 batches.
 | Linux | `journalctl --user -u cookiebot -f` |
 | Windows | `%USERPROFILE%\.cookiebot\worker.log` |
 
-On Linux, run `loginctl enable-linger $USER` once if the worker should keep running while you're
-logged out.
+On Linux, the installer turns on `loginctl enable-linger` so the worker keeps running while you're
+logged out. If your system doesn't allow that, it says to run `sudo loginctl enable-linger $USER`.
 
 ## Uninstall
 
