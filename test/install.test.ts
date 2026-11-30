@@ -131,7 +131,7 @@ function mutating(calls: Call[]) {
   return calls.filter(
     (c) =>
       !(c.cmd === "which" || c.cmd === "where") &&
-      !(c.cmd === "gh" && c.args[0] === "auth") &&
+      !(c.cmd === "gh" && (c.args[0] === "auth" || (c.args[0] === "api" && c.args[1] === "user"))) &&
       !(c.cmd === "jira" && c.args[0] === "profile" && c.args[1] === "list") &&
       !c.args.some((a) => a.replace(/"/g, "") === "thread") &&
       !(c.cmd === "launchctl" && c.args[0] === "print"),
@@ -323,6 +323,20 @@ describe("install() real run with a fake runner", () => {
 
     const down = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"], fakeRunner({ t3Code: 1 }));
     expect(down.output).toContain("`t3 thread list` failed");
+  });
+
+  it("finds the GitHub login through the API when gh is too old for `auth status --active`", async () => {
+    const oldGh = fakeRunner();
+    const run = oldGh.run;
+    oldGh.run = async (cmd, args, opts) => {
+      if (cmd === "gh" && args.includes("--active")) return { code: 1, stdout: "", stderr: "unknown flag: --active" };
+      if (cmd === "gh" && args[0] === "api" && args[1] === "user") return { code: 0, stdout: "octo-cat\n", stderr: "" };
+      return run(cmd, args, opts);
+    };
+    const home = tempHome("darwin");
+    const { code } = await runInstall("darwin", home, ["--yes", "--no-service"], oldGh);
+    expect(code).toBe(0);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("GITHUB_ACCOUNT=octo-cat");
   });
 
   it("stops when T3 is neither installed by the app nor on PATH", async () => {

@@ -505,7 +505,13 @@ export async function install(opts) {
     rows.push({ name: "gh", status: "found", note: "signed in" });
     // gh prints the status on stdout or stderr depending on its version.
     const active = await exec("gh", ["auth", "status", "--active", "--hostname", "github.com"], { stdio: "pipe" });
-    ghActive = activeGhAccount(`${active.stdout}\n${active.stderr}`);
+    ghActive = active.code === 0 ? activeGhAccount(`${active.stdout}\n${active.stderr}`) : undefined;
+    // Older gh has no --active (Ubuntu 24.04's gh 2.45 package doesn't): ask GitHub instead.
+    if (!ghActive) {
+      const user = await exec("gh", ["api", "user", "--jq", ".login"], { stdio: "pipe" });
+      const login = user.code === 0 ? String(user.stdout).trim() : "";
+      if (/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(login)) ghActive = login;
+    }
   }
 
   // The desktop app writes its launcher to ~/.t3/bin; without the app (e.g. a Linux server running
