@@ -51,3 +51,17 @@ The skills Cookie's prompts name live in the private
 - **Teammates only get skills listed in `team.json`.** A skill Cookie relies on needs to be in it.
 - **Change a prompt and its skill together.** Agent threads that are already open keep their old copy
   of the skill.
+
+## Test grounds
+
+Use these for live tests, and never real team tickets, repos or channels.
+- **GitHub:** the private repo [User17745/cookie-gh-sandbox](https://github.com/User17745/cookie-gh-sandbox).
+  - PR #1, "BUG-1: change sum", stays open on purpose, as a PR to `/cook` and review against.
+  - CodeRabbit is on there and can rate-limit.
+- **Jira:** the `BUG` project, "RTR Bug Tracker", reached with the `jira` CLI's `work` profile. It's
+  a mostly abandoned project the owner OK'd for testing.
+  - Make your own ticket for each test and close it after.
+  - Its code side is the private repo [User17745/cookie-jira-sandbox](https://github.com/User17745/cookie-jira-sandbox).
+- **Logins:** both sandbox repos are owned by `User17745`, and the work `gh` login
+  (`right-now-bac`) can't see them. Use the personal login there.
+- **Unfinished work:** known gaps and features not built yet are in [docs/BACKLOG.md](docs/BACKLOG.md).
