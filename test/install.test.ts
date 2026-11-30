@@ -601,6 +601,7 @@ describe("install() failures", () => {
     const signedOut = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner({ ghAuthCode: 1 }));
     expect(signedOut.code).toBe(0);
     expect(signedOut.output).toMatch(/warning: gh is not signed in.*gh auth login/);
+    expect(signedOut.output).toContain("GitHub:    off (gh isn't signed in)");
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain("GITHUB_ACCOUNT");
   });
 

@@ -497,6 +497,7 @@ export async function install(opts) {
 
   /** @type {string | undefined} */
   let ghActive;
+  let ghSignedIn = false;
   // gh is only needed for GitHub issues and PRs (the worker idles that part without it), so
   // it's a warning: Slack and Jira work, and re-running the installer later turns GitHub on.
   if (!(await onPath("gh"))) {
@@ -507,6 +508,7 @@ export async function install(opts) {
     warnings.push("gh is not signed in, so GitHub issues and PRs are off. Run: gh auth login");
   } else {
     rows.push({ name: "gh (GitHub)", status: "found", note: "signed in" });
+    ghSignedIn = true;
     // gh prints the status on stdout or stderr depending on its version.
     const active = await exec("gh", ["auth", "status", "--active", "--hostname", "github.com"], { stdio: "pipe" });
     ghActive = active.code === 0 ? activeGhAccount(`${active.stdout}\n${active.stderr}`) : undefined;
@@ -610,7 +612,7 @@ export async function install(opts) {
   log(`  relay:     ${relayUrl}`);
   log(`  model:     ${model}`);
   log(`  workspace: ${workspace}`);
-  log(`  GitHub:    ${githubAccount ?? "(gh's active account)"}`);
+  log(`  GitHub:    ${githubAccount ?? (ghSignedIn ? "(gh's active account)" : "off (gh isn't signed in)")}`);
   const githubApp = await setUpGithubApp({ args, ask, envFile, workerDir, home, dry, log, now, fetch: opts.fetch, platform });
 
   // 5. Env file ---------------------------------------------------------------------------------
