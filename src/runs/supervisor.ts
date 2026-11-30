@@ -56,9 +56,10 @@ export interface NewRequestInput {
   attachments?: string[];
   /** A ready-made first prompt (Jira jobs), built once the request id and outputs folder exist. */
   prompt?: (ctx: PromptContext) => string;
-  /** Jira jobs: the ticket and the kind of job. */
+  /** Jira jobs: the ticket, the kind of job, and the `jira` CLI profile (site) it's on. */
   jiraKey?: string;
   jiraMode?: string;
+  jiraProfile?: string;
   /** The owner's attachments that didn't come through, already listed ("`a.pdf` (over 50 MB)"). */
   missed?: string;
   /** Called as soon as the request exists, before its turn starts (GitHub ties its origin to it). */
@@ -327,6 +328,7 @@ export class Supervisor {
       solo: input.solo ? 1 : 0,
       jiraKey: input.jiraKey ?? null,
       jiraMode: input.jiraMode ?? null,
+      jiraProfile: input.jiraProfile ?? null,
       jiraPost: input.jiraKey ? 1 : 0,
     });
     input.onCreated?.(row);

@@ -32,7 +32,8 @@ import { PROTOCOL, REVISION, pickMessage } from "./shared/protocol.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.ts";
 import { stripMention } from "./shared/router.ts";
 import { JiraBridge } from "./jira/bridge.ts";
-import { JiraCli } from "./jira/cli.ts";
+import { JiraCli, jiraProfiles } from "./jira/cli.ts";
+import { JiraSites, migrateOldJobs } from "./jira/sites.ts";
 import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
 import { otherWork, plainHome } from "./worker/home.ts";
 import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
@@ -97,7 +98,19 @@ function githubApp(cfg: Config): GithubApp | undefined {
 }
 
 /** Wires the parts that are the same in both modes. */
-function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, secretForm = false, widgets = false, relayProtocol: number = PROTOCOL.speaks) {
+/**
+ * The `jira` CLI profiles Jira watches (none: Jira is off), worked out once at start: every profile
+ * the CLI has, or those in JIRA_PROFILE. A missing CLI, or one with no profiles, leaves Jira off
+ * with one log line.
+ */
+async function watchedJiraProfiles(cfg: Config): Promise<{ profiles: string[]; found: string[] }> {
+  if (!cfg.jira) return { profiles: [], found: [] };
+  const { profiles, all, note } = await jiraProfiles(cfg.jira.bin, cfg.jira.profiles);
+  if (note) log(`jira: ${note}`);
+  return { profiles: profiles.map((p) => p.name), found: all.map((p) => p.name) };
+}
+
+function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, jiraOn: { profiles: string[]; found: string[] }, secretForm = false, widgets = false, relayProtocol: number = PROTOCOL.speaks) {
   const retry = relayProtocol >= REVISION.retryButton;
   const store = new Store(cfg.dbPath);
   const gh = new GhCli(ghBin, undefined, cfg.github.account, githubApp(cfg), (msg, err) => log(msg, err));
@@ -107,7 +120,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
   // GitHub support (docs/GITHUB.md): its own tables in the same database, polled on its own timer.
   let github: GithubWatcher | null = null;
-  let jira: JiraBridge | null = null;
+  let jira: JiraSites | null = null;
   // Each integration's hooks (GitHub's, then Jira's), so both see every turn.
   const hooks = combineHooks(
     {
@@ -142,20 +155,33 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       answerForm: () => widgets && relayProtocol >= REVISION.answerForm,
     });
   }
-  // Jira (docs/JIRA.md): on when JIRA_PROFILE and JIRA_PROJECTS are set.
-  if (cfg.jira) {
-    jira = new JiraBridge({
-      config: cfg.jira,
-      jira: new JiraCli({ bin: cfg.jira.bin, profile: cfg.jira.profile }),
+  // Jira (docs/JIRA.md): on by default, one bridge per `jira` CLI profile (site), unless JIRA=off.
+  if (cfg.jira) migrateOldJobs(store, cfg.jira.profiles, jiraOn.found, (m) => log(m));
+  if (cfg.jira && jiraOn.profiles.length) {
+    const jcfg = cfg.jira;
+    jira = new JiraSites({
+      profiles: jiraOn.profiles,
       store,
-      supervisor,
       slack,
-      ownerId: () => identity().ownerId,
-      redact: !!cfg.relayUrl,
       widgets: () => widgets,
       otherWork: () => otherWork(store, Date.now(), widgets, retry),
-      // The GitHub card's CI and review line (its second line), shown on the Jira card too.
-      prLine: (id) => gstore?.watch(id)?.cardText?.split("\n")[1],
+      log: (m, e) => log(m, e),
+      make: (profile, opts) =>
+        new JiraBridge({
+          config: jcfg,
+          profile,
+          jira: new JiraCli({ bin: jcfg.bin, profile }),
+          store,
+          supervisor,
+          slack,
+          ownerId: () => identity().ownerId,
+          redact: !!cfg.relayUrl,
+          widgets: () => widgets,
+          otherWork: () => otherWork(store, Date.now(), widgets, retry),
+          // The GitHub card's CI and review line (its second line), shown on the Jira card too.
+          prLine: (id) => gstore?.watch(id)?.cardText?.split("\n")[1],
+          ...opts,
+        }),
     });
   }
   const worker = new Worker({
@@ -187,11 +213,16 @@ function startGithub(cfg: Config, github: GithubWatcher | null): void {
   polls.push(repeat(() => github.poll(), cfg.github.pollMs, { onError: (err) => log("GitHub poll failed", err) }));
 }
 
-/** Polls Jira on its own timer, so a slow Jira never holds up Slack replies. */
-function startJira(jira: JiraBridge | null, cfg: Config): void {
-  if (!jira || !cfg.jira) return;
-  polls.push(repeat(() => jira.poll(), cfg.jira.pollMs, { now: true, onError: (err) => log("Jira poll failed", err) }));
-  log(`jira on · ${[...cfg.jira.projects.keys()].join(", ")} · profile ${cfg.jira.profile}`);
+/**
+ * Polls Jira on its own timer, one per profile, so a slow Jira never holds up Slack replies and one
+ * site that fails never stops the others.
+ */
+function startJira(jira: JiraSites | null, cfg: Config): void {
+  if (!cfg.jira) return log("jira off (JIRA=off)");
+  if (!jira) return;
+  for (const b of jira.bridges) polls.push(repeat(() => b.poll(), cfg.jira.pollMs, { now: true, onError: (err) => log(`Jira poll (${b.profile}) failed`, err) }));
+  const projects = cfg.jira.projects.size ? [...cfg.jira.projects.keys()].join(", ") : "all projects";
+  log(`jira on for profiles ${jira.bridges.map((b) => b.profile).join(", ")} (${projects})`);
 }
 
 let shutdownHooks: Array<() => Promise<void> | void> = [];
@@ -204,6 +235,7 @@ function startPolling(supervisor: Supervisor, worker: Worker, ms: number): void 
 
 async function runRelayMode(cfg: Config): Promise<void> {
   const key = loadOrCreateKey(cfg.keyFile);
+  const jiraOn = pairOnly ? { profiles: [], found: [] } : await watchedJiraProfiles(cfg);
   let identity = { botUserId: "", ownerId: "" };
   let parts: ReturnType<typeof buildWorker> | null = null;
   let started = false;
@@ -231,7 +263,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       widgetsOn = !!hello.features.widgets;
       relayProtocol = hello.protocol;
       if (relayProtocol < PROTOCOL.speaks) log(`the relay speaks protocol ${relayProtocol} (this worker ${PROTOCOL.speaks}): newer buttons are left off until it's updated`);
-      parts = buildWorker(cfg, client, () => identity, !!hello.features.secretForm, widgetsOn, relayProtocol);
+      parts = buildWorker(cfg, client, () => identity, jiraOn, !!hello.features.secretForm, widgetsOn, relayProtocol);
       await parts.supervisor.recover();
       startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
@@ -280,7 +312,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };
   if (auth.user && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = auth.user;
   // Buttons, forms and the Home tab come from the relay; a standalone worker uses typed replies.
-  const { store, slack, supervisor, worker, github, jira } = buildWorker(cfg, transport, () => identity);
+  const { store, slack, supervisor, worker, github, jira } = buildWorker(cfg, transport, () => identity, await watchedJiraProfiles(cfg));
 
   // Channels where the owner is the only human count as DMs (re-checked every 10 minutes).
   const solo = new Map<string, { value: boolean; at: number }>();

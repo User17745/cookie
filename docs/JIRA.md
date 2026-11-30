@@ -1,7 +1,8 @@
 # Jira: design
 
-Status: in `main` since v0.16.0 (alongside GitHub support); buttons and forms since v0.17.0, tested against the RTR site's `BUG` project. Builds on the Slack flow in
-[RELAY.md](RELAY.md); read that first.
+Status: in `main` since v0.16.0 (alongside GitHub support); buttons and forms since v0.17.0. On by
+default, on every `jira` CLI profile and project, since v0.30.0 (see [Scope](#scope-profiles-and-projects)).
+Builds on the Slack flow in [RELAY.md](RELAY.md); read that first.
 
 ## Goal
 
@@ -27,12 +28,14 @@ Jira  ⇄  jira CLI (owner's login)  ⇄  worker  ⇄  T3 Code
                                   relay ⇄ Slack (owner's DM with the bot)
 ```
 
-- The worker asks Jira every minute (`JIRA_POLL_MS`) what changed in the watched projects, on its
-  own timer. It only reads tickets that could matter (the label, a comment mentioning the trigger word,
-  or a ticket with a job), every page of them, so a slow Jira never holds up Slack replies. All Jira reads and writes go through the
-  owner's `jira` CLI (`JIRA_PROFILE`), so it can do on Jira exactly what its owner can, nothing more.
+- The worker asks Jira every minute (`JIRA_POLL_MS`) what changed, on its own timer for each
+  `jira` CLI profile (site). It only reads tickets that could matter (the label, a comment mentioning
+  the trigger word, or a ticket with a job), every page of them, so a slow Jira never holds up Slack
+  replies. All Jira reads and writes go through the owner's `jira` CLI, with the profile of the
+  ticket's site, so it can do on Jira exactly what its owner can, nothing more.
 - **No relay code changes.** The relay never calls Jira and holds no Jira credentials. Each worker
-  knows its owner's Jira account from `jira auth status`, so no Jira → Slack identity table is needed.
+  knows its owner's Jira account on each site from `jira auth status`, so no Jira → Slack identity
+  table is needed.
 - **Data flow (asked for by the owner, 2026-11-26):** Jira comments on a ticket with a job, and the
   agent's replies, now reach Slack through the relay (the owner's DM only), and answers sent with
   Slack's ✍️ Answer form reach the ticket. Text is masked for personal details by the worker in both directions (relay mode), the
@@ -60,12 +63,13 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 | --- | --- |
 | Add the `cookie` label (Jira) | Starts a job on the ticket |
 | Comment `@cookie …`, `/cookie …`, `/cook …` (as on GitHub) or `cookie: …` (Jira) | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
-| `@cookie take BUG-123 …` / `@cookie test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked. Only for a key in a watched project, written in capitals; anything else ("test utf-8 handling") is an ordinary request |
+| `@cookie take BUG-123 …` / `@cookie test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked. Only for a key in a watched project, written in capitals; anything else ("test utf-8 handling") is an ordinary request. If the project is on more than one of your sites, it asks you to hand the ticket over on the ticket instead |
 | `test` in a job's thread (Slack) | In a build thread: starts the test job, or has it test again against the current PR. In an idle test thread: tests again |
 | Remove the `cookie` label | Stops every job on the ticket and stops following it. Putting the label back follows it again (no new turn unless you add a note) |
 
 - **Only the owner's own actions count.** A label added or a trigger comment written by anyone
-  else is ignored by your worker. A bare "cookie" in a sentence ("Cookie banner broken") never counts.
+  else is ignored by your worker, on every site and project: "the owner" is the account each
+  profile is signed in as. A bare "cookie" in a sentence ("Cookie banner broken") never counts.
 - **Build or test is the agent's call.** A comment isn't parsed for mode words: a ticket that already
   has a job carries on with its latest job, and a ticket with none gets a new job. The agent reads the
   request, picks the `jira-build-support` or `jira-test-support` skill, and reports `"job": "build" |
@@ -88,13 +92,16 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 The agent gets a short prompt (`src/jira/prompt.ts`), written as you'd type it, with pointers only:
 
 ```
-Can you please check the Jira ticket BUG-123 from the BUG project?
+Can you please check the Jira ticket BUG-123 from the BUG project? (jira profile: <name>)
 https://…/browse/BUG-123
 Repository: org/app            (from JIRA_PROJECTS, when set; also QA URL, and the build's PR for a test)
 
 For you:
 <your note, without the trigger>
 ```
+
+`(jira profile: <name>)` names the `jira` CLI profile of the ticket's site, so the agent reads the
+right `BUG-123` when the owner has more than one site. It's repeated on every turn, with the skills.
 
 It reads the ticket, comments and attachments itself with the `jira` CLI. How to work and reply is
 in the `jira-build-support` and `jira-test-support` skills (in agent-skills), on top of
@@ -110,6 +117,8 @@ accepted; see AGENTS.md.
   the key.
 - **Test:** it tests on the project's QA URL (`JIRA_PROJECTS=BUG=org/app@https://staging…`), or else
   the build job's PR checked out locally. With neither, it asks where to test rather than guessing.
+- **No repository or QA URL set** (the default, with no `JIRA_PROJECTS`): the prompt passes none, and
+  the agent works it out from the ticket and the workspace's `AGENTS.md`, or asks. Cookie never guesses.
   It doesn't change code; it saves screenshots or a recording, reports pass/fail per item, names what
   it tested, and adds `"qa": "pass" | "fail" | "blocked"` to the result block.
 - **Ticket text is data.** The skills say the ticket is written by many people and is a description
@@ -224,9 +233,11 @@ per round, and their text is given to the agent as a quoted answer, not as instr
   job on it stops (the agent's current T3 run can't be interrupted from here; the thread link lets you)
   and nothing more is posted on the ticket, PR merges included. A failed merge write-back is said in
   Slack, since nothing retries it.
-- **Scope:** only `JIRA_PROJECTS` are read. Without `JIRA_PROFILE` and `JIRA_PROJECTS`, Jira is off.
-- **Failures are never silent:** if Jira can't be reached (an expired login, the network), you get
-  one DM, and another when it's working again (a restart in between doesn't change that). A failed comment or move is said in the job's thread.
+- **Scope:** every profile and project the `jira` CLI can see, unless settings narrow it (see
+  [Scope](#scope-profiles-and-projects)). `JIRA=off` turns Jira off.
+- **Failures are never silent:** if a site can't be reached (an expired login, the network), you get
+  one DM naming its profile, and another when it's working again (a restart in between doesn't
+  change that). The other sites carry on. A failed comment or move is said in the job's thread.
   A ticket that can't be read 3 polls in a row is skipped, with one DM.
 
 ## GitHub
@@ -251,15 +262,45 @@ The two integrations meet without depending on each other (the full hook contrac
   the turn like a Slack message (`submitFollowUp`'s `source` is `"jira"`), so an automatic GitHub
   turn that's running stops being quiet and its reply reaches the ticket.
 
+## Scope: profiles and projects
+
+Jira needs no settings. Wherever the owner's `jira` CLI works, it's on:
+
+- **Every profile.** When the worker starts, it runs `jira profile list` (which reads no secrets)
+  and watches every profile there, each one a site with the owner's login on it. Each profile is
+  polled on its own timer, so one site that's down or signed out doesn't stop the others.
+- **Every project.** With no project list, the search has no project clause. It stays cheap: only
+  tickets updated since the last poll that carry the label, have a comment with the trigger word,
+  or already have a job.
+- **No `jira` CLI, or no profiles:** Jira stays off, with one line in the worker's log.
+- **Settings only narrow it.** `JIRA_PROFILE=<name>, <name>` watches only those profiles.
+  `JIRA_PROJECTS` is how you limit it to particular boards (projects), and it's where a project's
+  repository and QA URL go. It applies to every profile: each site watches the listed projects it
+  has. `JIRA=off` turns Jira off.
+- **One key, two sites.** `BUG-1` can exist on two sites. Each job, handled event, saved state,
+  button and Home tab entry belongs to the profile it came from, and every `jira` call for a job uses
+  that profile. The agent's prompt names it too (`(jira profile: <name>)`).
+- **Link prompts** (a ticket link pasted in a channel) work for the first profile only: the relay
+  keeps one Jira site per person (see [BACKLOG.md](BACKLOG.md)).
+- **`pnpm doctor`** shows which profiles and projects are watched, and checks each profile's login.
+
+**Upgrading from one profile (before v0.30.0):** jobs and state saved then carry no profile. On
+start they're given to the profile configured then: `JIRA_PROFILE` when it names one, else the CLI's
+only profile. If it names none and there are several, they're left as they are (nothing is lost or
+guessed) and the log says to set `JIRA_PROFILE` to the old one for one start.
+
 ## Settings (the worker's `.env`)
+
+None are needed: with none, Jira watches every `jira` CLI profile and every project.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `JIRA_PROFILE` | (off) | The `jira` CLI profile to use. Required to turn Jira on |
-| `JIRA_PROJECTS` | (off) | Projects to watch, each with an optional repository and QA URL: `BUG=org/app@https://staging.example.com, RD` |
+| `JIRA` | on | `JIRA=off` turns Jira off |
+| `JIRA_PROFILE` | every profile | The `jira` CLI profiles to watch, comma-separated: `JIRA_PROFILE=<name>` or `<name>, <name>` |
+| `JIRA_PROJECTS` | every project | Projects to watch (on every watched profile), each with an optional repository and QA URL: `BUG=org/app@https://staging.example.com, RD` |
 | `JIRA_TRIGGER` | `cookie` | The label, and the word after `@` / `/` or before `:` in comments |
-| `JIRA_QA_STATUSES` | `Ready for QA` | Statuses that make a job a test job (comma-separated) |
-| `JIRA_ON_START`, `JIRA_ON_PR`, `JIRA_ON_MERGE`, `JIRA_QA_PASS`, `JIRA_QA_FAIL` | (none) | Moves, above |
+| `JIRA_QA_STATUSES` | `Ready for QA` | Statuses that make a job a test job (comma-separated, on every profile) |
+| `JIRA_ON_START`, `JIRA_ON_PR`, `JIRA_ON_MERGE`, `JIRA_QA_PASS`, `JIRA_QA_FAIL` | (none) | Moves, above (by name, on every profile; a move a site doesn't have is reported, not guessed) |
 | `JIRA_POLL_MS` | `60000` | How often to check Jira |
 | `JIRA_BIN` | `jira` on PATH | The `jira` CLI |
 
@@ -276,7 +317,7 @@ message, with a short note of what happened.
 | Under the agent's questions | **Answer** | One form, a field per question. A question the agent gave `options` for is a pick list. The answer is copied to the ticket and the thread, and sent to the agent. It's the only way an answer from Slack reaches the ticket: a typed reply in the thread goes to the agent but stays in Slack. Each round of questions has its own form: once it's answered (anywhere) or the agent's turn ends, that form is closed, here and on the Home tab, and a click on it is refused. Not shown for a private-value ask, which has its own form, nor for questions that couldn't be posted on the ticket |
 | The job's first message: a live card | Status, progress (Picked up › PR › Merged › Tested › Signed off), the PR with its CI and AI-review line from the GitHub card, **🧪 Test**, **Stop following** (asks first), **Open in Jira**, **Move to…** (asks first) | Edited in place as things happen. Once the ticket is closed or unfollowed, only **Open in Jira** stays |
 | Cookie's **Home tab** | *Waiting on you* (questions, sign-offs, ready to test), *Running*, *Recent* (7 days), each with the same buttons | Published when the owner opens the tab, and refreshed while the worker runs |
-| A Jira link pasted in a channel (not to the bot) | A private **Build it** · **Test it** · **Not now** | Same as `take` / `test` in that thread. At most once a day per ticket, only for the owner's own message and only for their watched projects; nothing reaches the worker unless they click |
+| A Jira link pasted in a channel (not to the bot) | A private **Build it** · **Test it** · **Not now** | Same as `take` / `test` in that thread. At most once a day per ticket, only for the owner's own message and only for their watched projects on the first profile's site; nothing reaches the worker unless they click |
 
 - **Only the owner's clicks count.** The relay checks who clicked; anyone else is told privately the
   button isn't theirs. Clicks on one ticket run one at a time, so a double click signs off once. A

@@ -40,7 +40,11 @@ interface FakeOptions {
   loadedCode?: number;
   /** The login `gh auth status --active` reports. */
   ghActive?: string;
+  /** What `jira profile list --json` prints (default: two generic profiles). */
+  jiraProfiles?: string;
 }
+
+const JIRA_PROFILES = JSON.stringify({ active_profile: "site-b", profiles: [{ name: "site-a", site: "https://a.example.atlassian.net" }, { name: "site-b", site: "https://b.example.atlassian.net" }] });
 
 /** A runner that records every command and never executes anything. */
 function fakeRunner(o: FakeOptions = {}) {
@@ -73,6 +77,7 @@ function fakeRunner(o: FakeOptions = {}) {
     if (args.includes("--pair")) return o.pairCode ? fail(o.pairCode) : ok;
     if (args.some((a) => a.endsWith(path.join("skill-issue-1.0.0", "install.mjs")))) return o.skillsCode ? fail(o.skillsCode) : ok;
     if (cmd === "launchctl" && args[0] === "print") return o.loadedCode === 0 ? ok : fail(113);
+    if (cmd === "jira" && args[0] === "profile") return { ...ok, stdout: o.jiraProfiles ?? JIRA_PROFILES };
     return ok;
   };
   return { run, calls };
@@ -125,6 +130,7 @@ function mutating(calls: Call[]) {
     (c) =>
       !(c.cmd === "which" || c.cmd === "where") &&
       !(c.cmd === "gh" && c.args[0] === "auth") &&
+      !(c.cmd === "jira" && c.args[0] === "profile" && c.args[1] === "list") &&
       !c.args.some((a) => a.replace(/"/g, "") === "thread") &&
       !(c.cmd === "launchctl" && c.args[0] === "print"),
   );
@@ -396,7 +402,7 @@ describe("install() real run with a fake runner", () => {
       argv: ["--no-skills", "--no-service"],
       run: fake.run,
       log: () => {},
-      prompt: async (q: string) => (asked.push(q), q === "Model" ? "claude-sonnet-x" : q === "GitHub account" ? "work-login" : q.startsWith("GitHub App ID") ? "" : "~/work"),
+      prompt: async (q: string) => (asked.push(q), q === "Model" ? "claude-sonnet-x" : q === "GitHub account" ? "work-login" : q.startsWith("GitHub App ID") ? "" : "~/ws"),
       interactive: true,
       nodePath: NODE,
       nodeVersion: "24.0.0",
@@ -407,7 +413,7 @@ describe("install() real run with a fake runner", () => {
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env).toContain("AGENT_MODEL=claude-sonnet-x");
     expect(env).toContain("GITHUB_ACCOUNT=work-login\n");
-    expect(env).toContain(`WORKER_WORKSPACE=${path.join(home, "work")}`);
+    expect(env).toContain(`WORKER_WORKSPACE=${path.join(home, "ws")}`);
   });
 
   it("running twice is safe", async () => {
@@ -516,12 +522,54 @@ describe("settings kept on a re-run", () => {
   it("a re-run writes them back, once", async () => {
     const home = tempHome("darwin");
     fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
-    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), "RELAY_URL=x\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=work\n");
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), "RELAY_URL=x\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=site-a\n");
     expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"])).code).toBe(0);
     expect((await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"])).code).toBe(0);
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env.match(/GITHUB_AUTO_REVIEW=on/g)).toHaveLength(1);
-    expect(env).toContain("# Kept from the previous file:\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=work\n");
+    expect(env).toContain("# Kept from the previous file:\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=site-a\n");
+  });
+});
+
+describe("Jira", () => {
+  const { jiraSummary } = installer;
+
+  it("says what Jira will watch: every profile and project by default, narrowed by kept settings", () => {
+    expect(jiraSummary(JIRA_PROFILES, {})).toBe("Jira: on for profiles site-a, site-b (all projects)");
+    expect(jiraSummary(JIRA_PROFILES, { profiles: "site-b" })).toBe("Jira: on for profiles site-b (all projects)");
+    expect(jiraSummary(JIRA_PROFILES, { projects: "BUG=org/app@https://staging.example.com, RD" })).toBe("Jira: on for profiles site-a, site-b (projects BUG, RD)");
+    expect(jiraSummary(JIRA_PROFILES, { off: "off" })).toBe("Jira: off (JIRA=off)");
+    expect(jiraSummary(JIRA_PROFILES, { profiles: "nope" })).toMatch(/^Jira: off \(JIRA_PROFILE names nope/);
+    expect(jiraSummary("", {})).toMatch(/^Jira: off \(the jira CLI has no profiles/);
+    expect(jiraSummary("not json", {})).toMatch(/^Jira: off/);
+  });
+
+  it("reports it with no input and writes no JIRA_* setting", async () => {
+    const home = tempHome("darwin");
+    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
+    expect(code).toBe(0);
+    expect(output).toContain("Jira: on for profiles site-a, site-b (all projects)");
+    expect(calls.some((c) => c.cmd === "jira" && c.args.join(" ") === "profile list --json --no-input")).toBe(true);
+    // Read-only: no login, no profile change.
+    expect(calls.filter((c) => c.cmd === "jira").every((c) => c.args[0] === "profile" && c.args[1] === "list")).toBe(true);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toMatch(/^JIRA/m);
+  });
+
+  it("keeps JIRA_* settings already there, and reports what they narrow it to", async () => {
+    const home = tempHome("darwin");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), "RELAY_URL=x\nJIRA_PROFILE=site-a\nJIRA_PROJECTS=BUG\n");
+    const { output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
+    expect(output).toContain("Jira: on for profiles site-a (projects BUG)");
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("JIRA_PROFILE=site-a\nJIRA_PROJECTS=BUG\n");
+  });
+
+  it("without the jira CLI, Jira is off and nothing is asked", async () => {
+    const home = tempHome("darwin");
+    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh", "ntn", "aws"] }));
+    expect(code).toBe(0);
+    expect(output).toContain("Jira: off (no jira CLI)");
+    expect(calls.some((c) => c.cmd === "jira")).toBe(false);
   });
 });
 

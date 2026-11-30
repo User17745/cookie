@@ -158,7 +158,8 @@ Node 24+ runs the TypeScript directly, so there's no build step.
 | `src/runs/supervisor.ts` | Request lifecycle: queue, start, poll, progress, deliver, fail, recover |
 | `src/agent/t3.ts` | The only module that calls the `t3` CLI |
 | `src/jira/bridge.ts` | Jira jobs: polling, starting jobs, copying between the ticket and Slack, moves |
-| `src/jira/cli.ts` | The only module that calls the `jira` CLI |
+| `src/jira/sites.ts` | Jira on several `jira` CLI profiles (sites): one bridge each, and which one a job, button or `take` belongs to |
+| `src/jira/cli.ts` | The only module that calls the `jira` CLI; finds the profiles to watch |
 | `src/jira/events.ts`, `adf.ts`, `prompt.ts` | What counts as a Jira event; Jira's document format; the Jira prompt |
 | `src/agent/prompt.ts`, `result.ts` | The fixed prompt, and parsing of the agent's `reply-result` block |
 | `src/copy/` | Everything the bot says |

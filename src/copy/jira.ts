@@ -18,6 +18,8 @@ export const jiraLines = {
     `On it: ${key} is being worked on in ${permalink ? `<${permalink}|your DM with me>` : "your DM with me"}, where the ticket's comments are copied.`,
   alreadyRunning: (key: string, m: string, permalink: string | undefined, noted = false) =>
     `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}.${noted ? " I've passed your note to it." : ""}`,
+  whichSite: (key: string, profiles: string[]) =>
+    `${key.split("-")[0]} is on more than one of your Jira sites (jira profiles ${profiles.join(", ")}), so I haven't picked one. Hand ${key} over on the ticket itself (the label or a comment), or narrow JIRA_PROFILE.`,
   notFound: (key: string, why: string) => `I couldn't open ${key} in Jira: ${why}`,
   closed: (key: string, url: string, status: string) =>
     `${link(url, key)} is closed ("${status}"), so I didn't start. To work on it anyway, comment \`@${brand.handle}\` with what you need on it, or say \`take ${key}\` / \`test ${key}\` here.`,
@@ -69,8 +71,9 @@ export const jiraLines = {
   signedOff: (key: string, pass: boolean, extra: string[]) => `${pass ? "✅ Approved" : "↩️ Sent back"}: ${key}${extra.length ? ` · ${extra.join(" · ")}` : ""}.`,
   prMerged: (key: string, extra: string[], canTest: boolean) =>
     `🔀 Jira: noted the merge on ${key}${extra.length ? ` · ${extra.join(" · ")}` : ""}.${canTest ? " Reply `test` here once it's deployed to have it tested." : ""}`,
-  jiraDown: (why: string) => `⚠️ I can't reach Jira, so tickets handed to me aren't being picked up: ${why}\nCheck \`jira auth status\` on your machine. I'll say when it's working again.`,
-  jiraBack: "✅ Jira is reachable again; tickets are being picked up.",
+  jiraDown: (profile: string, why: string) =>
+    `⚠️ I can't reach Jira through the \`${profile}\` jira profile, so tickets handed to me there aren't being picked up: ${why}\nCheck \`jira auth status --profile ${profile}\` on your machine. I'll say when it's working again.`,
+  jiraBack: (profile: string) => `✅ Jira is reachable again through the \`${profile}\` jira profile; tickets there are being picked up.`,
   eventFailed: (key: string, why: string) => `⚠️ Something on ${key} couldn't be handled after 3 tries, so I've skipped it: ${why}`,
 
   // ---- Buttons and forms (docs/JIRA.md, "Buttons and forms") ----

@@ -40,8 +40,8 @@ export interface WorkerDeps {
   identity: () => { botUserId: string; ownerId: string };
   /** A new top-level DM within this long of the last one continues the same agent thread. 0: never. */
   dmSessionMs?: number;
-  /** The Jira integration, when it's turned on (docs/JIRA.md). */
-  jira?: JiraBridge | null;
+  /** The Jira integration, when it's turned on (docs/JIRA.md): src/jira/sites.ts, or one profile's bridge. */
+  jira?: Pick<JiraBridge, "slackCommand" | "startFromSlack"> | null;
   /** A one-word GitHub command in a conversation with a PR (pause, resume, rerun, ready): the reply, or null. */
   command?: (row: RequestRow, text: string) => Promise<string | null>;
   /** `stop` was said in a conversation (GitHub support pauses its automatic fixes). */

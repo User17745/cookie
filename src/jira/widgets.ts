@@ -50,12 +50,12 @@ export function failedChecks(report: string): string {
     .slice(0, 2000);
 }
 
-/** "Test now" and "Remind me in 1h" for a ticket that's ready for QA. */
-export function testWidget(rowId: string, key: string): Widget {
+/** "Test now" and "Remind me in 1h" for a ticket that's ready for QA (both refer to the job, which knows its site). */
+export function testWidget(rowId: string): Widget {
   return {
     buttons: [
       { action: "jira_test", label: "🧪 Test now", ref: rowId, style: "primary" },
-      { action: "jira_remind", label: "⏰ Remind me in 1h", ref: key },
+      { action: "jira_remind", label: "⏰ Remind me in 1h", ref: rowId },
     ],
   };
 }
@@ -106,7 +106,7 @@ export function card(c: CardInput): { text: string; widget: Widget } {
         {
           action: "jira_unfollow",
           label: "Stop following",
-          ref: key,
+          ref: row.id,
           confirm: { title: `Stop following ${key}?`, text: "Running work stops, and nothing more goes on the ticket. Put the label back to follow it again.", yes: "Stop following" },
         },
       ],
@@ -116,7 +116,7 @@ export function card(c: CardInput): { text: string; widget: Widget } {
             menu: {
               action: "jira_move" as const,
               placeholder: "Move to…",
-              ref: key,
+              ref: row.id,
               options: c.moves.map((m) => ({ label: m, value: m })),
               confirm: { title: `Move ${key}?`, text: "The ticket moves now, in Jira.", yes: "Move it" },
             },

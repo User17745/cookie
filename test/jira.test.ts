@@ -2,210 +2,19 @@ import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { adfToText, toAdf, type AdfDoc } from "../src/jira/adf.ts";
+import { adfToText, toAdf } from "../src/jira/adf.ts";
 import { afterTrigger, eventsFor, isQaStatus, parseInstruction } from "../src/jira/events.ts";
 import { JiraBridge } from "../src/jira/bridge.ts";
 import { buildTicketPrompt, jiraRules } from "../src/jira/prompt.ts";
-import type { JiraComment, JiraIssue, JiraPort, JiraTransition, JiraUser } from "../src/jira/cli.ts";
+import type { JiraComment, JiraIssue, JiraTransition, JiraUser } from "../src/jira/cli.ts";
 import { JiraCli, toIssue } from "../src/jira/cli.ts";
 import { loadConfig, parseJiraProjects, type JiraConfig } from "../src/config.ts";
-import { Supervisor, type SlackPort } from "../src/runs/supervisor.ts";
+import { Supervisor } from "../src/runs/supervisor.ts";
 import { Store } from "../src/store/db.ts";
-import type { StartOptions, T3Port, ThreadView } from "../src/agent/t3.ts";
 import { parseAgentReply } from "../src/agent/result.ts";
 import { brand } from "../src/brand.ts";
-import type { HomeSpec, Widget } from "../src/slack/widgets.ts";
-
-const OWNER: JiraUser = { accountId: "acc-owner", displayName: "Abhishek" };
-const REPORTER: JiraUser = { accountId: "acc-rep", displayName: "Priya" };
-const OTHER: JiraUser = { accountId: "acc-other", displayName: "Ravi" };
-const T0 = Date.parse("2026-11-26T10:00:00Z");
-const iso = (ms: number) => new Date(ms).toISOString();
-
-// ---- Fakes ---------------------------------------------------------------------------------
-
-class FakeJira implements JiraPort {
-  issues = new Map<string, JiraIssue>();
-  commentsBy = new Map<string, JiraComment[]>();
-  posted: Array<{ key: string; body: AdfDoc; id: string }> = [];
-  moves: Array<{ key: string; to: string }> = [];
-  uploads: Array<{ key: string; files: string[] }> = [];
-  transitionsList: JiraTransition[] = [
-    { id: "21", name: "In Progress", to: "In Progress" },
-    { id: "2", name: "Development Done", to: "Development Done" },
-    { id: "4", name: "Ready for  QA", to: "Ready for QA" },
-    { id: "31", name: "Tested and Closed", to: "Tested and Closed" },
-    { id: "11", name: "To Do-Bugs and Development", to: "To Do-Bugs and Development" },
-  ];
-  down: Error | null = null;
-  failComments = new Set<string>();
-  failTransition = false;
-  #n = 1000;
-  now: () => number;
-  constructor(now: () => number) {
-    this.now = now;
-  }
-
-  add(key: string, over: Partial<JiraIssue> = {}): JiraIssue {
-    const issue: JiraIssue = {
-      key,
-      summary: "Login button does nothing",
-      status: "To Do-Bugs and Development",
-      statusCategory: "new",
-      issueType: "Bug",
-      labels: [],
-      reporter: REPORTER,
-      description: toAdf("Steps: tap Login. Expected: home screen. Actual: nothing."),
-      attachments: [],
-      histories: [],
-      ...over,
-    };
-    this.issues.set(key, issue);
-    this.commentsBy.set(key, this.commentsBy.get(key) ?? []);
-    return issue;
-  }
-  label(key: string, by: JiraUser, add = true) {
-    const i = this.issues.get(key)!;
-    i.histories.push({ id: String(++this.#n), author: by, created: iso(this.now()), items: [{ field: "labels", from: add ? "" : "cookie", to: add ? "cookie" : "" }] });
-  }
-  move(key: string, to: string, by: JiraUser, category = "indeterminate") {
-    const i = this.issues.get(key)!;
-    i.histories.push({ id: String(++this.#n), author: by, created: iso(this.now()), items: [{ field: "status", from: i.status, to }] });
-    i.status = to;
-    i.statusCategory = category;
-  }
-  say(key: string, by: JiraUser, text: string, restricted = false): string {
-    const id = String(++this.#n);
-    this.commentsBy.get(key)!.push({ id, author: by, created: iso(this.now()), body: toAdf(text), ...(restricted ? { restricted: true } : {}) });
-    return id;
-  }
-  text(i = -1): string {
-    return adfToText(this.posted.at(i)!.body);
-  }
-
-  async me() {
-    if (this.down) throw this.down;
-    return { ...OWNER, site: "https://example.atlassian.net" };
-  }
-  async updatedIssues() {
-    if (this.down) throw this.down;
-    return [...this.issues.values()].map((i) => structuredClone(i));
-  }
-  async issue(key: string) {
-    const i = this.issues.get(key);
-    if (!i) throw new Error("Issue does not exist");
-    return structuredClone(i);
-  }
-  async comments(key: string) {
-    if (this.failComments.has(key)) throw new Error("500 from Jira");
-    return structuredClone(this.commentsBy.get(key) ?? []);
-  }
-  async transitions() {
-    return this.transitionsList;
-  }
-  async transition(key: string, id: string) {
-    if (this.failTransition) throw new Error("transition refused");
-    const t = this.transitionsList.find((x) => x.id === id)!;
-    this.moves.push({ key, to: t.to });
-    this.move(key, t.to, OWNER);
-  }
-  async comment(key: string, body: AdfDoc) {
-    const id = String(++this.#n);
-    this.posted.push({ key, body, id });
-    this.commentsBy.get(key)!.push({ id, author: OWNER, created: iso(this.now()), body });
-    return id;
-  }
-  async upload(key: string, files: string[]) {
-    this.uploads.push({ key, files });
-  }
-}
-
-interface Post {
-  channel: string;
-  threadTs: string | null;
-  text: string;
-  ts: string;
-  widget?: Widget;
-}
-
-class FakeSlack implements SlackPort {
-  posts: Post[] = [];
-  updates: Array<{ channel: string; ts: string; text: string; widget?: Widget }> = [];
-  homes: HomeSpec[] = [];
-  watched: Array<{ site: string; projects: string[] }> = [];
-  #n = 0;
-  async post(channel: string, threadTs: string | null, text: string, opts: { broadcast?: boolean; footer?: string; widget?: Widget } = {}) {
-    const ts = `${1_700_000_000 + ++this.#n}.000100`;
-    this.posts.push({ channel, threadTs, text, ts, ...(opts.widget ? { widget: opts.widget } : {}) });
-    return ts;
-  }
-  async update(channel: string, ts: string, text: string, widget?: Widget) {
-    this.updates.push({ channel, ts, text, ...(widget ? { widget } : {}) });
-  }
-  async publishHome(home: HomeSpec) {
-    this.homes.push(home);
-  }
-  async watchLinks(site: string, projects: string[]) {
-    this.watched.push({ site, projects });
-  }
-  /** The latest post with buttons. */
-  withWidget(): Post | undefined {
-    return [...this.posts].reverse().find((p) => p.widget);
-  }
-  /** The latest version of a message (its last edit, or the post). */
-  current(ts: string): { text: string; widget?: Widget } | undefined {
-    return [...this.updates].reverse().find((u) => u.ts === ts) ?? this.posts.find((p) => p.ts === ts);
-  }
-  async remove() {}
-  async upload() {}
-  async openDm() {
-    return "D0OWNER1";
-  }
-  async permalink(_c: string, ts: string) {
-    return `https://slack.example/archives/D0OWNER1/p${ts.replace(".", "")}`;
-  }
-  async userName() {
-    return "Abhishek";
-  }
-  inThread(ts: string): string[] {
-    return this.posts.filter((p) => p.threadTs === ts).map((p) => p.text);
-  }
-  last(): string {
-    return this.posts.at(-1)?.text ?? "";
-  }
-}
-
-class FakeT3 implements T3Port {
-  started: Array<{ prompt: string; threadId: string }> = [];
-  sent: Array<{ threadId: string; prompt: string }> = [];
-  views = new Map<string, ThreadView>();
-  async ensureProject() {}
-  async start(_dir: string, prompt: string, _opts: StartOptions = {}) {
-    const threadId = `t${this.started.length + 1}`;
-    this.started.push({ prompt, threadId });
-    this.views.set(threadId, { threadId, status: "running", latestRunId: null, pendingRequestCount: 0, messages: [] });
-    return { threadId };
-  }
-  async send(threadId: string, prompt: string) {
-    this.sent.push({ threadId, prompt });
-    this.views.get(threadId)!.status = "running";
-  }
-  async ask() {
-    return "QUEUE";
-  }
-  async show(threadId: string) {
-    return structuredClone(this.views.get(threadId)!);
-  }
-  finish(threadId: string, runId: string, text: string) {
-    const v = this.views.get(threadId)!;
-    v.status = "completed";
-    v.latestRunId = runId;
-    v.model = "claude-opus-5-5";
-    v.messages = [{ role: "assistant", runId, text }];
-  }
-}
-
-const result = (obj: object) => `\n\n\`\`\`json reply-result\n${JSON.stringify(obj)}\n\`\`\``;
+import { FakeJira, FakeSlack, FakeT3, OTHER, OWNER, REPORTER, T0, iso, result } from "./fixtures/jira.ts";
+import type { Widget } from "../src/slack/widgets.ts";
 
 // ---- Pure parts ------------------------------------------------------------------------------
 
@@ -323,7 +132,7 @@ describe("JiraCli", () => {
       const page = calls.length;
       return JSON.stringify(page === 1 ? { issues: [{ key: "BUG-1", fields: {} }], nextPageToken: "p2" } : { issues: [{ key: "BUG-2", fields: {} }], isLast: true });
     };
-    const cli = new JiraCli({ bin: "jira", profile: "work", run });
+    const cli = new JiraCli({ bin: "jira", profile: "site-a", run });
     const issues = await cli.updatedIssues(["BUG"], 12.5, { words: ["cookie", "cook"], label: "cookie", keys: ["BUG-9"] });
     expect(issues.map((i) => i.key)).toEqual(["BUG-1", "BUG-2"]);
     expect(calls[0]!.body.jql).toBe('project in ("BUG") AND updated >= -13m AND (labels = "cookie" OR comment ~ "cookie" OR comment ~ "cook" OR key in (BUG-9)) ORDER BY updated ASC');
@@ -332,9 +141,9 @@ describe("JiraCli", () => {
 });
 
 describe("jira config", () => {
-  it("is off without settings and needs both", () => {
-    expect(loadConfig({ RELAY_URL: "r" }).jira).toBeUndefined();
-    expect(() => loadConfig({ RELAY_URL: "r", JIRA_PROFILE: "work" })).toThrow(/JIRA_PROJECTS/);
+  it("is on with no settings: every profile and every project", () => {
+    expect(loadConfig({ RELAY_URL: "r" }).jira).toMatchObject({ profiles: [], projects: new Map() });
+    expect(loadConfig({ RELAY_URL: "r", JIRA_PROFILE: "site-a" }).jira).toMatchObject({ profiles: ["site-a"], projects: new Map() });
   });
 
   it("reads projects with a repository and a QA URL", () => {
@@ -342,14 +151,14 @@ describe("jira config", () => {
     expect(p.get("BUG")).toEqual({ repo: "org/app", qaUrl: "https://staging.example.com" });
     expect(p.get("RD")).toEqual({});
     expect(() => parseJiraProjects("bug")).toThrow(/project key/);
-    const c = loadConfig({ RELAY_URL: "r", JIRA_PROFILE: "work", JIRA_PROJECTS: "BUG", JIRA_ON_PR: "Development Done" }).jira!;
-    expect(c).toMatchObject({ profile: "work", trigger: brand.name.toLowerCase(), qaStatuses: ["Ready for QA"], moves: { pr: "Development Done" }, pollMs: 60_000 });
+    const c = loadConfig({ RELAY_URL: "r", JIRA_PROFILE: "site-a", JIRA_PROJECTS: "BUG", JIRA_ON_PR: "Development Done" }).jira!;
+    expect(c).toMatchObject({ profiles: ["site-a"], trigger: brand.name.toLowerCase(), qaStatuses: ["Ready for QA"], moves: { pr: "Development Done" }, pollMs: 60_000 });
   });
 });
 
 describe("ticket prompt", () => {
   const ctx = { requestId: "r1", ownerId: "U1", ownerName: "Abhishek", channelKind: "dm" as const, outputsDir: "/out", messages: [] };
-  const base = { key: "BUG-1", url: "https://x/browse/BUG-1", instruction: "" };
+  const base = { key: "BUG-1", profile: "site-a", url: "https://x/browse/BUG-1", instruction: "" };
 
   it("never names the bot or the owner", () => {
     for (const mode of ["build", "test", undefined] as const) {
@@ -364,7 +173,7 @@ describe("ticket prompt", () => {
   it("is a short ask with pointers, not the ticket's content", () => {
     const p = buildTicketPrompt({ ...base, instruction: "please re-test; the tab title counts" }, ctx);
     expect(p.split("\n").slice(0, 5)).toEqual([
-      "Can you please check the Jira ticket BUG-1 from the BUG project?",
+      "Can you please check the Jira ticket BUG-1 from the BUG project? (jira profile: site-a)",
       "https://x/browse/BUG-1",
       "",
       "For you:",
@@ -382,7 +191,7 @@ describe("ticket prompt", () => {
   });
 
   it("names both Jira skills on every turn, so the agent picks the job", () => {
-    expect(jiraRules("BUG-1")).toEqual(["This conversation is about the Jira ticket BUG-1. Use the 'jira-build-support' or 'jira-test-support' skill, whichever fits the request."]);
+    expect(jiraRules("BUG-1", "site-a")).toEqual(["This conversation is about the Jira ticket BUG-1 (jira profile: site-a). Use the 'jira-build-support' or 'jira-test-support' skill, whichever fits the request."]);
   });
 
   it("reads a QA verdict from the result block", () => {
@@ -430,7 +239,7 @@ describe("JiraBridge", () => {
       hooks,
       log: () => {},
     });
-    bridge = new JiraBridge({ config, jira, store, supervisor: sup, slack, ownerId: () => "U0OWNER1", redact, now: () => now, log: () => {}, widgets: () => widgetsOn, prLine: () => prLine });
+    bridge = new JiraBridge({ config, profile: "site-a", jira, store, supervisor: sup, slack, ownerId: () => "U0OWNER1", redact, now: () => now, log: () => {}, widgets: () => widgetsOn, prLine: () => prLine });
     Object.assign(hooks, bridge.hooks());
   };
 
@@ -444,7 +253,7 @@ describe("JiraBridge", () => {
     store = new Store(":memory:", () => now);
     prState = null;
     config = {
-      profile: "work",
+      profiles: ["site-a"],
       bin: "jira",
       projects: new Map([["BUG", { repo: "org/app" }]]),
       trigger: "cookie",
@@ -462,7 +271,7 @@ describe("JiraBridge", () => {
   const handOver = async () => {
     jira.label("BUG-1", OWNER);
     await bridge.poll();
-    return store.findByJira("BUG-1")!;
+    return store.jira("site-a").findByJira("BUG-1")!;
   };
   /** The agent finishes its current turn on thread `t` with this reply. */
   const agentSays = async (t: string, run: string, text: string) => {
@@ -529,11 +338,11 @@ describe("JiraBridge", () => {
       throw new Error("Slack is down");
     };
     await bridge.poll();
-    expect(store.findByJira("BUG-1")).toBeUndefined();
+    expect(store.jira("site-a").findByJira("BUG-1")).toBeUndefined();
     slack.openDm = openDm;
     now += 60_000;
     await bridge.poll();
-    expect(store.findByJira("BUG-1")).toBeDefined();
+    expect(store.jira("site-a").findByJira("BUG-1")).toBeDefined();
     expect(t3.started).toHaveLength(1);
   });
 
@@ -683,7 +492,7 @@ describe("JiraBridge", () => {
     const build = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
     expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
-    const test = store.findByJira("BUG-1", "test")!;
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
     expect(test.id).not.toBe(build.id);
     expect(t3.started).toHaveLength(2);
     expect(t3.started[1]!.prompt).toContain("Can you please test the Jira ticket BUG-1");
@@ -751,7 +560,7 @@ describe("JiraBridge", () => {
   it("a comment carries on the latest job (a test job stays a test job)", async () => {
     jira.say("BUG-1", OWNER, "@cookie test");
     await bridge.poll();
-    const test = store.findByJira("BUG-1")!;
+    const test = store.jira("site-a").findByJira("BUG-1")!;
     expect(t3.started[0]!.prompt).toContain("For you:\ntest");
     await agentSays("t1", "run:1", `- a: fail${result({ status: "done", job: "test", qa: "fail" })}`);
     expect(store.get(test.id)!.jiraMode).toBe("test");
@@ -923,7 +732,7 @@ describe("JiraBridge", () => {
     const build = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
     await bridge.slackCommand(store.get(build.id)!, "test");
-    const test = store.findByJira("BUG-1", "test")!;
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
     await agentSays("t2", "run:1", `- Login: fail${result({ status: "done", qa: "fail" })}`);
     const post = slack.post.bind(slack);
     let told!: () => void;
@@ -1018,7 +827,7 @@ describe("JiraBridge", () => {
     const build = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
     await bridge.slackCommand(store.get(build.id)!, "test");
-    const test = store.findByJira("BUG-1", "test")!;
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
     await agentSays("t2", "run:1", `- Login on iPad: fail, the button is hidden${result({ status: "done", qa: "fail" })}`);
     await bridge.slackCommand(store.get(test.id)!, "send back: also check the iPad layout");
     expect(jira.text()).toContain("Reason: also check the iPad layout");
@@ -1079,12 +888,12 @@ describe("JiraBridge", () => {
     jira.label("BUG-1", OWNER);
     jira.label("BUG-2", OWNER);
     await bridge.poll();
-    expect(store.findByJira("BUG-2")).toBeDefined();
-    expect(store.findByJira("BUG-1")).toBeUndefined();
+    expect(store.jira("site-a").findByJira("BUG-2")).toBeDefined();
+    expect(store.jira("site-a").findByJira("BUG-1")).toBeUndefined();
     jira.failComments.clear();
     now += 60_000;
     await bridge.poll();
-    expect(store.findByJira("BUG-1")).toBeDefined();
+    expect(store.jira("site-a").findByJira("BUG-1")).toBeDefined();
   });
 
   it("a failed move is reported, and someone's later move to that status is still announced", async () => {
@@ -1144,7 +953,7 @@ describe("JiraBridge", () => {
     jira.label("BUG-1", OWNER, false);
     jira.label("BUG-1", OWNER);
     await bridge.poll();
-    expect(store.jiraState("unwatched:BUG-1")).toBe("1");
+    expect(store.jira("site-a").jiraState("unwatched:BUG-1")).toBe("1");
   });
 
   it("masks personal details in Jira comments before they go to Slack", async () => {
@@ -1162,7 +971,7 @@ describe("JiraBridge", () => {
     const build = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
     await bridge.slackCommand(store.get(build.id)!, "test");
-    const test = store.findByJira("BUG-1", "test")!;
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
     await agentSays("t2", "run:1", `pass${result({ status: "done", qa: "pass" })}`);
     await bridge.slackCommand(store.get(build.id)!, "test"); // re-test starts
     const moves = jira.moves.length;
@@ -1184,7 +993,7 @@ describe("JiraBridge", () => {
 
   it("an answer copied to the ticket reaches the agent even when Slack refuses the lines after it", async () => {
     await bridge.startFromSlack("take BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
-    const row = store.findByJira("BUG-1")!;
+    const row = store.jira("site-a").findByJira("BUG-1")!;
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     // Slack is unreachable for the job's thread: the receipt, the start move's line and anything the
     // follow-up posts all fail, as they would while the worker hands the answer on.
@@ -1245,7 +1054,7 @@ describe("JiraBridge", () => {
     expect(await bridge.slackCommand(store.get(build.id)!, "approve")).toBe("refused");
     expect(slack.last()).toContain("Reply `test` here");
     await bridge.slackCommand(store.get(build.id)!, "test");
-    const test = store.findByJira("BUG-1", "test")!;
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
     await agentSays("t2", "run:1", `pass${result({ status: "done", qa: "pass" })}`);
     expect(await bridge.slackCommand(store.get(build.id)!, "approve")).toBe("refused");
     expect(slack.posts.at(-1)).toMatchObject({ threadTs: build.threadTs });
@@ -1272,7 +1081,7 @@ describe("JiraBridge", () => {
     now += 60_000;
     jira.say("BUG-1", OWNER, "@cookie test check the iPad too");
     await bridge.poll();
-    const test = store.findByJira("BUG-1", "test")!;
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
     expect(t3.sent.at(-1)).toMatchObject({ threadId: "t2" });
     expect(t3.sent.at(-1)!.prompt).toContain("For you (on the Jira ticket BUG-1):\ntest check the iPad too");
     // The old result can't be signed off while the agent works on it.
@@ -1315,11 +1124,11 @@ describe("JiraBridge", () => {
     it("is retried on the next poll", async () => {
       const restore = failingFirst();
       await bridge.poll();
-      expect(store.findByJira("BUG-1")).toBeUndefined();
+      expect(store.jira("site-a").findByJira("BUG-1")).toBeUndefined();
       restore();
       now += 60_000;
       await bridge.poll();
-      expect(store.findByJira("BUG-1")).toBeDefined();
+      expect(store.jira("site-a").findByJira("BUG-1")).toBeDefined();
       expect(t3.started).toHaveLength(1);
     });
 
@@ -1330,7 +1139,7 @@ describe("JiraBridge", () => {
         now += 60_000;
       }
       expect(slack.posts.filter((p) => p.text.includes("couldn't be handled after 3 tries"))).toHaveLength(1);
-      expect(store.findByJira("BUG-1")).toBeUndefined();
+      expect(store.jira("site-a").findByJira("BUG-1")).toBeUndefined();
     });
   });
 
@@ -1353,7 +1162,7 @@ describe("JiraBridge", () => {
     await sup.tick();
     expect(store.get(build.id)!.prState).toBe("MERGED");
     await bridge.slackCommand(store.get(build.id)!, "test");
-    const test = store.findByJira("BUG-1", "test")!;
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
     await agentSays("t2", "run:1", `- staging: fail${result({ status: "done", qa: "fail" })}`);
     await bridge.slackCommand(store.get(test.id)!, "send back");
     expect(t3.sent.at(-1)!.prompt).toContain("The earlier PR is already merged: https://github.com/org/app/pull/7");
@@ -1363,7 +1172,7 @@ describe("JiraBridge", () => {
     expect(jira.moves.length).toBe(moves);
     // A new PR does, and its merge moves the ticket to QA.
     await sup.submitFollowUp(store.get(build.id)!, owner, ["open the new PR"]);
-    store.setJiraState(`sentBack:${build.id}`, "1");
+    store.jira("site-a").setJiraState(`sentBack:${build.id}`, "1");
     await agentSays("t1", "run:3", `New PR.${result({ status: "done", prUrl: "https://github.com/org/app/pull/9" })}`);
     expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Development Done" });
     prState = "MERGED";
@@ -1412,7 +1221,7 @@ describe("JiraBridge", () => {
     now += 60_000;
     jira.say("BUG-1", OWNER, "@cookie test");
     await bridge.poll();
-    expect(store.findByJira("BUG-1")!.id).toBe(build.id);
+    expect(store.jira("site-a").findByJira("BUG-1")!.id).toBe(build.id);
     expect(t3.started).toHaveLength(2);
   });
 
@@ -1425,7 +1234,7 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("still working");
     await bridge.onAction({ action: "jira_take", ref: "test:BUG-1:C0TEAM01:1700000000.000001" });
     expect(slack.posts.filter((p) => p.channel === "C0TEAM01" && p.text.includes("still working"))).toHaveLength(2);
-    expect(store.findByJira("BUG-1", "test")).toBeUndefined();
+    expect(store.jira("site-a").findByJira("BUG-1", "test")).toBeUndefined();
     expect(t3.started).toHaveLength(1);
   });
 
@@ -1445,7 +1254,7 @@ describe("JiraBridge", () => {
     now += 10 * 60_000;
     await sup.tick();
     await bridge.slackCommand(store.get(build.id)!, "test");
-    const test = store.findByJira("BUG-1", "test")!;
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
     await agentSays("t2", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
     await bridge.slackCommand(store.get(test.id)!, "send back");
     await agentSays("t1", "run:2", `Pushed to the old branch.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
@@ -1455,7 +1264,7 @@ describe("JiraBridge", () => {
   it("`take` from Slack works on the ticket in the DM and points there", async () => {
     const origin = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
     expect(await bridge.startFromSlack("take BUG-1 start with the iOS app", origin)).toBe(true);
-    const row = store.findByJira("BUG-1")!;
+    const row = store.jira("site-a").findByJira("BUG-1")!;
     expect(row.channel).toBe("D0OWNER1");
     expect(t3.started[0]!.prompt).toContain("Can you please work on the Jira ticket BUG-1 from the BUG project?");
     expect(t3.started[0]!.prompt).toContain("For you:\nstart with the iOS app");
@@ -1475,7 +1284,7 @@ describe("JiraBridge", () => {
     const b = { channel: "C0TEAM02", threadTs: "1700000000.000002" };
     // Both arrive before either has read the ticket from Jira.
     await Promise.all([bridge.startFromSlack("take BUG-1", a), bridge.startFromSlack("take BUG-1 also cover tablets", b)]);
-    expect(store.jiraJobs("BUG-1")).toHaveLength(1);
+    expect(store.jira("site-a").jiraJobs("BUG-1")).toHaveLength(1);
     expect(t3.started).toHaveLength(1);
     expect(slack.posts.filter((p) => p.channel === "D0OWNER1" && p.threadTs === null)).toHaveLength(1);
     expect(slack.posts.filter((p) => p.channel === b.channel).map((p) => p.text).join("\n")).toContain("already has a build job");
@@ -1487,7 +1296,7 @@ describe("JiraBridge", () => {
     jira.say("BUG-1", OWNER, "@cookie start with the iOS app");
     // The poll reads the comment while the Slack `take` is still starting its job.
     await Promise.all([bridge.poll(), bridge.startFromSlack("take BUG-1", a)]);
-    expect(store.jiraJobs("BUG-1")).toHaveLength(1);
+    expect(store.jira("site-a").jiraJobs("BUG-1")).toHaveLength(1);
     expect(t3.started).toHaveLength(1);
     expect(slack.posts.filter((p) => p.channel === "D0OWNER1" && p.threadTs === null)).toHaveLength(1);
     expect(t3.sent.at(-1)!.prompt).toContain("start with the iOS app");
@@ -1505,7 +1314,7 @@ describe("JiraBridge", () => {
     jira.label("BUG-1", OWNER);
     await bridge.poll();
     expect(await late).toBe(true);
-    expect(store.jiraJobs("BUG-1")).toHaveLength(1);
+    expect(store.jira("site-a").jiraJobs("BUG-1")).toHaveLength(1);
     expect(t3.started).toHaveLength(1);
     expect(slack.posts.filter((p) => p.channel === a.channel).map((p) => p.text).join("\n")).toContain("already has a build job");
     expect(t3.sent.at(-1)!.prompt).toContain("also cover tablets");
@@ -1517,7 +1326,7 @@ describe("JiraBridge", () => {
     const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
     const [here] = await Promise.all([bridge.slackCommand(store.get(build.id)!, "test"), bridge.startFromSlack("test BUG-1 try the dark theme", a)]);
     expect(here).toBe("done");
-    expect(store.jiraJobs("BUG-1").filter((r) => r.jiraMode === "test")).toHaveLength(1);
+    expect(store.jira("site-a").jiraJobs("BUG-1").filter((r) => r.jiraMode === "test")).toHaveLength(1);
     expect(t3.started).toHaveLength(2);
     // The second finds the first one's test job running.
     expect(slack.posts.filter((p) => p.channel === a.channel).map((p) => p.text)).toContain("A test is running; wait for its result.");
@@ -1529,7 +1338,7 @@ describe("JiraBridge", () => {
     const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
     const [, here] = await Promise.all([bridge.startFromSlack("test BUG-1", a), bridge.slackCommand(store.get(build.id)!, "test")]);
     expect(here).toBe("refused");
-    expect(store.jiraJobs("BUG-1").filter((r) => r.jiraMode === "test")).toHaveLength(1);
+    expect(store.jira("site-a").jiraJobs("BUG-1").filter((r) => r.jiraMode === "test")).toHaveLength(1);
     expect(t3.started).toHaveLength(2);
     expect(slack.inThread(build.threadTs!)).toContain("A test is running; wait for its result.");
   });
@@ -1580,7 +1389,7 @@ describe("JiraBridge", () => {
       const build = await handOver();
       await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
       await bridge.slackCommand(store.get(build.id)!, "test");
-      const test = store.findByJira("BUG-1", "test")!;
+      const test = store.jira("site-a").findByJira("BUG-1", "test")!;
       await agentSays("t2", "run:1", `${report}${result({ status: "done", qa })}`);
       return { build, test };
     };
@@ -1696,7 +1505,7 @@ describe("JiraBridge", () => {
       expect(again.text).toContain("Reminder: <");
       expect(again.threadTs).toBe(build.threadTs);
       await bridge.onAction({ action: "jira_test", ref: again.widget!.buttons![0]!.ref });
-      expect(store.findByJira("BUG-1", "test")).toBeTruthy();
+      expect(store.jira("site-a").findByJira("BUG-1", "test")).toBeTruthy();
       expect(slack.current(again.ts)!.text).toContain("Testing started");
     });
 
@@ -1742,7 +1551,7 @@ describe("JiraBridge", () => {
       await sup.tick();
       await bridge.onAction({ action: "jira_remind", ref: "BUG-1" });
       expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
-      const test = store.findByJira("BUG-1", "test")!;
+      const test = store.jira("site-a").findByJira("BUG-1", "test")!;
       await agentSays("t2", "run:1", `- Login works: pass${result({ status: "done", qa: "pass" })}`);
       now += 61 * 60_000;
       await bridge.poll();
@@ -1941,7 +1750,7 @@ describe("JiraBridge", () => {
 
     it("a pasted-link prompt's Build it starts a job from that thread", async () => {
       await bridge.onAction({ action: "jira_take", ref: "build:BUG-1:C0TEAM01:1700000000.000001" });
-      const row = store.findByJira("BUG-1")!;
+      const row = store.jira("site-a").findByJira("BUG-1")!;
       expect(row.jiraMode).toBe("build");
       expect(slack.posts.some((p) => p.channel === "C0TEAM01" && p.text.includes("On it: BUG-1"))).toBe(true);
     });

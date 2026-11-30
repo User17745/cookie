@@ -76,6 +76,8 @@ export interface RequestRow {
   /** Jira jobs (docs/JIRA.md): the ticket, and whether it's a build or a test job. */
   jiraKey: string | null;
   jiraMode: string | null;
+  /** The `jira` CLI profile (so the site) the ticket is on: one key can exist on two sites. */
+  jiraProfile: string | null;
   /** A test job's latest verdict ("pass" / "fail" / "blocked"), and 1 once the owner signed it off. */
   jiraQa: string | null;
   jiraSigned: number;
@@ -129,6 +131,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["draftNudged", "INTEGER NOT NULL DEFAULT 0"],
   ["jiraKey", "TEXT"],
   ["jiraMode", "TEXT"],
+  ["jiraProfile", "TEXT"],
   ["jiraQa", "TEXT"],
   ["jiraSigned", "INTEGER NOT NULL DEFAULT 0"],
   ["jiraPost", "INTEGER NOT NULL DEFAULT 0"],
@@ -166,6 +169,21 @@ export type NewRequest = Pick<
 > &
   Partial<RequestRow>;
 
+/** One `jira` CLI profile's view of the store (Store.jira): its jobs, handled events and state. */
+export interface JiraStore {
+  profile: string;
+  jiraSeen(id: string): boolean;
+  markJiraSeen(id: string): void;
+  jiraState(key: string): string | undefined;
+  setJiraState(key: string, value: string): void;
+  /** A ticket's job of this mode, or (no mode) its most recent job. */
+  findByJira(key: string, mode?: string): RequestRow | undefined;
+  /** A ticket's jobs, newest first. */
+  jiraJobs(key: string): RequestRow[];
+  /** All this profile's Jira jobs, newest first. */
+  jiraRequests(): RequestRow[];
+}
+
 export class Store {
   readonly #db: DatabaseSync;
   readonly #now: () => number;
@@ -190,10 +208,12 @@ export class Store {
       status TEXT, inputTokens INTEGER, cacheReadTokens INTEGER, cacheWriteTokens INTEGER,
       outputTokens INTEGER, reasoningTokens INTEGER, usageSource TEXT,
       durationMs INTEGER, prUrl TEXT, createdAt INTEGER NOT NULL);`);
-    // Jira: events already handled (changelog entries, comments, and the worker's own comments), and
-    // small bits of state (where polling got to, moves it made, unfollowed tickets).
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+    // Jira, per `jira` CLI profile (one site each): events already handled (changelog entries,
+    // comments, and the worker's own comments), and small bits of state (where polling got to, moves
+    // it made, unfollowed tickets). Before v0.30 there was one profile and no profile column: those
+    // rows stay in `jira_seen` / `jira_state` until `migrateJira` moves them over.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_profile_seen (profile TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (profile, id));`);
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS jira_profile_state (profile TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (profile, key));`);
     // Relay requests already saved or handled, by the relay's request id: one resent because its
     // acknowledgement was lost (e.g. the worker restarted) is acknowledged, not handled again.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS relay_requests (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
@@ -210,39 +230,61 @@ export class Store {
     this.#db.prepare(`DELETE FROM relay_requests WHERE at < ?`).run(now - 7 * 24 * 3600_000);
   }
 
-  jiraSeen(id: string): boolean {
-    return !!this.#db.prepare(`SELECT 1 FROM jira_seen WHERE id = ?`).get(id);
+  /** One profile's Jira jobs and state: every lookup is kept to that profile (that site). */
+  jira(profile: string): JiraStore {
+    const db = this.#db;
+    const now = this.#now;
+    return {
+      profile,
+      jiraSeen: (id) => !!db.prepare(`SELECT 1 FROM jira_profile_seen WHERE profile = ? AND id = ?`).get(profile, id),
+      markJiraSeen: (id) => void db.prepare(`INSERT OR IGNORE INTO jira_profile_seen (profile, id, at) VALUES (?, ?, ?)`).run(profile, id, now()),
+      jiraState: (key) => (db.prepare(`SELECT value FROM jira_profile_state WHERE profile = ? AND key = ?`).get(profile, key) as { value: string } | undefined)?.value,
+      setJiraState: (key, value) =>
+        void db.prepare(`INSERT INTO jira_profile_state (profile, key, value) VALUES (?, ?, ?) ON CONFLICT(profile, key) DO UPDATE SET value = excluded.value`).run(profile, key, value),
+      findByJira: (key, mode) =>
+        (mode
+          ? db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey = ? AND jiraMode = ? ORDER BY createdAt DESC LIMIT 1`).get(profile, key, mode)
+          : db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey = ? ORDER BY updatedAt DESC LIMIT 1`).get(profile, key)) as RequestRow | undefined,
+      jiraJobs: (key) => db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey = ? ORDER BY updatedAt DESC`).all(profile, key) as unknown as RequestRow[],
+      jiraRequests: () => db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey IS NOT NULL ORDER BY updatedAt DESC`).all(profile) as unknown as RequestRow[],
+    };
   }
 
-  markJiraSeen(id: string): void {
-    this.#db.prepare(`INSERT OR IGNORE INTO jira_seen (id, at) VALUES (?, ?)`).run(id, this.#now());
+  /** Jira jobs and state from before v0.30 that no profile has yet (see migrateJira). */
+  jiraUnmigrated(): { jobs: number; state: number } {
+    const has = (t: string) => !!this.#db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(t);
+    const count = (sql: string) => (this.#db.prepare(sql).get() as { n: number }).n;
+    return {
+      jobs: count(`SELECT COUNT(*) AS n FROM requests WHERE jiraKey IS NOT NULL AND jiraProfile IS NULL`),
+      state: (has("jira_seen") ? count(`SELECT COUNT(*) AS n FROM jira_seen`) : 0) + (has("jira_state") ? count(`SELECT COUNT(*) AS n FROM jira_state`) : 0),
+    };
   }
 
-  jiraState(key: string): string | undefined {
-    return (this.#db.prepare(`SELECT value FROM jira_state WHERE key = ?`).get(key) as { value: string } | undefined)?.value;
-  }
-
-  setJiraState(key: string, value: string): void {
-    this.#db.prepare(`INSERT INTO jira_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, value);
-  }
-
-  /** A ticket's job of this mode, or (no mode) its most recent job. */
-  findByJira(key: string, mode?: string): RequestRow | undefined {
-    return (
-      mode
-        ? this.#db.prepare(`SELECT * FROM requests WHERE jiraKey = ? AND jiraMode = ? ORDER BY createdAt DESC LIMIT 1`).get(key, mode)
-        : this.#db.prepare(`SELECT * FROM requests WHERE jiraKey = ? ORDER BY updatedAt DESC LIMIT 1`).get(key)
-    ) as RequestRow | undefined;
-  }
-
-  /** A ticket's jobs, newest first. */
-  jiraJobs(key: string): RequestRow[] {
-    return this.#db.prepare(`SELECT * FROM requests WHERE jiraKey = ? ORDER BY updatedAt DESC`).all(key) as unknown as RequestRow[];
-  }
-
-  /** All Jira jobs, newest first. */
-  jiraRequests(): RequestRow[] {
-    return this.#db.prepare(`SELECT * FROM requests WHERE jiraKey IS NOT NULL ORDER BY updatedAt DESC`).all() as unknown as RequestRow[];
+  /**
+   * Gives Jira jobs and state from before v0.30 (one profile, no profile column) to `profile`, the
+   * one that was configured then: jobs, handled events and state (the poll cursor included) all move
+   * together, in one transaction, so nothing is handled twice. Nothing is dropped until it's copied.
+   * Running it again does nothing. Returns how many jobs it moved.
+   */
+  migrateJira(profile: string): number {
+    const has = (t: string) => !!this.#db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(t);
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const jobs = Number(this.#db.prepare(`UPDATE requests SET jiraProfile = ? WHERE jiraKey IS NOT NULL AND jiraProfile IS NULL`).run(profile).changes);
+      if (has("jira_seen")) {
+        this.#db.prepare(`INSERT OR IGNORE INTO jira_profile_seen (profile, id, at) SELECT ?, id, at FROM jira_seen`).run(profile);
+        this.#db.exec(`DROP TABLE jira_seen`);
+      }
+      if (has("jira_state")) {
+        this.#db.prepare(`INSERT OR IGNORE INTO jira_profile_state (profile, key, value) SELECT ?, key, value FROM jira_state`).run(profile);
+        this.#db.exec(`DROP TABLE jira_state`);
+      }
+      this.#db.exec("COMMIT");
+      return jobs;
+    } catch (err) {
+      this.#db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   recordTurn(m: TurnMetrics): void {
@@ -327,6 +369,7 @@ export class Store {
       draftNudged: 0,
       jiraKey: null,
       jiraMode: null,
+      jiraProfile: null,
       jiraQa: null,
       jiraSigned: 0,
       jiraPost: 0,
