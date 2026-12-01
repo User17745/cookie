@@ -220,13 +220,20 @@ export class Worker {
     // answer without them isn't mistaken for one that looked at them. (Context files from the
     // conversation are capped on purpose and aren't reported.)
     const missed: MissedFile[] = [];
-    const attachments = await slack.downloadFiles(expanded.flatMap((e) => e.files), inbox(), undefined, missed);
+    const attachments = await slack.downloadFiles(
+      expanded.flatMap((e) => e.files),
+      inbox(),
+      undefined,
+      missed,
+    );
     // Said in the prompt (PromptContext.missed), not added to the owner's words, which Jira and
     // GitHub copy onward.
     const missedText = missed.length ? missedList(missed) : undefined;
     if (missedText) {
       const list = missedText;
-      await slack.post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(list)).catch((err) => this.#d.log("couldn't post the missed-files note", err));
+      await slack
+        .post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(list))
+        .catch((err) => this.#d.log("couldn't post the missed-files note", err));
     }
     let existing = store.findByThread(first.channel, anchor);
 
@@ -306,10 +313,14 @@ export class Worker {
     if (!inThread && first.channel_type === "im" && texts.length === 1 && USAGE.test(texts[0]!) && !attachments.length) {
       const now = this.#d.now();
       const day = 24 * 3600_000;
-      await slack.post(first.channel, null, usageReport([
-        { label: "Last 7 days", rows: store.usageSince(now - 7 * day) },
-        { label: "Last 30 days", rows: store.usageSince(now - 30 * day) },
-      ]));
+      await slack.post(
+        first.channel,
+        null,
+        usageReport([
+          { label: "Last 7 days", rows: store.usageSince(now - 7 * day) },
+          { label: "Last 30 days", rows: store.usageSince(now - 30 * day) },
+        ]),
+      );
       return;
     }
 
@@ -440,7 +451,9 @@ export class Worker {
     // Skip links Slack already unfurled (they came in as attachments).
     const unfurled = new Set((m.attachments ?? []).map((a) => (a as { ts?: string })?.ts).filter(Boolean));
     const parts: string[] = [];
-    for (const link of parseMessageLinks(own).filter((l) => !unfurled.has(l.ts)).slice(0, 10)) {
+    for (const link of parseMessageLinks(own)
+      .filter((l) => !unfurled.has(l.ts))
+      .slice(0, 10)) {
       const linked = await this.#d.slack.linkedMessage(link);
       if (!linked) {
         parts.push(`(A linked Slack message in <#${link.channel}> couldn't be read: you or the bot may not be a member of that channel.)`);

@@ -10,7 +10,18 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { request as httpRequest } from "node:http";
 import { adminServer, ADMIN_HEADER, LOCK_MS, MAX_TRIES } from "../src/relay/admin.ts";
 import { relayLines } from "../src/copy/lines.ts";
-import { Relay, OFFLINE_HOLD_MS, QUEUE_TTL_MS, SECRET_ACK_MS, SECRET_ACTION, SECRET_TTL_MS, FOLLOW_UP_ACTIONS, FOLLOW_UP_TTL_MS, FOLLOW_UP_WINDOW_MS, type RelaySlack } from "../src/relay/relay.ts";
+import {
+  Relay,
+  OFFLINE_HOLD_MS,
+  QUEUE_TTL_MS,
+  SECRET_ACK_MS,
+  SECRET_ACTION,
+  SECRET_TTL_MS,
+  FOLLOW_UP_ACTIONS,
+  FOLLOW_UP_TTL_MS,
+  FOLLOW_UP_WINDOW_MS,
+  type RelaySlack,
+} from "../src/relay/relay.ts";
 import { RelayDb, CODE_TTL_MS, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
@@ -55,7 +66,10 @@ class FakeSlack implements RelaySlack {
         if (!this.members[args.channel]) throw Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } });
         return { ok: true, members: this.members[args.channel] };
       case "conversations.info":
-        return { ok: true, channel: { id: args.channel, name: "general", ...(args.channel.startsWith("D") ? { user: args.channel === DM_PRIYA ? PRIYA : BHANU } : {}) } };
+        return {
+          ok: true,
+          channel: { id: args.channel, name: "general", ...(args.channel.startsWith("D") ? { user: args.channel === DM_PRIYA ? PRIYA : BHANU } : {}) },
+        };
       case "conversations.open":
         return { ok: true, channel: { id: args.users === PRIYA ? DM_PRIYA : DM_BHANU } };
       case "chat.postMessage":
@@ -69,7 +83,9 @@ class FakeSlack implements RelaySlack {
         if (args.name === "cookie") throw Object.assign(new Error("invalid_name"), { data: { error: "invalid_name" } });
         return { ok: true };
       case "files.info":
-        return this.files[args.file] ? { ok: true, file: this.files[args.file] } : Promise.reject(Object.assign(new Error("file_not_found"), { data: { error: "file_not_found" } }));
+        return this.files[args.file]
+          ? { ok: true, file: this.files[args.file] }
+          : Promise.reject(Object.assign(new Error("file_not_found"), { data: { error: "file_not_found" } }));
       default:
         return { ok: true };
     }
@@ -115,7 +131,17 @@ describe("relay", () => {
     now = 1_000_000_000_000;
     slack = new FakeSlack();
     db = new RelayDb(":memory:", () => now);
-    relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0 });
+    relay = new Relay({
+      db,
+      slack,
+      botUserId: BOT,
+      adminId: ADMIN,
+      quietMs: 20,
+      guideUrl: "https://guide",
+      now: () => now,
+      log: () => {},
+      reactionDelayMs: () => 0,
+    });
     server = createServer();
     relay.attach(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -204,12 +230,24 @@ describe("relay", () => {
   });
 
   /** One run report as a worker sends it. */
-  const run = (id: string, extra: Record<string, unknown> = {}) => ({ id, status: "running", source: "slack", channel: CHAN, updatedAt: now, turns: 0, ...extra });
+  const run = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    status: "running",
+    source: "slack",
+    channel: CHAN,
+    updatedAt: now,
+    turns: 0,
+    ...extra,
+  });
 
   describe("broadcast mentions", () => {
     it("a worker's post, buttons or private-value ask can't ping a whole channel or group", async () => {
       await pairPriya();
-      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "From the thread: <!channel> freeze, then @here and <!subteam^S0123|@devs>. Mail me@here.com", widget: { buttons: [], links: [{ label: "@everyone docs", url: "https://x.dev" }] } });
+      await relay.callFor(PRIYA, "chat.postMessage", {
+        channel: CHAN,
+        text: "From the thread: <!channel> freeze, then @here and <!subteam^S0123|@devs>. Mail me@here.com",
+        widget: { buttons: [], links: [{ label: "@everyone docs", url: "https://x.dev" }] },
+      });
       const post = slack.of("chat.postMessage").at(-1)!.args;
       const shown = JSON.stringify(post.blocks);
       expect(post.text).toBe("From the thread: @\u2060channel freeze, then @\u2060here and @\u2060devs. Mail [email]");
@@ -222,7 +260,11 @@ describe("relay", () => {
   describe("security log lines", () => {
     it("writes each admin change and each refused pairing as one line", async () => {
       const lines: string[] = [];
-      const logged = new RelayDb(":memory:", () => now, (l) => lines.push(l));
+      const logged = new RelayDb(
+        ":memory:",
+        () => now,
+        (l) => lines.push(l),
+      );
       const r2 = new Relay({ db: logged, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: (m) => lines.push(m) });
       await r2.onSlackMessage({ channel: DM_BHANU, channel_type: "im", user: BHANU, text: "pair 1234-5678", ts: ts() });
       logged.allow(BHANU, "admin");
@@ -250,7 +292,14 @@ describe("relay", () => {
       ] as never);
       await waitFor(() => db.runs().length === 2);
       const [a, b] = db.runs().sort((x, y) => x.id.localeCompare(y.id));
-      expect(a).toMatchObject({ owner: PRIYA, id: "r1", status: "running", link: "https://x.slack.com/archives/C0000001/p1", statusTs: "1700000000.000100", heldAt: null });
+      expect(a).toMatchObject({
+        owner: PRIYA,
+        id: "r1",
+        status: "running",
+        link: "https://x.slack.com/archives/C0000001/p1",
+        statusTs: "1700000000.000100",
+        heldAt: null,
+      });
       expect(b).toEqual({ owner: PRIYA, id: "r2", status: "running", source: "slack", channel: CHAN, updatedAt: now, turns: 0, reportedAt: now, heldAt: null });
       // A later report replaces the earlier one whole.
       w.client.report([run("r1", { status: "done" })] as never);
@@ -261,8 +310,14 @@ describe("relay", () => {
 
     it("puts a run's status line on hold once its worker has been offline a while, and only a line that worker posted", async () => {
       const w = await pairPriya();
-      const line = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ running the tests", thread_ts: "1700000000.000001" })) as { ts: string };
-      w.client.report([run("mine", { statusTs: line.ts }), run("notmine", { statusTs: "1700000000.000999" }), run("waiting", { status: "needs_input", statusTs: line.ts })] as never);
+      const line = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ running the tests", thread_ts: "1700000000.000001" })) as {
+        ts: string;
+      };
+      w.client.report([
+        run("mine", { statusTs: line.ts }),
+        run("notmine", { statusTs: "1700000000.000999" }),
+        run("waiting", { status: "needs_input", statusTs: line.ts }),
+      ] as never);
       await waitFor(() => db.runs().length === 3);
       w.client.stop();
       await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
@@ -277,7 +332,13 @@ describe("relay", () => {
       // Marked, so it isn't edited again (nor is the line another worker posted ever tried).
       await relay.sweep();
       expect(edits()).toHaveLength(1);
-      expect(db.runs().filter((r) => r.heldAt).map((r) => r.id).sort()).toEqual(["mine", "notmine"]);
+      expect(
+        db
+          .runs()
+          .filter((r) => r.heldAt)
+          .map((r) => r.id)
+          .sort(),
+      ).toEqual(["mine", "notmine"]);
       // Back online: its next report clears the mark.
       const again = connect(KEY_A);
       await waitFor(() => again.got.hello);
@@ -295,11 +356,22 @@ describe("relay", () => {
     const logLines = ["2026-11-30 10:00:00  worker connected for U0000001"];
     const security: string[] = [];
 
-    const signIn = (password: string) => fetch(`${base}/login`, { method: "POST", headers: { "Content-Type": "application/json", [ADMIN_HEADER]: "1" }, body: JSON.stringify({ password }) });
+    const signIn = (password: string) =>
+      fetch(`${base}/login`, { method: "POST", headers: { "Content-Type": "application/json", [ADMIN_HEADER]: "1" }, body: JSON.stringify({ password }) });
 
     beforeEach(async () => {
       security.length = 0;
-      admin = adminServer({ relay, db, password: PASSWORD, hosts: ["office-mac.tail1234.ts.net:8446"], log: (l) => security.push(l), startedAt: now - 60_000, recentLog: () => logLines, settings: [{ key: "SLACK_BOT_TOKEN", value: "set" }], now: () => now });
+      admin = adminServer({
+        relay,
+        db,
+        password: PASSWORD,
+        hosts: ["office-mac.tail1234.ts.net:8446"],
+        log: (l) => security.push(l),
+        startedAt: now - 60_000,
+        recentLog: () => logLines,
+        settings: [{ key: "SLACK_BOT_TOKEN", value: "set" }],
+        now: () => now,
+      });
       await new Promise<void>((r) => admin.listen(0, "127.0.0.1", r));
       port = (admin.address() as AddressInfo).port;
       base = `http://127.0.0.1:${port}`;
@@ -310,7 +382,11 @@ describe("relay", () => {
     });
 
     const change = (action: string, body: unknown, headers: Record<string, string> = { [ADMIN_HEADER]: "1" }) =>
-      fetch(`${base}/api/${action}`, { method: "POST", headers: { "Content-Type": "application/json", Cookie: cookie, ...headers }, body: JSON.stringify(body) });
+      fetch(`${base}/api/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie, ...headers },
+        body: JSON.stringify(body),
+      });
     const get = (p: string, c = cookie) => fetch(`${base}${p}`, { headers: c ? { Cookie: c } : {} });
 
     /** A GET with a chosen Host header (fetch always sends the real one). */
@@ -368,7 +444,10 @@ describe("relay", () => {
       expect((await signIn(PASSWORD)).status).toBe(200);
       expect(security.filter((l) => l.includes("locked"))).toEqual(["security admin_login_locked forSeconds=60"]);
       // A sign-in from another page is refused like any change.
-      expect((await fetch(`${base}/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: PASSWORD }) })).status).toBe(403);
+      expect(
+        (await fetch(`${base}/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: PASSWORD }) }))
+          .status,
+      ).toBe(403);
     });
 
     it("signs out, and sessions end after 12 hours", async () => {
@@ -395,7 +474,13 @@ describe("relay", () => {
       const viaProxy = (origin: string) =>
         new Promise<{ status: number; cookie: string }>((resolve, reject) => {
           const req = httpRequest(
-            { host: "127.0.0.1", port, method: "POST", path: "/login", headers: { host: "office-mac.tail1234.ts.net:8446", origin, "content-type": "application/json", [ADMIN_HEADER]: "1" } },
+            {
+              host: "127.0.0.1",
+              port,
+              method: "POST",
+              path: "/login",
+              headers: { host: "office-mac.tail1234.ts.net:8446", origin, "content-type": "application/json", [ADMIN_HEADER]: "1" },
+            },
             (res) => {
               res.resume();
               resolve({ status: res.statusCode!, cookie: String(res.headers["set-cookie"] ?? "") });
@@ -481,7 +566,12 @@ describe("relay", () => {
       await dm(PRIYA, DM_PRIYA, "unpair");
       await waitFor(() => db.roster().find((r) => r.user === PRIYA)?.closeReason === "unpaired by its owner");
       db.revoke(BHANU, "admin");
-      expect(db.auditLog().map((a) => `${a.action} ${a.target} ${a.actor}`).reverse()).toEqual([`allow ${BHANU} admin`, `pair ${PRIYA} ${PRIYA}`, `unpair ${PRIYA} ${PRIYA}`, `revoke ${BHANU} admin`]);
+      expect(
+        db
+          .auditLog()
+          .map((a) => `${a.action} ${a.target} ${a.actor}`)
+          .reverse(),
+      ).toEqual([`allow ${BHANU} admin`, `pair ${PRIYA} ${PRIYA}`, `unpair ${PRIYA} ${PRIYA}`, `revoke ${BHANU} admin`]);
       // Nothing secret is recorded.
       expect(JSON.stringify(db.auditLog())).not.toContain(KEY_A);
     });
@@ -499,7 +589,9 @@ describe("relay", () => {
       db.pause(CHAN, "release freeze", "admin");
       await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> deploy it.`, ts: ts() });
       await waitFor(() => slack.texts("chat.postEphemeral").some((t) => t.includes("paused")));
-      expect(slack.texts("chat.postEphemeral").at(-1)).toBe("New requests are paused here for now (release freeze), so I haven't passed this on. Work already running carries on, and `stop` still works. Try again later.");
+      expect(slack.texts("chat.postEphemeral").at(-1)).toBe(
+        "New requests are paused here for now (release freeze), so I haven't passed this on. Work already running carries on, and `stop` still works. Try again later.",
+      );
       await new Promise((r) => setTimeout(r, 80));
       expect(w.got.requests).toEqual([]);
       await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> stop`, ts: ts() });
@@ -512,7 +604,12 @@ describe("relay", () => {
       expect(db.pausedFor(SOLO)).toEqual({ scope: "*", reason: null });
       expect(db.resume("*", "admin")).toBe(true);
       expect(db.resume("*", "admin")).toBe(false);
-      expect(db.auditLog().map((a) => a.action).slice(0, 4)).toEqual(["resume", "pause", "resume", "pause"]);
+      expect(
+        db
+          .auditLog()
+          .map((a) => a.action)
+          .slice(0, 4),
+      ).toEqual(["resume", "pause", "resume", "pause"]);
     });
   });
 
@@ -657,7 +754,14 @@ describe("relay", () => {
 
       // A different event about the same message (a tag added by editing) still counts.
       await relay.onSlackMessage(
-        { channel: CHAN, channel_type: "channel", subtype: "message_changed", message: { user: PRIYA, text: `<@${BOT}> also lint.`, ts: "1700000200.000002", edited: { user: PRIYA } }, previous_message: { user: PRIYA, text: "also lint.", ts: "1700000200.000002" }, ts: ts() },
+        {
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "message_changed",
+          message: { user: PRIYA, text: `<@${BOT}> also lint.`, ts: "1700000200.000002", edited: { user: PRIYA } },
+          previous_message: { user: PRIYA, text: "also lint.", ts: "1700000200.000002" },
+          ts: ts(),
+        },
         "Ev02",
       );
       await waitFor(() => w.got.requests.length === 2);
@@ -665,7 +769,18 @@ describe("relay", () => {
 
     it("reacts after a short pause, and falls back to :+1: when Slacko's emoji isn't in the workspace", async () => {
       const logs: string[] = [];
-      const slow = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: (m) => void logs.push(m), signatureEmoji: "cookie", reactionDelayMs: () => 60 });
+      const slow = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        now: () => now,
+        log: (m) => void logs.push(m),
+        signatureEmoji: "cookie",
+        reactionDelayMs: () => 60,
+      });
       await pairPriya();
       await slow.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "thanks, great job!", ts: ts() });
       expect(slack.of("reactions.add")).toHaveLength(0);
@@ -772,7 +887,14 @@ describe("relay", () => {
       db.allow(PRIYA);
       // This worker takes the request but never finishes picking it up.
       const got: WorkerRequest[] = [];
-      const crashing = new RelayClient({ url, key: KEY_A, onPairCode: (code) => void dm(PRIYA, DM_PRIYA, `pair ${code}`), onHello: () => {}, onRequest: (r) => (got.push(r), new Promise(() => {})), log: () => {} });
+      const crashing = new RelayClient({
+        url,
+        key: KEY_A,
+        onPairCode: (code) => void dm(PRIYA, DM_PRIYA, `pair ${code}`),
+        onHello: () => {},
+        onRequest: (r) => (got.push(r), new Promise(() => {})),
+        log: () => {},
+      });
       clients.push(crashing);
       crashing.start();
       await waitFor(() => crashing.connected);
@@ -979,7 +1101,11 @@ describe("relay", () => {
       await pairPriya();
       const T = "1700000000.000001";
       const up = () =>
-        fetch(`${url}/upload?channel=${CHAN}&thread_ts=${T}&filename=a.png`, { method: "POST", headers: { Authorization: `Bearer ${KEY_A}` }, body: Buffer.from("png") });
+        fetch(`${url}/upload?channel=${CHAN}&thread_ts=${T}&filename=a.png`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${KEY_A}` },
+          body: Buffer.from("png"),
+        });
       const lastComment = () => slack.uploads.at(-1)!.initial_comment;
 
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
@@ -1000,7 +1126,11 @@ describe("relay", () => {
 
       // And in a different thread from her reply.
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "once more" });
-      await fetch(`${url}/upload?channel=${CHAN}&thread_ts=1700000000.000002&filename=a.png`, { method: "POST", headers: { Authorization: `Bearer ${KEY_A}` }, body: Buffer.from("png") });
+      await fetch(`${url}/upload?channel=${CHAN}&thread_ts=1700000000.000002&filename=a.png`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${KEY_A}` },
+        body: Buffer.from("png"),
+      });
       expect(lastComment()).toBe("_for Priya_");
     });
   });
@@ -1011,7 +1141,18 @@ describe("relay", () => {
     async function withFollowUps() {
       await relay.stop();
       await new Promise((r) => server.close(r));
-      relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, followUpAsk: true });
+      relay = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        now: () => now,
+        log: () => {},
+        reactionDelayMs: () => 0,
+        followUpAsk: true,
+      });
       server = createServer();
       relay.attach(server);
       await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -1099,7 +1240,7 @@ describe("relay", () => {
 
     it("counts an update to Slacko's post (the status line becoming the answer) as a reply", async () => {
       await withFollowUps();
-      const posted = await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: THREAD, text: "⏳ working" }) as { ts: string };
+      const posted = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: THREAD, text: "⏳ working" })) as { ts: string };
       now += FOLLOW_UP_WINDOW_MS - 1000;
       await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: posted.ts, text: "Here's the answer." });
       now += 2000; // past the window from the post, inside it from the update
@@ -1139,7 +1280,18 @@ describe("relay", () => {
     it("can be turned off", async () => {
       await relay.stop();
       await new Promise((r) => server.close(r));
-      relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, followUpAsk: false });
+      relay = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        now: () => now,
+        log: () => {},
+        reactionDelayMs: () => 0,
+        followUpAsk: false,
+      });
       server = createServer();
       relay.attach(server);
       await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -1163,9 +1315,15 @@ describe("relay", () => {
       const realCall = slack.call.bind(slack);
       slack.call = async (method, args) =>
         method === "conversations.replies"
-          ? { ok: true, messages: [{ ts: "1700000000.000100", user: BHANU, text: "my PAN is ABCPE1234F", attachments: [{ text: "card 4111 1111 1111 1111" }] }] }
+          ? {
+              ok: true,
+              messages: [{ ts: "1700000000.000100", user: BHANU, text: "my PAN is ABCPE1234F", attachments: [{ text: "card 4111 1111 1111 1111" }] }],
+            }
           : method === "users.info"
-            ? { ok: true, user: { id: args.user, name: "b", is_bot: false, profile: { display_name: "Bhanu", email: "bhanu@example.com", phone: "+91 98765 43210" } } }
+            ? {
+                ok: true,
+                user: { id: args.user, name: "b", is_bot: false, profile: { display_name: "Bhanu", email: "bhanu@example.com", phone: "+91 98765 43210" } },
+              }
             : realCall(method, args);
       const replies = (await relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: "1700000000.000100" })) as any;
       expect(replies.messages[0].text).toBe("my PAN is [pan]");
@@ -1186,7 +1344,18 @@ describe("relay", () => {
     async function withForm(save: (v: string) => boolean = () => true) {
       await relay.stop();
       await new Promise((r) => server.close(r));
-      relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, secretForm: true });
+      relay = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        now: () => now,
+        log: () => {},
+        reactionDelayMs: () => 0,
+        secretForm: true,
+      });
       server = createServer();
       relay.attach(server);
       await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -1283,7 +1452,18 @@ describe("relay", () => {
     it("is refused, and off in hello, when the relay has the form off", async () => {
       await relay.stop();
       await new Promise((r) => server.close(r));
-      relay = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {}, reactionDelayMs: () => 0, secretForm: false });
+      relay = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        now: () => now,
+        log: () => {},
+        reactionDelayMs: () => 0,
+        secretForm: false,
+      });
       server = createServer();
       relay.attach(server);
       await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -1321,7 +1501,16 @@ describe("relay", () => {
         identity = { botUserId: h.botUserId, ownerId: h.owner.id };
         const adapter = new SlackAdapter(client);
         supervisor = new Supervisor({
-          config: { botName: "Cookie", workspace, agent: { provider: "claudeAgent", model: "claude-opus-5-5" }, maxConcurrentRuns: 2, heartbeatMs: 180_000, longRunNoticeMs: 60_000, statusDelayMs: 20_000, draftFollowUpMs: 3600_000 },
+          config: {
+            botName: "Cookie",
+            workspace,
+            agent: { provider: "claudeAgent", model: "claude-opus-5-5" },
+            maxConcurrentRuns: 2,
+            heartbeatMs: 180_000,
+            longRunNoticeMs: 60_000,
+            statusDelayMs: 20_000,
+            draftFollowUpMs: 3600_000,
+          },
           store,
           t3,
           slack: adapter,
@@ -1348,7 +1537,9 @@ describe("relay", () => {
       status: "completed",
       latestRunId: "run:1",
       model: "claude-opus-5-5",
-      messages: [{ role: "assistant", runId: "run:1", text: 'A hero and a signup form.\n\n```json reply-result\n{"status":"answered","delivery":"inline"}\n```' }],
+      messages: [
+        { role: "assistant", runId: "run:1", text: 'A hero and a signup form.\n\n```json reply-result\n{"status":"answered","delivery":"inline"}\n```' },
+      ],
     });
     await supervisor.tick();
     const reply = slack.of("chat.postMessage").find((c) => c.args.text === "A hero and a signup form.");
@@ -1373,9 +1564,22 @@ describe("relay", () => {
     const WIDGET = {
       buttons: [
         { action: "jira_approve", label: "✅ Approve", ref: "r1:1", style: "primary" },
-        { action: "jira_send_back", label: "↩️ Send back…", ref: "r1:1", form: { title: "Send back", submit: "Send back", fields: [{ id: "reason", label: "Reason", optional: true }] } },
+        {
+          action: "jira_send_back",
+          label: "↩️ Send back…",
+          ref: "r1:1",
+          form: { title: "Send back", submit: "Send back", fields: [{ id: "reason", label: "Reason", optional: true }] },
+        },
       ],
-      menu: { action: "jira_move", placeholder: "Move to…", ref: "BUG-1", options: [{ label: "Done", value: "Done" }, { label: "In Progress", value: "In Progress" }] },
+      menu: {
+        action: "jira_move",
+        placeholder: "Move to…",
+        ref: "BUG-1",
+        options: [
+          { label: "Done", value: "Done" },
+          { label: "In Progress", value: "In Progress" },
+        ],
+      },
       links: [{ label: "Open in Jira", url: "https://acme.atlassian.net/browse/BUG-1" }],
     };
 
@@ -1398,9 +1602,26 @@ describe("relay", () => {
       const w = await pairPriya();
       await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", blocks: [{ type: "section", text: { type: "mrkdwn", text: "sneaky" } }] });
       expect(JSON.stringify(slack.of("chat.postMessage").at(-1)!.args.blocks)).not.toContain("sneaky");
-      await expect(w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "delete_everything", label: "x", ref: "r" }] } })).rejects.toThrow(/invalid widget action/);
-      await expect(w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "jira_test", label: "x", ref: "has spaces and <tags>" }] } })).rejects.toThrow(/invalid widget ref/);
-      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { links: [{ label: "x", url: "javascript:alert(1)" }, { label: "y", url: "http://plain" }] } });
+      await expect(
+        w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "delete_everything", label: "x", ref: "r" }] } }),
+      ).rejects.toThrow(/invalid widget action/);
+      await expect(
+        w.client.call("chat.postMessage", {
+          channel: DM_PRIYA,
+          text: "hi",
+          widget: { buttons: [{ action: "jira_test", label: "x", ref: "has spaces and <tags>" }] },
+        }),
+      ).rejects.toThrow(/invalid widget ref/);
+      await w.client.call("chat.postMessage", {
+        channel: DM_PRIYA,
+        text: "hi",
+        widget: {
+          links: [
+            { label: "x", url: "javascript:alert(1)" },
+            { label: "y", url: "http://plain" },
+          ],
+        },
+      });
       expect(elements()).toEqual([]);
     });
 
@@ -1409,7 +1630,16 @@ describe("relay", () => {
       await w.client.call("chat.postMessage", {
         channel: DM_PRIYA,
         text: "x",
-        widget: { buttons: [{ action: "jira_answer", label: "Mail priya@example.com", ref: "r1:1", form: { title: "Answer", submit: "Send", fields: [{ id: "q0", label: "Is it priya@example.com?" }] } }] },
+        widget: {
+          buttons: [
+            {
+              action: "jira_answer",
+              label: "Mail priya@example.com",
+              ref: "r1:1",
+              form: { title: "Answer", submit: "Send", fields: [{ id: "q0", label: "Is it priya@example.com?" }] },
+            },
+          ],
+        },
       });
       const btn = elements()[0]!;
       expect(btn.text.text).toBe("Mail [email]");
@@ -1450,12 +1680,18 @@ describe("relay", () => {
       const view = slack.of("views.open").at(-1)!.args.view as Record<string, any>;
       expect(blockProblems(view)).toEqual([]);
       expect(view.private_metadata).not.toContain("reason");
-      const errors = relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: PRIYA, state: { reason: { v: { value: "mail me at priya@example.com" } } } });
+      const errors = relay.onWidgetSubmit({
+        privateMetadata: view.private_metadata,
+        userId: PRIYA,
+        state: { reason: { v: { value: "mail me at priya@example.com" } } },
+      });
       expect(errors).toBeNull();
       await waitFor(() => w.got.actions.length === 1);
       expect(w.got.actions[0]).toEqual({ action: "jira_send_back", ref: "r1:1", values: { reason: "mail me at [email]" }, channel: DM_PRIYA, ts: "9.9" });
       // Someone else can't submit it.
-      expect(relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: BHANU, state: { reason: { v: { value: "x" } } } })).toEqual({ reason: WIDGET_NOT_YOURS });
+      expect(relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: BHANU, state: { reason: { v: { value: "x" } } } })).toEqual({
+        reason: WIDGET_NOT_YOURS,
+      });
     });
 
     it("an offline worker: the form says so and can be sent again later", async () => {
@@ -1467,7 +1703,9 @@ describe("relay", () => {
       w.client.stop();
       await waitFor(() => !w.client.connected);
       await new Promise((r) => setTimeout(r, 50));
-      expect(relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: PRIYA, state: { reason: { v: { value: "x" } } } })).toEqual({ reason: WIDGET_OFFLINE });
+      expect(relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: PRIYA, state: { reason: { v: { value: "x" } } } })).toEqual({
+        reason: WIDGET_OFFLINE,
+      });
       const again = connect(KEY_A);
       await waitFor(() => again.got.hello);
       expect(relay.onWidgetSubmit({ privateMetadata: view.private_metadata, userId: PRIYA, state: { reason: { v: { value: "x" } } } })).toBeNull();
@@ -1502,7 +1740,9 @@ describe("relay", () => {
       const w = await pairPriya();
       await relay.onHomeOpened(PRIYA);
       await waitFor(() => w.got.homeOpened === 1);
-      await w.client.call("relay.publishHome", { home: { title: "Your tickets", sections: [{ title: "Waiting", items: [{ text: "BUG-1", widget: WIDGET }] }] } });
+      await w.client.call("relay.publishHome", {
+        home: { title: "Your tickets", sections: [{ title: "Waiting", items: [{ text: "BUG-1", widget: WIDGET }] }] },
+      });
       const pub = slack.of("views.publish").at(-1)!;
       expect(pub.args.user_id).toBe(PRIYA);
       expect(blockProblems(pub.args.view)).toEqual([]);
@@ -1566,7 +1806,8 @@ describe("relay", () => {
       await w.client.call("relay.watchLinks", { site: "https://acme.atlassian.net", projects: ["BUG"] });
       await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: "https://acme.atlassian.net/browse/BUG-12", ts: ts() });
       const prompt = slack.of("chat.postEphemeral").at(-1)!;
-      const [build, , dismiss] = (prompt.args.blocks as Array<{ type: string; elements?: Array<Record<string, any>> }>).find((b) => b.type === "actions")!.elements!;
+      const [build, , dismiss] = (prompt.args.blocks as Array<{ type: string; elements?: Array<Record<string, any>> }>).find((b) => b.type === "actions")!
+        .elements!;
       w.client.stop();
       await waitFor(() => !w.client.connected);
       await new Promise((r) => setTimeout(r, 50));

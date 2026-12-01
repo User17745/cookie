@@ -27,7 +27,10 @@ export type DoctorExec = (bin: string, args: string[]) => Promise<{ code: number
 export interface DoctorDeps {
   config: Config;
   exec: DoctorExec;
-  fetch: (url: string, init?: { headers?: Record<string, string> }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+  fetch: (
+    url: string,
+    init?: { headers?: Record<string, string> },
+  ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
   platform?: NodeJS.Platform;
   home?: string;
   uid?: number;
@@ -62,7 +65,12 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
     accessSync(config.workspace, constants.W_OK);
     add({ name: "Workspace", status: "ok", detail: config.workspace });
   } catch {
-    add({ name: "Workspace", status: "fail", detail: `${config.workspace} is missing or not writable`, fix: `Create it, or set WORKER_WORKSPACE in ${path.join(home, `.${SLUG}`, ".env")}` });
+    add({
+      name: "Workspace",
+      status: "fail",
+      detail: `${config.workspace} is missing or not writable`,
+      fix: `Create it, or set WORKER_WORKSPACE in ${path.join(home, `.${SLUG}`, ".env")}`,
+    });
   }
 
   // Relay mode: the key, the relay, and this key's pairing.
@@ -71,7 +79,16 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
       add({ name: "Key", status: "fail", detail: `no key at ${config.keyFile}`, fix: "Run `node src/index.ts --pair` to make one and pair it" });
     } else {
       const mode = existsSync(config.keyFile) && platform !== "win32" && process.platform !== "win32" ? statSync(config.keyFile).mode & 0o777 : 0o600;
-      add(mode & 0o077 ? { name: "Key", status: "warn", detail: `${config.keyFile} can be read by other users (mode ${mode.toString(8)})`, fix: `chmod 600 "${config.keyFile}"` } : { name: "Key", status: "ok", detail: config.keyFile });
+      add(
+        mode & 0o077
+          ? {
+              name: "Key",
+              status: "warn",
+              detail: `${config.keyFile} can be read by other users (mode ${mode.toString(8)})`,
+              fix: `chmod 600 "${config.keyFile}"`,
+            }
+          : { name: "Key", status: "ok", detail: config.keyFile },
+      );
     }
     const { http } = relayAddresses(config.relayUrl);
     try {
@@ -79,13 +96,22 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
       if (ready.status === 404) {
         // A relay from before /ready: /health says it's up.
         const health = await d.fetch(`${http}/health`);
-        add(health.ok ? { name: "Relay", status: "ok", detail: `${http} is up` } : { name: "Relay", status: "fail", detail: `${http}/health answered ${health.status}`, fix: "Tell the person who runs the relay" });
+        add(
+          health.ok
+            ? { name: "Relay", status: "ok", detail: `${http} is up` }
+            : { name: "Relay", status: "fail", detail: `${http}/health answered ${health.status}`, fix: "Tell the person who runs the relay" },
+        );
       } else {
         const r = (await ready.json().catch(() => ({}))) as { ready?: boolean; checks?: { slack?: boolean; db?: boolean } };
         add(
           r.ready
             ? { name: "Relay", status: "ok", detail: `${http} is up and connected to Slack` }
-            : { name: "Relay", status: "fail", detail: `${http} is up but not ready (${r.checks?.slack === false ? "Slack is disconnected" : "its database can't be read"})`, fix: "Tell the person who runs the relay" },
+            : {
+                name: "Relay",
+                status: "fail",
+                detail: `${http} is up but not ready (${r.checks?.slack === false ? "Slack is disconnected" : "its database can't be read"})`,
+                fix: "Tell the person who runs the relay",
+              },
         );
       }
     } catch (err) {
@@ -96,8 +122,20 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
         const me = await d.fetch(`${http}/me`, { headers: { Authorization: `Bearer ${d.key}` } });
         const r = (await me.json().catch(() => ({}))) as { paired?: boolean; online?: boolean };
         if (me.status === 404) add({ name: "Pairing", status: "warn", detail: "this relay can't say (it's older than the check)" });
-        else if (!r.paired) add({ name: "Pairing", status: "fail", detail: "this machine's key isn't paired (or you were removed from the list)", fix: "Run `node src/index.ts --pair`, then DM the code it shows" });
-        else if (!r.online) add({ name: "Pairing", status: "fail", detail: "paired, but no worker is connected with this key right now", fix: "Start the background service (see Service below), or run `pnpm start`" });
+        else if (!r.paired)
+          add({
+            name: "Pairing",
+            status: "fail",
+            detail: "this machine's key isn't paired (or you were removed from the list)",
+            fix: "Run `node src/index.ts --pair`, then DM the code it shows",
+          });
+        else if (!r.online)
+          add({
+            name: "Pairing",
+            status: "fail",
+            detail: "paired, but no worker is connected with this key right now",
+            fix: "Start the background service (see Service below), or run `pnpm start`",
+          });
         else add({ name: "Pairing", status: "ok", detail: "paired, and your worker is connected" });
       } catch {
         // The relay check above already said it can't be reached.
@@ -112,14 +150,26 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
 
   // T3 Code: the CLI, and the workspace as a project (read only: `thread list`, never `project add`).
   if (!existsSync(config.t3Bin) && path.isAbsolute(config.t3Bin)) {
-    add({ name: "T3 Code", status: "fail", detail: `no T3 CLI at ${config.t3Bin}`, fix: "Install T3 Code and open it once (it installs the CLI), or set T3_BIN" });
+    add({
+      name: "T3 Code",
+      status: "fail",
+      detail: `no T3 CLI at ${config.t3Bin}`,
+      fix: "Install T3 Code and open it once (it installs the CLI), or set T3_BIN",
+    });
   } else {
     const list = await exec(config.t3Bin, ["thread", "list", "--project", config.workspace, "--json"]);
     if (list.code === 0) add({ name: "T3 Code", status: "ok", detail: `running, and ${config.workspace} is a project` });
     else {
       const why = `${list.stderr || list.stdout}`.trim().split("\n")[0]?.slice(0, 160) ?? "";
       const notRunning = /ECONNREFUSED|not running|connect/i.test(why);
-      add({ name: "T3 Code", status: notRunning ? "fail" : "warn", detail: why || `t3 exited with ${list.code}`, fix: notRunning ? "Open T3 Code (the desktop app or `t3 serve`)" : "The first request adds the workspace as a project; if it keeps failing, add it in T3 Code" });
+      add({
+        name: "T3 Code",
+        status: notRunning ? "fail" : "warn",
+        detail: why || `t3 exited with ${list.code}`,
+        fix: notRunning
+          ? "Open T3 Code (the desktop app or `t3 serve`)"
+          : "The first request adds the workspace as a project; if it keeps failing, add it in T3 Code",
+      });
     }
   }
 
@@ -127,33 +177,65 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
   const jira = config.jira
     ? await jiraProfiles(config.jira.bin, config.jira.profiles, async (args) => {
         const r = await exec(config.jira!.bin, args);
-        if (r.code !== 0) throw Object.assign(new Error((r.stderr || r.stdout || `exit ${r.code}`).trim()), { code: r.code === null || /ENOENT/.test(r.stderr) ? "ENOENT" : undefined });
+        if (r.code !== 0)
+          throw Object.assign(new Error((r.stderr || r.stdout || `exit ${r.code}`).trim()), {
+            code: r.code === null || /ENOENT/.test(r.stderr) ? "ENOENT" : undefined,
+          });
         return r.stdout;
       })
     : undefined;
   const jiraOn = !!jira?.profiles.length;
 
   // The skills the prompts name.
-  const missing = requiredSkills(config, jiraOn).filter((s) => ![".agents", ".claude"].some((dir) => existsSync(path.join(home, dir, "skills", s, "SKILL.md"))));
-  add(missing.length ? { name: "Skills", status: "fail", detail: `missing: ${missing.join(", ")}`, fix: "Re-run the installer (it installs the team skills)" } : { name: "Skills", status: "ok", detail: requiredSkills(config, jiraOn).join(", ") });
+  const missing = requiredSkills(config, jiraOn).filter(
+    (s) => ![".agents", ".claude"].some((dir) => existsSync(path.join(home, dir, "skills", s, "SKILL.md"))),
+  );
+  add(
+    missing.length
+      ? { name: "Skills", status: "fail", detail: `missing: ${missing.join(", ")}`, fix: "Re-run the installer (it installs the team skills)" }
+      : { name: "Skills", status: "ok", detail: requiredSkills(config, jiraOn).join(", ") },
+  );
 
   // Logins the agent uses through its own CLIs.
   if (config.github.enabled) {
     const gh = await exec(d.ghBin ?? "gh", ["auth", "status"]);
-    add(gh.code === 0 ? { name: "GitHub login", status: "ok", detail: "gh is signed in" } : { name: "GitHub login", status: "warn", detail: "gh isn't signed in (or isn't installed)", fix: "Run `gh auth login`" });
+    add(
+      gh.code === 0
+        ? { name: "GitHub login", status: "ok", detail: "gh is signed in" }
+        : { name: "GitHub login", status: "warn", detail: "gh isn't signed in (or isn't installed)", fix: "Run `gh auth login`" },
+    );
   }
   if (!config.jira || !jira) {
     add({ name: "Jira", status: "ok", detail: "off (JIRA=off)" });
   } else {
     const projects = config.jira.projects.size ? `projects ${[...config.jira.projects.keys()].join(", ")}` : "all projects";
-    if (!jira.profiles.length) add({ name: "Jira", status: jira.all.length ? "warn" : "ok", detail: jira.note ?? "off", ...(jira.all.length ? { fix: "Fix JIRA_PROFILE, or remove it to watch every profile" } : {}) });
+    if (!jira.profiles.length)
+      add({
+        name: "Jira",
+        status: jira.all.length ? "warn" : "ok",
+        detail: jira.note ?? "off",
+        ...(jira.all.length ? { fix: "Fix JIRA_PROFILE, or remove it to watch every profile" } : {}),
+      });
     else {
-      add({ name: "Jira", status: jira.note ? "warn" : "ok", detail: `watching profiles ${jira.profiles.map((p) => p.name).join(", ")} (${projects})${jira.note ? `; ${jira.note}` : ""}` });
+      add({
+        name: "Jira",
+        status: jira.note ? "warn" : "ok",
+        detail: `watching profiles ${jira.profiles.map((p) => p.name).join(", ")} (${projects})${jira.note ? `; ${jira.note}` : ""}`,
+      });
       // The same call the worker makes (JiraCli.me), per profile.
       for (const p of jira.profiles) {
         const r = await exec(config.jira.bin, ["auth", "status", "--json", "--profile", p.name, "--no-input"]);
         const signedIn = r.code === 0 && /"authenticated"\s*:\s*true/.test(r.stdout);
-        add(signedIn ? { name: "Jira login", status: "ok", detail: `profile ${p.name} (${p.site})` } : { name: "Jira login", status: "warn", detail: `the jira CLI can't sign in with profile ${p.name}`, fix: `Run the jira CLI's login for that profile, or leave it out of JIRA_PROFILE` });
+        add(
+          signedIn
+            ? { name: "Jira login", status: "ok", detail: `profile ${p.name} (${p.site})` }
+            : {
+                name: "Jira login",
+                status: "warn",
+                detail: `the jira CLI can't sign in with profile ${p.name}`,
+                fix: `Run the jira CLI's login for that profile, or leave it out of JIRA_PROFILE`,
+              },
+        );
       }
     }
   }
@@ -162,7 +244,11 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
   const inbox = path.join(config.workspace, "inbox");
   if (existsSync(inbox)) {
     const n = readdirSync(inbox).length;
-    add(n > 500 ? { name: "Inbox", status: "warn", detail: `${n} downloaded batches in ${inbox}`, fix: "Run `node src/index.ts --cleanup` to remove old ones" } : { name: "Inbox", status: "ok", detail: `${n} downloaded batches` });
+    add(
+      n > 500
+        ? { name: "Inbox", status: "warn", detail: `${n} downloaded batches in ${inbox}`, fix: "Run `node src/index.ts --cleanup` to remove old ones" }
+        : { name: "Inbox", status: "ok", detail: `${n} downloaded batches` },
+    );
   }
   return checks;
 }
@@ -174,16 +260,27 @@ async function serviceCheck(exec: DoctorExec, platform: NodeJS.Platform, uid: nu
     const r = await exec("launchctl", ["print", `gui/${uid}/${label}`]);
     if (r.code !== 0) return { name, status: "warn", detail: `${label} isn't loaded`, fix: "Re-run the installer, or run `pnpm start` in a terminal" };
     const running = /state = running/.test(r.stdout);
-    return running ? { name, status: "ok", detail: `${label} is running` } : { name, status: "fail", detail: `${label} is loaded but not running`, fix: `launchctl kickstart -k gui/${uid}/${label}, then check ~/Library/Logs/${SLUG}.log` };
+    return running
+      ? { name, status: "ok", detail: `${label} is running` }
+      : {
+          name,
+          status: "fail",
+          detail: `${label} is loaded but not running`,
+          fix: `launchctl kickstart -k gui/${uid}/${label}, then check ~/Library/Logs/${SLUG}.log`,
+        };
   }
   if (platform === "linux") {
     const r = await exec("systemctl", ["--user", "is-active", `${SLUG}.service`]);
     const state = r.stdout.trim() || "unknown";
-    return state === "active" ? { name, status: "ok", detail: `${SLUG}.service is active` } : { name, status: "warn", detail: `${SLUG}.service is ${state}`, fix: `systemctl --user restart ${SLUG}.service; journalctl --user -u ${SLUG}.service` };
+    return state === "active"
+      ? { name, status: "ok", detail: `${SLUG}.service is active` }
+      : { name, status: "warn", detail: `${SLUG}.service is ${state}`, fix: `systemctl --user restart ${SLUG}.service; journalctl --user -u ${SLUG}.service` };
   }
   if (platform === "win32") {
     const r = await exec("schtasks", ["/Query", "/TN", SLUG]);
-    return r.code === 0 ? { name, status: "ok", detail: `scheduled task ${SLUG} exists` } : { name, status: "warn", detail: `no scheduled task ${SLUG}`, fix: "Re-run the installer" };
+    return r.code === 0
+      ? { name, status: "ok", detail: `scheduled task ${SLUG} exists` }
+      : { name, status: "warn", detail: `no scheduled task ${SLUG}`, fix: "Re-run the installer" };
   }
   return { name, status: "warn", detail: `no service check for ${platform}` };
 }
@@ -195,6 +292,13 @@ export function formatDoctor(checks: Check[]): string {
   const out = checks.flatMap((c) => [`${ICON[c.status]} ${c.name}: ${c.detail}`, ...(c.fix && c.status !== "ok" ? [`   → ${c.fix}`] : [])]);
   const fails = checks.filter((c) => c.status === "fail").length;
   const warns = checks.filter((c) => c.status === "warn").length;
-  out.push("", fails ? `${fails} problem${fails === 1 ? "" : "s"} to fix${warns ? `, ${warns} warning${warns === 1 ? "" : "s"}` : ""}.` : warns ? `Working, with ${warns} warning${warns === 1 ? "" : "s"}.` : "All good.");
+  out.push(
+    "",
+    fails
+      ? `${fails} problem${fails === 1 ? "" : "s"} to fix${warns ? `, ${warns} warning${warns === 1 ? "" : "s"}` : ""}.`
+      : warns
+        ? `Working, with ${warns} warning${warns === 1 ? "" : "s"}.`
+        : "All good.",
+  );
   return out.join("\n");
 }

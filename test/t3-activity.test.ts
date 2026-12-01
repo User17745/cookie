@@ -15,7 +15,11 @@ function fakeT3(activity: Array<{ type: string; status?: string }>) {
     commands.push(args);
     if (args[2] === "issue") {
       issued++;
-      return { stdout: JSON.stringify({ token: `tok${issued}`, sessionId: `s${issued}`, expiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() }), stderr: "", code: 0 };
+      return {
+        stdout: JSON.stringify({ token: `tok${issued}`, sessionId: `s${issued}`, expiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() }),
+        stderr: "",
+        code: 0,
+      };
     }
     return { stdout: "", stderr: "", code: 0 };
   };
@@ -26,10 +30,15 @@ function fakeT3(activity: Array<{ type: string; status?: string }>) {
     const body = JSON.parse(String(init.body));
     seen.push({ auth: headers.Authorization!, method: body.method, session: headers["mcp-session-id"] ?? null });
     if (headers.Authorization === `Bearer ${state.rejectToken}`) return new Response("unauthorized", { status: 401 });
-    if (body.method === "initialize") return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), { headers: { "mcp-session-id": "m1", "content-type": "application/json" } });
+    if (body.method === "initialize")
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), {
+        headers: { "mcp-session-id": "m1", "content-type": "application/json" },
+      });
     if (!body.id) return new Response("", { status: 202 });
     const text = JSON.stringify({ items: state.activity });
-    return new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    return new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } })}\n\n`, {
+      headers: { "content-type": "text/event-stream" },
+    });
   }) as unknown as typeof fetch;
   const tokenFile = path.join(home, "slacko", "t3-read.json");
   const activityReader = new T3Activity({ t3Bin: "t3", t3Home: home, tokenFile, run, fetch: fetchFn, log: () => {} });

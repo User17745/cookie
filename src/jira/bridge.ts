@@ -50,7 +50,9 @@ export interface JiraBridgeDeps {
   /** Relay mode: personal details are masked in Jira text, both ways, as Slack text is. */
   redact: boolean;
   /** The owner's conversations that aren't Jira jobs, for the Home tab (src/worker/home.ts). */
-  otherWork?: () => { waiting: Array<{ text: string; widget?: Widget }>; running: Array<{ text: string; widget?: Widget }>; recent: Array<{ text: string; widget?: Widget }> } | undefined;
+  otherWork?: () =>
+    | { waiting: Array<{ text: string; widget?: Widget }>; running: Array<{ text: string; widget?: Widget }>; recent: Array<{ text: string; widget?: Widget }> }
+    | undefined;
   /** Buttons, forms, the live card and the Home tab are on (the relay offers them). */
   widgets?: () => boolean;
   /** The GitHub card's CI and review line for a conversation's PR, when GitHub support has one. */
@@ -108,7 +110,16 @@ export class JiraBridge {
 
   constructor(deps: JiraBridgeDeps) {
     const home: HomeBoard = { seen: false, publish: (idle) => this.#publishHome(idle) };
-    this.#d = { now: Date.now, log: (m, e) => console.log(`${brand.tag} jira (${deps.profile}): ${m}`, e ?? ""), widgets: () => false, prLine: () => undefined, otherWork: () => undefined, links: true, home, ...deps };
+    this.#d = {
+      now: Date.now,
+      log: (m, e) => console.log(`${brand.tag} jira (${deps.profile}): ${m}`, e ?? ""),
+      widgets: () => false,
+      prLine: () => undefined,
+      otherWork: () => undefined,
+      links: true,
+      home,
+      ...deps,
+    };
     this.#j = deps.store.jira(deps.profile);
     this.#home = this.#d.home;
   }
@@ -304,7 +315,11 @@ export class JiraBridge {
             }
             const requester = await this.#requester();
             const note = ev.text || "(handed over again, with no note)";
-            await this.#d.slack.post(existing.channel, existing.threadTs, jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)));
+            await this.#d.slack.post(
+              existing.channel,
+              existing.threadTs,
+              jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)),
+            );
             store.update(existing.id, { jiraPost: 1 });
             await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, "jira", (ctx) =>
               buildJiraFollowUp(ev.key, [{ text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
@@ -429,7 +444,13 @@ export class JiraBridge {
    * Starts a job on a ticket: a thread in the owner's DM, the agent's first prompt, a receipt on
    * the ticket, and the start move. `origin` is the Slack thread where `take` / `test` was typed.
    */
-  async startJob(opts: { issue: JiraIssue; mode?: JobMode; instruction: string; via: "Jira" | "Slack"; origin?: { channel: string; threadTs: string } }): Promise<RequestRow> {
+  async startJob(opts: {
+    issue: JiraIssue;
+    mode?: JobMode;
+    instruction: string;
+    via: "Jira" | "Slack";
+    origin?: { channel: string; threadTs: string };
+  }): Promise<RequestRow> {
     const { issue, mode: m } = opts;
     const { config } = this.#d;
     await this.#whoami();
@@ -603,7 +624,7 @@ export class JiraBridge {
     if (signOff) {
       // Sign-off happens where the result is: in whichever job tested it.
       const testJob = known(row) === "build" ? this.#job(key, "test") : row;
-      const tested = row.jiraQa ? row : withResult(this.#j.jiraJobs(key)) ?? testJob;
+      const tested = row.jiraQa ? row : (withResult(this.#j.jiraJobs(key)) ?? testJob);
       if (tested?.id !== row.id) {
         await say(jiraLines.signOffElsewhere(key, tested?.permalink ?? undefined));
         return "refused";
@@ -653,7 +674,9 @@ export class JiraBridge {
     await this.#retire(`signoff:${testJob.id}`, jiraLines.retestVoid);
     this.#cancelReminder(key);
     await this.#retire(`testMsg:${key}`, jiraLines.testStarted);
-    await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, "jira", (ctx) => buildRetest(key, this.#d.profile, prUrl, ctx, note && this.#clean(note)));
+    await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, "jira", (ctx) =>
+      buildRetest(key, this.#d.profile, prUrl, ctx, note && this.#clean(note)),
+    );
     await this.#refresh(key);
   }
 
@@ -780,7 +803,9 @@ export class JiraBridge {
         this.#j.setJiraState(`sentBack:${build.id}`, "1");
         // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
         const merged = build.prState === "MERGED" || build.prState === "CLOSED";
-        await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) => buildSentBack(key, report, ctx, reason, merged ? build.prUrl ?? undefined : undefined));
+        await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) =>
+          buildSentBack(key, report, ctx, reason, merged ? (build.prUrl ?? undefined) : undefined),
+        );
         s.sentBack = true;
         save();
       }
@@ -837,7 +862,9 @@ export class JiraBridge {
       }
       // After a send-back, the fix counts once it's on a PR that can still merge: a new one, or the open one.
       const fixedAfterSendBack =
-        (status === "done" || status === "answered") && this.#j.jiraState(`sentBack:${row.id}`) === "1" && (info.prOpened || (!!row.prUrl && row.prState === "OPEN"));
+        (status === "done" || status === "answered") &&
+        this.#j.jiraState(`sentBack:${row.id}`) === "1" &&
+        (info.prOpened || (!!row.prUrl && row.prState === "OPEN"));
       if (job === "build" && (info.prOpened || fixedAfterSendBack) && config.moves.pr) extra.push(await this.#move(key, config.moves.pr));
       if (fixedAfterSendBack) this.#j.setJiraState(`sentBack:${row.id}`, "");
       else if (status === "done" && this.#j.jiraState(`sentBack:${row.id}`) === "1") extra.push(jiraLines.fixNotOnOpenPr);
@@ -862,7 +889,7 @@ export class JiraBridge {
         // An offer still open is done with too, so its Remind me can't bring it back.
         this.#cancelReminder(key);
         await this.#retire(`testMsg:${key}`, jiraLines.tested);
-        tail =`\n${this.#w() ? jiraLines.signOffButtons(qa) : jiraLines.signOff(qa, config.moves.pass, config.moves.fail)}`;
+        tail = `\n${this.#w() ? jiraLines.signOffButtons(qa) : jiraLines.signOff(qa, config.moves.pass, config.moves.fail)}`;
         widget = signOffWidget(`${row.id}:${seq}`, qa, config.moves, qa === "fail" ? failedChecks(this.#clean(info.reply)) : "");
         remember = `signoff:${row.id}`;
       }
@@ -1200,7 +1227,9 @@ export class JiraBridge {
     const { waiting, running, recent } = this.homeItems(idle);
     const otherRunning = this.#d.store.listByStatus("running").filter((r) => !r.jiraKey).length;
     const other = this.#d.otherWork?.();
-    await this.#d.slack.publishHome(homeSpec({ waiting, running, recent: recent.slice(0, 10), otherRunning, ...(other ? { other } : {}) })).catch((err) => this.#d.log("couldn't publish the Home tab", err));
+    await this.#d.slack
+      .publishHome(homeSpec({ waiting, running, recent: recent.slice(0, 10), otherRunning, ...(other ? { other } : {}) }))
+      .catch((err) => this.#d.log("couldn't publish the Home tab", err));
   }
 
   /** This profile's tickets for the Home tab: what waits on the owner, what's running, and recent work. */
@@ -1238,14 +1267,26 @@ export class JiraBridge {
         }
         // The form only for an open round (a private-value ask, for one, has none).
         const seq = open ? this.#j.jiraState(`askSeq:${row.id}`) : undefined;
-        waiting.push(item(row, jiraLines.homeWaitingAsk(asked.questions?.length || 1), seq ? answerWidget("jira_answer", `${row.id}:${seq}`, jiraLines.answerIntro, asked.questions ?? [], asked.options) : undefined));
+        waiting.push(
+          item(
+            row,
+            jiraLines.homeWaitingAsk(asked.questions?.length || 1),
+            seq ? answerWidget("jira_answer", `${row.id}:${seq}`, jiraLines.answerIntro, asked.questions ?? [], asked.options) : undefined,
+          ),
+        );
         seen.add(row.id);
         continue;
       }
       if ((row.jiraQa === "pass" || row.jiraQa === "fail") && !row.jiraSigned) {
         const seq = this.#j.jiraState(`qaSeq:${row.id}`);
         const report = this.#j.jiraState(`qaReport:${row.id}`) ?? "";
-        waiting.push(item(row, jiraLines.homeWaitingSignOff(row.jiraQa), seq ? signOffWidget(`${row.id}:${seq}`, row.jiraQa, this.#d.config.moves, row.jiraQa === "fail" ? failedChecks(report) : "") : undefined));
+        waiting.push(
+          item(
+            row,
+            jiraLines.homeWaitingSignOff(row.jiraQa),
+            seq ? signOffWidget(`${row.id}:${seq}`, row.jiraQa, this.#d.config.moves, row.jiraQa === "fail" ? failedChecks(report) : "") : undefined,
+          ),
+        );
         seen.add(row.id);
       }
     }
@@ -1285,7 +1326,11 @@ export class JiraBridge {
     const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
     const options = await this.#d.jira.transitions(key);
     const t = options.find((o) => norm(o.name) === norm(name)) ?? options.find((o) => norm(o.to) === norm(name));
-    if (!t) return jiraLines.moveUnavailable(name, options.map((o) => o.to));
+    if (!t)
+      return jiraLines.moveUnavailable(
+        name,
+        options.map((o) => o.to),
+      );
     const ours = `ourMove:${key}:${t.to.toLowerCase()}`;
     this.#j.setJiraState(ours, "1");
     try {

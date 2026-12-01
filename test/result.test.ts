@@ -102,7 +102,9 @@ describe("prompts", () => {
     expect(unread).toContain("Here's my slack chat transcript:\n(I couldn't load the earlier messages from Slack. If they matter, ask me.)");
     expect(unread).not.toContain("(no earlier messages)");
     const cut = buildInitialPrompt({ ...ctx, transcript: [{ who: "Priya (U1)", text: "latest" }], history: "partial" });
-    expect(cut).toContain("Here's my slack chat transcript:\n(Only the latest messages are here; there are earlier ones. If they matter, ask me.)\nPriya (U1): latest");
+    expect(cut).toContain(
+      "Here's my slack chat transcript:\n(Only the latest messages are here; there are earlier ones. If they matter, ask me.)\nPriya (U1): latest",
+    );
   });
 
   it("builds a follow-up with only the new messages and what others posted since", () => {
@@ -114,7 +116,12 @@ describe("prompts", () => {
   });
 
   it("maps Slack channel types", () => {
-    expect([channelKindOf("im"), channelKindOf("mpim"), channelKindOf("group"), channelKindOf("channel")]).toEqual(["dm", "group_dm", "private_channel", "channel"]);
+    expect([channelKindOf("im"), channelKindOf("mpim"), channelKindOf("group"), channelKindOf("channel")]).toEqual([
+      "dm",
+      "group_dm",
+      "private_channel",
+      "channel",
+    ]);
   });
 });
 
@@ -141,7 +148,10 @@ describe("Slack blocks", () => {
     for (const c of chunks) expect((c.match(/```/g) ?? []).length % 2).toBe(0);
     for (const c of chunks.slice(1, -1)) expect(c.startsWith("```ts\n  const")).toBe(true);
     // No code line is lost or loses its indentation.
-    const lines = chunks.join("\n").split("\n").filter((l) => l.includes("const line"));
+    const lines = chunks
+      .join("\n")
+      .split("\n")
+      .filter((l) => l.includes("const line"));
     expect(lines).toEqual(code);
     expect(chunks.at(-1)!.endsWith("That's it.")).toBe(true);
   });
@@ -155,14 +165,19 @@ describe("Slack blocks", () => {
     expect(chunkText("```" + "z".repeat(3000) + "\n" + "w ".repeat(2000) + "\n```").every((c) => c.length <= 2900)).toBe(true);
     // Random mixes of fences, spaces, newlines and long runs.
     let seed = 7;
-    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
     const bits = ["\n```\n", "\n```ts\n", "\n``` js\n", "\n", " ", "\n\n", "a".repeat(700), "b", "  indented"];
     for (let n = 0; n < 200; n++) inputs.push(Array.from({ length: 40 }, () => bits[Math.floor(rnd() * bits.length)]).join(""));
     for (const input of inputs) {
       const chunks = chunkText(input);
       expect(chunks.every((c) => c.length <= 2900)).toBe(true);
       // Nothing but whitespace and fence lines is added or lost.
-      const content = (s: string) => s.split("\n").filter((l) => !/^\s*```/.test(l)).join("").replace(/\s/g, "");
+      const content = (s: string) =>
+        s
+          .split("\n")
+          .filter((l) => !/^\s*```/.test(l))
+          .join("")
+          .replace(/\s/g, "");
       expect(content(chunks.join("\n"))).toBe(content(input));
     }
   });

@@ -12,9 +12,7 @@ describe("extractForwarded", () => {
         files: [{ id: "F1", name: "screenshot.png" }],
       },
     ]);
-    expect(f.text).toBe(
-      "Forwarded message from Priya Sharma (U2):\n> The CTA is hard to see on mobile\n> Can we make it bigger?\n> [1 attached file]",
-    );
+    expect(f.text).toBe("Forwarded message from Priya Sharma (U2):\n> The CTA is hard to see on mobile\n> Can we make it bigger?\n> [1 attached file]");
     expect(f.files).toEqual([{ id: "F1", name: "screenshot.png" }]);
   });
 
@@ -49,8 +47,6 @@ describe("parseMessageLinks", async () => {
   });
 
   it("formats a linked message like a forwarded one", () => {
-    expect(formatLinked("Bhanu (U9)", "line 1\nline 2", 3)).toBe(
-      "Linked message from Bhanu (U9):\n> line 1\n> line 2\n> [3 attached files]",
-    );
+    expect(formatLinked("Bhanu (U9)", "line 1\nline 2", 3)).toBe("Linked message from Bhanu (U9):\n> line 1\n> line 2\n> [3 attached files]");
   });
 });

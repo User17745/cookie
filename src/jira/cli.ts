@@ -144,7 +144,13 @@ export class JiraCli implements JiraPort {
     let nextPageToken: string | undefined;
     // Every page, so a busy night isn't cut off at the first 50 (bounded at 1000 tickets).
     for (let page = 0; page < 20; page++) {
-      const res = await this.#send("/rest/api/3/search/jql", "POST", { jql, fields: FIELDS, expand: "changelog", maxResults: 50, ...(nextPageToken ? { nextPageToken } : {}) });
+      const res = await this.#send("/rest/api/3/search/jql", "POST", {
+        jql,
+        fields: FIELDS,
+        expand: "changelog",
+        maxResults: 50,
+        ...(nextPageToken ? { nextPageToken } : {}),
+      });
       out.push(...((res?.issues ?? []) as unknown[]).map(toIssue));
       nextPageToken = res?.nextPageToken;
       if (!nextPageToken || res?.isLast) break;
@@ -158,11 +164,20 @@ export class JiraCli implements JiraPort {
   }
 
   async issue(key: string): Promise<JiraIssue> {
-    return toIssue(await this.#json(["api", `/rest/api/3/issue/${encodeURIComponent(key)}`, "--query", `fields=${FIELDS.join(",")}`, "--query", "expand=changelog"]));
+    return toIssue(
+      await this.#json(["api", `/rest/api/3/issue/${encodeURIComponent(key)}`, "--query", `fields=${FIELDS.join(",")}`, "--query", "expand=changelog"]),
+    );
   }
 
   async comments(key: string, max = 50): Promise<JiraComment[]> {
-    const res = await this.#json(["api", `/rest/api/3/issue/${encodeURIComponent(key)}/comment`, "--query", "orderBy=-created", "--query", `maxResults=${max}`]);
+    const res = await this.#json([
+      "api",
+      `/rest/api/3/issue/${encodeURIComponent(key)}/comment`,
+      "--query",
+      "orderBy=-created",
+      "--query",
+      `maxResults=${max}`,
+    ]);
     return ((res?.comments ?? []) as any[])
       .map((c) => ({ id: String(c.id), author: user(c.author), created: String(c.created), body: c.body, ...(c.visibility ? { restricted: true } : {}) }))
       .reverse();
@@ -170,7 +185,11 @@ export class JiraCli implements JiraPort {
 
   async transitions(key: string): Promise<JiraTransition[]> {
     const res = await this.#json(["issue", "transitions", key, "--json"]);
-    return ((Array.isArray(res) ? res : (res?.transitions ?? [])) as any[]).map((t) => ({ id: String(t.id), name: String(t.name), to: String(t.to?.name ?? t.name) }));
+    return ((Array.isArray(res) ? res : (res?.transitions ?? [])) as any[]).map((t) => ({
+      id: String(t.id),
+      name: String(t.name),
+      to: String(t.to?.name ?? t.name),
+    }));
   }
 
   async transition(key: string, transitionId: string): Promise<void> {
@@ -199,12 +218,18 @@ export interface JiraProfile {
  * JIRA_PROFILE (`wanted`), in that order. Never throws: a missing CLI, or one with no profiles, gives
  * none, and `note` says why (one log line; Jira then stays off). Reads no secrets.
  */
-export async function jiraProfiles(bin: string, wanted: string[], run?: (args: string[]) => Promise<string>): Promise<{ profiles: JiraProfile[]; all: JiraProfile[]; note?: string }> {
+export async function jiraProfiles(
+  bin: string,
+  wanted: string[],
+  run?: (args: string[]) => Promise<string>,
+): Promise<{ profiles: JiraProfile[]; all: JiraProfile[]; note?: string }> {
   const exec =
     run ??
     ((args: string[]) =>
       new Promise<string>((resolve, reject) =>
-        execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) => (err ? reject(new JiraCliError((stderr || err.message).trim().slice(0, 300))) : resolve(stdout))),
+        execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) =>
+          err ? reject(new JiraCliError((stderr || err.message).trim().slice(0, 300))) : resolve(stdout),
+        ),
       ));
   let all: JiraProfile[];
   try {
@@ -214,13 +239,21 @@ export async function jiraProfiles(bin: string, wanted: string[], run?: (args: s
       .filter((p) => /^[\w.-]+$/.test(p.name));
   } catch (err) {
     const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT" || /ENOENT|not found/i.test(String((err as Error)?.message));
-    return { profiles: [], all: [], note: missing ? `no jira CLI (${bin}), so Jira is off` : `couldn't list the jira CLI's profiles, so Jira is off: ${String((err as Error)?.message ?? err).slice(0, 200)}` };
+    return {
+      profiles: [],
+      all: [],
+      note: missing
+        ? `no jira CLI (${bin}), so Jira is off`
+        : `couldn't list the jira CLI's profiles, so Jira is off: ${String((err as Error)?.message ?? err).slice(0, 200)}`,
+    };
   }
   if (!all.length) return { profiles: [], all, note: "the jira CLI has no profiles, so Jira is off" };
   if (!wanted.length) return { profiles: all, all };
   const profiles = wanted.map((w) => all.find((p) => p.name === w)).filter((p): p is JiraProfile => !!p);
   const unknown = wanted.filter((w) => !all.some((p) => p.name === w));
-  const note = unknown.length ? `JIRA_PROFILE names ${unknown.join(", ")}, which the jira CLI doesn't have (it has ${all.map((p) => p.name).join(", ")})${profiles.length ? "" : ", so Jira is off"}` : undefined;
+  const note = unknown.length
+    ? `JIRA_PROFILE names ${unknown.join(", ")}, which the jira CLI doesn't have (it has ${all.map((p) => p.name).join(", ")})${profiles.length ? "" : ", so Jira is off"}`
+    : undefined;
   return { profiles, all, ...(note ? { note } : {}) };
 }
 
@@ -249,7 +282,11 @@ export function toIssue(i: any): JiraIssue {
       author: user(h.author),
       created: String(h.created),
       // "toString" is also every object's method: only take it when Jira sent a string.
-      items: (h.items ?? []).map((x: any) => ({ field: String(x.field), from: typeof x.fromString === "string" ? x.fromString : null, to: typeof x.toString === "string" ? x.toString : null })),
+      items: (h.items ?? []).map((x: any) => ({
+        field: String(x.field),
+        from: typeof x.fromString === "string" ? x.fromString : null,
+        to: typeof x.toString === "string" ? x.toString : null,
+      })),
     })),
   };
 }

@@ -20,7 +20,9 @@ import type { Widget } from "../src/slack/widgets.ts";
 
 describe("adf", () => {
   it("turns Slack and Markdown text into ADF", () => {
-    const doc = toAdf("*Done.* See <https://github.com/o/r/pull/1|PR #1> and `x()`.\n\n- one\n- **two**\n\n1. a\n2. b\n\n```ts\nconst a = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |");
+    const doc = toAdf(
+      "*Done.* See <https://github.com/o/r/pull/1|PR #1> and `x()`.\n\n- one\n- **two**\n\n1. a\n2. b\n\n```ts\nconst a = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |",
+    );
     expect(doc.content.map((n) => n.type)).toEqual(["paragraph", "bulletList", "orderedList", "codeBlock", "table"]);
     const p = doc.content[0]!.content!;
     expect(p[0]).toEqual({ type: "text", text: "Done.", marks: [{ type: "strong" }] });
@@ -37,7 +39,14 @@ describe("adf", () => {
     const doc = {
       type: "doc",
       content: [
-        { type: "paragraph", content: [{ type: "mention", attrs: { text: "@Priya" } }, { type: "text", text: " see " }, { type: "text", text: "docs", marks: [{ type: "link", attrs: { href: "https://d.example" } }] }] },
+        {
+          type: "paragraph",
+          content: [
+            { type: "mention", attrs: { text: "@Priya" } },
+            { type: "text", text: " see " },
+            { type: "text", text: "docs", marks: [{ type: "link", attrs: { href: "https://d.example" } }] },
+          ],
+        },
         { type: "bulletList", content: [{ type: "listItem", content: [{ type: "paragraph", content: [{ type: "text", text: "a" }] }] }] },
       ],
     };
@@ -49,7 +58,16 @@ describe("adf", () => {
 
 describe("events", () => {
   const issue = (over: Partial<JiraIssue> = {}): JiraIssue => ({
-    key: "BUG-1", summary: "s", status: "To Do", statusCategory: "new", issueType: "Bug", labels: [], description: null, attachments: [], histories: [], ...over,
+    key: "BUG-1",
+    summary: "s",
+    status: "To Do",
+    statusCategory: "new",
+    issueType: "Bug",
+    labels: [],
+    description: null,
+    attachments: [],
+    histories: [],
+    ...over,
   });
   const opts = { ownerId: OWNER.accountId, trigger: "cookie", sinceMs: T0, seen: () => false };
   const c = (id: string, by: JiraUser, text: string, at = T0 + 1000): JiraComment => ({ id, author: by, created: iso(at), body: toAdf(text) });
@@ -70,7 +88,11 @@ describe("events", () => {
     expect(parseInstruction("please re-test; the tab title counts")).toEqual({ text: "please re-test; the tab title counts" });
     expect(parseInstruction("approve")).toEqual({ verdict: true, text: "approve" });
     expect(parseInstruction("send back")).toEqual({ verdict: false, text: "send back" });
-    expect(parseInstruction("send back: button hidden on iPad")).toEqual({ verdict: false, reason: "button hidden on iPad", text: "send back: button hidden on iPad" });
+    expect(parseInstruction("send back: button hidden on iPad")).toEqual({
+      verdict: false,
+      reason: "button hidden on iPad",
+      text: "send back: button hidden on iPad",
+    });
     expect(parseInstruction("send back because it crashes")).toMatchObject({ verdict: false, reason: "it crashes" });
     expect(parseInstruction("approve the design first")).toEqual({ text: "approve the design first" });
     expect(parseInstruction("lgtm")).toEqual({ text: "lgtm" });
@@ -85,7 +107,11 @@ describe("events", () => {
   });
 
   it("turns comments into triggers, verdicts and plain comments; others' triggers are plain", () => {
-    const ev = eventsFor(issue(), [c("1", OWNER, "@cookie test"), c("2", OWNER, "cookie: approve"), c("3", OTHER, "@cookie build it"), c("4", REPORTER, "Answer: yes")], opts);
+    const ev = eventsFor(
+      issue(),
+      [c("1", OWNER, "@cookie test"), c("2", OWNER, "cookie: approve"), c("3", OTHER, "@cookie build it"), c("4", REPORTER, "Answer: yes")],
+      opts,
+    );
     expect(ev.map((e) => e.kind)).toEqual(["trigger", "verdict", "comment", "comment"]);
     expect(ev[0]).toMatchObject({ kind: "trigger", via: "comment", text: "test" });
     expect(ev[0]).not.toHaveProperty("mode");
@@ -101,21 +127,37 @@ describe("events", () => {
   });
 
   it("reports status moves and matches QA statuses loosely", () => {
-    const ev = eventsFor(issue({ histories: [{ id: "9", author: OTHER, created: iso(T0 + 1), items: [{ field: "status", from: "In Progress", to: "Ready for QA" }] }] }), [], opts);
+    const ev = eventsFor(
+      issue({ histories: [{ id: "9", author: OTHER, created: iso(T0 + 1), items: [{ field: "status", from: "In Progress", to: "Ready for QA" }] }] }),
+      [],
+      opts,
+    );
     expect(ev).toEqual([expect.objectContaining({ kind: "status", from: "In Progress", to: "Ready for QA" })]);
     expect(isQaStatus("Ready for  qa", ["Ready for QA"])).toBe(true);
     expect(isQaStatus("In QA", ["Ready for QA"])).toBe(false);
   });
 
   it("gives each item of one changelog entry its own id; an entry handled under the old shared id is skipped", () => {
-    const h = { id: "7", author: OWNER, created: iso(T0 + 5), items: [{ field: "labels", from: "", to: "cookie" }, { field: "status", from: "To Do", to: "In Progress" }] };
+    const h = {
+      id: "7",
+      author: OWNER,
+      created: iso(T0 + 5),
+      items: [
+        { field: "labels", from: "", to: "cookie" },
+        { field: "status", from: "To Do", to: "In Progress" },
+      ],
+    };
     expect(eventsFor(issue({ histories: [h] }), [], opts).map((e) => e.id)).toEqual(["history:7:0", "history:7:1"]);
     expect(eventsFor(issue({ histories: [h] }), [], { ...opts, seen: (id) => id === "history:7:0" }).map((e) => e.kind)).toEqual(["status"]);
     expect(eventsFor(issue({ histories: [h] }), [], { ...opts, seen: (id) => id === "history:7" })).toEqual([]);
   });
 
   it("reads a REST issue, never taking Object's own toString as a value", () => {
-    const i = toIssue({ key: "BUG-2", fields: { summary: "x", status: { name: "Done", statusCategory: { key: "done" } } }, changelog: { histories: [{ id: 1, created: iso(T0), items: [{ field: "labels" }] }] } });
+    const i = toIssue({
+      key: "BUG-2",
+      fields: { summary: "x", status: { name: "Done", statusCategory: { key: "done" } } },
+      changelog: { histories: [{ id: 1, created: iso(T0), items: [{ field: "labels" }] }] },
+    });
     expect(i.statusCategory).toBe("done");
     expect(i.histories[0]!.items[0]).toEqual({ field: "labels", from: null, to: null });
   });
@@ -130,12 +172,16 @@ describe("JiraCli", () => {
       const body = file ? JSON.parse(readFileSync(file, "utf8")) : null;
       calls.push({ args, body });
       const page = calls.length;
-      return JSON.stringify(page === 1 ? { issues: [{ key: "BUG-1", fields: {} }], nextPageToken: "p2" } : { issues: [{ key: "BUG-2", fields: {} }], isLast: true });
+      return JSON.stringify(
+        page === 1 ? { issues: [{ key: "BUG-1", fields: {} }], nextPageToken: "p2" } : { issues: [{ key: "BUG-2", fields: {} }], isLast: true },
+      );
     };
     const cli = new JiraCli({ bin: "jira", profile: "site-a", run });
     const issues = await cli.updatedIssues(["BUG"], 12.5, { words: ["cookie", "cook"], label: "cookie", keys: ["BUG-9"] });
     expect(issues.map((i) => i.key)).toEqual(["BUG-1", "BUG-2"]);
-    expect(calls[0]!.body.jql).toBe('project in ("BUG") AND updated >= -13m AND (labels = "cookie" OR comment ~ "cookie" OR comment ~ "cook" OR key in (BUG-9)) ORDER BY updated ASC');
+    expect(calls[0]!.body.jql).toBe(
+      'project in ("BUG") AND updated >= -13m AND (labels = "cookie" OR comment ~ "cookie" OR comment ~ "cook" OR key in (BUG-9)) ORDER BY updated ASC',
+    );
     expect(calls[1]!.body.nextPageToken).toBe("p2");
   });
 });
@@ -152,7 +198,13 @@ describe("jira config", () => {
     expect(p.get("RD")).toEqual({});
     expect(() => parseJiraProjects("bug")).toThrow(/project key/);
     const c = loadConfig({ RELAY_URL: "r", JIRA_PROFILE: "site-a", JIRA_PROJECTS: "BUG", JIRA_ON_PR: "Development Done" }).jira!;
-    expect(c).toMatchObject({ profiles: ["site-a"], trigger: brand.name.toLowerCase(), qaStatuses: ["Ready for QA"], moves: { pr: "Development Done" }, pollMs: 60_000 });
+    expect(c).toMatchObject({
+      profiles: ["site-a"],
+      trigger: brand.name.toLowerCase(),
+      qaStatuses: ["Ready for QA"],
+      moves: { pr: "Development Done" },
+      pollMs: 60_000,
+    });
   });
 });
 
@@ -191,7 +243,9 @@ describe("ticket prompt", () => {
   });
 
   it("names both Jira skills on every turn, so the agent picks the job", () => {
-    expect(jiraRules("BUG-1", "site-a")).toEqual(["This conversation is about the Jira ticket BUG-1 (jira profile: site-a). Use the 'jira-build-support' or 'jira-test-support' skill, whichever fits the request."]);
+    expect(jiraRules("BUG-1", "site-a")).toEqual([
+      "This conversation is about the Jira ticket BUG-1 (jira profile: site-a). Use the 'jira-build-support' or 'jira-test-support' skill, whichever fits the request.",
+    ]);
   });
 
   it("reads a QA verdict from the result block", () => {
@@ -239,7 +293,20 @@ describe("JiraBridge", () => {
       hooks,
       log: () => {},
     });
-    bridge = new JiraBridge({ config, profile: "site-a", jira, store, supervisor: sup, slack, ownerId: () => "U0OWNER1", redact, now: () => now, log: () => {}, widgets: () => widgetsOn, prLine: () => prLine });
+    bridge = new JiraBridge({
+      config,
+      profile: "site-a",
+      jira,
+      store,
+      supervisor: sup,
+      slack,
+      ownerId: () => "U0OWNER1",
+      redact,
+      now: () => now,
+      log: () => {},
+      widgets: () => widgetsOn,
+      prLine: () => prLine,
+    });
     Object.assign(hooks, bridge.hooks());
   };
 
@@ -330,7 +397,10 @@ describe("JiraBridge", () => {
       id: "5000",
       author: OWNER,
       created: iso(now),
-      items: [{ field: "labels", from: "", to: "cookie" }, { field: "status", from: "To Do-Bugs and Development", to: "In Progress" }],
+      items: [
+        { field: "labels", from: "", to: "cookie" },
+        { field: "status", from: "To Do-Bugs and Development", to: "In Progress" },
+      ],
     });
     const openDm = slack.openDm.bind(slack);
     // The trigger fails: no DM to start the job in.
@@ -779,7 +849,10 @@ describe("JiraBridge", () => {
   it("a job that works straight away gets the start move, then the PR move", async () => {
     await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
-    expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }, { key: "BUG-1", to: "Development Done" }]);
+    expect(jira.moves).toEqual([
+      { key: "BUG-1", to: "In Progress" },
+      { key: "BUG-1", to: "Development Done" },
+    ]);
   });
 
   it("an owner's restricted comment is never a command", async () => {
@@ -1094,7 +1167,11 @@ describe("JiraBridge", () => {
     it(`a new job that reports a verdict${job ? " and job: test" : ", saying nothing else,"} is a test: the PR it names isn't adopted or moved`, async () => {
       jira.issues.get("BUG-1")!.status = "Ready for QA";
       const row = await handOver();
-      await agentSays("t1", "run:1", `- Login: pass${result({ status: "done", ...(job ? { job } : {}), qa: "pass", prUrl: "https://github.com/org/app/pull/7" })}`);
+      await agentSays(
+        "t1",
+        "run:1",
+        `- Login: pass${result({ status: "done", ...(job ? { job } : {}), qa: "pass", prUrl: "https://github.com/org/app/pull/7" })}`,
+      );
       expect(store.get(row.id)!).toMatchObject({ jiraMode: "test", jiraQa: "pass", prUrl: null });
       expect(jira.moves).toEqual([]);
     });
@@ -1287,7 +1364,12 @@ describe("JiraBridge", () => {
     expect(store.jira("site-a").jiraJobs("BUG-1")).toHaveLength(1);
     expect(t3.started).toHaveLength(1);
     expect(slack.posts.filter((p) => p.channel === "D0OWNER1" && p.threadTs === null)).toHaveLength(1);
-    expect(slack.posts.filter((p) => p.channel === b.channel).map((p) => p.text).join("\n")).toContain("already has a build job");
+    expect(
+      slack.posts
+        .filter((p) => p.channel === b.channel)
+        .map((p) => p.text)
+        .join("\n"),
+    ).toContain("already has a build job");
     expect(t3.sent.at(-1)!.prompt).toContain("also cover tablets");
   });
 
@@ -1316,7 +1398,12 @@ describe("JiraBridge", () => {
     expect(await late).toBe(true);
     expect(store.jira("site-a").jiraJobs("BUG-1")).toHaveLength(1);
     expect(t3.started).toHaveLength(1);
-    expect(slack.posts.filter((p) => p.channel === a.channel).map((p) => p.text).join("\n")).toContain("already has a build job");
+    expect(
+      slack.posts
+        .filter((p) => p.channel === a.channel)
+        .map((p) => p.text)
+        .join("\n"),
+    ).toContain("already has a build job");
     expect(t3.sent.at(-1)!.prompt).toContain("also cover tablets");
   });
 
@@ -1326,7 +1413,12 @@ describe("JiraBridge", () => {
     const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
     const [here] = await Promise.all([bridge.slackCommand(store.get(build.id)!, "test"), bridge.startFromSlack("test BUG-1 try the dark theme", a)]);
     expect(here).toBe("done");
-    expect(store.jira("site-a").jiraJobs("BUG-1").filter((r) => r.jiraMode === "test")).toHaveLength(1);
+    expect(
+      store
+        .jira("site-a")
+        .jiraJobs("BUG-1")
+        .filter((r) => r.jiraMode === "test"),
+    ).toHaveLength(1);
     expect(t3.started).toHaveLength(2);
     // The second finds the first one's test job running.
     expect(slack.posts.filter((p) => p.channel === a.channel).map((p) => p.text)).toContain("A test is running; wait for its result.");
@@ -1338,7 +1430,12 @@ describe("JiraBridge", () => {
     const a = { channel: "C0TEAM01", threadTs: "1700000000.000001" };
     const [, here] = await Promise.all([bridge.startFromSlack("test BUG-1", a), bridge.slackCommand(store.get(build.id)!, "test")]);
     expect(here).toBe("refused");
-    expect(store.jira("site-a").jiraJobs("BUG-1").filter((r) => r.jiraMode === "test")).toHaveLength(1);
+    expect(
+      store
+        .jira("site-a")
+        .jiraJobs("BUG-1")
+        .filter((r) => r.jiraMode === "test"),
+    ).toHaveLength(1);
     expect(t3.started).toHaveLength(2);
     expect(slack.inThread(build.threadTs!)).toContain("A test is running; wait for its result.");
   });
@@ -1599,7 +1696,11 @@ describe("JiraBridge", () => {
 
     it("questions get one Answer form; its answer goes on the ticket, in the thread and to the agent", async () => {
       const row = await handOver();
-      await agentSays("t1", "run:1", `Two questions.${result({ status: "needs_input", questions: ["Which colour?", "Which page?"], options: [["Blue", "Red"], []] })}`);
+      await agentSays(
+        "t1",
+        "run:1",
+        `Two questions.${result({ status: "needs_input", questions: ["Which colour?", "Which page?"], options: [["Blue", "Red"], []] })}`,
+      );
       const ask = slack.withWidget()!;
       const form = ask.widget!.buttons![0]!.form!;
       expect(form.fields.map((f) => f.label)).toEqual(["Which colour?", "Which page?", "Anything else (optional)"]);

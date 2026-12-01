@@ -107,7 +107,11 @@ function signedBy(signer?: Signer | null): string {
   if (!signer?.login || !/^[A-Za-z0-9-]+$/.test(signer.login)) return "its owner";
   const link = `[${signer.login}](https://github.com/${signer.login})`;
   // A profile name is free text: keep it to plain words so it can't add links, mentions or HTML.
-  const name = (signer.name ?? "").replace(/[^\p{L}\p{N} .'-]/gu, "").replace(/\s+/g, " ").trim().slice(0, 60);
+  const name = (signer.name ?? "")
+    .replace(/[^\p{L}\p{N} .'-]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60);
   return name ? `${name} (${link})` : link;
 }
 
@@ -139,7 +143,10 @@ export function reviewPrompt(p: PromptBase & { snap: PrSnapshot; findings: Findi
     "The findings:",
     ...p.findings.map((f, i) => `${i + 1}. ${botName(f.bot)} (${f.severity}) on ${f.path ?? "the PR"}${f.line ? `:${f.line}` : ""}: ${f.url}`),
     ...(p.reviewIds.length
-      ? ["", `Reviews with more findings in their body (outside the diff, or nitpicks): ${p.reviewIds.map((id) => `repos/${repo}/pulls/${p.snap.number}/reviews/${id}`).join(", ")}.`]
+      ? [
+          "",
+          `Reviews with more findings in their body (outside the diff, or nitpicks): ${p.reviewIds.map((id) => `repos/${repo}/pulls/${p.snap.number}/reviews/${id}`).join(", ")}.`,
+        ]
       : []),
     ...footer(p),
   ].join("\n");
@@ -227,7 +234,13 @@ export function renderCard(c: CardInput): string {
   // The same check can run twice (on push and on pull_request): name it once.
   const failing = [...new Set(snap.checks.filter((ch) => isFailing(ch.state)).map((ch) => ch.name))];
   const ci =
-    snap.ci === "SUCCESS" ? "CI ✅" : isFailing(snap.ci) ? `CI ❌ ${failing.slice(0, 3).join(", ")}${failing.length > 3 ? "…" : ""}` : snap.ci ? "CI ⏳" : "CI —";
+    snap.ci === "SUCCESS"
+      ? "CI ✅"
+      : isFailing(snap.ci)
+        ? `CI ❌ ${failing.slice(0, 3).join(", ")}${failing.length > 3 ? "…" : ""}`
+        : snap.ci
+          ? "CI ⏳"
+          : "CI —";
   const perBot = new Map<string, { total: number; open: number }>();
   for (const f of snap.findings) {
     const b = perBot.get(f.bot) ?? { total: 0, open: 0 };
@@ -241,7 +254,10 @@ export function renderCard(c: CardInput): string {
 
   const pushed = c.outcomes.filter((o) => o.outcome === "pushed_back");
   if (pushed.length) {
-    const reasons = pushed.map((o) => o.reason).filter(Boolean).slice(0, 3);
+    const reasons = pushed
+      .map((o) => o.reason)
+      .filter(Boolean)
+      .slice(0, 3);
     out.push(`Pushed back on ${pushed.length}${reasons.length ? `: ${reasons.join("; ")}` : ""}`);
   }
 
@@ -249,7 +265,8 @@ export function renderCard(c: CardInput): string {
   else if (c.working === "review") out.push("⏳ _Working through the review comments…_");
   else if (c.working === "ci") out.push("⏳ _Fixing CI…_");
   else if (watch.paused) out.push("⏸️ Auto-fix paused. Reply `resume` to turn it back on.");
-  else if (watch.stuck === "failed") out.push("⚠️ The last review fix failed, so automatic fixes are stopped. Reply `retry` to run it again, or `resume` to start fresh.");
+  else if (watch.stuck === "failed")
+    out.push("⚠️ The last review fix failed, so automatic fixes are stopped. Reply `retry` to run it again, or `resume` to start fresh.");
   else if (watch.rounds) out.push(`Review round ${watch.rounds} of ${c.maxRounds}`);
   return out.join("\n");
 }
@@ -353,11 +370,14 @@ export const ghLines = {
   staleAsk: "Those questions were already answered, or replaced by newer ones.",
   answeredOnGithub: (url: string, label: string) => `↪️ Answered on GitHub: <${url}|${label}>.`,
   linkOnly: (url: string, label: string, failed: boolean) =>
-    failed ? `I couldn't answer your \`/cook\` on <${url}|${label}>. Reply \`retry\` here to try again.` : `I need something from you to answer your \`/cook\`: see <${url}|${label}>.`,
+    failed
+      ? `I couldn't answer your \`/cook\` on <${url}|${label}>. Reply \`retry\` here to try again.`
+      : `I need something from you to answer your \`/cook\`: see <${url}|${label}>.`,
   retired: "_No longer watched: this conversation moved on to another PR. Write `/cook` on this one to watch it again._",
   paused: "⏸️ Paused: I won't fix review comments or CI on this PR until you reply `resume`.",
   resumed: (rounds: number) => `▶️ Back on: I'll handle AI review comments and CI on this PR again (${rounds} more rounds).`,
-  rerun: (n: number) => (n ? `🔁 Rerunning ${n} failed CI ${n === 1 ? "run" : "runs"}.` : "Nothing to rerun: no failed GitHub Actions runs on the latest commit."),
+  rerun: (n: number) =>
+    n ? `🔁 Rerunning ${n} failed CI ${n === 1 ? "run" : "runs"}.` : "Nothing to rerun: no failed GitHub Actions runs on the latest commit.",
   markedReady: "🚀 Marked ready for review.",
   alreadyReady: "It's already marked ready for review.",
   noPr: "There's no open PR in this conversation yet.",

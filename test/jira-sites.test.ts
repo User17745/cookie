@@ -107,7 +107,9 @@ describe("Jira settings: on by default, narrowed by settings", () => {
     await cli.updatedIssues([], 5, { words: ["cookie", "cook"], label: "cookie", keys: [] });
     expect(calls[0].jql).toBe('updated >= -5m AND (labels = "cookie" OR comment ~ "cookie" OR comment ~ "cook") ORDER BY updated ASC');
     await cli.updatedIssues(["BUG", "RD"], 5, { words: ["cookie"], label: "cookie", keys: ["BUG-3"] });
-    expect(calls[1].jql).toBe('project in ("BUG", "RD") AND updated >= -5m AND (labels = "cookie" OR comment ~ "cookie" OR key in (BUG-3)) ORDER BY updated ASC');
+    expect(calls[1].jql).toBe(
+      'project in ("BUG", "RD") AND updated >= -5m AND (labels = "cookie" OR comment ~ "cookie" OR key in (BUG-3)) ORDER BY updated ASC',
+    );
   });
 
   it("lists the projects a login can see, for `take KEY` and link prompts", async () => {
@@ -157,7 +159,20 @@ describe("several Jira sites", () => {
       widgets: () => true,
       log: (m) => logs.push(m),
       make: (profile, opts) =>
-        new JiraBridge({ config, profile, jira: fakes[profile]!, store, supervisor: sup, slack, ownerId: () => owner.id, redact: false, now: () => now, log: (m) => logs.push(`${profile}: ${m}`), widgets: () => true, ...opts }),
+        new JiraBridge({
+          config,
+          profile,
+          jira: fakes[profile]!,
+          store,
+          supervisor: sup,
+          slack,
+          ownerId: () => owner.id,
+          redact: false,
+          now: () => now,
+          log: (m) => logs.push(`${profile}: ${m}`),
+          widgets: () => true,
+          ...opts,
+        }),
     });
     Object.assign(hooks, sites.hooks());
   };
@@ -194,7 +209,14 @@ describe("several Jira sites", () => {
   });
 
   it("JIRA_PROJECTS narrows every site's search, and `take` to the listed projects", async () => {
-    make(jiraConfig({ projects: new Map([["OPS", {}], ["RD", { repo: "org/rd" }]]) }));
+    make(
+      jiraConfig({
+        projects: new Map([
+          ["OPS", {}],
+          ["RD", { repo: "org/rd" }],
+        ]),
+      }),
+    );
     await pollAll();
     expect(fakes["site-a"]!.searched.at(-1)).toEqual(["OPS", "RD"]);
     // BUG exists on both sites but isn't listed: an ordinary request, not a Jira job.
@@ -293,7 +315,10 @@ describe("several Jira sites", () => {
   });
 
   it("only the owner's own label or comment counts, on every site", async () => {
-    for (const [profile, other] of [["site-a", OWNER_B], ["site-b", OWNER_A]] as const) {
+    for (const [profile, other] of [
+      ["site-a", OWNER_B],
+      ["site-b", OWNER_A],
+    ] as const) {
       const f = fakes[profile]!;
       // Someone else, and the owner's account from the other site (another person on this one).
       for (const who of [OTHER, other]) {
@@ -343,13 +368,30 @@ describe("jobs from before several sites", () => {
   const oldDatabase = (): { file: string; jobId: string } => {
     const file = path.join(mkdtempSync(path.join(os.tmpdir(), "jira-old-")), "worker.db");
     const store = new Store(file, () => T0);
-    const row = store.create({ id: "old-1", channel: "D0OWNER1", threadTs: "1700000000.000001", requesterId: "U0OWNER1", requesterName: "Owner", channelKind: "dm", channelName: null, permalink: null, jiraKey: "BUG-1", jiraMode: "build", status: "done" });
+    const row = store.create({
+      id: "old-1",
+      channel: "D0OWNER1",
+      threadTs: "1700000000.000001",
+      requesterId: "U0OWNER1",
+      requesterName: "Owner",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      jiraKey: "BUG-1",
+      jiraMode: "build",
+      status: "done",
+    });
     store.close();
     const db = new DatabaseSync(file);
     db.exec(`CREATE TABLE jira_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
     db.exec(`CREATE TABLE jira_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
     db.prepare(`INSERT INTO jira_seen (id, at) VALUES (?, ?)`).run("comment:55", T0);
-    for (const [k, v] of [["startedAt", String(T0 - 3600_000)], ["lastPoll", String(T0 - 120_000)], ["unwatched:BUG-2", "1"], [`summary:${row.id}`, "Login button"]]) {
+    for (const [k, v] of [
+      ["startedAt", String(T0 - 3600_000)],
+      ["lastPoll", String(T0 - 120_000)],
+      ["unwatched:BUG-2", "1"],
+      [`summary:${row.id}`, "Login button"],
+    ]) {
       db.prepare(`INSERT INTO jira_state (key, value) VALUES (?, ?)`).run(k, v);
     }
     db.close();
@@ -405,7 +447,16 @@ describe("jobs from before several sites", () => {
     const fake = new FakeJira(() => T0, OWNER_A, "https://a.example.atlassian.net");
     fake.add("BUG-1");
     const sup = new Supervisor({
-      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "jira-old-ws-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 1, heartbeatMs: 1, longRunNoticeMs: 1, statusDelayMs: 1, draftFollowUpMs: 1 },
+      config: {
+        botName: "Cookie",
+        workspace: mkdtempSync(path.join(os.tmpdir(), "jira-old-ws-")),
+        agent: { provider: "claudeAgent", model: "m" },
+        maxConcurrentRuns: 1,
+        heartbeatMs: 1,
+        longRunNoticeMs: 1,
+        statusDelayMs: 1,
+        draftFollowUpMs: 1,
+      },
       store,
       t3: new FakeT3(),
       slack,
@@ -420,7 +471,20 @@ describe("jobs from before several sites", () => {
       profiles: ["site-a", "site-b"],
       store,
       slack,
-      make: (profile, opts) => new JiraBridge({ config: jiraConfig(), profile, jira: profile === "site-a" ? fake : new FakeJira(() => T0, OWNER_B), store, supervisor: sup, slack, ownerId: () => "U0OWNER1", redact: false, now: () => T0, log: () => {}, ...opts }),
+      make: (profile, opts) =>
+        new JiraBridge({
+          config: jiraConfig(),
+          profile,
+          jira: profile === "site-a" ? fake : new FakeJira(() => T0, OWNER_B),
+          store,
+          supervisor: sup,
+          slack,
+          ownerId: () => "U0OWNER1",
+          redact: false,
+          now: () => T0,
+          log: () => {},
+          ...opts,
+        }),
     });
     await sites.onAction({ action: "jira_unfollow", ref: "BUG-1" });
     expect(store.jira("site-a").jiraState("unwatched:BUG-1")).toBe("1");

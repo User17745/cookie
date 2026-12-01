@@ -176,17 +176,23 @@ export class GithubStore {
     this.#db = new DatabaseSync(file);
     this.#now = now;
     this.#db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`);
-    this.#table("gh_watch", `requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
+    this.#table(
+      "gh_watch",
+      `requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, baseline INTEGER NOT NULL DEFAULT 0,
       rounds INTEGER NOT NULL DEFAULT 0, polish INTEGER NOT NULL DEFAULT 0, ciFixes INTEGER NOT NULL DEFAULT 0,
       ciSha TEXT, ciRerun INTEGER NOT NULL DEFAULT 0, ciAt INTEGER, paused INTEGER NOT NULL DEFAULT 0, cardTs TEXT, cardText TEXT, cardKey TEXT,
-      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, ciFixSha TEXT, enrolled INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0, ciStuck TEXT`);
+      readySha TEXT, headSha TEXT, headSeenAt INTEGER, stuck TEXT, state TEXT, note TEXT, lastAuto TEXT, ciFixSha TEXT, enrolled INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL DEFAULT 0, ciStuck TEXT`,
+    );
     // CI's stuck values used to share `stuck`: moved to their own column (a no-op once done).
     this.#db.exec(`UPDATE gh_watch SET ciStuck = stuck, stuck = NULL WHERE stuck IS NOT NULL AND stuck NOT IN ('failed', 'rounds')`);
     // Things already handled, by source id: "finding:<id>", "review:<id>", "human:<id>", "comment:<id>".
     this.#table("gh_seen", `key TEXT PRIMARY KEY, at INTEGER NOT NULL`);
-    this.#table("gh_origin", `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
+    this.#table(
+      "gh_origin",
+      `requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL,
       number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT, joined INTEGER NOT NULL DEFAULT 0, items TEXT, major INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 0,
-      progressId INTEGER, progressKind TEXT, progressAt INTEGER NOT NULL DEFAULT 0`);
+      progressId INTEGER, progressKind TEXT, progressAt INTEGER NOT NULL DEFAULT 0`,
+    );
     // See Answered. `origin` is JSON.
     this.#table("gh_answered", `requestId TEXT PRIMARY KEY, runId TEXT NOT NULL, baseline TEXT, origin TEXT NOT NULL`);
     // Which conversation an issue or PR belongs to ("owner/repo#12"), so a later /cook there continues it.
@@ -197,15 +203,21 @@ export class GithubStore {
     // /cook comments waiting for their turn (the conversation was busy, or GitHub didn't answer),
     // kept so they're tried again even once they've dropped off the feed. JSON GhComment.
     this.#table("gh_pending", `key TEXT PRIMARY KEY, comment TEXT NOT NULL`);
-    this.#table("gh_outbox", `id INTEGER PRIMARY KEY AUTOINCREMENT, requestId TEXT NOT NULL,
+    this.#table(
+      "gh_outbox",
+      `id INTEGER PRIMARY KEY AUTOINCREMENT, requestId TEXT NOT NULL,
       kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, url TEXT, outcome TEXT,
       body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL,
-      replied INTEGER NOT NULL DEFAULT 0, nextAt INTEGER NOT NULL DEFAULT 0`);
+      replied INTEGER NOT NULL DEFAULT 0, nextAt INTEGER NOT NULL DEFAULT 0`,
+    );
     // A /cook turn's open round of questions (see Ask). `asked` is JSON, null once the round is closed.
     this.#table("gh_ask", `requestId TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0, asked TEXT, message TEXT`);
     // What happened to each AI finding: kept for a later "which reviewer is worth it" count.
-    this.#table("gh_findings", `url TEXT PRIMARY KEY, prUrl TEXT NOT NULL, bot TEXT NOT NULL,
-      outcome TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL`);
+    this.#table(
+      "gh_findings",
+      `url TEXT PRIMARY KEY, prUrl TEXT NOT NULL, bot TEXT NOT NULL,
+      outcome TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL`,
+    );
   }
 
   /** Creates a table, and adds columns introduced after an existing database was made. */
@@ -265,14 +277,32 @@ export class GithubStore {
 
   setOrigin(o: Origin): void {
     this.#db
-      .prepare(`INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined, items, major, auto, progressId, progressKind, progressAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(o.requestId, o.kind, o.repo, o.number, o.commentId, o.commentKind, o.joined ?? 0, o.items ?? null, o.major ?? 0, o.auto ?? 0, o.progressId ?? null, o.progressKind ?? null, o.progressAt ?? 0);
+      .prepare(
+        `INSERT OR REPLACE INTO gh_origin (requestId, kind, repo, number, commentId, commentKind, joined, items, major, auto, progressId, progressKind, progressAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        o.requestId,
+        o.kind,
+        o.repo,
+        o.number,
+        o.commentId,
+        o.commentKind,
+        o.joined ?? 0,
+        o.items ?? null,
+        o.major ?? 0,
+        o.auto ?? 0,
+        o.progressId ?? null,
+        o.progressKind ?? null,
+        o.progressAt ?? 0,
+      );
   }
 
   /** Records the "working on it" comment, or when it was last written. */
   setProgress(requestId: string, p: { progressId?: number; progressKind?: "issue" | "review"; progressAt: number }): void {
     if (p.progressId !== undefined) {
-      this.#db.prepare(`UPDATE gh_origin SET progressId = ?, progressKind = ?, progressAt = ? WHERE requestId = ?`).run(p.progressId, p.progressKind ?? "issue", p.progressAt, requestId);
+      this.#db
+        .prepare(`UPDATE gh_origin SET progressId = ?, progressKind = ?, progressAt = ? WHERE requestId = ?`)
+        .run(p.progressId, p.progressKind ?? "issue", p.progressAt, requestId);
     } else this.#db.prepare(`UPDATE gh_origin SET progressAt = ? WHERE requestId = ?`).run(p.progressAt, requestId);
   }
 
@@ -289,7 +319,9 @@ export class GithubStore {
   }
 
   setAnswered(a: Answered): void {
-    this.#db.prepare(`INSERT OR REPLACE INTO gh_answered (requestId, runId, baseline, origin) VALUES (?, ?, ?, ?)`).run(a.requestId, a.runId, a.baseline, JSON.stringify(a.origin));
+    this.#db
+      .prepare(`INSERT OR REPLACE INTO gh_answered (requestId, runId, baseline, origin) VALUES (?, ?, ?, ?)`)
+      .run(a.requestId, a.runId, a.baseline, JSON.stringify(a.origin));
   }
 
   answered(requestId: string): Answered | undefined {
@@ -312,10 +344,17 @@ export class GithubStore {
 
   /** The open round, if any. */
   ask(requestId: string): Ask | undefined {
-    const row = this.#db.prepare(`SELECT seq, asked, message FROM gh_ask WHERE requestId = ? AND asked IS NOT NULL`).get(requestId) as { seq: number; asked: string; message: string | null } | undefined;
+    const row = this.#db.prepare(`SELECT seq, asked, message FROM gh_ask WHERE requestId = ? AND asked IS NOT NULL`).get(requestId) as
+      | { seq: number; asked: string; message: string | null }
+      | undefined;
     if (!row) return undefined;
     const asked = JSON.parse(row.asked) as { questions?: string[]; options?: string[][] };
-    return { seq: row.seq, questions: asked.questions ?? [], options: asked.options ?? [], ...(row.message ? { message: JSON.parse(row.message) as Ask["message"] } : {}) };
+    return {
+      seq: row.seq,
+      questions: asked.questions ?? [],
+      options: asked.options ?? [],
+      ...(row.message ? { message: JSON.parse(row.message) as Ask["message"] } : {}),
+    };
   }
 
   /** Closes the open round (its number is kept). Returns the message holding its form, if any. */

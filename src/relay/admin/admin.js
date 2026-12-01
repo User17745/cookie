@@ -52,14 +52,31 @@ function span(ms) {
 }
 
 const stamp = (ms) => (ms ? new Date(ms).toLocaleString() : "");
-const nameOf = (id) => (last?.names[id]) || id;
+const nameOf = (id) => last?.names[id] || id;
 
 /** Fills a table: a header row, then rows (arrays of cells), or one "empty" row. */
 function fill(table, headers, rows, empty) {
-  table.replaceChildren(el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))));
+  table.replaceChildren(
+    el(
+      "thead",
+      {},
+      el(
+        "tr",
+        {},
+        headers.map((h) => el("th", { text: h })),
+      ),
+    ),
+  );
   const body = el("tbody");
   if (!rows.length) body.append(el("tr", {}, el("td", { class: "empty", colspan: headers.length, text: empty })));
-  for (const cells of rows) body.append(el("tr", {}, cells.map((c) => (c instanceof HTMLElement && c.tagName === "TD" ? c : el("td", {}, c)))));
+  for (const cells of rows)
+    body.append(
+      el(
+        "tr",
+        {},
+        cells.map((c) => (c instanceof HTMLElement && c.tagName === "TD" ? c : el("td", {}, c))),
+      ),
+    );
   table.append(body);
 }
 
@@ -125,7 +142,13 @@ function drawPeople(s) {
           ? el("span", {}, pill("Online", "ok"), ` since ${ago(p.since, s.now)}`)
           : p.lastSeen === null
             ? pill("Paired, never connected")
-            : el("span", {}, pill("Offline", "bad"), ` · last seen ${ago(p.lastSeen, s.now)}`, p.closeReason ? el("div", { class: "muted", text: p.closeReason }) : null);
+            : el(
+                "span",
+                {},
+                pill("Offline", "bad"),
+                ` · last seen ${ago(p.lastSeen, s.now)}`,
+                p.closeReason ? el("div", { class: "muted", text: p.closeReason }) : null,
+              );
       return [
         person(p.user),
         el("td", { class: "id", text: p.user }),
@@ -134,7 +157,21 @@ function drawPeople(s) {
         p.protocol ? String(p.protocol) : "",
         String(p.live || ""),
         String(p.held || ""),
-        el("td", { class: "actions" }, el("button", { class: "danger", type: "button", text: "Revoke", onclick: () => post("revoke", { user: p.user }, `Revoke ${nameOf(p.user)}? Their pairing is removed and their worker disconnected. They'd need to be allowed and pair again.`) })),
+        el(
+          "td",
+          { class: "actions" },
+          el("button", {
+            class: "danger",
+            type: "button",
+            text: "Revoke",
+            onclick: () =>
+              post(
+                "revoke",
+                { user: p.user },
+                `Revoke ${nameOf(p.user)}? Their pairing is removed and their worker disconnected. They'd need to be allowed and pair again.`,
+              ),
+          }),
+        ),
       ];
     }),
     "Nobody is allowed yet.",
@@ -149,9 +186,23 @@ function drawRuns(s) {
     ["Person", "State", "From", "Where", "Started", "Last change", "Turns", "Request"],
     runs.map((x) => {
       const [label, kind] = STATUS[x.status] || [x.status, ""];
-      const state = el("span", {}, pill(label, kind), x.heldAt ? el("div", { class: "muted", text: `on hold since ${ago(x.heldAt, s.now)} (worker offline)` }) : null);
+      const state = el(
+        "span",
+        {},
+        pill(label, kind),
+        x.heldAt ? el("div", { class: "muted", text: `on hold since ${ago(x.heldAt, s.now)} (worker offline)` }) : null,
+      );
       const where = x.link && /^https:\/\//.test(x.link) ? el("a", { href: x.link, target: "_blank", rel: "noopener noreferrer", text: x.channel }) : x.channel;
-      return [person(x.owner), state, x.source === "jira" ? "Jira" : "Slack", where, ago(x.startedAt, s.now), ago(x.updatedAt, s.now), String(x.turns), el("td", { class: "id", text: x.id })];
+      return [
+        person(x.owner),
+        state,
+        x.source === "jira" ? "Jira" : "Slack",
+        where,
+        ago(x.startedAt, s.now),
+        ago(x.updatedAt, s.now),
+        String(x.turns),
+        el("td", { class: "id", text: x.id }),
+      ];
     }),
     liveOnly ? "Nothing running." : "No requests reported in the last day.",
   );
@@ -167,7 +218,16 @@ function drawHeld(s) {
       { dm: "DM", mention: "Mention", solo: "Own channel" }[h.trigger] || h.trigger,
       String(h.messages),
       span(s.now - h.at),
-      el("td", { class: "actions" }, el("button", { class: "danger", type: "button", text: "Drop", onclick: () => post("drop", { owner: h.owner, id: h.id }, `Drop this request from ${nameOf(h.owner)}? They're told it wasn't delivered.`) })),
+      el(
+        "td",
+        { class: "actions" },
+        el("button", {
+          class: "danger",
+          type: "button",
+          text: "Drop",
+          onclick: () => post("drop", { owner: h.owner, id: h.id }, `Drop this request from ${nameOf(h.owner)}? They're told it wasn't delivered.`),
+        }),
+      ),
     ]),
     "Nothing is waiting.",
   );
@@ -181,21 +241,36 @@ function drawPauses(s) {
       p.scope === "*" ? el("strong", { text: "Everywhere" }) : p.scope,
       p.reason || "",
       ago(p.at, s.now),
-      el("td", { class: "actions" }, el("button", { type: "button", text: "Resume", onclick: () => post("resume", { scope: p.scope === "*" ? "all" : p.scope }) })),
+      el(
+        "td",
+        { class: "actions" },
+        el("button", { type: "button", text: "Resume", onclick: () => post("resume", { scope: p.scope === "*" ? "all" : p.scope }) }),
+      ),
     ]),
     "Nothing is paused.",
   );
 }
 
 function drawSettings(s) {
-  fill($("settings-table"), ["Setting", "Value"], s.settings.map((x) => [el("td", { class: "id", text: x.key }), x.value]), "");
+  fill(
+    $("settings-table"),
+    ["Setting", "Value"],
+    s.settings.map((x) => [el("td", { class: "id", text: x.key }), x.value]),
+    "",
+  );
 }
 
 function drawActivity(s) {
   fill(
     $("audit-table"),
     ["When", "Change", "Who or where", "By", "Note"],
-    s.audit.map((a) => [el("span", { title: stamp(a.at) }, ago(a.at, s.now)), a.action, /^[UW][A-Z0-9]+$/.test(a.target) ? person(a.target) : a.target, /^[UW][A-Z0-9]+$/.test(a.actor) ? person(a.actor) : a.actor, a.detail || ""]),
+    s.audit.map((a) => [
+      el("span", { title: stamp(a.at) }, ago(a.at, s.now)),
+      a.action,
+      /^[UW][A-Z0-9]+$/.test(a.target) ? person(a.target) : a.target,
+      /^[UW][A-Z0-9]+$/.test(a.actor) ? person(a.actor) : a.actor,
+      a.detail || "",
+    ]),
     "No admin changes recorded yet.",
   );
   const log = $("log");
@@ -231,10 +306,11 @@ async function refresh() {
 
 function schedule() {
   clearTimeout(timer);
-  if (!document.hidden) timer = setTimeout(async () => {
-    await refresh();
-    schedule();
-  }, REFRESH_MS);
+  if (!document.hidden)
+    timer = setTimeout(async () => {
+      await refresh();
+      schedule();
+    }, REFRESH_MS);
 }
 
 document.addEventListener("DOMContentLoaded", () => {

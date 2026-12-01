@@ -45,7 +45,7 @@ document.addEventListener("DOMContentLoaded", () => {
     input.focus();
   });
 
-  for (const ev of ["keydown", "keyup"]) input.addEventListener(ev, (e) => (caps.hidden = !(e.getModifierState?.("CapsLock"))));
+  for (const ev of ["keydown", "keyup"]) input.addEventListener(ev, (e) => (caps.hidden = !e.getModifierState?.("CapsLock")));
   input.addEventListener("input", () => message.textContent && !submit.disabled && say(""));
 
   form.addEventListener("submit", async (e) => {

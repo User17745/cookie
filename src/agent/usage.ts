@@ -141,7 +141,13 @@ export function claudeTurnUsage(file: string): TurnUsage {
 
 /** Usage for the last turn of a Codex rollout log (difference of cumulative totals). */
 export function codexTurnUsage(file: string): TurnUsage {
-  type Totals = { input_tokens?: number; cached_input_tokens?: number; cache_write_input_tokens?: number; output_tokens?: number; reasoning_output_tokens?: number };
+  type Totals = {
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    cache_write_input_tokens?: number;
+    output_tokens?: number;
+    reasoning_output_tokens?: number;
+  };
   let last: Totals = {};
   let base: Totals = {};
   for (const e of parseLines(file)) {

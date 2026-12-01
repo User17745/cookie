@@ -93,7 +93,14 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
       return {
         method,
         recordPost: true,
-        args: clean({ channel, text: text("text"), thread_ts, reply_broadcast: thread_ts && a.reply_broadcast === true ? true : undefined, footer: str("footer"), widget: widget() }),
+        args: clean({
+          channel,
+          text: text("text"),
+          thread_ts,
+          reply_broadcast: thread_ts && a.reply_broadcast === true ? true : undefined,
+          footer: str("footer"),
+          widget: widget(),
+        }),
       };
     }
     case "chat.update": {
@@ -116,7 +123,14 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
       const channel = await member();
       return {
         method,
-        args: clean({ channel, latest: str("latest"), oldest: str("oldest"), inclusive: a.inclusive === true ? true : undefined, limit: int("limit", 200), cursor: str("cursor") }),
+        args: clean({
+          channel,
+          latest: str("latest"),
+          oldest: str("oldest"),
+          inclusive: a.inclusive === true ? true : undefined,
+          limit: int("limit", 200),
+          cursor: str("cursor"),
+        }),
       };
     }
     case "conversations.replies": {

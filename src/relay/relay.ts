@@ -11,7 +11,20 @@ import { redactDeep, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
-import { CLOSE, cleanRunReports, peerRevision, pickMessage, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayToWorker, type SlackMessage, type Trigger, type WorkerRequest, type WorkerToRelay } from "../shared/protocol.ts";
+import {
+  CLOSE,
+  cleanRunReports,
+  peerRevision,
+  pickMessage,
+  PROTOCOL,
+  PROTOCOL_HEADER,
+  VERSION_HEADER,
+  type RelayToWorker,
+  type SlackMessage,
+  type Trigger,
+  type WorkerRequest,
+  type WorkerToRelay,
+} from "../shared/protocol.ts";
 import { defuseBroadcasts, footerOf, withFooter, withWidget } from "../slack/blocks.ts";
 import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
@@ -167,7 +180,8 @@ interface PendingAsk {
 }
 
 export class Relay {
-  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">> & Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">;
+  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">> &
+    Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">;
   readonly #wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   /** Live worker connections, by owner's Slack ID. */
   readonly #conns = new Map<string, Conn>();
@@ -216,7 +230,15 @@ export class Relay {
   #signatureEmoji: string | undefined;
 
   constructor(opts: RelayOptions) {
-    this.#o = { now: Date.now, log: (m, e) => console.log(`[relay] ${m}`, e ?? ""), followUpAsk: true, secretForm: true, widgets: true, slackConnected: () => true, ...opts };
+    this.#o = {
+      now: Date.now,
+      log: (m, e) => console.log(`[relay] ${m}`, e ?? ""),
+      followUpAsk: true,
+      secretForm: true,
+      widgets: true,
+      slackConnected: () => true,
+      ...opts,
+    };
     this.#kit = new WidgetKit(this.#o.now);
     this.#events = new SeenEvents(this.#o.now);
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
@@ -288,7 +310,14 @@ export class Relay {
       readiness: this.readiness(),
       connected: [...this.#conns.values()].map((c) => ({ owner: c.owner, unacked: c.unacked.size })),
       held: [...this.#queue].flatMap(([owner, items]) =>
-        items.map((h) => ({ owner, id: h.req.id, at: h.at, channel: h.req.messages.at(-1)?.channel ?? "", trigger: h.req.trigger, messages: h.req.messages.length })),
+        items.map((h) => ({
+          owner,
+          id: h.req.id,
+          at: h.at,
+          channel: h.req.messages.at(-1)?.channel ?? "",
+          trigger: h.req.trigger,
+          messages: h.req.messages.length,
+        })),
       ),
       delivering: this.#delivering.size,
       pairingWaiting: this.#pairing.size,
@@ -421,7 +450,14 @@ export class Relay {
     // One live connection per key: a second one replaces the first.
     const old = this.#conns.get(owner);
     const conn: Conn = { ws, keyHash, owner, alive: true, unacked: new Map() };
-    this.#send(ws, { type: "hello", botUserId: this.#o.botUserId, botHandle: brand.handle, owner: { id: owner, name }, features: { secretForm: !!this.#o.secretForm, widgets: !!this.#o.widgets }, protocol: PROTOCOL.speaks });
+    this.#send(ws, {
+      type: "hello",
+      botUserId: this.#o.botUserId,
+      botHandle: brand.handle,
+      owner: { id: owner, name },
+      features: { secretForm: !!this.#o.secretForm, widgets: !!this.#o.widgets },
+      protocol: PROTOCOL.speaks,
+    });
     this.#conns.set(owner, conn);
     if (old) {
       old.closeWhy = "replaced by a newer connection";
@@ -825,7 +861,10 @@ export class Relay {
   #secretBlocks(owner: string, label: string, id: string, note?: string): unknown[] {
     return [
       { type: "section", text: { type: "mrkdwn", text: note ? `${relayLines.secretAsk(owner, label)}\n_${note}_` : relayLines.secretAsk(owner, label) } },
-      { type: "actions", elements: [{ type: "button", action_id: SECRET_ACTION, style: "primary", value: id, text: { type: "plain_text", text: relayLines.secretButton } }] },
+      {
+        type: "actions",
+        elements: [{ type: "button", action_id: SECRET_ACTION, style: "primary", value: id, text: { type: "plain_text", text: relayLines.secretButton } }],
+      },
     ];
   }
 
@@ -889,7 +928,12 @@ export class Relay {
     if (!this.#send(conn.ws, { type: "secret", id: submit.id, requestId: ask.requestId, label: ask.label, sealed })) return relayLines.secretOffline;
     ask.sending = setTimeout(() => void this.#onSecretAck(ask.owner, submit.id, false), SECRET_ACK_MS);
     void this.#o.slack
-      .call("chat.update", { channel: ask.channel, ts: ask.ts, text: relayLines.secretSending(ask.label), blocks: [{ type: "section", text: { type: "mrkdwn", text: relayLines.secretSending(ask.label) } }] })
+      .call("chat.update", {
+        channel: ask.channel,
+        ts: ask.ts,
+        text: relayLines.secretSending(ask.label),
+        blocks: [{ type: "section", text: { type: "mrkdwn", text: relayLines.secretSending(ask.label) } }],
+      })
       .catch(() => {});
     return null;
   }
@@ -902,12 +946,19 @@ export class Relay {
     if (ok) {
       this.#secretAsks.delete(id);
       const text = relayLines.secretSaved(ask.label);
-      await this.#o.slack.call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] }).catch(() => {});
+      await this.#o.slack
+        .call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] })
+        .catch(() => {});
       return;
     }
     // Not saved: the button comes back so the owner can enter it again.
     await this.#o.slack
-      .call("chat.update", { channel: ask.channel, ts: ask.ts, text: relayLines.secretAsk(ask.owner, ask.label), blocks: this.#secretBlocks(ask.owner, ask.label, id, relayLines.secretRetry) })
+      .call("chat.update", {
+        channel: ask.channel,
+        ts: ask.ts,
+        text: relayLines.secretAsk(ask.owner, ask.label),
+        blocks: this.#secretBlocks(ask.owner, ask.label, id, relayLines.secretRetry),
+      })
       .catch(() => {});
   }
 
@@ -926,7 +977,9 @@ export class Relay {
     const out = this.#kit.click(c);
     if (!out) return true; // a link button: Slack opened the page
     if (out.kind === "form") {
-      await this.#o.slack.call("views.open", { trigger_id: c.triggerId, view: out.view }).catch((err) => this.#o.log("couldn't open a widget form", slackErrorCode(err) ?? err));
+      await this.#o.slack
+        .call("views.open", { trigger_id: c.triggerId, view: out.view })
+        .catch((err) => this.#o.log("couldn't open a widget form", slackErrorCode(err) ?? err));
       return true;
     }
     if (out.kind === "notice") {
@@ -940,7 +993,11 @@ export class Relay {
   }
 
   /** A widget form was submitted. Returns field errors to show, or null to close it. */
-  onWidgetSubmit(s: { privateMetadata: string; userId: string; state: Record<string, Record<string, { value?: string | null; selected_option?: { value?: string } | null }>> }): Record<string, string> | null {
+  onWidgetSubmit(s: {
+    privateMetadata: string;
+    userId: string;
+    state: Record<string, Record<string, { value?: string | null; selected_option?: { value?: string } | null }>>;
+  }): Record<string, string> | null {
     const out = this.#kit.submit(s);
     if (out.kind === "errors") return out.errors;
     // Typed text is masked before it reaches the worker, the same as a message.
@@ -963,7 +1020,15 @@ export class Relay {
     // On the Home tab there's no channel: a small window says it.
     if (triggerId) {
       await this.#o.slack
-        .call("views.open", { trigger_id: triggerId, view: { type: "modal", title: { type: "plain_text", text: brand.name.slice(0, 24) }, close: { type: "plain_text", text: "OK" }, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] } })
+        .call("views.open", {
+          trigger_id: triggerId,
+          view: {
+            type: "modal",
+            title: { type: "plain_text", text: brand.name.slice(0, 24) },
+            close: { type: "plain_text", text: "OK" },
+            blocks: [{ type: "section", text: { type: "mrkdwn", text } }],
+          },
+        })
         .catch(() => {});
     }
   }
@@ -998,7 +1063,9 @@ export class Relay {
   #watchLinks(owner: string, raw: unknown): { ok: true } {
     const a = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
     const site = typeof a.site === "string" && /^https:\/\/[\w.-]+$/.test(a.site) ? a.site : "";
-    const projects = Array.isArray(a.projects) ? a.projects.filter((p): p is string => typeof p === "string" && /^[A-Z][A-Z0-9_]{0,20}$/.test(p)).slice(0, 50) : [];
+    const projects = Array.isArray(a.projects)
+      ? a.projects.filter((p): p is string => typeof p === "string" && /^[A-Z][A-Z0-9_]{0,20}$/.test(p)).slice(0, 50)
+      : [];
     if (!site || !projects.length) this.#linkWatch.delete(owner);
     else this.#linkWatch.set(owner, { site, projects });
     return { ok: true };
@@ -1028,7 +1095,13 @@ export class Relay {
     };
     const text = relayLines.linkPrompt(key);
     await this.#o.slack
-      .call("chat.postEphemeral", { channel: m.channel, user: m.user, ...(m.thread_ts ? { thread_ts: m.thread_ts } : {}), text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }, ...this.#kit.blocks(m.user, widget)] })
+      .call("chat.postEphemeral", {
+        channel: m.channel,
+        user: m.user,
+        ...(m.thread_ts ? { thread_ts: m.thread_ts } : {}),
+        text,
+        blocks: [{ type: "section", text: { type: "mrkdwn", text } }, ...this.#kit.blocks(m.user, widget)],
+      })
       .catch((err) => {
         this.#o.log("link prompt failed", slackErrorCode(err) ?? err);
         // Not shown: the next message with this link may prompt again today.
@@ -1120,7 +1193,9 @@ export class Relay {
       if (ask.expiresAt > now || ask.sending) continue;
       this.#secretAsks.delete(id);
       const text = relayLines.secretLapsed(ask.label);
-      await this.#o.slack.call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] }).catch(() => {});
+      await this.#o.slack
+        .call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] })
+        .catch(() => {});
     }
     // Post → thread entries only matter while a run may still update its posts. A hard cap keeps
     // the map small; losing an entry only means one status update doesn't extend the window.
@@ -1263,7 +1338,13 @@ export class Relay {
     const f = info?.file as Record<string, any> | undefined;
     if (!f) return void res.writeHead(404).end("not found");
     const shares = f.shares ?? {};
-    const where = new Set<string>([...(f.channels ?? []), ...(f.groups ?? []), ...(f.ims ?? []), ...Object.keys(shares.public ?? {}), ...Object.keys(shares.private ?? {})]);
+    const where = new Set<string>([
+      ...(f.channels ?? []),
+      ...(f.groups ?? []),
+      ...(f.ims ?? []),
+      ...Object.keys(shares.public ?? {}),
+      ...Object.keys(shares.private ?? {}),
+    ]);
     let allowed = false;
     // A conversation whose members can't be read doesn't count; another one the file is in may.
     for (const c of where) if ((allowed = await this.isMember(owner, c).catch(() => false))) break;
@@ -1305,7 +1386,14 @@ export class Relay {
     // owner's own labelled reply, posted moments ago in this thread with nobody else's in between.
     const last = this.#lastLabel.get(`${channel}:${threadTs ?? ""}`);
     const covered = ownDm(channel) || (last?.owner === owner && this.#o.now() - last.at < LABEL_COVERS_MS);
-    await this.#o.slack.upload({ channel_id: channel, thread_ts: threadTs, file: Buffer.concat(chunks), filename, title, ...(covered ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }) });
+    await this.#o.slack.upload({
+      channel_id: channel,
+      thread_ts: threadTs,
+      file: Buffer.concat(chunks),
+      filename,
+      title,
+      ...(covered ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }),
+    });
     res.writeHead(200).end("ok");
   }
 }

@@ -149,7 +149,12 @@ export class GhCli implements GhPort {
   async env(): Promise<NodeJS.ProcessEnv | undefined> {
     if (!this.#account) return undefined;
     if (!this.#token || Date.now() - this.#token.at > TOKEN_TTL_MS) {
-      const { stdout, stderr, code } = await this.#run(this.#bin, ["auth", "token", "--hostname", "github.com", "--user", this.#account], undefined, withoutTokens(process.env));
+      const { stdout, stderr, code } = await this.#run(
+        this.#bin,
+        ["auth", "token", "--hostname", "github.com", "--user", this.#account],
+        undefined,
+        withoutTokens(process.env),
+      );
       const value = stdout.trim();
       if (code !== 0 || !value) throw new Error(`gh has no login for GITHUB_ACCOUNT=${this.#account} (run: gh auth login): ${stderr.trim().slice(0, 200)}`);
       this.#token = { value, at: Date.now() };
@@ -159,7 +164,9 @@ export class GhCli implements GhPort {
 
   /** Posts something visible on GitHub: as the App where it's installed, else as the owner. */
   async #post(repo: string, args: string[], stdin?: string): Promise<string> {
-    const token = this.#app ? await this.#app.token(repo).catch((err) => (this.#log(`GitHub App: no token for ${repo}, posting as the owner`, err), null)) : null;
+    const token = this.#app
+      ? await this.#app.token(repo).catch((err) => (this.#log(`GitHub App: no token for ${repo}, posting as the owner`, err), null))
+      : null;
     if (token) {
       try {
         return await this.#gh(args, stdin, { ...withoutTokens(process.env), GH_TOKEN: token });
@@ -225,7 +232,9 @@ export class GhCli implements GhPort {
     // A submitted review: its inline comments may not each get an event of their own, so they're read.
     if (e.type === "PullRequestReviewEvent" && p.review?.id && p.pull_request?.number && REPO.test(String(e.repo?.name ?? ""))) {
       const n = Number(p.pull_request.number);
-      const list = (await this.#json(["api", `repos/${e.repo.name}/pulls/${n}/reviews/${Number(p.review.id)}/comments?per_page=100`])) as Array<Record<string, any>>;
+      const list = (await this.#json(["api", `repos/${e.repo.name}/pulls/${n}/reviews/${Number(p.review.id)}/comments?per_page=100`])) as Array<
+        Record<string, any>
+      >;
       return list.map((c) => toComment(c, "review", n, true));
     }
     return [];
@@ -233,7 +242,13 @@ export class GhCli implements GhPort {
 
   async issue(repo: string, number: number): Promise<GhIssue> {
     const r = (await this.#json(["api", `repos/${repo}/issues/${number}`])) as Record<string, any>;
-    return { title: String(r.title ?? ""), isPr: !!r.pull_request, url: String(r.html_url ?? ""), author: String(r.user?.login ?? ""), open: r.state === "open" };
+    return {
+      title: String(r.title ?? ""),
+      isPr: !!r.pull_request,
+      url: String(r.html_url ?? ""),
+      author: String(r.user?.login ?? ""),
+      open: r.state === "open",
+    };
   }
 
   async reviewRequests(since: string | null): Promise<GhReviewRequest[]> {
@@ -249,11 +264,19 @@ export class GhCli implements GhPort {
   }
 
   async comment(repo: string, number: number, body: string): Promise<number> {
-    return idOf(await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "--input", "-", "--jq", ".id"], JSON.stringify({ body })));
+    return idOf(
+      await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "--input", "-", "--jq", ".id"], JSON.stringify({ body })),
+    );
   }
 
   async replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<number> {
-    return idOf(await this.#post(repo, ["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-", "--jq", ".id"], JSON.stringify({ body })));
+    return idOf(
+      await this.#post(
+        repo,
+        ["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-", "--jq", ".id"],
+        JSON.stringify({ body }),
+      ),
+    );
   }
 
   async editComment(repo: string, kind: GhComment["kind"], id: number, body: string): Promise<void> {
@@ -263,7 +286,9 @@ export class GhCli implements GhPort {
 
   async editedBy(nodeId: string): Promise<string | null> {
     const q = "query($id:ID!){node(id:$id){... on IssueComment{lastEditedAt editor{login}} ... on PullRequestReviewComment{lastEditedAt editor{login}}}}";
-    const r = (await this.#json(["api", "graphql", "-f", `id=${nodeId}`, "-f", `query=${q}`])) as { data?: { node?: { lastEditedAt?: string | null; editor?: { login?: string } | null } } };
+    const r = (await this.#json(["api", "graphql", "-f", `id=${nodeId}`, "-f", `query=${q}`])) as {
+      data?: { node?: { lastEditedAt?: string | null; editor?: { login?: string } | null } };
+    };
     const node = r.data?.node;
     if (!node?.lastEditedAt) return null;
     return node.editor?.login ?? "";

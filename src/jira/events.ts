@@ -98,7 +98,8 @@ export function eventsFor(
       continue;
     }
     const parsed = parseInstruction(rest);
-    if (parsed.verdict !== undefined) out.push({ kind: "verdict", key: issue.key, id, at, by, pass: parsed.verdict, ...(parsed.reason ? { reason: parsed.reason } : {}) });
+    if (parsed.verdict !== undefined)
+      out.push({ kind: "verdict", key: issue.key, id, at, by, pass: parsed.verdict, ...(parsed.reason ? { reason: parsed.reason } : {}) });
     else out.push({ kind: "trigger", key: issue.key, id, at, by, via: "comment", text: parsed.text, raw: text });
   }
   return out.sort((a, b) => a.at - b.at);

@@ -95,7 +95,18 @@ export function card(c: CardInput): { text: string; widget: Widget } {
         ["Tested", !!test?.jiraQa],
         ["Signed off", !!test?.jiraSigned],
       ];
-  const text = jiraLines.card({ key, url: c.url, summary: c.summary, mode: row.jiraMode ?? "", via: c.via, status: c.status, pr, prLine: build?.prState === "OPEN" || !build?.prState ? c.prLine : undefined, steps, unwatched: c.unwatched });
+  const text = jiraLines.card({
+    key,
+    url: c.url,
+    summary: c.summary,
+    mode: row.jiraMode ?? "",
+    via: c.via,
+    status: c.status,
+    pr,
+    prLine: build?.prState === "OPEN" || !build?.prState ? c.prLine : undefined,
+    steps,
+    unwatched: c.unwatched,
+  });
   if (c.unwatched) return { text, widget: { links: [{ label: "Open in Jira", url: c.url }] } };
   const busy = row.status === "running" || row.status === "queued";
   return {
@@ -107,7 +118,11 @@ export function card(c: CardInput): { text: string; widget: Widget } {
           action: "jira_unfollow",
           label: "Stop following",
           ref: row.id,
-          confirm: { title: `Stop following ${key}?`, text: "Running work stops, and nothing more goes on the ticket. Put the label back to follow it again.", yes: "Stop following" },
+          confirm: {
+            title: `Stop following ${key}?`,
+            text: "Running work stops, and nothing more goes on the ticket. Put the label back to follow it again.",
+            yes: "Stop following",
+          },
         },
       ],
       links: [{ label: "Open in Jira", url: c.url }],
@@ -145,7 +160,13 @@ export interface HomeItem {
  * The Home tab: what's waiting on the owner, what's running, and recent work. Tickets first, then
  * the owner's other conversations (`other`, from src/worker/home.ts) under the same headings.
  */
-export function homeSpec(h: { waiting: HomeItem[]; running: HomeItem[]; recent: HomeItem[]; otherRunning: number; other?: { waiting: HomeLine[]; running: HomeLine[]; recent: HomeLine[] } }): HomeSpec {
+export function homeSpec(h: {
+  waiting: HomeItem[];
+  running: HomeItem[];
+  recent: HomeItem[];
+  otherRunning: number;
+  other?: { waiting: HomeLine[]; running: HomeLine[]; recent: HomeLine[] };
+}): HomeSpec {
   const item = (i: HomeItem) => ({
     text: `*<${i.url}|${i.key}>* · ${i.summary}${i.permalink ? ` · <${i.permalink}|thread>` : ""}\n${i.line}`,
     ...(i.widget ? { widget: i.widget } : {}),
@@ -156,7 +177,11 @@ export function homeSpec(h: { waiting: HomeItem[]; running: HomeItem[]; recent: 
     sections: [
       { title: "⏳ Waiting on you", empty: "Nothing waiting on you.", items: [...h.waiting.map(item), ...(o?.waiting ?? [])] },
       { title: "⚙️ Running", empty: "Nothing running.", items: [...h.running.map(item), ...(o?.running ?? [])] },
-      { title: "🗂️ Recent", empty: o ? "Nothing in the last 7 days." : "No other tickets in the last 7 days.", items: [...h.recent.map(item), ...(o?.recent ?? [])].slice(0, 12) },
+      {
+        title: "🗂️ Recent",
+        empty: o ? "Nothing in the last 7 days." : "No other tickets in the last 7 days.",
+        items: [...h.recent.map(item), ...(o?.recent ?? [])].slice(0, 12),
+      },
     ],
     // With the other conversations listed, they needn't be counted.
     note: jiraLines.homeNote(o ? 0 : h.otherRunning),

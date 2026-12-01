@@ -60,7 +60,12 @@ const TABLE_ROW = /^\s*\|.*\|\s*$/;
 const TABLE_RULE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 
 function cells(row: string): string[] {
-  return row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  return row
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
 }
 
 /** Slack/Markdown text as an ADF document. */
@@ -87,7 +92,11 @@ export function toAdf(text: string): AdfDoc {
       const lang = line.trim().slice(3).trim();
       const body: string[] = [];
       for (i++; i < lines.length && !/^\s*```\s*$/.test(lines[i]!); i++) body.push(lines[i]!);
-      content.push({ type: "codeBlock", ...(lang && /^[\w+-]+$/.test(lang) ? { attrs: { language: lang } } : {}), content: body.length ? [{ type: "text", text: body.join("\n") }] : [] });
+      content.push({
+        type: "codeBlock",
+        ...(lang && /^[\w+-]+$/.test(lang) ? { attrs: { language: lang } } : {}),
+        content: body.length ? [{ type: "text", text: body.join("\n") }] : [],
+      });
       continue;
     }
     if (TABLE_ROW.test(line) && TABLE_RULE.test(lines[i + 1] ?? "")) {
@@ -136,7 +145,13 @@ export function withAdfFooter(doc: AdfDoc, footer: string): AdfDoc {
 
 /** A paragraph that @mentions a Jira user, then some text: "@Priya <text>". */
 export function mentionParagraph(accountId: string, name: string, text: string): AdfNode {
-  return { type: "paragraph", content: [{ type: "mention", attrs: { id: accountId, text: `@${name}` } }, { type: "text", text: ` ${text}` }] };
+  return {
+    type: "paragraph",
+    content: [
+      { type: "mention", attrs: { id: accountId, text: `@${name}` } },
+      { type: "text", text: ` ${text}` },
+    ],
+  };
 }
 
 /** ADF (or a plain string, as older tickets may have) as readable plain text. */
@@ -160,7 +175,9 @@ export function adfToText(node: unknown): string {
     case "blockCard":
       return String(n.attrs?.url ?? "");
     case "doc":
-      return kids("\n\n").replace(/\n{3,}/g, "\n\n").trim();
+      return kids("\n\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
     case "paragraph":
     case "heading":
       return kids();

@@ -63,8 +63,14 @@ describe("redactDeep", () => {
 
 describe("slimUser", () => {
   it("keeps only the name and bot flag from a profile", () => {
-    const res = { ok: true, user: { id: "U1", name: "jane", is_bot: false, profile: { display_name: "Jane", real_name: "Jane Doe", email: "jane@example.com", phone: "9876543210" } } };
-    expect(slimUser(res)).toEqual({ ok: true, user: { id: "U1", name: "jane", is_bot: false, deleted: undefined, profile: { display_name: "Jane", real_name: "Jane Doe" } } });
+    const res = {
+      ok: true,
+      user: { id: "U1", name: "jane", is_bot: false, profile: { display_name: "Jane", real_name: "Jane Doe", email: "jane@example.com", phone: "9876543210" } },
+    };
+    expect(slimUser(res)).toEqual({
+      ok: true,
+      user: { id: "U1", name: "jane", is_bot: false, deleted: undefined, profile: { display_name: "Jane", real_name: "Jane Doe" } },
+    });
   });
 });
 

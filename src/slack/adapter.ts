@@ -48,7 +48,11 @@ interface RawMessage {
  * the relay's "for <name>" footer is what tells two owners' workers apart in a shared thread.
  */
 export function botAuthor(m: RawMessage, botName: string): string {
-  const footer = m.blocks?.filter((b) => b.type === "context").flatMap((b) => b.elements ?? []).map((e) => e.text ?? "").at(-1);
+  const footer = m.blocks
+    ?.filter((b) => b.type === "context")
+    .flatMap((b) => b.elements ?? [])
+    .map((e) => e.text ?? "")
+    .at(-1);
   const owner = footer?.match(/(?:^|· )for ([^·]+)$/)?.[1]?.trim();
   return owner ? `${botName} (for ${owner})` : botName;
 }

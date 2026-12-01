@@ -29,7 +29,12 @@ function where(row: HomeRow): string {
 
 /** The request's first line, as a link to its thread: "*<link|Fix the footer>* · #web". */
 function title(row: HomeRow): string {
-  const first = (row.requestText ?? "").split("\n")[0]!.replace(/[<>|*_~`]/g, "").trim().slice(0, 80) || "(no text)";
+  const first =
+    (row.requestText ?? "")
+      .split("\n")[0]!
+      .replace(/[<>|*_~`]/g, "")
+      .trim()
+      .slice(0, 80) || "(no text)";
   const head = row.permalink ? `*<${row.permalink}|${first}>*` : `*${first}*`;
   return `${head} · ${where(row)}${row.prUrl ? ` · <${row.prUrl}|PR>` : ""}`;
 }

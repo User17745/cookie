@@ -55,7 +55,16 @@ describe("status timeline", () => {
     expect(renderTimeline(["One"], 2)).toBe("⏳ _One_ (2 min)");
     expect(renderTimeline(["One", "Two"])).toBe(`⏳ _Two_\n${TIMELINE_DONE_LABEL}\n✅ One`);
     const many = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
-    expect(renderTimeline(many, 9).split("\n")).toEqual(["⏳ _s8_ (9 min)", TIMELINE_DONE_LABEL, "✅ s7", "✅ s6", "✅ s5", "✅ s4", "✅ s3", "_…2 earlier steps_"]);
+    expect(renderTimeline(many, 9).split("\n")).toEqual([
+      "⏳ _s8_ (9 min)",
+      TIMELINE_DONE_LABEL,
+      "✅ s7",
+      "✅ s6",
+      "✅ s5",
+      "✅ s4",
+      "✅ s3",
+      "_…2 earlier steps_",
+    ]);
     expect(renderTimeline(["s1", "s2", "s3", "s4", "s5", "s6", "s7"]).split("\n").at(-1)).toBe("_…1 earlier step_");
     expect(renderTimeline(["One", "Two"], 5, "⏳ Tidying up")).toBe(`⏳ Tidying up\n${TIMELINE_DONE_LABEL}\n✅ Two\n✅ One`);
   });
@@ -100,11 +109,14 @@ describe("failures", () => {
     expect(classifyFailure(detail)).toBe(kind);
   });
 
-  it.each(["quota", "auth", "network", "timeout", "restart", "agent", "unknown"] as const)("%s speaks to the owner, with no cookie jokes or admin pings", (kind) => {
-    const m = failureMessage(kind);
-    expect(m.startsWith("⚠️ ")).toBe(true);
-    // The @-tag is the bot's real handle (which may be "cookie"); the words around it must stay plain.
-    expect(m).toContain(`@${brand.handle} retry`);
-    expect(m.replaceAll(`@${brand.handle}`, "")).not.toMatch(/cookie|oven|bak|pinged|admin/i);
-  });
+  it.each(["quota", "auth", "network", "timeout", "restart", "agent", "unknown"] as const)(
+    "%s speaks to the owner, with no cookie jokes or admin pings",
+    (kind) => {
+      const m = failureMessage(kind);
+      expect(m.startsWith("⚠️ ")).toBe(true);
+      // The @-tag is the bot's real handle (which may be "cookie"); the words around it must stay plain.
+      expect(m).toContain(`@${brand.handle} retry`);
+      expect(m.replaceAll(`@${brand.handle}`, "")).not.toMatch(/cookie|oven|bak|pinged|admin/i);
+    },
+  );
 });

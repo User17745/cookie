@@ -9,7 +9,18 @@ import { randomBytes, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
 import { VERSION } from "../version.ts";
-import { CLOSE, peerRevision, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type RelayFeatures, type RelayToWorker, type RunReport, type SlackFileRef, type WorkerRequest } from "../shared/protocol.ts";
+import {
+  CLOSE,
+  peerRevision,
+  PROTOCOL,
+  PROTOCOL_HEADER,
+  VERSION_HEADER,
+  type RelayFeatures,
+  type RelayToWorker,
+  type RunReport,
+  type SlackFileRef,
+  type WorkerRequest,
+} from "../shared/protocol.ts";
 import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
@@ -102,7 +113,16 @@ export class RelayClient implements SlackTransport {
   #draining = false;
 
   constructor(opts: RelayClientOptions) {
-    this.#o = { log: (m) => console.log(`${brand.tag} ${m}`), onFatal: () => {}, onSecret: async () => false, onAction: () => {}, onHomeOpened: () => {}, deadAfterMs: DEAD_AFTER_MS, handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS, ...opts };
+    this.#o = {
+      log: (m) => console.log(`${brand.tag} ${m}`),
+      onFatal: () => {},
+      onSecret: async () => false,
+      onAction: () => {},
+      onHomeOpened: () => {},
+      deadAfterMs: DEAD_AFTER_MS,
+      handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
+      ...opts,
+    };
     this.#addr = relayAddresses(opts.url);
   }
 
@@ -113,13 +133,16 @@ export class RelayClient implements SlackTransport {
   start(): void {
     this.#stopped = false;
     this.#connect();
-    this.#watchdog = setInterval(() => {
-      const ws = this.#ws;
-      if (ws?.readyState === WebSocket.OPEN && Date.now() - this.#lastHeard > this.#o.deadAfterMs) {
-        this.#o.log("no word from the relay for a while; reconnecting");
-        ws.terminate();
-      }
-    }, Math.max(50, Math.round(this.#o.deadAfterMs / 5)));
+    this.#watchdog = setInterval(
+      () => {
+        const ws = this.#ws;
+        if (ws?.readyState === WebSocket.OPEN && Date.now() - this.#lastHeard > this.#o.deadAfterMs) {
+          this.#o.log("no word from the relay for a while; reconnecting");
+          ws.terminate();
+        }
+      },
+      Math.max(50, Math.round(this.#o.deadAfterMs / 5)),
+    );
   }
 
   /**

@@ -226,7 +226,9 @@ export function agentCheckResult(res) {
 export function ghInstallCommand(platform, has, interactive) {
   if (platform === "darwin") return has("brew") ? ["brew", ["install", "gh"]] : undefined;
   if (platform === "win32") {
-    return has("winget") ? ["winget", ["install", "--id", "GitHub.cli", "--exact", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements"]] : undefined;
+    return has("winget")
+      ? ["winget", ["install", "--id", "GitHub.cli", "--exact", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements"]]
+      : undefined;
   }
   const sudo = interactive ? [] : ["-n"];
   // A fresh image has no package lists yet, so apt can't find gh without an update first.
@@ -309,7 +311,16 @@ export function envFileContent(prefs) {
 }
 
 /** Settings the installer writes itself; every other setting in an old file is kept. */
-export const MANAGED_SETTINGS = ["RELAY_URL", "AGENT_MODEL", "WORKER_WORKSPACE", "SLACKO_WORKSPACE", "T3_BIN", "GITHUB_ACCOUNT", "GITHUB_APP_ID", "GITHUB_APP_KEY_FILE"];
+export const MANAGED_SETTINGS = [
+  "RELAY_URL",
+  "AGENT_MODEL",
+  "WORKER_WORKSPACE",
+  "SLACKO_WORKSPACE",
+  "T3_BIN",
+  "GITHUB_ACCOUNT",
+  "GITHUB_APP_ID",
+  "GITHUB_APP_KEY_FILE",
+];
 
 /**
  * The setting lines of an existing env file that the installer doesn't manage (JIRA_*,
@@ -571,7 +582,12 @@ export async function install(opts) {
     if (res.code !== 0) return undefined;
     // `where` lists every match; the first is the one the shell would run. Fall back to the bare
     // name when the runner gives no output.
-    return String(res.stdout ?? "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? name;
+    return (
+      String(res.stdout ?? "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean) ?? name
+    );
   }
 
   if (args.help) {
@@ -671,7 +687,7 @@ export async function install(opts) {
   // `t3 serve`), the `t3` CLI from npm is on PATH instead.
   const appT3 = t3Path(platform, home);
   const ownT3 = path.join(workerDir, "t3", "bin", "t3");
-  let t3Bin = fs.existsSync(appT3) ? appT3 : fs.existsSync(ownT3) ? ownT3 : (await whereIs("t3")) ?? appT3;
+  let t3Bin = fs.existsSync(appT3) ? appT3 : fs.existsSync(ownT3) ? ownT3 : ((await whereIs("t3")) ?? appT3);
   let t3Missing = t3Bin === appT3 && !fs.existsSync(appT3);
   /** `t3 thread list` answers (a fresh T3 with no project for this folder says so, and that's fine). */
   const t3Up = async () => {
@@ -688,7 +704,8 @@ export async function install(opts) {
   // macOS and Windows: T3 is a desktop app. Open its page and wait for it when someone's there.
   if (t3Missing && platform !== "linux" && ask) {
     log(`  T3 Code isn't installed. Opening https://t3.codes: install it, open it once and sign in to Claude.`);
-    if (!dry) await exec(platform === "darwin" ? "open" : "cmd", platform === "darwin" ? ["https://t3.codes"] : ["/c", "start", "https://t3.codes"], { stdio: "pipe" });
+    if (!dry)
+      await exec(platform === "darwin" ? "open" : "cmd", platform === "darwin" ? ["https://t3.codes"] : ["/c", "start", "https://t3.codes"], { stdio: "pipe" });
     log("  Waiting for T3 Code to be installed (press Ctrl+C to stop)…");
     for (let i = 0; i < 900 && !dry && !fs.existsSync(appT3); i++) await sleep(1000);
     if (fs.existsSync(appT3)) [t3Bin, t3Missing] = [appT3, false];
@@ -703,7 +720,9 @@ export async function install(opts) {
       rows.push({ name: "T3 Code CLI", status: "found", note: t3Bin });
     } else {
       rows.push({ name: "T3 Code CLI", status: "found", note: "`t3 thread list` failed: is T3 Code open and signed in?" });
-      warnings.push("`t3 thread list --json` failed. Open T3 Code (the desktop app, or `t3 serve` on a server) and sign in to Claude, or the worker can't start agents.");
+      warnings.push(
+        "`t3 thread list --json` failed. Open T3 Code (the desktop app, or `t3 serve` on a server) and sign in to Claude, or the worker can't start agents.",
+      );
     }
   }
 
@@ -772,7 +791,8 @@ export async function install(opts) {
   // (A dry run doesn't move an old install, so its settings are still in the old home.)
   const setWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env"));
   const defaultWorkspace = setWorkspace ?? `~/.${SLUG}/workspace`;
-  const workspaceRaw = (ask && !setWorkspace ? await ask("Workspace folder (where your repos are)", defaultWorkspace) : defaultWorkspace).trim() || defaultWorkspace;
+  const workspaceRaw =
+    (ask && !setWorkspace ? await ask("Workspace folder (where your repos are)", defaultWorkspace) : defaultWorkspace).trim() || defaultWorkspace;
   const workspace = expandHome(workspaceRaw, home);
   // Re-running keeps an account already set (the owner may have changed it); else gh's active one.
   const accountRaw = (currentSetting(envFile, "GITHUB_ACCOUNT") ?? ghActive ?? "").trim();
@@ -933,7 +953,9 @@ async function setUpGithubApp(o) {
   }
   const target = path.join(o.workerDir, "github-app.pem");
   const keyHelp = `Generate one on the App's settings page (Private keys), then run the installer again with --github-app-key <file.pem>.`;
-  let keyFile = o.args.githubAppKey ? path.resolve(expandHome(o.args.githubAppKey, o.home)) : expandHome(currentSetting(o.envFile, "GITHUB_APP_KEY_FILE") ?? target, o.home);
+  let keyFile = o.args.githubAppKey
+    ? path.resolve(expandHome(o.args.githubAppKey, o.home))
+    : expandHome(currentSetting(o.envFile, "GITHUB_APP_KEY_FILE") ?? target, o.home);
   if (!fs.existsSync(keyFile)) {
     o.log(`  warning: GitHub App ${id}: no private key at ${keyFile}. ${keyHelp} Posts go out as you until then.`);
     return undefined;
@@ -1007,12 +1029,18 @@ export function jiraSummary(profileListJson, settings) {
   let all = [];
   try {
     const parsed = JSON.parse(profileListJson || "{}");
-    all = (Array.isArray(parsed?.profiles) ? parsed.profiles : []).map((/** @type {any} */ p) => String(p?.name ?? "")).filter((/** @type {string} */ n) => /^[\w.-]+$/.test(n));
+    all = (Array.isArray(parsed?.profiles) ? parsed.profiles : [])
+      .map((/** @type {any} */ p) => String(p?.name ?? ""))
+      .filter((/** @type {string} */ n) => /^[\w.-]+$/.test(n));
   } catch {
     // Unreadable output counts as no profiles.
   }
   if (!all.length) return "Jira: off (the jira CLI has no profiles yet; sign in with it, then restart)";
-  const split = (/** @type {string | undefined} */ v) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  const split = (/** @type {string | undefined} */ v) =>
+    (v ?? "")
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
   const wanted = split(settings.profiles);
   const profiles = wanted.length ? wanted.filter((w) => all.includes(w)) : all;
   const projects = split(settings.projects).map((p) => p.split("=")[0]?.trim());
@@ -1215,7 +1243,10 @@ export async function pairedOwner(relayUrl, keyFile, fetch) {
     if (!key) return undefined;
     const u = new URL(relayUrl);
     const secure = u.protocol === "https:" || u.protocol === "wss:";
-    const res = await fetch(`${secure ? "https" : "http"}://${u.host}/me`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
+    const res = await fetch(`${secure ? "https" : "http"}://${u.host}/me`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(10_000),
+    });
     if (!res.ok) return undefined;
     const me = /** @type {{ paired?: boolean, owner?: string }} */ (await res.json());
     return me.paired ? me.owner || "you" : undefined;

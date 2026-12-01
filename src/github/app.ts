@@ -81,7 +81,12 @@ export class GithubApp implements AppTokens {
   #call(method: string, path: string) {
     return this.#fetch(`${API}${path}`, {
       method,
-      headers: { Authorization: `Bearer ${this.#jwt()}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": `${SLUG}-worker` },
+      headers: {
+        Authorization: `Bearer ${this.#jwt()}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": `${SLUG}-worker`,
+      },
     });
   }
 

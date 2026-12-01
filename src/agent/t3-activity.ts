@@ -127,7 +127,13 @@ export class T3Activity {
     if (notification) return null;
     // Streamable HTTP answers with plain JSON or a short event stream; take the last data line.
     const isStream = (res.headers.get("content-type") ?? "").includes("text/event-stream");
-    const json = isStream ? body.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).at(-1) : body;
+    const json = isStream
+      ? body
+          .split("\n")
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5))
+          .at(-1)
+      : body;
     const msg = JSON.parse(json ?? "null");
     if (msg?.error) throw new Error(`${method}: ${msg.error.message ?? "error"}`);
     return msg;
@@ -146,11 +152,17 @@ export class T3Activity {
     const stored = this.#readToken();
     if (stored?.token && Date.parse(stored.expiresAt) - this.#o.now() > RENEW_BEFORE_MS) return stored.token;
     const { stdout, code, stderr } = await this.#o.run(this.#o.t3Bin, [
-      "auth", "session", "issue",
-      "--subject", "mcp-client",
-      "--scope", "orchestration:read",
-      "--ttl", TOKEN_TTL,
-      "--label", `${brand.name} (read-only)`,
+      "auth",
+      "session",
+      "issue",
+      "--subject",
+      "mcp-client",
+      "--scope",
+      "orchestration:read",
+      "--ttl",
+      TOKEN_TTL,
+      "--label",
+      `${brand.name} (read-only)`,
       "--json",
     ]);
     if (code !== 0) throw new Error(`t3 auth session issue exited with ${code}: ${(stderr || stdout).trim().slice(0, 300)}`);

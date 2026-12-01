@@ -32,7 +32,10 @@ describe("BurstCollector", () => {
 
   it("uses the latest item's quiet window", () => {
     const flushed: string[][] = [];
-    const c = new BurstCollector<string>((t) => quietWindowFor(t, 1000), (_k, items) => flushed.push(items));
+    const c = new BurstCollector<string>(
+      (t) => quietWindowFor(t, 1000),
+      (_k, items) => flushed.push(items),
+    );
     c.add("a", "on the pricing page:");
     vi.advanceTimersByTime(1500);
     expect(flushed).toEqual([]);
