@@ -67,7 +67,8 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex
 ```
 
-This downloads the app into `~/.cookiebot/app` (or updates it), then runs the installer. To pass
+This downloads the latest release of the app into `~/.cookiebot/app` (or updates it to it), then
+runs the installer. To try a branch or tag instead, set `INSTALL_REF` (e.g. `INSTALL_REF=main`). To pass
 options: `curl … | sh -s -- --yes` on macOS / Linux, or `$env:INSTALL_ARGS="--yes"` before the
 command on Windows.
 
@@ -118,7 +119,8 @@ your old `.env` first and keeps the settings you added.
 
 ## Updating
 
-Run the same one-line install again: it pulls the latest version, re-runs the installer (keeping
+Run the same one-line install again: it pulls the latest release (each version merged to `main`
+becomes a GitHub release, `vX.Y.Z`), re-runs the installer (keeping
 your settings and pairing) and restarts the worker (on Windows it ends the running `cookiebot` task and starts it again).
 
 ### Settings you added are kept
