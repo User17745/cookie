@@ -56,6 +56,8 @@ if (Test-Path (Join-Path $AppDir ".git")) {
   git clone --quiet --branch $Ref $RepoUrl $AppDir; if ($LASTEXITCODE) { Fail "git clone failed" }
 }
 
-$installArgs = if ($env:INSTALL_ARGS) { $env:INSTALL_ARGS -split '\s+' } else { @() }
+# @(...) keeps it a list: a single option (e.g. "--yes") would otherwise become a plain string,
+# which @installArgs passes one character at a time.
+$installArgs = @(if ($env:INSTALL_ARGS) { $env:INSTALL_ARGS.Trim() -split '\s+' })
 node (Join-Path $AppDir "scripts\install.mjs") @installArgs
 if ($LASTEXITCODE) { Fail "The installer stopped (exit $LASTEXITCODE). Fix what it says above, then run this again." }
