@@ -12,8 +12,10 @@
  * location, so it works wherever the repo was cloned.
  *
  * Steps, in order:
- *   1. Checks: Node >= 24, gh signed in, T3 Code CLI present (and `t3 thread list` works),
- *      optional CLIs (jira, ntn, aws). Missing required tools stop the install. With the jira CLI,
+ *   1. Checks: Node >= 24, gh (installed when missing, if a package manager can; signing in is
+ *      left to the person), Claude Code installed (with Anthropic's installer when missing) and
+ *      signed in, T3 Code CLI present (and `t3 thread list` works), optional CLIs (jira, ntn, aws).
+ *      Missing required tools stop the install. With the jira CLI,
  *      it says which profiles and projects Jira will watch (it writes no JIRA_* setting: Jira is on
  *      for every profile and project unless a kept setting narrows it). An install under the old
  *      name (~/.slacko) is moved over first: see migrateOldInstall.
@@ -25,7 +27,9 @@
  *      with --github-app-key is copied to <worker home>/github-app.pem (owner-only).
  *   5. Env file: write <worker home>/.env (backing up an existing one first). Settings added by
  *      hand to the old file are kept. No secrets go in it; the worker creates <worker home>/key
- *      itself, and the App's key stays in its own file.
+ *      itself, and the App's key stays in its own file. Then one short agent turn through T3 (the
+ *      model the worker will use) must answer, or the install stops: it catches a Claude Code that's
+ *      installed but signed out, or that T3 can't see.
  *   6. Pairing: run `node <app>/src/index.ts --pair`, which prints "DM @<bot>: pair XXXX-XXXX"
  *      and exits 0 once paired. A failure stops the install.
  *   7. Service (skip with --no-service): launchd on macOS, a systemd user unit on Linux, a
@@ -85,6 +89,18 @@ const NODE_HINT = {
 
 const T3_HINT = "install T3 Code from https://t3.codes and open it once";
 
+/** Anthropic's own Claude Code installers. Both put `claude` in ~/.local/bin. */
+const CLAUDE_INSTALL = {
+  unix: ["sh", ["-c", "curl -fsSL https://claude.ai/install.sh | bash"]],
+  win32: ["powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"]],
+};
+const CLAUDE_HINT = "install it from https://claude.com/claude-code";
+
+/** What the setup check asks the agent (no product name: see AGENTS.md, "No identity"). */
+export const AGENT_CHECK_PROMPT = "Reply with just the word: pong";
+/** How long the setup check waits for the agent's reply. */
+const AGENT_CHECK_TIMEOUT_MS = 180_000;
+
 // ---------------------------------------------------------------------------------------------
 // Pure helpers (no side effects; covered directly by tests)
 // ---------------------------------------------------------------------------------------------
@@ -138,6 +154,84 @@ export function checkNode(version) {
  */
 export function t3Path(platform, home) {
   return path.join(home, ".t3", "bin", platform === "win32" ? "t3.cmd" : "t3");
+}
+
+/**
+ * Where Anthropic's installer puts `claude` (it isn't always on PATH yet in this process).
+ * @param {string} platform
+ * @param {string} home
+ */
+export function claudeLocalPath(platform, home) {
+  return path.join(home, ".local", "bin", platform === "win32" ? "claude.exe" : "claude");
+}
+
+/**
+ * Whether `claude auth status` says it's signed in: true, false, or undefined when its output
+ * can't be read (an older Claude Code; the agent check later decides).
+ * @param {string} stdout
+ * @returns {boolean | undefined}
+ */
+export function claudeSignedIn(stdout) {
+  try {
+    const status = JSON.parse(stdout);
+    return typeof status?.loggedIn === "boolean" ? status.loggedIn : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The T3 provider and model the worker will use, worked out the way src/config.ts does it:
+ * AGENT_MODEL is "model" or "provider/model"; AGENT_PROVIDER defaults to claudeAgent.
+ * @param {string | undefined} model AGENT_MODEL
+ * @param {string | undefined} provider AGENT_PROVIDER
+ * @returns {{ provider: string, model: string }}
+ */
+export function agentTarget(model, provider) {
+  const both = model?.includes("/") ? model : `${provider?.trim() || "claudeAgent"}/${model?.trim() || DEFAULT_MODEL}`;
+  const [p = "", m = ""] = both.split("/").map((s) => s.trim());
+  return { provider: p, model: m };
+}
+
+/**
+ * Reads `t3 thread start --json --wait`: ok when it exited 0 with a reply and no error. Exit 2
+ * means the agent stopped to ask a question; 124 means it ran out of time.
+ * @param {{ code: number, stdout: string, stderr: string }} res
+ * @returns {{ ok: boolean, detail: string }}
+ */
+export function agentCheckResult(res) {
+  /** @type {{ reply?: unknown, status?: unknown, error?: unknown }} */
+  let out = {};
+  try {
+    out = JSON.parse(res.stdout);
+  } catch {
+    // Not JSON: the error is on stderr.
+  }
+  if (res.code === 0 && !out.error && typeof out.reply === "string" && out.reply.trim()) return { ok: true, detail: "" };
+  if (res.code === 124) return { ok: false, detail: "no reply within 3 minutes" };
+  if (res.code === 2) return { ok: false, detail: "the agent asked a question instead of replying" };
+  const why = out.error || out.status || `${res.stderr || res.stdout}`.trim().split(/\r?\n/).slice(-3).join(" ") || `exit ${res.code}`;
+  return { ok: false, detail: String(why).slice(0, 500) };
+}
+
+/**
+ * The command that installs gh with the system's package manager, or undefined when there's none
+ * we use. Linux uses the distro's own package (sudo asks for the password at a terminal; without
+ * one, `sudo -n` fails at once instead of waiting).
+ * @param {string} platform
+ * @param {(name: string) => boolean} has whether a program is on PATH
+ * @param {boolean} interactive
+ * @returns {[string, string[]] | undefined}
+ */
+export function ghInstallCommand(platform, has, interactive) {
+  if (platform === "darwin") return has("brew") ? ["brew", ["install", "gh"]] : undefined;
+  if (platform === "win32") {
+    return has("winget") ? ["winget", ["install", "--id", "GitHub.cli", "--exact", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements"]] : undefined;
+  }
+  const sudo = interactive ? [] : ["-n"];
+  if (has("apt-get")) return ["sudo", [...sudo, "apt-get", "install", "-y", "gh"]];
+  if (has("dnf")) return ["sudo", [...sudo, "dnf", "install", "-y", "gh"]];
+  return undefined;
 }
 
 /**
@@ -403,7 +497,8 @@ export function uninstallCommands(platform, home) {
 
 /**
  * @typedef {{ code: number, stdout: string, stderr: string }} RunResult
- * @typedef {{ cwd?: string, env?: Record<string, string>, stdio?: "pipe" | "inherit", shell?: boolean }} RunOptions
+ * @typedef {{ cwd?: string, env?: Record<string, string>, stdio?: "pipe" | "inherit", shell?: boolean, timeoutMs?: number }} RunOptions
+ *   `timeoutMs`: stop the command after this long; it then resolves with code 124.
  * @typedef {(cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>} Runner
  *   Runs a command. Must always resolve (a missing program resolves with a non-zero code).
  *   `env` holds only extra variables; the runner adds them to the current environment.
@@ -507,7 +602,25 @@ export async function install(opts) {
   let ghSignedIn = false;
   // gh is only needed for GitHub issues and PRs (the worker idles that part without it), so
   // it's a warning: Slack and Jira work, and re-running the installer later turns GitHub on.
+  // A missing gh is installed when a package manager can; signing in needs the person.
+  let ghInstalled = false;
   if (!(await onPath("gh"))) {
+    const has = new Set();
+    for (const pm of ["brew", "winget", "apt-get", "dnf"]) if (await onPath(pm)) has.add(pm);
+    // sudo may ask for a password only when questions are allowed (a terminal, no --yes).
+    const cmd = ghInstallCommand(platform, (n) => has.has(n), Boolean(ask));
+    if (cmd) {
+      log("  gh (GitHub CLI) is missing: installing it");
+      const res = await act(cmd[0], cmd[1], { stdio: "inherit" });
+      if (res.code !== 0) log(`  warning: installing gh failed (exit ${res.code})`);
+      else ghInstalled = true;
+    }
+  }
+  if (!(await onPath("gh")) && ghInstalled) {
+    // winget's install folder isn't on this window's PATH yet.
+    rows.push({ name: "gh (GitHub)", status: "installed", note: "open a new terminal, run: gh auth login" });
+    warnings.push("gh was installed but this terminal can't see it yet, so GitHub is off. Open a new terminal, run gh auth login, then run the install again.");
+  } else if (!(await onPath("gh"))) {
     rows.push({ name: "gh (GitHub)", status: "missing", note: hint(GH_HINT) });
     warnings.push(`GitHub CLI (gh) not found, so GitHub issues and PRs are off. Get it: ${hint(GH_HINT)}`);
   } else if ((await exec("gh", ["auth", "status"], { stdio: "pipe" })).code !== 0) {
@@ -527,6 +640,32 @@ export async function install(opts) {
     }
   }
 
+  // Claude Code: T3 runs it to do the work, on every OS. Installed with Anthropic's installer when
+  // missing; signing in needs the person.
+  const localClaude = claudeLocalPath(platform, home);
+  const findClaude = async () => (await whereIs("claude")) ?? (fs.existsSync(localClaude) ? localClaude : undefined);
+  let claudeBin = await findClaude();
+  if (!claudeBin) {
+    log("  Claude Code is missing: installing it with Anthropic's installer");
+    const [cmd, cmdArgs] = platform === "win32" ? CLAUDE_INSTALL.win32 : CLAUDE_INSTALL.unix;
+    const res = await act(/** @type {string} */ (cmd), /** @type {string[]} */ (cmdArgs), { stdio: "pipe" });
+    if (res.code !== 0) log(`  warning: installing Claude Code failed (exit ${res.code}). ${res.stderr}`.trim());
+    claudeBin = await findClaude();
+  }
+  if (!claudeBin) {
+    rows.push({ name: "Claude Code", status: "missing", note: CLAUDE_HINT });
+    problems.push(`Claude Code not found: ${CLAUDE_HINT}`);
+  } else {
+    const status = await exec(claudeBin, ["auth", "status"], { stdio: "pipe" });
+    const signedIn = claudeSignedIn(status.stdout);
+    if (signedIn === false) {
+      rows.push({ name: "Claude Code", status: "signed out", note: "run: claude (once, to sign in)" });
+      problems.push("Claude Code isn't signed in. Run `claude` once and sign in");
+    } else {
+      rows.push({ name: "Claude Code", status: "found", note: signedIn ? "signed in" : "couldn't tell if it's signed in; the agent check below will" });
+    }
+  }
+
   // The desktop app writes its launcher to ~/.t3/bin; without the app (e.g. a Linux server running
   // `t3 serve`), the `t3` CLI from npm is on PATH instead.
   const appT3 = t3Path(platform, home);
@@ -538,11 +677,11 @@ export async function install(opts) {
     const list = await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" });
     return list.code === 0 || /No T3 Code project matches/i.test(`${list.stdout}\n${list.stderr}`);
   };
-  // Linux has no desktop app to install: set up the T3 CLI (and Claude Code, which T3 runs) and a
-  // background `t3 serve`, keeping whatever is already there. Signing in to Claude needs the person.
+  // Linux has no desktop app to install: set up the T3 CLI and a background `t3 serve`, keeping
+  // whatever is already there.
   if (platform === "linux" && (t3Missing || !(await t3Up()))) {
     log("  T3 Code isn't set up: installing what's missing and running it in the background");
-    const t3 = await setUpT3Linux({ t3Bin: t3Missing ? undefined : t3Bin, home, workerDir, nodePath, npm, dry, act, exec, log, onPath, write, sleep });
+    const t3 = await setUpT3Linux({ t3Bin: t3Missing ? undefined : t3Bin, home, workerDir, nodePath, npm, dry, act, exec, log, write, sleep });
     if (t3) [t3Bin, t3Missing] = [t3, false];
   }
   // macOS and Windows: T3 is a desktop app. Open its page and wait for it when someone's there.
@@ -671,6 +810,24 @@ export async function install(opts) {
       const added = await act(t3Bin, ["project", "add", workspace], { stdio: "pipe" });
       if (added.code !== 0) log(`  warning: couldn't add ${workspace} to T3 Code; the first request will try again`);
     }
+    // One short agent turn, started the way the worker starts one, with the model it will use.
+    // Installed isn't enough: Claude Code may be signed out, or T3 may not see it.
+    const target = agentTarget(model, currentSetting(envFile, "AGENT_PROVIDER"));
+    log(`  checking that an agent answers through T3 Code (${target.provider}/${target.model})`);
+    const check = await exec(
+      t3Bin,
+      ["thread", "start", "--json", "--wait", "--title", "Setup check", "--provider", target.provider, "--model", target.model, workspace, AGENT_CHECK_PROMPT],
+      { stdio: "pipe", timeoutMs: AGENT_CHECK_TIMEOUT_MS },
+    );
+    const answer = agentCheckResult(check);
+    if (!answer.ok) {
+      log(`\nThe agent didn't answer through T3 Code: ${answer.detail}`);
+      log("  1. Check Claude Code is signed in: run `claude` once.");
+      log("  2. Quit and reopen T3 Code (or restart `t3 serve`), so it sees Claude Code.");
+      log("  3. Run the installer again.");
+      return 1;
+    }
+    log("  the agent answered");
   }
 
   // 6. Pairing ----------------------------------------------------------------------------------
@@ -980,24 +1137,19 @@ export const T3_SERVICE = `${SLUG}-t3.service`;
 
 /**
  * Linux without the T3 desktop app: installs what T3 needs and keeps `t3 serve` running.
- * - Claude Code (T3 runs it), with Anthropic's installer, when `claude` isn't found.
+ * (Claude Code, which T3 runs, is installed by the check before this, on every OS.)
  * - The T3 CLI from npm into <worker home>/t3, when there's no `t3` yet (no sudo needed).
  * - A systemd user unit for `t3 serve`, started now and at login.
  * Returns the `t3` path once it answers, else undefined (the caller reports T3 as missing).
- * Signing in to Claude is left to the person (`claude`, once).
  * @param {{ t3Bin?: string, home: string, workerDir: string, nodePath: string, npm: string, dry: boolean,
  *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
  *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
- *   log: (line: string) => void, onPath: (name: string) => Promise<boolean>,
+ *   log: (line: string) => void,
  *   write: (file: string, content: string, mode?: number) => void, sleep: (ms: number) => Promise<void> }} o
  * @returns {Promise<string | undefined>}
  */
 async function setUpT3Linux(o) {
   const localBin = path.join(o.home, ".local", "bin");
-  if (!(await o.onPath("claude")) && !fs.existsSync(path.join(localBin, "claude"))) {
-    const claude = await o.act("sh", ["-c", "curl -fsSL https://claude.ai/install.sh | bash"], { stdio: "pipe" });
-    if (claude.code !== 0) o.log(`  warning: installing Claude Code failed (exit ${claude.code}); install it from https://claude.com/claude-code`);
-  }
   let t3Bin = o.t3Bin;
   if (!t3Bin) {
     const prefix = path.join(o.workerDir, "t3");
@@ -1144,10 +1296,18 @@ export function realRun(cmd, args, opts = {}) {
       resolve({ code: 127, stdout: "", stderr: String(err) });
       return;
     }
+    // On timeout, resolve at once: a grandchild (e.g. under cmd.exe) can keep the pipes open
+    // after the child is killed, so "close" may never come.
+    const timer = opts.timeoutMs
+      ? setTimeout(() => {
+          child.kill();
+          resolve({ code: 124, stdout, stderr: `${stderr}timed out after ${opts.timeoutMs} ms` });
+        }, opts.timeoutMs)
+      : undefined;
     child.stdout?.on("data", (d) => (stdout += d));
     child.stderr?.on("data", (d) => (stderr += d));
-    child.on("error", (err) => resolve({ code: 127, stdout, stderr: stderr + String(err) }));
-    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+    child.on("error", (err) => (clearTimeout(timer), resolve({ code: 127, stdout, stderr: stderr + String(err) })));
+    child.on("close", (code) => (clearTimeout(timer), resolve({ code: code ?? 1, stdout, stderr })));
   });
 }
 

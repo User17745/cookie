@@ -45,13 +45,17 @@ interface FakeOptions {
   ghActive?: string;
   /** What `jira profile list --json` prints (default: two generic profiles). */
   jiraProfiles?: string;
+  /** `claude auth status` says it's signed in (default true). */
+  claudeSignedIn?: boolean;
+  /** What the setup check's `t3 thread start --wait` returns (default: a "pong" reply). */
+  agentCheck?: { code: number; stdout: string; stderr?: string };
 }
 
 const JIRA_PROFILES = JSON.stringify({ active_profile: "site-b", profiles: [{ name: "site-a", site: "https://a.example.atlassian.net" }, { name: "site-b", site: "https://b.example.atlassian.net" }] });
 
 /** A runner that records every command and never executes anything. */
 function fakeRunner(o: FakeOptions = {}) {
-  const onPath = new Set(o.onPath ?? ["gh", "jira", "ntn", "aws"]);
+  const onPath = new Set(o.onPath ?? ["gh", "claude", "jira", "ntn", "aws"]);
   const calls: Call[] = [];
   const run = async (cmd: string, args: string[], opts: Call["opts"] = {}) => {
     calls.push({ cmd, args, opts });
@@ -69,6 +73,18 @@ function fakeRunner(o: FakeOptions = {}) {
       fs.mkdirSync(path.join(dir, "skill-issue-1.0.0"));
       fs.writeFileSync(path.join(dir, "skill-issue-1.0.0", "install.mjs"), "");
       return ok;
+    }
+    // Anthropic's installer puts claude on PATH; package managers do the same for gh.
+    if (cmd === "sh" && args[1]?.includes("claude.ai/install.sh")) return (onPath.add("claude"), ok);
+    if (cmd === "powershell" && args.at(-1)?.includes("claude.ai/install.ps1")) return (onPath.add("claude"), ok);
+    if (["brew", "winget", "sudo"].includes(cmd) && args.includes("gh") || (cmd === "winget" && args.includes("GitHub.cli"))) return (onPath.add("gh"), ok);
+    if (path.basename(cmd) === "claude" && args[0] === "auth") {
+      const signedIn = o.claudeSignedIn ?? true;
+      return { code: signedIn ? 0 : 1, stdout: JSON.stringify({ loggedIn: signedIn, authMethod: signedIn ? "claude.ai" : "none" }), stderr: "" };
+    }
+    if (args.some((a) => a.replace(/"/g, "") === "start") && args.some((a) => a.replace(/"/g, "") === "thread")) {
+      if (o.t3Code) return fail(o.t3Code);
+      return o.agentCheck ? { stderr: "", ...o.agentCheck } : { ...ok, stdout: JSON.stringify({ status: "completed", reply: "pong", error: null }) };
     }
     if (args.some((a) => a.replace(/"/g, "") === "thread")) return o.t3Code ? fail(o.t3Code) : ok;
     if (args.includes("--pair")) return o.pairCode ? fail(o.pairCode) : ok;
@@ -147,6 +163,7 @@ function mutating(calls: Call[]) {
     (c) =>
       !(c.cmd === "which" || c.cmd === "where") &&
       !(c.cmd === "gh" && (c.args[0] === "auth" || (c.args[0] === "api" && c.args[1] === "user"))) &&
+      !(path.basename(c.cmd) === "claude" && c.args[0] === "auth") &&
       !(c.cmd === "jira" && c.args[0] === "profile" && c.args[1] === "list") &&
       !c.args.some((a) => a.replace(/"/g, "") === "thread") &&
       !(c.cmd === "launchctl" && c.args[0] === "print"),
@@ -641,11 +658,14 @@ describe("install() failures", () => {
     expect(listTree(home)).toEqual([]);
   });
 
-  it("t3 thread list failing only warns", async () => {
+  it("T3 not answering warns at the check, then stops at the agent check before pairing", async () => {
     const home = tempHome("darwin");
-    const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ t3Code: 1 }));
-    expect(code).toBe(0);
+    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ t3Code: 1 }));
+    expect(code).toBe(1);
     expect(output).toContain("warning: `t3 thread list --json` failed");
+    expect(output).toContain("The agent didn't answer through T3 Code");
+    expect(output).toContain("Quit and reopen T3 Code");
+    expect(calls.some((c) => c.args.includes("--pair"))).toBe(false);
   });
 
   it("missing optional CLIs only warn", async () => {
@@ -679,6 +699,128 @@ describe("install() failures", () => {
 
   it("refuses to run without an injected runner", async () => {
     await expect(install({ home: "/x", platform: "darwin", argv: [], nodePath: NODE, nodeVersion: "24.0.0" })).rejects.toThrow(/run function/);
+  });
+});
+
+describe("Claude Code, gh and the agent check", () => {
+  const agentCall = (calls: Call[]) => calls.find((c) => c.args.includes("start") && c.args.includes("thread"));
+
+  for (const [platform, cmd, url] of [
+    ["darwin", "sh", "https://claude.ai/install.sh"],
+    ["linux", "sh", "https://claude.ai/install.sh"],
+    ["win32", "powershell", "https://claude.ai/install.ps1"],
+  ] as const) {
+    it(`${platform}: installs a missing Claude Code with Anthropic's installer, then carries on`, async () => {
+      const home = tempHome(platform);
+      const { code, output, calls } = await runInstall(platform, home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh", "t3"] }));
+      expect(code).toBe(0);
+      const install = calls.find((c) => c.cmd === cmd);
+      expect(install?.args.at(-1)).toContain(url);
+      expect(output).toMatch(/Claude Code\s+found\s+signed in/);
+    });
+  }
+
+  it("leaves an installed Claude Code alone", async () => {
+    const { calls } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"]);
+    expect(calls.some((c) => c.cmd === "sh" || c.cmd === "powershell")).toBe(false);
+  });
+
+  it("stops when Claude Code is signed out, before installing anything else", async () => {
+    const { code, output, calls } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"], fakeRunner({ claudeSignedIn: false }));
+    expect(code).toBe(1);
+    expect(output).toContain("Claude Code isn't signed in. Run `claude` once and sign in");
+    expect(calls.some((c) => c.args[0] === "install" && c.args[1] === "--omit=dev")).toBe(false);
+  });
+
+  it("stops when Claude Code can't be installed", async () => {
+    const fake = fakeRunner({ onPath: ["gh"] });
+    const run = fake.run;
+    fake.run = async (cmd, args, opts) => (cmd === "sh" ? { code: 1, stdout: "", stderr: "curl: (6) Could not resolve host" } : run(cmd, args, opts));
+    const { code, output } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"], fake);
+    expect(code).toBe(1);
+    expect(output).toContain("installing Claude Code failed (exit 1)");
+    expect(output).toContain("Claude Code not found: install it from https://claude.com/claude-code");
+  });
+
+  it("asks the agent with the model and provider the worker will use, and pairs once it answers", async () => {
+    const home = tempHome("darwin");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), "AGENT_MODEL=codex/gpt-test\n");
+    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
+    expect(code).toBe(0);
+    const args = agentCall(calls)!.args;
+    expect(args.slice(args.indexOf("--provider"), args.indexOf("--provider") + 4)).toEqual(["--provider", "codex", "--model", "gpt-test"]);
+    expect(args.at(-1)).toBe("Reply with just the word: pong");
+    expect(agentCall(calls)!.opts).toMatchObject({ timeoutMs: 180_000 });
+    expect(output).toContain("the agent answered");
+    expect(calls.findIndex((c) => c === agentCall(calls))).toBeLessThan(calls.findIndex((c) => c.args.includes("--pair")));
+  });
+
+  const failures: Array<[string, { code: number; stdout: string; stderr?: string }, string]> = [
+    ["an error", { code: 1, stdout: JSON.stringify({ status: "failed", reply: null, error: "Not logged in · Please run /login" }) }, "Not logged in"],
+    ["a question", { code: 2, stdout: JSON.stringify({ status: "waiting", reply: null, error: null }) }, "asked a question"],
+    ["a timeout", { code: 124, stdout: "", stderr: "timed out" }, "no reply within 3 minutes"],
+    ["an empty reply", { code: 0, stdout: JSON.stringify({ status: "completed", reply: "", error: null }) }, "completed"],
+  ];
+  for (const [what, agentCheck, detail] of failures) {
+    it(`stops before pairing when the agent check ends in ${what}`, async () => {
+      const { code, output, calls } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"], fakeRunner({ agentCheck }));
+      expect(code).toBe(1);
+      expect(output).toContain(detail);
+      expect(calls.some((c) => c.args.includes("--pair"))).toBe(false);
+    });
+  }
+
+  it("a dry run doesn't start an agent", async () => {
+    const { calls } = await runInstall("darwin", tempHome("darwin"), ["--dry-run", "--yes"]);
+    expect(agentCall(calls)).toBeUndefined();
+  });
+
+  it("installs a missing gh with brew, winget or the distro's package manager, and leaves sign-in to the person", async () => {
+    const mac = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["claude", "brew"], ghAuthCode: 1 }));
+    expect(mac.calls.some((c) => c.cmd === "brew" && c.args.join(" ") === "install gh")).toBe(true);
+    expect(mac.output).toContain("run: gh auth login");
+
+    const win = await runInstall("win32", tempHome("win32"), ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["claude", "winget"] }));
+    expect(win.calls.find((c) => c.cmd === "winget")?.args).toEqual(expect.arrayContaining(["install", "--id", "GitHub.cli", "--exact"]));
+
+    const linux = await runInstall("linux", tempHome(null), ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["claude", "t3", "apt-get"] }));
+    // No terminal: sudo -n fails at once rather than waiting for a password nobody can type.
+    expect(linux.calls.find((c) => c.cmd === "sudo")?.args).toEqual(["-n", "apt-get", "install", "-y", "gh"]);
+  });
+
+  it("Windows: a gh winget just installed but this terminal can't see yet says to open a new one", async () => {
+    const fake = fakeRunner({ onPath: ["claude", "winget"] });
+    const run = fake.run;
+    fake.run = async (cmd, args, opts) => (cmd === "winget" ? { code: 0, stdout: "", stderr: "" } : run(cmd, args, opts));
+    const { code, output } = await runInstall("win32", tempHome("win32"), ["--yes", "--no-skills", "--no-service"], fake);
+    expect(code).toBe(0);
+    expect(output).toMatch(/gh \(GitHub\)\s+installed\s+open a new terminal, run: gh auth login/);
+    expect(output).not.toContain("GitHub CLI (gh) not found");
+  });
+
+  it("macOS without brew: gh stays a warning with the link", async () => {
+    const { code, output, calls } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["claude"] }));
+    expect(code).toBe(0);
+    expect(calls.some((c) => c.cmd === "brew")).toBe(false);
+    expect(output).toContain("GitHub CLI (gh) not found");
+  });
+});
+
+describe("agentTarget", () => {
+  it("works out provider and model the way the worker's config does", () => {
+    expect(installer.agentTarget(undefined, undefined)).toEqual({ provider: "claudeAgent", model: "claude-opus-5-5" });
+    expect(installer.agentTarget("claude-sonnet-5-5", undefined)).toEqual({ provider: "claudeAgent", model: "claude-sonnet-5-5" });
+    expect(installer.agentTarget("gpt-x", "codex")).toEqual({ provider: "codex", model: "gpt-x" });
+    expect(installer.agentTarget("codex/gpt-x", "ignored")).toEqual({ provider: "codex", model: "gpt-x" });
+  });
+});
+
+describe("realRun", () => {
+  it("stops a command that runs too long and resolves with 124", async () => {
+    const res = await installer.realRun(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { timeoutMs: 200 });
+    expect(res.code).toBe(124);
+    expect(res.stderr).toContain("timed out");
   });
 });
 
