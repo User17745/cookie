@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { parseSnapshot, severityOf, bodyFindings, ticketKey, parsePrUrl, botsCaughtUp, isReviewBot, type PrSnapshot, type Finding } from "../src/github/snapshot.ts";
-import { parseTrigger, slackToMarkdown, githubBody, MARKER, renderCard, looksSecret, CARD_FOOTER, ghLines } from "../src/github/text.ts";
+import { parseTrigger, slackToMarkdown, githubBody, MARKER, looksSecret, CARD_FOOTER, ghLines } from "../src/github/text.ts";
 import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
 import { GithubWatcher, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";

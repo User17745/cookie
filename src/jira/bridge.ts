@@ -180,7 +180,7 @@ export class JiraBridge {
   async poll(): Promise<void> {
     if (this.#polling) return;
     this.#polling = true;
-    const { store, config, jira } = this.#d;
+    const { config, jira } = this.#d;
     const now = this.#d.now();
     try {
       const me = await this.#whoami();
@@ -431,7 +431,7 @@ export class JiraBridge {
    */
   async startJob(opts: { issue: JiraIssue; mode?: JobMode; instruction: string; via: "Jira" | "Slack"; origin?: { channel: string; threadTs: string } }): Promise<RequestRow> {
     const { issue, mode: m } = opts;
-    const { config, store } = this.#d;
+    const { config } = this.#d;
     await this.#whoami();
     const url = this.#url(issue.key);
     const project = config.projects.get(issue.key.split("-")[0]!) ?? {};
@@ -1139,7 +1139,6 @@ export class JiraBridge {
   /** Brings each of the ticket's job cards (the top of its threads) up to date, and the Home tab. */
   async #refresh(key: string, idle?: Settled): Promise<void> {
     if (!this.#w()) return;
-    const { store } = this.#d;
     try {
       // A job the agent hasn't said the kind of yet gets the build card (a PR makes it one).
       const undecided = this.#j.jiraJobs(key).find((r) => !known(r));

@@ -789,7 +789,7 @@ describe("JiraBridge", () => {
   });
 
   it("an answer on the ticket goes to the job that asked, not the latest one", async () => {
-    const build = await handOver();
+    await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
     expect(await bridge.startFromSlack("test BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" })).toBe(true); // a newer test job
     now += 60_000;

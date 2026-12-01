@@ -7,11 +7,11 @@ import { loadConfig } from "../src/config.ts";
 import { buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type PromptContext } from "../src/agent/prompt.ts";
 import { failureMessage } from "../src/copy/failures.ts";
 import { lines, relayLines } from "../src/copy/lines.ts";
-// @ts-ignore TS7016: implicit any for a .mjs module is fine in this test.
+// @ts-expect-error TS7016: implicit any for a .mjs module is fine in this test.
 import { OLD_SERVICE_LABEL, install, migrateOldInstall } from "../scripts/install.mjs";
 
 // Restored key by key: replacing process.env with a plain object cuts it off from the real environment.
-const KEYS = ["BOT_NAME", "BOT_HANDLE", "HOME"] as const;
+const KEYS = ["BOT_NAME", "BOT_HANDLE", "HOME", "USERPROFILE"] as const;
 const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
 const temps: string[] = [];
 afterEach(() => {
@@ -75,11 +75,11 @@ describe("prompts", () => {
 describe("config after the rename", () => {
   it("reads the old SLACKO_* settings when the new ones aren't set", () => {
     const c = loadConfig({ RELAY_URL: "https://r", SLACKO_WORKSPACE: "/w", SLACKO_KEY: "/k", SLACKO_EMOJI: ":slacko:", SLACKO_DM_SESSION_MIN: "5" });
-    expect(c.workspace).toBe("/w");
-    expect(c.keyFile).toBe("/k");
+    expect(c.workspace).toBe(path.resolve("/w"));
+    expect(c.keyFile).toBe(path.resolve("/k"));
     expect(c.signatureEmoji).toBe("slacko");
     expect(c.dmSessionMs).toBe(5 * 60_000);
-    expect(c.dbPath).toBe(path.join("/w", `${SLUG}.db`));
+    expect(c.dbPath).toBe(path.join(path.resolve("/w"), `${SLUG}.db`));
   });
 
   it("prefers the new names, and keeps an old database or key where it is until it's moved", () => {
@@ -96,6 +96,7 @@ describe("config after the rename", () => {
   it("finds the key in the old home on an install that hasn't been moved, so it stays paired", () => {
     const home = temp();
     process.env.HOME = home;
+    process.env.USERPROFILE = home; // os.homedir() on Windows
     fs.mkdirSync(path.join(home, `.${OLD_SLUG}`));
     fs.writeFileSync(path.join(home, `.${OLD_SLUG}`, "key"), "k");
     expect(loadConfig({ RELAY_URL: "https://r" }).keyFile).toBe(path.join(home, `.${OLD_SLUG}`, "key"));

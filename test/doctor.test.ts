@@ -82,8 +82,11 @@ describe("doctor", () => {
       keyMode: 0o644,
     });
     const out = formatDoctor(await runDoctor(deps));
-    expect(out).toContain("⚠️  Key:");
-    expect(out).toContain("chmod 600");
+    // Windows has no Unix file modes, so the key check is skipped there.
+    if (process.platform !== "win32") {
+      expect(out).toContain("⚠️  Key:");
+      expect(out).toContain("chmod 600");
+    }
     expect(out).toContain("❌ Relay: https://relay.example is up but not ready (Slack is disconnected)");
     expect(out).toContain("❌ Pairing: this machine's key isn't paired");
     expect(out).toContain("→ Run `node src/index.ts --pair`");
@@ -92,7 +95,7 @@ describe("doctor", () => {
     expect(out).toContain("→ Open T3 Code");
     expect(out).toContain("❌ Skills: missing: github-issue-support, github-pr-support");
     expect(out).toContain("⚠️  GitHub login:");
-    expect(out.split("\n").at(-1)).toBe("4 problems to fix, 3 warnings.");
+    expect(out.split("\n").at(-1)).toBe(`4 problems to fix, ${process.platform === "win32" ? 2 : 3} warnings.`);
   });
 
   it("tells 'paired but not running' apart from 'not paired', and falls back to /health on an older relay", async () => {

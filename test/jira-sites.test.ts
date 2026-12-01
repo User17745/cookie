@@ -161,7 +161,6 @@ describe("several Jira sites", () => {
     });
     Object.assign(hooks, sites.hooks());
   };
-  const bridge = (profile: string) => sites.bridges.find((b) => b.profile === profile)!;
   /** One poll of every site, each on its own (as each has its own timer). */
   const pollAll = async () => {
     for (const b of sites.bridges) await b.poll();
