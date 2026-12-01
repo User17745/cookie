@@ -10,7 +10,9 @@
 # ~/.cookiebot/node, just for this app (no sudo; the system's Node is untouched), checked against
 # nodejs.org's SHA-256 list. git comes from the package manager (sudo asks for your password).
 #
-# INSTALL_REF picks a branch or tag other than main (for testing a change before it merges).
+# It installs the latest release (a vX.Y.Z tag; see .github/workflows/release.yml), or main when
+# GitHub can't say which that is. INSTALL_REF picks another branch or tag (for testing a change
+# before it merges). RELEASES_API overrides where the latest release is looked up (tests).
 # NODE_DIST overrides where Node is downloaded from (tests use a local folder).
 # The folder name must match SLUG in src/brand.ts (test/install-bootstrap.test.ts checks this).
 set -eu
@@ -20,7 +22,7 @@ HOME_DIR="$HOME/.cookiebot"
 APP_DIR="$HOME_DIR/app"
 NODE_DIR="$HOME_DIR/node"
 NODE_DIST="${NODE_DIST:-https://nodejs.org/dist/latest-v24.x}"
-REF="${INSTALL_REF:-main}"
+RELEASES_API="${RELEASES_API:-https://api.github.com/repos/User17745/cookie/releases/latest}"
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -76,11 +78,19 @@ if ! node_ok; then
 fi
 
 # The app ---------------------------------------------------------------------------------------
+# Which version: INSTALL_REF if set, else the latest release, else main.
+if [ -n "${INSTALL_REF:-}" ]; then
+  REF="$INSTALL_REF"
+else
+  REF=$(curl -fsSL "$RELEASES_API" 2>/dev/null | grep -o '"tag_name": *"v[0-9][0-9.]*"' | head -1 | grep -o 'v[0-9][0-9.]*') || REF=""
+  [ -n "$REF" ] || REF=main
+fi
+
 if [ -d "$APP_DIR/.git" ]; then
   echo "Updating $APP_DIR ($REF)"
+  # A branch or a tag alike: fetch it, then check out exactly that commit.
   git -C "$APP_DIR" fetch --quiet origin "$REF"
-  git -C "$APP_DIR" checkout --quiet "$REF"
-  git -C "$APP_DIR" merge --quiet --ff-only FETCH_HEAD
+  git -C "$APP_DIR" checkout --quiet --detach FETCH_HEAD
 else
   echo "Downloading into $APP_DIR ($REF)"
   mkdir -p "$(dirname "$APP_DIR")"

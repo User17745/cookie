@@ -40,7 +40,8 @@ function runSh(fakes: Record<string, string>, opts: { args?: string[]; env?: Rec
   }
   try {
     const out = execFileSync("/bin/sh", [path.join(root, "install.sh"), ...(opts.args ?? ["--yes"])], {
-      env: { PATH: bin, HOME: home, ...opts.env },
+      // No test looks up GitHub's latest release unless it says where (RELEASES_API).
+      env: { PATH: bin, HOME: home, RELEASES_API: "file:///nonexistent-releases", ...opts.env },
       stdio: ["ignore", "pipe", "pipe"],
     }).toString();
     return { code: 0, out, home };
@@ -123,7 +124,28 @@ describe("one-line installers", () => {
     expect(r.out).toMatch(/Couldn't reach .* to download Node/);
   });
 
-  itSh("clone main by default, then run the installer with the options given", () => {
+  itSh("install the latest release when GitHub names one", () => {
+    const api = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "releases-")), "latest.json");
+    temps.push(path.dirname(api));
+    fs.writeFileSync(api, JSON.stringify({ tag_name: "v1.2.3", name: "v1.2.3" }, null, 2));
+    const r = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac' }, { env: { RELEASES_API: `file://${api}` } });
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/git clone --quiet --branch v1\.2\.3 https:\/\/github\.com/);
+  });
+
+  itSh("update an existing install to exactly the commit asked for, branch or tag", () => {
+    const r1 = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac' }, { env: { INSTALL_REF: "v9.9.9" } });
+    expect(r1.code).toBe(0);
+    const home = r1.home;
+    fs.mkdirSync(path.join(home, ".cookiebot", "app", ".git"), { recursive: true });
+    const out = execFileSync("/bin/sh", [path.join(root, "install.sh"), "--yes"], {
+      env: { PATH: path.join(home, "bin"), HOME: home, INSTALL_REF: "v9.9.10" },
+    }).toString();
+    expect(out).toMatch(/git -C .*app fetch --quiet origin v9\.9\.10/);
+    expect(out).toMatch(/git -C .*app checkout --quiet --detach FETCH_HEAD/);
+  });
+
+  itSh("clone main when no release can be found, then run the installer with the options given", () => {
     const r = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac' });
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/git clone --quiet --branch main https:\/\/github\.com\/User17745\/cookie\.git .*\/\.cookiebot\/app/);
