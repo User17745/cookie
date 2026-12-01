@@ -1,7 +1,8 @@
 // Starts a worker: one person's bot, running on its owner's machine with their own T3 Code and logins.
 //
 //   node src/index.ts          run (relay mode when RELAY_URL is set, otherwise standalone)
-//   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this)
+//   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this;
+//                              with WORKER_INVITE set to an invite token, no code is needed)
 //   node src/index.ts --doctor check this machine's worker (read only) and say what to fix
 //   node src/index.ts --cleanup [--days N] [--yes]   preview (then remove) old inbox and outputs files
 //
@@ -276,6 +277,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
   const client = new RelayClient({
     url: cfg.relayUrl!,
     key,
+    // The installer passes the token from an invite DM (--invite) for `--pair` only; it isn't saved.
+    invite: pairOnly ? process.env.WORKER_INVITE?.trim() || undefined : undefined,
     onPairCode: (code, expiresAt) => {
       const mins = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
       console.log(`\nDM @${brand.handle}: pair ${code}\n(the code works once and expires in ${mins} min)\n`);

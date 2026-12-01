@@ -22,7 +22,7 @@ import {
   FOLLOW_UP_WINDOW_MS,
   type RelaySlack,
 } from "../src/relay/relay.ts";
-import { RelayDb, CODE_TTL_MS, rosterLine } from "../src/relay/db.ts";
+import { RelayDb, CODE_TTL_MS, INVITE_TTL_MS, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
 import { Supervisor } from "../src/runs/supervisor.ts";
@@ -155,7 +155,7 @@ describe("relay", () => {
   });
 
   /** A worker connection, recording what it receives. */
-  function connect(key: string, onSecret?: ConstructorParameters<typeof RelayClient>[0]["onSecret"]) {
+  function connect(key: string, onSecret?: ConstructorParameters<typeof RelayClient>[0]["onSecret"], invite?: string) {
     const got = {
       codes: [] as string[],
       hello: null as null | { owner: { id: string; name: string }; features?: { secretForm?: boolean; widgets?: boolean } },
@@ -174,6 +174,7 @@ describe("relay", () => {
       onAction: (e) => got.actions.push(e),
       onHomeOpened: () => got.homeOpened++,
       ...(onSecret ? { onSecret } : {}),
+      ...(invite ? { invite } : {}),
       log: () => {},
     });
     clients.push(client);
@@ -504,7 +505,13 @@ describe("relay", () => {
       expect((await change("allow", { user: "not-an-id" })).status).toBe(400);
       expect((await change("allow", { user: BHANU }, { [ADMIN_HEADER]: "1", Origin: base })).status).toBe(200);
       expect(db.isAllowed(BHANU)).toBe(true);
-      expect(db.auditLog()[0]).toMatchObject({ action: "allow", target: BHANU, actor: "admin page" });
+      // Allowing from the page also DMs an invite.
+      expect(db.auditLog().slice(0, 2)).toMatchObject([
+        { action: "invite", target: BHANU, actor: "admin page" },
+        { action: "allow", target: BHANU, actor: "admin page" },
+      ]);
+      expect(slack.of("chat.postMessage").at(-1)!.args).toMatchObject({ channel: BHANU });
+      expect(slack.texts().at(-1)).toContain("--invite ");
     });
 
     it("revokes someone and disconnects their worker at once", async () => {
@@ -683,6 +690,121 @@ describe("relay", () => {
       await dm(BHANU, DM_BHANU, `pair ${code}`); // used once already
       expect(slack.texts().at(-1)).toContain("didn't work");
       expect(db.hasKey(BHANU)).toBe(false);
+    });
+
+    describe("invites", () => {
+      /** The token in an invite DM's install command. */
+      const tokenIn = (text: string) => /--invite ([\w-]+)/.exec(text)?.[1] ?? "";
+
+      it("allows the person and DMs them the one-line install for each OS, with a one-use token", async () => {
+        expect(await relay.invite(BHANU, ADMIN)).toBe(true);
+        expect(db.isAllowed(BHANU)).toBe(true);
+        const sent = slack.of("chat.postMessage").at(-1)!;
+        expect(sent.args.channel).toBe(BHANU);
+        const text = String(sent.args.text);
+        const token = tokenIn(text);
+        expect(token).toMatch(/^[\w-]{32}$/);
+        expect(text).toContain(`curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --invite ${token}`);
+        expect(text).toContain(`$env:INSTALL_ARGS="--invite ${token}"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex`);
+        expect(text).toContain("expires in 7 days");
+        expect(text).toContain("Don't share this message");
+        expect(text).not.toContain("--relay");
+        expect(db.auditLog()[0]).toMatchObject({ action: "invite", target: BHANU, actor: ADMIN });
+      });
+
+      it("names this relay in the command when workers reach it at another address", async () => {
+        const r2 = new Relay({
+          db,
+          slack,
+          botUserId: BOT,
+          adminId: ADMIN,
+          quietMs: 20,
+          guideUrl: "g",
+          invite: { scriptBase: "https://s", relayUrl: "https://relay.example" },
+        });
+        await r2.invite(BHANU, ADMIN);
+        const text = slack.texts().at(-1)!;
+        expect(text).toContain(`curl -fsSL https://s/install.sh | sh -s -- --invite ${tokenIn(text)} --relay https://relay.example`);
+        await r2.stop();
+      });
+
+      it("pairs a worker that brings the invite at once: no code, a Paired DM, and it's connected", async () => {
+        await relay.invite(BHANU, ADMIN);
+        const token = tokenIn(slack.texts().at(-1)!);
+        const w = connect(KEY_A, undefined, token);
+        await waitFor(() => w.got.hello);
+        expect(w.got.hello!.owner.id).toBe(BHANU);
+        expect(w.got.codes).toEqual([]);
+        expect(db.ownerOf(hashKeyOf(KEY_A))).toBe(BHANU);
+        expect(slack.of("chat.postMessage").at(-1)!.args).toMatchObject({ channel: BHANU, text: relayLines.paired });
+        expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: BHANU, detail: "by invite" });
+      });
+
+      it("works once: a second machine with the same invite gets a code instead", async () => {
+        await relay.invite(BHANU, ADMIN);
+        const token = tokenIn(slack.texts().at(-1)!);
+        const first = connect(KEY_A, undefined, token);
+        await waitFor(() => first.got.hello);
+        const second = connect(KEY_B, undefined, token);
+        await waitFor(() => second.got.codes.length);
+        expect(second.got.hello).toBeNull();
+        expect(db.ownerOf(hashKeyOf(KEY_A))).toBe(BHANU);
+        expect(db.ownerOf(hashKeyOf(KEY_B))).toBeUndefined();
+      });
+
+      it("doesn't pair with an expired invite, a made-up one, or after the person was revoked", async () => {
+        await relay.invite(BHANU, ADMIN);
+        const token = tokenIn(slack.texts().at(-1)!);
+        expect(db.redeemInvite("x".repeat(32), "h1")).toEqual({ ok: false, reason: "unknown" });
+        now += INVITE_TTL_MS + 1;
+        expect(db.redeemInvite(token, "h1")).toEqual({ ok: false, reason: "expired" });
+        now -= INVITE_TTL_MS + 1;
+        db.revoke(BHANU);
+        expect(db.redeemInvite(token, "h1")).toEqual({ ok: false, reason: "unknown" });
+        // Allowed again (without a new invite): the old token stays dead.
+        db.allow(BHANU);
+        const w = connect(KEY_A, undefined, token);
+        await waitFor(() => w.got.codes.length);
+        expect(w.got.hello).toBeNull();
+      });
+
+      it("a new invite replaces the person's unused one, and only the token's hash is kept", async () => {
+        await relay.invite(BHANU, ADMIN);
+        const first = tokenIn(slack.texts().at(-1)!);
+        await relay.invite(BHANU, ADMIN);
+        const second = tokenIn(slack.texts().at(-1)!);
+        expect(second).not.toBe(first);
+        expect(db.redeemInvite(first, "h1")).toEqual({ ok: false, reason: "unknown" });
+        expect(db.redeemInvite(second, "h2")).toEqual({ ok: true, user: BHANU });
+        expect(db.redeemInvite(second, "h3")).toEqual({ ok: false, reason: "used" });
+      });
+
+      it("pairing by invite replaces the person's old machine, as a code does", async () => {
+        const old = await pairPriya(KEY_A);
+        await relay.invite(PRIYA, ADMIN);
+        const w = connect(KEY_B, undefined, tokenIn(slack.texts().at(-1)!));
+        await waitFor(() => w.got.hello);
+        await waitFor(() => old.got.fatal);
+        expect(db.ownerOf(hashKeyOf(KEY_B))).toBe(PRIYA);
+        expect(db.ownerOf(hashKeyOf(KEY_A))).toBeUndefined();
+      });
+
+      it("says so when the invite DM can't be sent; they're still allowed", async () => {
+        const failing = new Relay({
+          db,
+          slack: {
+            ...slack,
+            call: async () => Promise.reject(Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } })),
+          } as never,
+          botUserId: BOT,
+          adminId: ADMIN,
+          quietMs: 20,
+          guideUrl: "g",
+        });
+        expect(await failing.invite(BHANU, ADMIN)).toBe(false);
+        expect(db.isAllowed(BHANU)).toBe(true);
+        await failing.stop();
+      });
     });
 
     it("rate-limits pairing attempts from one address", async () => {

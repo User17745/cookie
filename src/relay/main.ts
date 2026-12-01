@@ -2,6 +2,9 @@
 //
 //   pnpm relay start              run the relay (Slack Socket Mode + the worker endpoint)
 //   pnpm relay allow U0123ABCD    let someone pair a worker (their Slack member ID)
+//   pnpm relay invite U0123ABCD   allow them, and print an invite to DM them: the one-line install with
+//                                 a one-use token that pairs their machine without a code (the admin
+//                                 page's Allow sends it itself)
 //   pnpm relay revoke U0123ABCD   remove them and disconnect their worker
 //   pnpm relay list               who's allowed, paired and online (last seen, why it went, version)
 //   pnpm relay audit [n]          the latest admin changes (allow, revoke, pair, unpair, pause)
@@ -11,7 +14,7 @@
 // Settings come from the repo's .env: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID,
 // and optionally RELAY_PORT (8787), RELAY_ADMIN_PORT (8788, the admin page on 127.0.0.1; 0 turns it
 // off; it also needs RELAY_ADMIN_PASSWORD, 12+ characters; RELAY_ADMIN_HOSTS adds proxy host names
-// such as tailscale serve's), RELAY_DB, RELAY_GUIDE_URL, BOT_DISPLAY_NAME, BOT_ICON_URL, BOT_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
+// such as tailscale serve's), RELAY_DB, RELAY_GUIDE_URL, RELAY_PUBLIC_URL (put in invites when workers reach this relay at another address than the installer's default), RELAY_SCRIPT_BASE (where invites fetch install.sh/.ps1), BOT_DISPLAY_NAME, BOT_ICON_URL, BOT_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
 // relay.ts to change that); both need the Slack app's interactivity on, see slack-manifest.yaml.
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
@@ -19,8 +22,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
-import { RelayDb, ago, rosterLine } from "./db.ts";
-import { FOLLOW_UP_ACTIONS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
+import { INVITE_TTL_MS, RelayDb, ago, rosterLine } from "./db.ts";
+import { relayLines } from "../copy/lines.ts";
+import { DEFAULT_SCRIPT_BASE, FOLLOW_UP_ACTIONS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
 import { WIDGET_ACTION_ID, WIDGET_VIEW } from "../slack/widgets.ts";
 import { logRateLimits } from "../slack/transport.ts";
 import { expandHome } from "../config.ts";
@@ -86,6 +90,8 @@ async function start(): Promise<void> {
     adminId,
     quietMs: Number(env.BURST_QUIET_MS) || 15_000,
     guideUrl: env.RELAY_GUIDE_URL?.trim() || "https://github.com/User17745/cookie/blob/main/docs/INSTALL.md",
+    // RELAY_PUBLIC_URL: this relay's address for workers, put in invites when it isn't the installer's default.
+    invite: { scriptBase: env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE, relayUrl: env.RELAY_PUBLIC_URL?.trim() || undefined },
     displayName: env.BOT_DISPLAY_NAME?.trim() || brand.name,
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
     signatureEmoji: (env.BOT_EMOJI || env.SLACKO_EMOJI)?.trim().replace(/^:|:$/g, "") || "cookie",
@@ -281,6 +287,16 @@ function admin(cmd: string, args: string[]): void {
     if (cmd === "allow") {
       db.allow(user, "admin");
       console.log(`${user} can now pair a worker. They run the installer, then DM @${brand.handle} the code it shows.`);
+      console.log(`To skip the code, send them an invite instead: pnpm relay invite ${user} (or Allow on the admin page, which DMs it).`);
+    } else if (cmd === "invite") {
+      // The command line can't DM (the running relay holds the Slack connection): print the message to send.
+      db.allow(user, "admin");
+      const { token } = db.createInvite(user);
+      db.audit("invite", user, "admin");
+      const scriptBase = env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE;
+      const relayUrl = env.RELAY_PUBLIC_URL?.trim() || undefined;
+      console.log(`${user} is allowed. Send them this in a DM (it works once, for 7 days):\n`);
+      console.log(relayLines.invite({ token, scriptBase, relayUrl, days: Math.round(INVITE_TTL_MS / 86_400_000) }));
     } else {
       db.revoke(user, "admin");
       console.log(`${user} removed. A running relay disconnects their worker on its next message.`);
@@ -296,9 +312,9 @@ if (cmd === "start") {
     console.error("[relay] failed to start", err);
     process.exit(1);
   });
-} else if (["allow", "revoke", "list", "audit", "pause", "resume"].includes(cmd ?? "")) {
+} else if (["allow", "invite", "revoke", "list", "audit", "pause", "resume"].includes(cmd ?? "")) {
   admin(cmd!, process.argv.slice(3));
 } else {
-  console.log("Usage: pnpm relay start | allow <U…> | revoke <U…> | list | audit [n] | pause <C…|all> [reason] | resume <C…|all>");
+  console.log("Usage: pnpm relay start | allow <U…> | invite <U…> | revoke <U…> | list | audit [n] | pause <C…|all> [reason] | resume <C…|all>");
   process.exitCode = cmd ? 1 : 0;
 }

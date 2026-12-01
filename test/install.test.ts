@@ -198,6 +198,11 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--relay"])).toThrow(/needs a value/);
     expect(() => parseArgs(["--home", "--yes"])).toThrow(/needs a value/);
   });
+  it("takes an invite token, and refuses something that isn't one (a half-copied command)", () => {
+    expect(parseArgs(["--invite", "AbC_d-".repeat(6)]).invite).toBe("AbC_d-".repeat(6));
+    expect(() => parseArgs(["--invite", "short"])).toThrow(/invite token/);
+    expect(() => parseArgs(["--invite", "x".repeat(30) + ";rm"])).toThrow(/invite token/);
+  });
 });
 
 describe("checkNode", () => {
@@ -494,6 +499,16 @@ describe("install() real run with a fake runner", () => {
     expect(pair.opts.env).toEqual({ WORKER_ENV_FILE: path.join(home, ".cookiebot", ".env") });
     expect(pair.opts.stdio).toBe("inherit");
     expect(calls.find((c) => c.args[0] === "bootstrap")!.args).toEqual(["bootstrap", "gui/501", plist]);
+  });
+
+  it("pairs with an invite: the token goes to the pairing step only, never into the .env or the log", async () => {
+    const home = tempHome("darwin");
+    const token = "T0ken_".repeat(6);
+    const { code, calls, output } = await runInstall("darwin", home, ["--yes", "--invite", token], fakeRunner({ loadedCode: 0 }));
+    expect(code).toBe(0);
+    expect(calls.find((c) => c.args.includes("--pair"))!.opts.env).toEqual({ WORKER_ENV_FILE: path.join(home, ".cookiebot", ".env"), WORKER_INVITE: token });
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain(token);
+    expect(output).not.toContain(token);
   });
 
   it("macOS: skips bootout when the service isn't loaded", async () => {
