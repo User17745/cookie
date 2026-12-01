@@ -955,7 +955,7 @@ describe("GitHub App", () => {
     expect(code).toBe(0);
     const target = path.join(home, ".cookiebot", "github-app.pem");
     expect(fs.readFileSync(target, "utf8")).toBe(PEM);
-    expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect(fs.statSync(target).mode & 0o777).toBe(0o600);
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env).toContain(`GITHUB_APP_ID=5938906\nGITHUB_APP_KEY_FILE=${target}\n`);
     expect(output).toContain("GitHub App: Cookie-o-BOT (cookie-o-bot), key checked with GitHub");

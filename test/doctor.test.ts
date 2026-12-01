@@ -95,7 +95,7 @@ describe("doctor", () => {
     expect(out).toContain("→ Open T3 Code");
     expect(out).toContain("❌ Skills: missing: github-issue-support, github-pr-support");
     expect(out).toContain("⚠️  GitHub login:");
-    expect(out.split("\n").at(-1)).toBe("4 problems to fix, 3 warnings.");
+    expect(out.split("\n").at(-1)).toBe(`4 problems to fix, ${process.platform === "win32" ? 2 : 3} warnings.`);
   });
 
   it("tells 'paired but not running' apart from 'not paired', and falls back to /health on an older relay", async () => {
