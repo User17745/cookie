@@ -59,6 +59,8 @@ export const DEFAULT_RELAY_URL = "https://cookie.abhishekaggarwal.com";
 export const DEFAULT_MODEL = "claude-opus-5-5";
 /** The team skills: the latest release of this public repo (see installSkills). */
 export const SKILLS_RELEASE_API = "https://api.github.com/repos/User17745/skill-issue/releases/latest";
+/** The same release's web page: it redirects to the tag, with no API rate limit (60 an hour per address). */
+export const SKILLS_RELEASE_PAGE = "https://github.com/User17745/skill-issue/releases/latest";
 export const SERVICE_LABEL = `com.${SLUG}.worker`;
 /** The service label before the rename, stopped and removed when an old install is moved over. */
 export const OLD_SERVICE_LABEL = `com.${OLD_SLUG}.worker`;
@@ -1270,7 +1272,9 @@ export async function pairedOwner(relayUrl, keyFile, fetch) {
 
 /**
  * Step 3: download, extract and run the latest skill-issue release. Returns false on failure.
- * The repo is public, so this needs no GitHub login: one API call finds the release's .tar.gz.
+ * The repo is public, so this needs no GitHub login: one API call finds the release's .tar.gz, or,
+ * when the API turns this address away (its limit is shared by everyone behind the same IP, as on
+ * an office network or a CI runner), the release page's redirect names the tag.
  * @param {{ dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
  */
 async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
@@ -1286,11 +1290,9 @@ async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
     /** @type {{ name: string, browser_download_url: string } | undefined} */
     let asset;
     try {
-      const res = await fetch(SKILLS_RELEASE_API, { headers: { accept: "application/vnd.github+json" } });
-      if (!res.ok) return warn(log, `couldn't read the latest skills release (HTTP ${res.status})`);
-      const release = /** @type {{ assets?: Array<{ name: string, browser_download_url: string }> }} */ (await res.json());
-      asset = release.assets?.find((a) => a.name.endsWith(".tar.gz"));
-      if (!asset) return warn(log, "the release has no .tar.gz file");
+      const found = await latestSkillsAsset(fetch);
+      if (!found.asset) return warn(log, found.why);
+      asset = found.asset;
       log(`  downloading ${asset.browser_download_url}`);
       const file = await fetch(asset.browser_download_url);
       if (!file.ok) return warn(log, `the skills download failed (HTTP ${file.status})`);
@@ -1308,6 +1310,38 @@ async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+}
+
+/**
+ * The latest skill-issue release's .tar.gz: from the API, else from the release page's redirect
+ * (releases/tag/vX.Y.Z, whose file is skill-issue-X.Y.Z.tar.gz).
+ * @param {typeof globalThis.fetch} fetch
+ * @returns {Promise<{ asset?: { name: string, browser_download_url: string }, why: string }>}
+ */
+async function latestSkillsAsset(fetch) {
+  let why = "";
+  try {
+    const res = await fetch(SKILLS_RELEASE_API, { headers: { accept: "application/vnd.github+json" } });
+    if (res.ok) {
+      const release = /** @type {{ assets?: Array<{ name: string, browser_download_url: string }> }} */ (await res.json());
+      const asset = release.assets?.find((a) => a.name.endsWith(".tar.gz"));
+      return asset ? { asset, why } : { why: "the release has no .tar.gz file" };
+    }
+    why = `couldn't read the latest skills release (HTTP ${res.status})`;
+  } catch (err) {
+    why = `the skills download failed: ${err instanceof Error ? err.message : err}`;
+  }
+  try {
+    const page = await fetch(SKILLS_RELEASE_PAGE, { redirect: "manual" });
+    const tag = /\/releases\/tag\/v(\d+\.\d+\.\d+)$/.exec(page.headers.get("location") ?? "")?.[1];
+    if (tag) {
+      const name = `skill-issue-${tag}.tar.gz`;
+      return { asset: { name, browser_download_url: `${SKILLS_RELEASE_PAGE.replace(/latest$/, "")}download/v${tag}/${name}` }, why };
+    }
+  } catch {
+    // Keep the API's reason.
+  }
+  return { why };
 }
 
 /** Logs a warning and returns false. */

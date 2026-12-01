@@ -41,7 +41,8 @@ script(path.join(binDir, "claude"), `#!/bin/sh\necho '{"loggedIn":true}'\n`, `@e
 script(
   path.join(home, ".t3", "bin", "t3"),
   `#!/bin/sh\ncase "$1 $2" in\n  "thread start") echo '${REPLY}' ;;\n  "thread list") echo '[]' ;;\nesac\nexit 0\n`,
-  `@echo off\nif "%1 %2"=="thread start" (echo ${REPLY}& exit /b 0)\nif "%1 %2"=="thread list" (echo []& exit /b 0)\nexit /b 0\n`,
+  // %~1 drops the quotes the installer puts around each argument on Windows.
+  `@echo off\nif "%~1 %~2"=="thread start" (echo ${REPLY}& exit /b 0)\nif "%~1 %~2"=="thread list" (echo []& exit /b 0)\nexit /b 0\n`,
 );
 
 // A key, so the installer asks the (fake) relay whether it's paired instead of pairing.
