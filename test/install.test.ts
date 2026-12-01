@@ -786,7 +786,8 @@ describe("Claude Code, gh and the agent check", () => {
 
     const linux = await runInstall("linux", tempHome(null), ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["claude", "t3", "apt-get"] }));
     // No terminal: sudo -n fails at once rather than waiting for a password nobody can type.
-    expect(linux.calls.find((c) => c.cmd === "sudo")?.args).toEqual(["-n", "apt-get", "install", "-y", "gh"]);
+    // apt-get update first: a fresh image has no package lists, so `install gh` alone can't find it.
+    expect(linux.calls.find((c) => c.cmd === "sudo")?.args).toEqual(["-n", "sh", "-c", "apt-get update -qq && apt-get install -y gh"]);
   });
 
   it("Windows: a gh winget just installed but this terminal can't see yet says to open a new one", async () => {

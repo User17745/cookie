@@ -229,7 +229,8 @@ export function ghInstallCommand(platform, has, interactive) {
     return has("winget") ? ["winget", ["install", "--id", "GitHub.cli", "--exact", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements"]] : undefined;
   }
   const sudo = interactive ? [] : ["-n"];
-  if (has("apt-get")) return ["sudo", [...sudo, "apt-get", "install", "-y", "gh"]];
+  // A fresh image has no package lists yet, so apt can't find gh without an update first.
+  if (has("apt-get")) return ["sudo", [...sudo, "sh", "-c", "apt-get update -qq && apt-get install -y gh"]];
   if (has("dnf")) return ["sudo", [...sudo, "dnf", "install", "-y", "gh"]];
   return undefined;
 }
