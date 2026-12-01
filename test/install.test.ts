@@ -9,6 +9,7 @@ import * as installer from "../scripts/install.mjs";
 
 const {
   parseArgs,
+  npmCommand,
   checkNode,
   t3Path,
   winQuote,
@@ -197,6 +198,18 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--nope"])).toThrow(/Unknown option/);
     expect(() => parseArgs(["--relay"])).toThrow(/needs a value/);
     expect(() => parseArgs(["--home", "--yes"])).toThrow(/needs a value/);
+  });
+});
+
+describe("npmCommand", () => {
+  it("on Windows, runs the npm.cmd beside this Node by its full path, else by name", () => {
+    expect(npmCommand("darwin", "/n/bin/node")).toBe("npm");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "npm-cmd-"));
+    const node = path.join(dir, "node.exe");
+    expect(npmCommand("win32", node)).toBe("npm.cmd");
+    fs.writeFileSync(path.join(dir, "npm.cmd"), "");
+    expect(npmCommand("win32", node)).toBe(path.join(dir, "npm.cmd"));
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 

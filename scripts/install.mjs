@@ -242,6 +242,19 @@ export function ghInstallCommand(platform, has, interactive) {
  * Strips `"`, `%` and `!`, which cmd.exe would otherwise interpret, then wraps in double quotes.
  * @param {string} arg
  */
+/**
+ * How to run npm. On Windows, npm.cmd by its full path, from the folder of the Node running this:
+ * started by its bare name in quotes (as commandFor does), cmd.exe gives the batch file the current
+ * folder as its own (%~dp0), so it looks for npm in the app folder and fails.
+ * @param {string} platform
+ * @param {string} nodePath
+ */
+export function npmCommand(platform, nodePath) {
+  if (platform !== "win32") return "npm";
+  const beside = path.join(path.dirname(nodePath), "npm.cmd");
+  return fs.existsSync(beside) ? beside : "npm.cmd";
+}
+
 export function winQuote(arg) {
   return `"${String(arg).replace(/["%!]/g, "")}"`;
 }
@@ -548,7 +561,7 @@ export async function install(opts) {
   const dry = args.dryRun;
   const workerDir = path.join(home, `.${SLUG}`);
   const envFile = path.join(workerDir, ".env");
-  const npm = platform === "win32" ? "npm.cmd" : "npm";
+  const npm = npmCommand(platform, nodePath);
 
   /** Runs a command through the runner (with .cmd handling on Windows). */
   const exec = (/** @type {string} */ cmd, /** @type {string[]} */ cmdArgs, /** @type {RunOptions} */ runOpts = {}) => {
