@@ -195,6 +195,14 @@ export interface SupervisorDeps {
 }
 
 const MAX_POLL_FAILURES = 5;
+/**
+ * T3 Code out of reach (signed out, restarting, the network) doesn't mean the agent stopped: its
+ * run usually carries on. Such a request keeps being followed this many polls (~30 min at the
+ * default 10 s) before it fails; the owner is told after MAX_POLL_FAILURES.
+ */
+const MAX_POLL_FAILURES_OUT_OF_REACH = 180;
+/** Poll errors that mean T3 Code is out of reach for now, not that the run went wrong. */
+const OUT_OF_REACH: ReadonlySet<FailureKind> = new Set(["auth", "network", "timeout"]);
 /** How often to check open PRs for merges. */
 const PR_CHECK_MS = 5 * 60_000;
 const MAX_BUBBLES = 3;
@@ -473,6 +481,7 @@ export class Supervisor {
       await slack.post(row.channel, anchorOf(row), lines.nothingToRetry);
       return;
     }
+    if (await this.#pickUp(row)) return;
     // A prompt that never reached T3 (it couldn't be sent, or the worker restarted first) is sent
     // as it was; otherwise the agent is asked to pick up where it stopped.
     const prompt =
@@ -485,6 +494,57 @@ export class Supervisor {
     const updated = store.update(row.id, { status: "queued", pendingPrompt: prompt, statusMsgTs: null, pendingStatus: quiet ? null : lines.retrying, error: null });
     if (!quiet) await this.#queueNotice(updated);
     await this.pump();
+  }
+
+  /**
+   * Retry on a request whose T3 run is still going, or finished with an answer, since its turn
+   * began (the bot lost sight of it, e.g. T3 Code was out of reach): follows that run again, with
+   * the status line, and sends nothing, so pressing Retry at any time is safe. A message sent
+   * now would only queue behind the run, or repeat work that's already done. Also true when T3
+   * Code still can't be read (the owner is told; nothing is queued). False when there's nothing
+   * to pick up: the caller asks the agent to try again.
+   */
+  async #pickUp(row: RequestRow): Promise<boolean> {
+    const { store, t3 } = this.#d;
+    // A prompt that never reached T3 still has to be sent.
+    if (!row.t3ThreadId || row.pendingPrompt) return false;
+    let view: ThreadView;
+    try {
+      view = await t3.show(row.t3ThreadId, 30);
+    } catch (err) {
+      // Still out of reach: say so and queue nothing. A prompt queued now would be sent later on
+      // top of a run that may still be going.
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.stillOutOfReach).catch(() => {});
+      this.#d.log(`retry for ${row.id}: T3 Code still out of reach`, err);
+      return true;
+    }
+    const going = !!view.activeRunId || !(DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status));
+    // A null baseline (the turn that made the thread) counts every run as this turn's.
+    const isNewRun = !!view.latestRunId && view.latestRunId !== row.baselineRunId;
+    const last = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).at(-1)?.text ?? "";
+    const answered = isNewRun && !!parseAgentReply(last).result;
+    if (!going && !answered) return false;
+    const now = this.#d.now();
+    // A turn under way again: as #startTurn sets one up, but nothing is sent and the turn keeps its
+    // start time, so the status line (and its minutes) shows on the next poll.
+    store.update(row.id, {
+      status: "running",
+      error: null,
+      pendingTurns: 1,
+      pendingPrompt: null,
+      pendingStatus: null,
+      statusMsgTs: null,
+      lastStatusText: null,
+      turnStartedAt: row.turnStartedAt ?? now,
+      lastHeartbeatAt: now,
+      pollFailures: 0,
+      waitingNotified: 0,
+      interimAt: null,
+      nudges: 0,
+    });
+    this.#d.log(`picked ${row.id} back up: its T3 run ${going ? "is still going" : "finished"}`);
+    await this.tick();
+    return true;
   }
 
   /**
@@ -654,7 +714,21 @@ export class Supervisor {
     } catch (err) {
       const failures = row.pollFailures + 1;
       row = store.update(row.id, { pollFailures: failures });
-      if (failures >= MAX_POLL_FAILURES) await this.#fail(row, err);
+      const kind = classifyFailure(err instanceof Error ? err.message : String(err));
+      if (!OUT_OF_REACH.has(kind)) {
+        if (failures >= MAX_POLL_FAILURES) await this.#fail(row, err);
+        return;
+      }
+      // Out of reach: the run is likely still going, so keep following it. Tell the owner once
+      // (they may need to act, e.g. sign T3 Code back in); the status line picks up again on the
+      // first poll that works.
+      if (failures === MAX_POLL_FAILURES) {
+        await this.#d.slack
+          .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${lines.outOfReach(kind)}`)
+          .catch((e) => this.#d.log(`out-of-reach notice failed for ${row.id}`, e));
+        this.#d.log(`lost sight of ${row.id} (${kind}); still following it`);
+      }
+      if (failures >= MAX_POLL_FAILURES_OUT_OF_REACH) await this.#fail(row, err);
       return;
     }
     // A follow-up sent (or a stop) during the show: this view may predate it, so judge it next poll.
@@ -662,7 +736,10 @@ export class Supervisor {
     if (fresh?.status !== "running" || fresh.pendingTurns !== row.pendingTurns) return;
 
     const isNewRun = !!view.latestRunId && view.latestRunId !== row.baselineRunId;
-    if (isNewRun && (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status))) {
+    // A message queued behind the run, then cancelled, can mark the thread cancelled while the run
+    // itself is still going: that isn't the end of the turn.
+    const otherRunGoing = !!view.activeRunId && view.activeRunId !== view.latestRunId;
+    if (isNewRun && !otherRunGoing && (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status))) {
       await this.#finishTurn(row, view);
       return;
     }
@@ -781,14 +858,29 @@ export class Supervisor {
     const runTexts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
     // The reply is the run's last assistant message; the result block is usually there too,
     // but fall back to searching the whole run in case the agent wrote it earlier.
-    const parsed = parseAgentReply(runTexts.at(-1) ?? "");
+    let parsed = parseAgentReply(runTexts.at(-1) ?? "");
+    // The agent finished when its last message carries the result block, whatever T3 then says
+    // about the run (a message queued behind it and then cancelled marks it cancelled).
+    let answered = !!parsed.result;
     if (!parsed.result && runTexts.length > 1) parsed.result = parseAgentReply(runTexts.join("\n\n")).result;
 
     // Runs that finished between two checks (e.g. queued follow-ups): their replies are delivered
     // too, in order, and their PR link and media carry over to this result.
-    const earlier = this.#earlierRuns(row, view);
-    let remaining = Math.max(0, row.pendingTurns - 1 - earlier.length);
-    const t3Failed = FAILED_STATUSES.has(view.status);
+    let earlier = this.#earlierRuns(row, view);
+    // Counted before an empty cancelled run hands its place to the answer before it (below).
+    const finishedRuns = earlier.length + 1;
+    let remaining = Math.max(0, row.pendingTurns - finishedRuns);
+    // A queued message cancelled before it ran leaves an empty cancelled run last: the answer is the
+    // run before it.
+    if (!runTexts.length && view.status === "cancelled") {
+      const i = earlier.findLastIndex((e) => !!e.result);
+      if (i >= 0) {
+        parsed = earlier[i]!;
+        answered = true;
+        earlier = earlier.slice(0, i);
+      }
+    }
+    const t3Failed = FAILED_STATUSES.has(view.status) && !answered;
     const result: AgentResult | null = parsed.result ? mergeEarlier(parsed.result, earlier) : null;
     // A Jira test turn tests someone's PR; it never opens one. A PR it names isn't announced or watched.
     // A test turn is a test job's, or one the agent reports as a test (or, saying nothing, gives a verdict).
@@ -937,7 +1029,7 @@ export class Supervisor {
     await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn, runId: view.latestRunId }));
 
     // Re-read: a follow-up may have been sent to T3 while this reply was being posted.
-    remaining = Math.max(0, store.get(row.id)!.pendingTurns - 1 - earlier.length);
+    remaining = Math.max(0, store.get(row.id)!.pendingTurns - finishedRuns);
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
       store.update(row.id, {

@@ -388,9 +388,169 @@ describe("Supervisor", () => {
 
   it("fails after repeated poll errors", async () => {
     const row = await sup.submitNew(input());
-    t3.showError = new Error("socket hang up");
+    t3.showError = new Error("unexpected end of JSON input");
     for (let i = 0; i < 5; i++) await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
+  });
+
+  describe("T3 Code out of reach, Retry and cancelled runs", () => {
+    const SIGNED_OUT = "Could not reach the T3 Code server at http://127.0.0.1:3773. T3 Code MCP endpoint responded with HTTP 401.";
+
+    it("keeps following a run while T3 Code won't let it in, tells the owner once, and delivers the answer when it's back", async () => {
+      const row = await sup.submitNew(input());
+      t3.showError = new Error(SIGNED_OUT);
+      for (let i = 0; i < 20; i++) await sup.tick();
+      expect(store.get(row.id)!.status).toBe("running");
+      const notices = slack.posts.filter((p) => p.text.includes("stopped letting me in"));
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.text).toMatch(/^<@U1> ⚠️ /);
+
+      // Back in reach, still working: the status line picks up again.
+      t3.showError = null;
+      now += 3 * 60_000;
+      const before = slack.said.length;
+      await sup.tick();
+      expect(slack.said.slice(before).some((t) => t.startsWith("⏳"))).toBe(true);
+
+      t3.finish("run:1", "Here's the video." + result({ status: "answered", summary: "video" }));
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("done");
+      expect(slack.said.filter((t) => t === "Here's the video.")).toHaveLength(1);
+    });
+
+    it("says plainly when T3 Code can't be reached at all, as opposed to a login problem", async () => {
+      await sup.submitNew(input());
+      t3.showError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+      for (let i = 0; i < 5; i++) await sup.tick();
+      expect(slack.last()).toBe("<@U1> ⚠️ I can't reach T3 Code right now, so I can't see how this is going. The agent is probably still working. I'll carry on once I can reach it.");
+    });
+
+    it("fails once T3 Code has been out of reach for about half an hour", async () => {
+      const row = await sup.submitNew(input());
+      t3.showError = new Error(SIGNED_OUT);
+      for (let i = 0; i < 179; i++) await sup.tick();
+      expect(store.get(row.id)!.status).toBe("running");
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("failed");
+      expect(slack.last()).toContain("T3 Code couldn't sign in to the agent");
+    });
+
+    it("Retry while the run is still going follows it again, sends nothing, and the status line comes back", async () => {
+      const row = await sup.submitNew(input());
+      // Lost track of it (e.g. an error Cookie gave up on); the new thread's run keeps going.
+      t3.showError = new Error("unexpected end of JSON input");
+      for (let i = 0; i < 5; i++) await sup.tick();
+      expect(store.get(row.id)!.status).toBe("failed");
+
+      t3.showError = null;
+      t3.view = { ...t3.view, status: "running", latestRunId: "run:1", activeRunId: "run:1" };
+      now += 3 * 60_000;
+      const before = slack.said.length;
+      await sup.retry(store.get(row.id)!);
+      expect(t3.sent).toEqual([]);
+      expect(store.get(row.id)!.status).toBe("running");
+      expect(slack.said.slice(before).some((t) => t.startsWith("⏳"))).toBe(true);
+
+      // Pressing it again is harmless: nothing to retry, nothing sent.
+      await sup.retry(store.get(row.id)!);
+      expect(t3.sent).toEqual([]);
+
+      t3.finish("run:1", "Done." + result({ status: "answered", summary: "ok" }));
+      t3.view.activeRunId = null;
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("done");
+      expect(slack.said.filter((t) => t === "Done.")).toHaveLength(1);
+    });
+
+    it("Retry while T3 Code is still out of reach says so and queues nothing, so a later Retry can still pick the run up", async () => {
+      const row = await sup.submitNew(input());
+      t3.showError = new Error("unexpected end of JSON input");
+      for (let i = 0; i < 5; i++) await sup.tick();
+      expect(store.get(row.id)!.status).toBe("failed");
+
+      t3.showError = new Error(SIGNED_OUT);
+      await sup.retry(store.get(row.id)!);
+      expect(slack.last()).toContain("I still can't reach T3 Code");
+      expect(store.get(row.id)!).toMatchObject({ status: "failed", pendingPrompt: null });
+      expect(t3.sent).toEqual([]);
+
+      t3.showError = null;
+      t3.view = { ...t3.view, status: "running", latestRunId: "run:1", activeRunId: "run:1" };
+      await sup.retry(store.get(row.id)!);
+      expect(t3.sent).toEqual([]);
+      expect(store.get(row.id)!.status).toBe("running");
+    });
+
+    it("Retry after the run finished with an answer posts that answer without asking the agent again", async () => {
+      const row = await sup.submitNew(input());
+      t3.showError = new Error("unexpected end of JSON input");
+      for (let i = 0; i < 5; i++) await sup.tick();
+      t3.showError = null;
+      t3.finish("run:1", "All set." + result({ status: "answered", summary: "ok" }));
+      await sup.retry(store.get(row.id)!);
+      expect(t3.sent).toEqual([]);
+      expect(store.get(row.id)!.status).toBe("done");
+      expect(slack.said).toContain("All set.");
+    });
+
+    it("Retry after a run that failed without an answer still asks the agent to pick up where it stopped", async () => {
+      const row = await sup.submitNew(input());
+      t3.finish("run:1", "API Error: socket closed unexpectedly", "error");
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("failed");
+      await sup.retry(store.get(row.id)!);
+      expect(t3.sent).toHaveLength(1);
+      expect(t3.sent[0]!.prompt).toContain("Please retry the last request from where it stopped.");
+    });
+
+    it("a run whose last message has the answer counts as answered even when T3 marks it cancelled", async () => {
+      const row = await sup.submitNew(input());
+      t3.finish("run:1", "Video's ready." + result({ status: "done", summary: "video" }), "cancelled");
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("done");
+      expect(slack.said).toContain("Video's ready.");
+      expect(slack.said.some((t) => t.includes("⚠️"))).toBe(false);
+    });
+
+    it("an empty cancelled run after the answer (a queued message cancelled) delivers the answer before it", async () => {
+      const row = await sup.submitNew(input());
+      // A mid-run follow-up, queued behind the run in T3 (the person then cancels it there).
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also add captions to the video please"]);
+      expect(store.get(row.id)!.pendingTurns).toBe(2);
+      t3.view = {
+        ...t3.view,
+        status: "cancelled",
+        latestRunId: "run:thread:t1:ordinal:3",
+        activeRunId: null,
+        messages: [{ role: "assistant", runId: "run:thread:t1:ordinal:2", text: "Here it is." + result({ status: "done", summary: "video" }) }],
+      };
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("done");
+      expect(slack.said.filter((t) => t === "Here it is.")).toHaveLength(1);
+      expect(slack.said.some((t) => t.includes("⚠️"))).toBe(false);
+    });
+
+    it("an empty run that errored after an answer still fails visibly (only a cancelled one is skipped)", async () => {
+      const row = await sup.submitNew(input());
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also add captions to the video please"]);
+      t3.view = {
+        ...t3.view,
+        status: "error",
+        latestRunId: "run:thread:t1:ordinal:3",
+        activeRunId: null,
+        messages: [{ role: "assistant", runId: "run:thread:t1:ordinal:2", text: "Here it is." + result({ status: "done", summary: "video" }) }],
+      };
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("failed");
+      expect(slack.last()).toMatch(/^<@U1> ⚠️ /);
+    });
+
+    it("doesn't end the turn while another run is still going, even if the thread says cancelled", async () => {
+      const row = await sup.submitNew(input());
+      t3.view = { ...t3.view, status: "cancelled", latestRunId: "run:thread:t1:ordinal:3", activeRunId: "run:thread:t1:ordinal:2", messages: [] };
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("running");
+    });
   });
 
   describe("status line buttons", () => {
@@ -500,7 +660,7 @@ describe("Supervisor", () => {
   it("tells the owner about a failure in a new message that tags them, replacing the status line", async () => {
     const row = await sup.submitNew(input());
     store.update(row.id, { statusMsgTs: "status-1" });
-    t3.showError = new Error("socket hang up");
+    t3.showError = new Error("unexpected end of JSON input");
     for (let i = 0; i < 5; i++) await sup.tick();
     expect(slack.removed).toContain("status-1");
     expect(slack.updates.some((u) => u.text.includes("⚠️"))).toBe(false);
@@ -553,8 +713,11 @@ describe("Supervisor", () => {
     await sup.stop(store.get(row.id)!);
     expect(slack.last()).toMatch(/^Nothing to stop here/);
 
+    // The run finished with an answer after the stop: retry picks it up and posts it, sending nothing.
     await sup.retry(store.get(row.id)!);
-    expect(["queued", "running"]).toContain(store.get(row.id)!.status);
+    expect(t3.sent).toEqual([]);
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(slack.said).toContain("Late answer.");
   });
 
   it("says plainly when a T3 run stops on the Claude usage limit", async () => {
