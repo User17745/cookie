@@ -30,15 +30,22 @@ already exists.
    pnpm relay allow U0123ABCD
    ```
 
-2. **What you need.** The installer installs the first two when they're missing (macOS / Linux):
-   - **git** and **Node 24 or newer.** Missing Node goes in `~/.cookiebot/node`, just for this
-     app. On Windows, install them first: `winget install Git.Git OpenJS.NodeJS`.
-   - **T3 Code**, signed in to Claude with your own seat. On macOS and Windows, install the app
-     from https://t3.codes and open it once (the installer opens the page and waits for it). On
-     Linux, the installer sets up the `t3` CLI, Claude Code and a background `t3 serve`; then
-     run `claude` once to sign in.
-   - Optional: the **GitHub CLI**, signed in (`gh auth login`), for GitHub issues and PRs.
-     Without it GitHub stays off; sign in later and run the install again to turn it on.
+2. **What you need.** The installer installs what's missing and leaves what's there:
+   - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
+     `~/.cookiebot/node`, just for this app. On Windows they come from winget (`Git.Git`,
+     `OpenJS.NodeJS.LTS`).
+   - **Claude Code**, signed in with your own seat. A missing one is installed with Anthropic's
+     installer (`claude.ai/install.sh`, or `install.ps1` on Windows). Signing in is up to you: run
+     `claude` once. The install stops until it's signed in.
+   - **T3 Code.** On macOS and Windows, install the app from https://t3.codes and open it once
+     (the installer opens the page and waits for it). On Linux, the installer sets up the `t3` CLI
+     and a background `t3 serve`. Before pairing, the installer asks the agent for a one-word
+     reply through T3, with your model, and stops if none comes. This leaves a "Setup check"
+     thread in T3 each time it runs.
+   - Optional: the **GitHub CLI**, signed in (`gh auth login`), for GitHub issues and PRs. A
+     missing one is installed with brew (macOS, when brew is there), winget (Windows) or your
+     distro's package (Linux, with sudo). Without a sign-in GitHub stays off; sign in later and
+     run the install again to turn it on.
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
      With the `jira` CLI signed in, Jira works with no settings: the installer reports what it
      will watch, e.g. "Jira: on for profiles <name>, <name> (all projects)" (see
@@ -107,8 +114,7 @@ your old `.env` first and keeps the settings you added.
 ## Updating
 
 Run the same one-line install again: it pulls the latest version, re-runs the installer (keeping
-your settings and pairing) and restarts the worker on macOS and Linux. On Windows, sign out and
-back in (or end and re-run the `cookiebot` task) so the new code is picked up.
+your settings and pairing) and restarts the worker (on Windows it ends the running `cookiebot` task and starts it again).
 
 ### Settings you added are kept
 

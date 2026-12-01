@@ -69,6 +69,15 @@ describe("one-line installers", () => {
     expect(ps1).toContain(`".${SLUG}\\app"`);
   });
 
+  // No PowerShell in CI: this only checks the Windows script asks winget for the right packages
+  // and re-reads PATH before looking for them again.
+  it("Windows: installs missing git and Node with winget, then re-reads PATH", () => {
+    expect(ps1).toContain('Install-WithWinget "Git.Git" "git"');
+    expect(ps1).toContain('Install-WithWinget "OpenJS.NodeJS.LTS"');
+    expect(ps1).toContain("--accept-package-agreements --accept-source-agreements");
+    expect(ps1.indexOf("Update-Path\n}")).toBeGreaterThan(ps1.indexOf("winget install --id $id"));
+  });
+
   it("stop with a clear message when git is missing and there's no package manager to install it", () => {
     const r = runSh({ node: "echo 24" });
     expect(r.code).toBe(1);
