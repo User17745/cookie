@@ -1,5 +1,7 @@
 # Cookie
 
+Website: https://getcookie.abhishekaggarwal.com
+
 A drop-in replacement for copying a Slack conversation into T3 Code, running the agent, and pasting
 its answer back, on a loop, with a few conveniences. Slack is the first source. GitHub is the second
 ([docs/GITHUB.md](docs/GITHUB.md)). Jira works too: label a ticket or comment `@cookie` on it, and your
@@ -174,7 +176,7 @@ Node 24+ runs the TypeScript directly, so there's no build step. CI ([.github/wo
 | `src/agent/prompt.ts`, `result.ts` | The fixed prompt, and parsing of the agent's `reply-result` block |
 | `src/copy/` | Everything the bot says |
 | `scripts/install.mjs` | The teammate installer (macOS, Linux, Windows) |
-| `site/` | The landing page: one static `index.html`, no build. Open it in a browser to preview |
+| `site/` | The landing page (https://getcookie.abhishekaggarwal.com, on Vercel): one static `index.html`, no build. Open it in a browser to preview |
 
 ## Credits
 
