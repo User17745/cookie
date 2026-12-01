@@ -121,9 +121,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          # The fake relay starts in this step: Windows ends what an earlier step left running.
-          Start-Process node -ArgumentList "$env:GITHUB_WORKSPACE\test\ci\fake-relay.mjs" -WindowStyle Hidden
-          for ($i = 0; $i -lt 40; $i++) { try { Invoke-RestMethod "$env:RELAY/health" | Out-Null; break } catch { Start-Sleep -Milliseconds 250 } }
+          # The fake relay runs on a copy of node.exe outside C:\Program Files\nodejs: installing Node 24
+          # there (winget) closes every program running from that folder.
+          $relayNode = Join-Path $env:RUNNER_TEMP "relay-node.exe"
+          Copy-Item (Get-Command node).Source $relayNode
+          Start-Process $relayNode -ArgumentList "$env:GITHUB_WORKSPACE\test\ci\fake-relay.mjs" -WindowStyle Hidden
+          $up = $false
+          for ($i = 0; $i -lt 40 -and -not $up; $i++) { try { Invoke-RestMethod "$env:RELAY/health" | Out-Null; $up = $true } catch { Start-Sleep -Milliseconds 250 } }
+          if (-not $up) { throw "the fake relay didn't start" }
           # As `irm … | iex` runs it.
           $env:INSTALL_ARGS = "--yes --relay $env:RELAY"
           Get-Content ./install.ps1 -Raw | Invoke-Expression
