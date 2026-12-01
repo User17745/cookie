@@ -498,10 +498,11 @@ export class Supervisor {
 
   /**
    * Retry on a request whose T3 run is still going, or finished with an answer, since its turn
-   * began (Cookie lost sight of it, e.g. T3 Code was out of reach): follows that run again, with
+   * began (the bot lost sight of it, e.g. T3 Code was out of reach): follows that run again, with
    * the status line, and sends nothing, so pressing Retry at any time is safe. A message sent
-   * now would only queue behind the run, or repeat work that's already done. False when there's
-   * nothing to pick up: the caller asks the agent to try again.
+   * now would only queue behind the run, or repeat work that's already done. Also true when T3
+   * Code still can't be read (the owner is told; nothing is queued). False when there's nothing
+   * to pick up: the caller asks the agent to try again.
    */
   async #pickUp(row: RequestRow): Promise<boolean> {
     const { store, t3 } = this.#d;
@@ -510,8 +511,12 @@ export class Supervisor {
     let view: ThreadView;
     try {
       view = await t3.show(row.t3ThreadId, 30);
-    } catch {
-      return false;
+    } catch (err) {
+      // Still out of reach: say so and queue nothing. A prompt queued now would be sent later on
+      // top of a run that may still be going.
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.stillOutOfReach).catch(() => {});
+      this.#d.log(`retry for ${row.id}: T3 Code still out of reach`, err);
+      return true;
     }
     const going = !!view.activeRunId || !(DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status));
     // A null baseline (the turn that made the thread) counts every run as this turn's.
@@ -865,9 +870,9 @@ export class Supervisor {
     // Counted before an empty cancelled run hands its place to the answer before it (below).
     const finishedRuns = earlier.length + 1;
     let remaining = Math.max(0, row.pendingTurns - finishedRuns);
-    // A queued message cancelled before it ran leaves an empty failed run last: the answer is the
+    // A queued message cancelled before it ran leaves an empty cancelled run last: the answer is the
     // run before it.
-    if (!runTexts.length && FAILED_STATUSES.has(view.status)) {
+    if (!runTexts.length && view.status === "cancelled") {
       const i = earlier.findLastIndex((e) => !!e.result);
       if (i >= 0) {
         parsed = earlier[i]!;

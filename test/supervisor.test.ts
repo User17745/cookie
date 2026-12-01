@@ -405,7 +405,13 @@ describe("Supervisor", () => {
       expect(notices).toHaveLength(1);
       expect(notices[0]!.text).toMatch(/^<@U1> ⚠️ /);
 
+      // Back in reach, still working: the status line picks up again.
       t3.showError = null;
+      now += 3 * 60_000;
+      const before = slack.said.length;
+      await sup.tick();
+      expect(slack.said.slice(before).some((t) => t.startsWith("⏳"))).toBe(true);
+
       t3.finish("run:1", "Here's the video." + result({ status: "answered", summary: "video" }));
       await sup.tick();
       expect(store.get(row.id)!.status).toBe("done");
@@ -456,6 +462,25 @@ describe("Supervisor", () => {
       expect(slack.said.filter((t) => t === "Done.")).toHaveLength(1);
     });
 
+    it("Retry while T3 Code is still out of reach says so and queues nothing, so a later Retry can still pick the run up", async () => {
+      const row = await sup.submitNew(input());
+      t3.showError = new Error("unexpected end of JSON input");
+      for (let i = 0; i < 5; i++) await sup.tick();
+      expect(store.get(row.id)!.status).toBe("failed");
+
+      t3.showError = new Error(SIGNED_OUT);
+      await sup.retry(store.get(row.id)!);
+      expect(slack.last()).toContain("I still can't reach T3 Code");
+      expect(store.get(row.id)!).toMatchObject({ status: "failed", pendingPrompt: null });
+      expect(t3.sent).toEqual([]);
+
+      t3.showError = null;
+      t3.view = { ...t3.view, status: "running", latestRunId: "run:1", activeRunId: "run:1" };
+      await sup.retry(store.get(row.id)!);
+      expect(t3.sent).toEqual([]);
+      expect(store.get(row.id)!.status).toBe("running");
+    });
+
     it("Retry after the run finished with an answer posts that answer without asking the agent again", async () => {
       const row = await sup.submitNew(input());
       t3.showError = new Error("unexpected end of JSON input");
@@ -489,7 +514,9 @@ describe("Supervisor", () => {
 
     it("an empty cancelled run after the answer (a queued message cancelled) delivers the answer before it", async () => {
       const row = await sup.submitNew(input());
-      store.update(row.id, { pendingTurns: 2 });
+      // A mid-run follow-up, queued behind the run in T3 (the person then cancels it there).
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also add captions to the video please"]);
+      expect(store.get(row.id)!.pendingTurns).toBe(2);
       t3.view = {
         ...t3.view,
         status: "cancelled",
@@ -501,6 +528,21 @@ describe("Supervisor", () => {
       expect(store.get(row.id)!.status).toBe("done");
       expect(slack.said.filter((t) => t === "Here it is.")).toHaveLength(1);
       expect(slack.said.some((t) => t.includes("⚠️"))).toBe(false);
+    });
+
+    it("an empty run that errored after an answer still fails visibly (only a cancelled one is skipped)", async () => {
+      const row = await sup.submitNew(input());
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also add captions to the video please"]);
+      t3.view = {
+        ...t3.view,
+        status: "error",
+        latestRunId: "run:thread:t1:ordinal:3",
+        activeRunId: null,
+        messages: [{ role: "assistant", runId: "run:thread:t1:ordinal:2", text: "Here it is." + result({ status: "done", summary: "video" }) }],
+      };
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("failed");
+      expect(slack.last()).toMatch(/^<@U1> ⚠️ /);
     });
 
     it("doesn't end the turn while another run is still going, even if the thread says cancelled", async () => {
