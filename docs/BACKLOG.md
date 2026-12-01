@@ -14,8 +14,6 @@ any of them would be re-implemented, not ported, because of its licence.
   "Not in this version").
 - **Soft limits.** Not specified yet; Switch has them.
 - **Masking text files** that come in as attachments, not only message text.
-- **Automatic updates** for teammates' workers. Today you run the one-line install again (see
-  `INSTALL.md`, "Updating"). Needs pinned, checksummed releases first.
 - **Pairing confirmation.** Not specified yet; Switch has it.
 - **T3 approvals and interrupt** from Slack. These are blocked until the `t3` CLI supports them.
 
@@ -29,6 +27,16 @@ From v0.30.0 (Jira on every `jira` CLI profile):
 From `RELAY.md`, "Build order":
 
 - **Onboard a second person.** Only the admin's worker is paired so far.
+
+From the install work (v0.37.0), on the back burner:
+
+- **The installer's default relay is the owner's own domain** (`DEFAULT_RELAY_URL` in
+  `scripts/install.mjs`, and `DEFAULT_SCRIPT_BASE` for invites). That arguably breaks the "no
+  owner-specific names" rule. Kept for now. One way out: a placeholder default, with invites
+  always carrying `--relay` (set `RELAY_PUBLIC_URL`).
+- **Automatic updates.** Releases exist now (`v0.36.0` on). What's missing is an updater the
+  restart doesn't kill: on Linux `systemctl restart` ends every process in the worker's cgroup, so
+  it needs its own unit (`systemd-run --user`), and an equivalent on macOS and Windows.
 
 ## Known gaps (low severity)
 
