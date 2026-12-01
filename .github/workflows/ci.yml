@@ -116,12 +116,14 @@ jobs:
           # install.ps1 re-reads PATH from the registry after winget, so the stubs go there too.
           [Environment]::SetEnvironmentVariable("Path", "$bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
           $bin | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          Start-Process node -ArgumentList "test/ci/fake-relay.mjs" -WindowStyle Hidden
 
       - name: Install, update, doctor (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          # The fake relay starts in this step: Windows ends what an earlier step left running.
+          Start-Process node -ArgumentList "$env:GITHUB_WORKSPACE\test\ci\fake-relay.mjs" -WindowStyle Hidden
+          for ($i = 0; $i -lt 40; $i++) { try { Invoke-RestMethod "$env:RELAY/health" | Out-Null; break } catch { Start-Sleep -Milliseconds 250 } }
           # As `irm … | iex` runs it.
           $env:INSTALL_ARGS = "--yes --relay $env:RELAY"
           Get-Content ./install.ps1 -Raw | Invoke-Expression
