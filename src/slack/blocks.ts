@@ -167,5 +167,5 @@ export function withWidget(blocks: unknown[], widget: unknown[]): unknown[] {
 
 /** Joins footer parts with " · ", skipping empty ones. */
 export function footerOf(...parts: Array<string | undefined>): string {
-  return parts.filter((p) => p && p.trim()).join(" · ");
+  return parts.filter((p) => p?.trim()).join(" · ");
 }

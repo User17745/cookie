@@ -37,7 +37,7 @@ describe("cleanup", () => {
     writeFileSync(path.join(touched, "new.txt"), "x");
 
     const plan = planCleanup(ws, store, 14, now);
-    expect(plan.map((i) => path.relative(ws, i.path)).sort()).toEqual(["inbox/old", "runs/done1"]);
+    expect(plan.map((i) => path.relative(ws, i.path)).sort()).toEqual([path.join("inbox", "old"), path.join("runs", "done1")]);
     expect(formatPlan(plan, 14)).toBe(
       ["Older than 14 days, would be removed:", "- downloaded Slack files (inbox): 1 (2 KB)", "- request outputs folders (runs): 1 (10 B)", "", "Nothing in Slack, Jira, GitHub or T3 is touched. Run again with --yes to remove them."].join("\n"),
     );

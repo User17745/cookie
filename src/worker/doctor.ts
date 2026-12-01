@@ -70,7 +70,7 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
     if (!d.key) {
       add({ name: "Key", status: "fail", detail: `no key at ${config.keyFile}`, fix: "Run `node src/index.ts --pair` to make one and pair it" });
     } else {
-      const mode = existsSync(config.keyFile) && platform !== "win32" ? statSync(config.keyFile).mode & 0o777 : 0o600;
+      const mode = existsSync(config.keyFile) && platform !== "win32" && process.platform !== "win32" ? statSync(config.keyFile).mode & 0o777 : 0o600;
       add(mode & 0o077 ? { name: "Key", status: "warn", detail: `${config.keyFile} can be read by other users (mode ${mode.toString(8)})`, fix: `chmod 600 "${config.keyFile}"` } : { name: "Key", status: "ok", detail: config.keyFile });
     }
     const { http } = relayAddresses(config.relayUrl);

@@ -11,7 +11,7 @@ import type { Supervisor } from "../src/runs/supervisor.ts";
 import type { JiraBridge } from "../src/jira/bridge.ts";
 import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
 import { botAuthor } from "../src/slack/adapter.ts";
-import { WebSocket, WebSocketServer } from "ws";
+import { type WebSocket, WebSocketServer } from "ws";
 import { CLOSE, PROTOCOL, PROTOCOL_HEADER } from "../src/shared/protocol.ts";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { loadConfig, defaultT3Bin } from "../src/config.ts";

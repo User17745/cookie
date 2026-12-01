@@ -5,7 +5,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
-import { RelayDb, securityLine, hashKey } from "./db.ts";
+import { type RelayDb, securityLine, hashKey } from "./db.ts";
 import { PolicyError, vetCall } from "./policy.ts";
 import { redactDeep, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";

@@ -63,6 +63,9 @@ function fakeNodeDist(opts: { badSum?: boolean } = {}): string {
 
 const GIT_CLONE = 'echo "git $*"; [ "$1" = clone ] && mkdir -p "$6/scripts"; exit 0';
 
+/** Tests that run install.sh: Windows has no /bin/sh (install.ps1 is its installer). */
+const itSh = it.skipIf(process.platform === "win32");
+
 describe("one-line installers", () => {
   it("install into the worker folder named by SLUG", () => {
     expect(sh).toContain(`HOME_DIR="$HOME/.${SLUG}"`);
@@ -78,13 +81,13 @@ describe("one-line installers", () => {
     expect(ps1.indexOf("Update-Path\n}")).toBeGreaterThan(ps1.indexOf("winget install --id $id"));
   });
 
-  it("stop with a clear message when git is missing and there's no package manager to install it", () => {
+  itSh("stop with a clear message when git is missing and there's no package manager to install it", () => {
     const r = runSh({ node: "echo 24" });
     expect(r.code).toBe(1);
     expect(r.out).toMatch(/git is missing. Install it with your package manager/);
   });
 
-  it("install Node 24 into the worker folder when it's missing, checked against the SHA-256 list", () => {
+  itSh("install Node 24 into the worker folder when it's missing, checked against the SHA-256 list", () => {
     const r = runSh({ git: GIT_CLONE }, { env: { NODE_DIST: fakeNodeDist() } });
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/Node 24 isn't installed: installing Node 24 just for this app, in .*\/\.cookiebot\/node/);
@@ -94,26 +97,26 @@ describe("one-line installers", () => {
     expect(r.out).toMatch(/node .*\/\.cookiebot\/app\/scripts\/install\.mjs --yes/);
   });
 
-  it("replace a Node older than 24 the same way", () => {
+  itSh("replace a Node older than 24 the same way", () => {
     const r = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 22;; *) echo v22.1.0;; esac' }, { env: { NODE_DIST: fakeNodeDist() } });
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/Node v22\.1\.0 is too old/);
   });
 
-  it("install nothing when the download doesn't match its checksum", () => {
+  itSh("install nothing when the download doesn't match its checksum", () => {
     const r = runSh({ git: GIT_CLONE }, { env: { NODE_DIST: fakeNodeDist({ badSum: true }) } });
     expect(r.code).toBe(1);
     expect(r.out).toMatch(/didn't match its checksum; nothing was installed/);
     expect(fs.existsSync(path.join(r.home, ".cookiebot", "node"))).toBe(false);
   });
 
-  it("say where to get Node when it can't be downloaded", () => {
+  itSh("say where to get Node when it can't be downloaded", () => {
     const r = runSh({ git: GIT_CLONE }, { env: { NODE_DIST: "file:///nonexistent-node-dist" } });
     expect(r.code).toBe(1);
     expect(r.out).toMatch(/Couldn't reach .* to download Node/);
   });
 
-  it("clone main by default, then run the installer with the options given", () => {
+  itSh("clone main by default, then run the installer with the options given", () => {
     const r = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac' });
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/git clone --quiet --branch main https:\/\/github\.com\/User17745\/cookie\.git .*\/\.cookiebot\/app/);

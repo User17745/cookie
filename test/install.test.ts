@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 // The installer is plain JavaScript (no type declarations, and tsconfig has no allowJs).
-// @ts-ignore TS7016: implicit any for a .mjs module is fine in this test.
+// @ts-expect-error TS7016: implicit any for a .mjs module is fine in this test.
 import * as installer from "../scripts/install.mjs";
 
 const {
@@ -248,7 +248,7 @@ describe("env file", () => {
     expect(fs.readFileSync(backup, "utf8")).toBe("RELAY_URL=old\n");
     expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=old\n");
     expect(fs.readFileSync(envFile, "utf8")).toContain("# Written by scripts/install.mjs");
-    expect(fs.statSync(path.join(home, ".cookiebot")).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") expect(fs.statSync(path.join(home, ".cookiebot")).mode & 0o777).toBe(0o700);
 
     // Second run: same content, so no new backup and nothing lost.
     const second = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
@@ -283,7 +283,8 @@ describe("service files", () => {
     expect(p).toMatch(/<key>ProcessType<\/key>\s*<string>Standard<\/string>/);
     expect(p).toContain(path.join("/h", "Library", "Logs", "cookiebot.log"));
   });
-  it("systemd unit", () => {
+  // The unit is only ever written on Linux, where paths use "/".
+  it.skipIf(process.platform === "win32")("systemd unit", () => {
     const u = systemdUnit(opts);
     expect(u).toContain(`ExecStart="/n/bin/node" "${path.join("/app", "src", "index.ts")}"`);
     expect(u).toContain("WorkingDirectory=/app\n");
@@ -319,7 +320,7 @@ describe("install() dry run", () => {
       expect(mutating(calls)).toEqual([]);
       // First word (basename) plus the second word unless it's a path, e.g. "tar -xzf", "node".
       const planned = [...output.matchAll(/would run: (\S+) ?(\S*)/g)].map((m) =>
-        [path.basename(m[1]!), /^\/.+\//.test(m[2]!) ? "" : m[2]].filter(Boolean).join(" "),
+        [path.basename(m[1]!), /^(\/|\\|[A-Za-z]:\\).*[\\/]/.test(m[2]!) ? "" : m[2]].filter(Boolean).join(" "),
       );
       expect(planned).toEqual(expected);
       expect(output).toContain("would write");
@@ -753,7 +754,7 @@ describe("Claude Code, gh and the agent check", () => {
     expect(args.at(-1)).toBe("Reply with just the word: pong");
     expect(agentCall(calls)!.opts).toMatchObject({ timeoutMs: 180_000 });
     expect(output).toContain("the agent answered");
-    expect(calls.findIndex((c) => c === agentCall(calls))).toBeLessThan(calls.findIndex((c) => c.args.includes("--pair")));
+    expect(calls.indexOf(agentCall(calls)!)).toBeLessThan(calls.findIndex((c) => c.args.includes("--pair")));
   });
 
   const failures: Array<[string, { code: number; stdout: string; stderr?: string }, string]> = [
@@ -954,7 +955,7 @@ describe("GitHub App", () => {
     expect(code).toBe(0);
     const target = path.join(home, ".cookiebot", "github-app.pem");
     expect(fs.readFileSync(target, "utf8")).toBe(PEM);
-    expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect(fs.statSync(target).mode & 0o777).toBe(0o600);
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env).toContain(`GITHUB_APP_ID=5938906\nGITHUB_APP_KEY_FILE=${target}\n`);
     expect(output).toContain("GitHub App: Cookie-o-BOT (cookie-o-bot), key checked with GitHub");

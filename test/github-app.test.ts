@@ -1,4 +1,5 @@
 import { generateKeyPairSync, verify } from "node:crypto";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { GithubApp } from "../src/github/app.ts";
 import { GhCli } from "../src/github/gh.ts";
@@ -105,7 +106,7 @@ describe("GitHub App settings", () => {
   const base = { RELAY_URL: "wss://x", WORKER_WORKSPACE: "/tmp/ws" };
   it("needs both the id and the key file, or neither", () => {
     expect(loadConfig(base as NodeJS.ProcessEnv).github.app).toBeUndefined();
-    expect(loadConfig({ ...base, GITHUB_APP_ID: " 123 ", GITHUB_APP_KEY_FILE: "/k/app.pem" } as NodeJS.ProcessEnv).github.app).toEqual({ id: "123", keyFile: "/k/app.pem" });
+    expect(loadConfig({ ...base, GITHUB_APP_ID: " 123 ", GITHUB_APP_KEY_FILE: "/k/app.pem" } as NodeJS.ProcessEnv).github.app).toEqual({ id: "123", keyFile: path.resolve("/k/app.pem") });
     expect(() => loadConfig({ ...base, GITHUB_APP_ID: "123" } as NodeJS.ProcessEnv)).toThrow(/GITHUB_APP_KEY_FILE/);
     expect(() => loadConfig({ ...base, GITHUB_APP_ID: "cookie", GITHUB_APP_KEY_FILE: "/k" } as NodeJS.ProcessEnv)).toThrow(/GITHUB_APP_ID/);
   });

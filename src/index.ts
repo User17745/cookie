@@ -203,7 +203,7 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
  * Every poll on a timer (requests, GitHub, Jira, the private-value cleanup). Shutdown stops them all
  * and waits for the ones in progress, which may be posting a reply or have just taken on work.
  */
-let polls: Array<ReturnType<typeof repeat>> = [];
+const polls: Array<ReturnType<typeof repeat>> = [];
 
 /** Polls GitHub on its own timer, so slow `gh` calls never hold up Slack replies. */
 function startGithub(cfg: Config, github: GithubWatcher | null): void {
