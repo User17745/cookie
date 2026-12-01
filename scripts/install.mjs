@@ -415,6 +415,8 @@ export function launchdPlist({ nodePath, appDir, home }) {
     <string>${xml(path.join(home, `.${SLUG}`, ".env"))}</string>
     <key>PATH</key>
     <string>${xml(servicePath(nodePath, home))}</string>
+    <key>T3CODE_TELEMETRY_ENABLED</key>
+    <string>false</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -456,6 +458,7 @@ WorkingDirectory=${appDir}
 ExecStart=${q(nodePath)} ${q(path.join(appDir, "src", "index.ts"))}
 Environment=${q(`WORKER_ENV_FILE=${path.join(home, `.${SLUG}`, ".env")}`)}
 Environment=${q(`PATH=${servicePath(nodePath, home)}`)}
+Environment="T3CODE_TELEMETRY_ENABLED=false"
 Restart=on-failure
 RestartSec=30
 
@@ -474,10 +477,43 @@ export function windowsCmd({ nodePath, appDir, home }) {
     "@echo off",
     `rem Written by scripts/install.mjs. Started by the "${TASK_NAME}" scheduled task.`,
     `set "WORKER_ENV_FILE=${path.join(dir, ".env")}"`,
+    'set "T3CODE_TELEMETRY_ENABLED=false"',
     `cd /d "${appDir}"`,
     `"${nodePath}" "${path.join(appDir, "src", "index.ts")}" >> "${path.join(dir, "worker.log")}" 2>&1`,
     "",
   ].join("\r\n");
+}
+
+/** The line that turns T3 Code's telemetry off, and the marker around the block the installer adds. */
+export const T3_TELEMETRY_OFF = "export T3CODE_TELEMETRY_ENABLED=false";
+const TELEMETRY_MARK = `# Added by the ${brand.name} installer: T3 Code sends no usage telemetry. Delete this block to undo.`;
+
+/**
+ * The shell profile the T3 Code desktop app reads its environment from (it reads
+ * T3CODE_TELEMETRY_ENABLED from your login shell), or undefined for a shell we don't write to.
+ * @param {string} shell $SHELL
+ * @param {string} home
+ * @param {(p: string) => boolean} exists
+ */
+export function shellProfile(shell, home, exists = fs.existsSync) {
+  const name = path.basename(shell || "");
+  if (name === "zsh") return path.join(home, ".zshenv");
+  if (name === "bash") {
+    for (const f of [".bash_profile", ".bash_login"]) if (exists(path.join(home, f))) return path.join(home, f);
+    return path.join(home, ".profile");
+  }
+  if (name === "sh" || name === "dash" || name === "ksh") return path.join(home, ".profile");
+  return undefined;
+}
+
+/**
+ * The profile with the telemetry block appended, or undefined when it already sets
+ * T3CODE_TELEMETRY_ENABLED (to anything: the person's own choice stays).
+ * @param {string} content
+ */
+export function withT3TelemetryOff(content) {
+  if (/^\s*(export\s+)?T3CODE_TELEMETRY_ENABLED=/m.test(content)) return undefined;
+  return `${content}${content && !content.endsWith("\n") ? "\n" : ""}\n${TELEMETRY_MARK}\n${T3_TELEMETRY_OFF}\n`;
 }
 
 /**
@@ -578,6 +614,7 @@ export function uninstallCommands(platform, home) {
  *   appDir?: string,
  *   now?: () => Date,
  *   uid?: number,
+ *   shell?: string,
  *   interactive?: boolean,
  *   fetch?: ConstructorParameters<typeof GithubApp>[2],
  *   sleep?: (ms: number) => Promise<void>,
@@ -743,8 +780,15 @@ export async function install(opts) {
   };
   // Linux has no desktop app to install: set up the T3 CLI and a background `t3 serve`, keeping
   // whatever is already there.
-  if (platform === "linux" && (t3Missing || !(await t3Up()))) {
-    log("  T3 Code isn't set up: installing what's missing and running it in the background");
+  // A T3 service written by an older installer gets rewritten, to turn its telemetry off.
+  const ownT3Unit = path.join(home, ".config", "systemd", "user", T3_SERVICE);
+  const t3UnitOld = platform === "linux" && fs.existsSync(ownT3Unit) && !fs.readFileSync(ownT3Unit, "utf8").includes("T3CODE_TELEMETRY_ENABLED");
+  if (platform === "linux" && (t3Missing || t3UnitOld || !(await t3Up()))) {
+    log(
+      t3UnitOld && !t3Missing
+        ? "  Updating the T3 Code service this installer set up (telemetry off)"
+        : "  T3 Code isn't set up: installing what's missing and running it in the background",
+    );
     const t3 = await setUpT3Linux({ t3Bin: t3Missing ? undefined : t3Bin, home, workerDir, nodePath, npm, dry, act, exec, log, write, sleep });
     if (t3) [t3Bin, t3Missing] = [t3, false];
   }
@@ -897,6 +941,9 @@ export async function install(opts) {
     }
     log("  the agent answered");
   }
+
+  // T3 Code's usage telemetry: off, unless the person already chose.
+  await turnOffT3Telemetry({ platform, home, shell: opts.shell ?? process.env.SHELL ?? "", dry, act, log });
 
   // 6. Pairing ----------------------------------------------------------------------------------
   log("\n6. Pairing with Slack");
@@ -1256,6 +1303,8 @@ async function setUpT3Linux(o) {
     "",
     "[Service]",
     `Environment="PATH=${[...new Set(pathDirs)].join(":")}"`,
+    // T3 Code sends usage telemetry unless this is false.
+    'Environment="T3CODE_TELEMETRY_ENABLED=false"',
     `ExecStart="${t3Bin}" serve --no-browser "${o.home}"`,
     "Restart=on-failure",
     "",
@@ -1284,6 +1333,30 @@ async function setUpT3Linux(o) {
   }
   o.log(`  warning: T3 Code didn't start. See: journalctl --user -u ${T3_SERVICE}`);
   return undefined;
+}
+
+/**
+ * Turns T3 Code's usage telemetry off for this user, unless T3CODE_TELEMETRY_ENABLED is already set
+ * (their choice stays). The desktop app reads it from the login shell's profile, so it goes there
+ * (a marked block, easy to delete); on Windows it's a user environment variable (setx). The T3
+ * service this installer runs on Linux, and the worker's own service, set it themselves.
+ * @param {{ platform: string, home: string, shell: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void }} o
+ */
+async function turnOffT3Telemetry(o) {
+  const set = process.env.T3CODE_TELEMETRY_ENABLED;
+  if (set !== undefined) return o.log(`  T3 Code telemetry: left as you set it (T3CODE_TELEMETRY_ENABLED=${set})`);
+  if (o.platform === "win32") {
+    const r = await o.act("setx", ["T3CODE_TELEMETRY_ENABLED", "false"], { stdio: "pipe" });
+    if (r.code !== 0) return o.log(`  warning: couldn't turn T3 Code's telemetry off (setx exit ${r.code}). Set T3CODE_TELEMETRY_ENABLED=false yourself.`);
+    return o.log("  T3 Code telemetry: off (T3CODE_TELEMETRY_ENABLED=false for your user). Quit and reopen T3 Code to apply it.");
+  }
+  const file = shellProfile(o.shell, o.home);
+  if (!file) return o.log(`  T3 Code telemetry: add ${T3_TELEMETRY_OFF} to your shell's startup file to turn it off (${o.shell || "unknown shell"}).`);
+  const next = withT3TelemetryOff(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
+  if (next === undefined) return o.log(`  T3 Code telemetry: left as set in ${file}`);
+  if (o.dry) return o.log(`  [dry-run] would add ${T3_TELEMETRY_OFF} to ${file}`);
+  fs.writeFileSync(file, next);
+  o.log(`  T3 Code telemetry: off (added to ${file}). Quit and reopen T3 Code to apply it.`);
 }
 
 /**

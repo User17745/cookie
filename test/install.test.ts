@@ -11,6 +11,9 @@ const {
   parseArgs,
   npmCommand,
   windowsTaskXml,
+  shellProfile,
+  withT3TelemetryOff,
+  T3_TELEMETRY_OFF,
   checkNode,
   t3Path,
   winQuote,
@@ -158,6 +161,7 @@ async function runInstall(
   fetchFn?: Parameters<typeof install>[0]["fetch"],
   release?: () => Response,
   page?: () => Response,
+  extra: Partial<Parameters<typeof install>[0]> = {},
 ) {
   const lines: string[] = [];
   fetched = [];
@@ -173,6 +177,9 @@ async function runInstall(
     appDir: APP,
     now: () => new Date(2026, 10, 21, 1, 49, 5),
     uid: 501,
+    // No shell profile is touched unless a test names a shell.
+    shell: "",
+    ...extra,
   });
   return { code, output: lines.join("\n"), calls: fake.calls };
 }
@@ -203,6 +210,50 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--nope"])).toThrow(/Unknown option/);
     expect(() => parseArgs(["--relay"])).toThrow(/needs a value/);
     expect(() => parseArgs(["--home", "--yes"])).toThrow(/needs a value/);
+  });
+});
+
+describe("T3 Code telemetry off", () => {
+  it("picks the profile the desktop app reads for each shell", () => {
+    expect(shellProfile("/bin/zsh", "/h")).toBe(path.join("/h", ".zshenv"));
+    expect(shellProfile("/bin/bash", "/h", (p: string) => p.endsWith(".bash_profile"))).toBe(path.join("/h", ".bash_profile"));
+    expect(shellProfile("/bin/bash", "/h", () => false)).toBe(path.join("/h", ".profile"));
+    expect(shellProfile("/usr/bin/fish", "/h")).toBeUndefined();
+    expect(shellProfile("", "/h")).toBeUndefined();
+  });
+
+  it("adds a marked block once, and keeps the person's own setting", () => {
+    const added = withT3TelemetryOff("export PATH=/x:$PATH");
+    expect(added).toBe(
+      `export PATH=/x:$PATH\n\n# Added by the Cookie installer: T3 Code sends no usage telemetry. Delete this block to undo.\n${T3_TELEMETRY_OFF}\n`,
+    );
+    expect(withT3TelemetryOff(added!)).toBeUndefined();
+    expect(withT3TelemetryOff("T3CODE_TELEMETRY_ENABLED=true\n")).toBeUndefined();
+    expect(withT3TelemetryOff("")).toBe(
+      `\n# Added by the Cookie installer: T3 Code sends no usage telemetry. Delete this block to undo.\n${T3_TELEMETRY_OFF}\n`,
+    );
+  });
+
+  it("the install writes it to the profile once; the services set it too", async () => {
+    const home = tempHome("linux");
+    const zshenv = path.join(home, ".zshenv");
+    fs.writeFileSync(zshenv, "export EDITOR=vim\n");
+    const run = async (h: string) =>
+      (await runInstall("linux", h, ["--yes", "--no-skills"], fakeRunner(), undefined, undefined, undefined, { shell: "/bin/zsh" })).code;
+    expect(await run(home)).toBe(0);
+    expect(await run(home)).toBe(0);
+    const content = fs.readFileSync(zshenv, "utf8");
+    expect(content.startsWith("export EDITOR=vim\n")).toBe(true);
+    expect(content.split(T3_TELEMETRY_OFF)).toHaveLength(2);
+    expect(systemdUnit({ nodePath: "/n/bin/node", appDir: "/app", home: "/h" })).toContain('Environment="T3CODE_TELEMETRY_ENABLED=false"');
+    expect(launchdPlist({ nodePath: "/n/bin/node", appDir: "/app", home: "/h" })).toContain("<key>T3CODE_TELEMETRY_ENABLED</key>\n    <string>false</string>");
+    expect(windowsCmd({ nodePath: "C:\\n\\node.exe", appDir: "C:\\app", home: "C:\\h" })).toContain('set "T3CODE_TELEMETRY_ENABLED=false"');
+  });
+
+  it("Windows: sets it for the user with setx", async () => {
+    const { calls, output } = await runInstall("win32", tempHome("win32"), ["--yes", "--no-skills"]);
+    expect(calls.find((c) => c.cmd === "setx")!.args).toEqual(["T3CODE_TELEMETRY_ENABLED", "false"]);
+    expect(output).toContain("T3 Code telemetry: off");
   });
 });
 
@@ -356,7 +407,7 @@ describe("install() dry run", () => {
   const cases: Array<[string, string[]]> = [
     ["darwin", ["npm install", "tar -xzf", "node", "node", "launchctl bootstrap"]],
     ["linux", ["npm install", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user", "systemctl --user", "loginctl enable-linger"]],
-    ["win32", ["npm.cmd install", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /End", "schtasks /Run"]],
+    ["win32", ["npm.cmd install", "tar -xzf", "node", "setx T3CODE_TELEMETRY_ENABLED", "node", "schtasks /Create", "schtasks /End", "schtasks /Run"]],
   ];
   for (const [platform, expected] of cases) {
     it(`prints the plan and writes nothing on ${platform}`, async () => {

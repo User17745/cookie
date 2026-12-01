@@ -104,6 +104,8 @@ jobs:
           sh -s -- --yes < install.sh | tee "$RUNNER_TEMP/update.log"
           grep -q "already paired" "$RUNNER_TEMP/update.log"
           grep -q "^RELAY_URL=$RELAY$" "$HOME/.cookiebot/.env"
+          # T3 Code's telemetry is off for this user, once.
+          [ "$(cat "$HOME/.zshenv" "$HOME/.bash_profile" "$HOME/.profile" 2>/dev/null | grep -c '^export T3CODE_TELEMETRY_ENABLED=false$')" = 1 ]
           NODE="$HOME/.cookiebot/node/bin/node"; [ -x "$NODE" ] || NODE=node
           "$NODE" "$HOME/.cookiebot/app/src/index.ts" --doctor
 
@@ -138,6 +140,7 @@ jobs:
           if (-not (Select-String -Quiet -Pattern "^RELAY_URL=$([regex]::Escape($env:RELAY))$" "$env:USERPROFILE\.cookiebot\.env")) { throw "the relay wasn't kept" }
           node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --doctor
           if ($LASTEXITCODE) { throw "doctor found a problem" }
+          if ([Environment]::GetEnvironmentVariable("T3CODE_TELEMETRY_ENABLED", "User") -ne "false") { throw "T3 Code's telemetry wasn't turned off" }
           # The task keeps the worker running (battery, no time limit), and the worker is running.
           $task = schtasks /Query /TN cookiebot /XML | Out-String
           if ($task -notmatch "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" -or $task -notmatch "<StopIfGoingOnBatteries>false") { throw "the task has Windows' default limits:`n$task" }
