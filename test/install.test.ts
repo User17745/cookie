@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 // The installer is plain JavaScript (no type declarations, and tsconfig has no allowJs).
-// @ts-ignore TS7016: implicit any for a .mjs module is fine in this test.
+// @ts-expect-error TS7016: implicit any for a .mjs module is fine in this test.
 import * as installer from "../scripts/install.mjs";
 
 const {
@@ -753,7 +753,7 @@ describe("Claude Code, gh and the agent check", () => {
     expect(args.at(-1)).toBe("Reply with just the word: pong");
     expect(agentCall(calls)!.opts).toMatchObject({ timeoutMs: 180_000 });
     expect(output).toContain("the agent answered");
-    expect(calls.findIndex((c) => c === agentCall(calls))).toBeLessThan(calls.findIndex((c) => c.args.includes("--pair")));
+    expect(calls.indexOf(agentCall(calls)!)).toBeLessThan(calls.findIndex((c) => c.args.includes("--pair")));
   });
 
   const failures: Array<[string, { code: number; stdout: string; stderr?: string }, string]> = [

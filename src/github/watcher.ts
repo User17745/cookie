@@ -333,7 +333,7 @@ export class GithubWatcher implements SupervisorHooks {
   async progress(row: RequestRow, info: { steps: readonly string[]; elapsedMs: number }): Promise<void> {
     const { gh, gstore } = this.#d;
     const o = gstore.origin(row.id);
-    if (!o || o.kind !== "trigger" || o.joined || !o.progressId) return;
+    if (o?.kind !== "trigger" || o.joined || !o.progressId) return;
     const now = this.#d.now();
     const firstStep = info.steps.length > 0 && !this.#stepsShown.has(o.progressId);
     if (!firstStep && now - (o.progressAt ?? 0) < PROGRESS_EVERY_MS) return;
@@ -351,7 +351,7 @@ export class GithubWatcher implements SupervisorHooks {
   /** A turn was stopped or failed before it replied: the "working on it" comment says so. */
   async ended(row: RequestRow, how: "stopped" | "failed"): Promise<void> {
     const o = this.#d.gstore.origin(row.id);
-    if (!o || o.kind !== "trigger") return;
+    if (o?.kind !== "trigger") return;
     // A `retry` writes its progress there again straight away.
     this.#d.gstore.setProgress(row.id, { progressAt: 0 });
     await this.#editProgress(row, o, how === "stopped" ? progressLines.stopped : progressLines.failed);
@@ -859,7 +859,7 @@ export class GithubWatcher implements SupervisorHooks {
     const cur = store.get(row.id) ?? row;
     const origin = gstore.origin(row.id);
     const ask = gstore.ask(row.id);
-    if (!origin || origin.kind !== "trigger" || origin.joined || cur.status !== "needs_input" || !ask || ask.seq !== seq) {
+    if (origin?.kind !== "trigger" || origin.joined || cur.status !== "needs_input" || !ask || ask.seq !== seq) {
       await slack.post(row.channel, anchorOf(row), ghLines.staleAsk).catch(() => {});
       return;
     }

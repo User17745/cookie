@@ -52,7 +52,7 @@ function span(ms) {
 }
 
 const stamp = (ms) => (ms ? new Date(ms).toLocaleString() : "");
-const nameOf = (id) => (last && last.names[id]) || id;
+const nameOf = (id) => (last?.names[id]) || id;
 
 /** Fills a table: a header row, then rows (arrays of cells), or one "empty" row. */
 function fill(table, headers, rows, empty) {

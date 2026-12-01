@@ -729,7 +729,7 @@ describe("Supervisor", () => {
   });
 
   it("keeps the generic note when a failed run's reply is the agent's own long write-up", async () => {
-    const row = await sup.submitNew(input());
+    await sup.submitNew(input());
     t3.finish("run:1", `${"I tried the network calls but they kept timing out. ".repeat(12)}`, "error");
     await sup.tick();
     expect(slack.last()).toContain("couldn't finish this");

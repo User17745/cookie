@@ -7,7 +7,7 @@ import { loadConfig } from "../src/config.ts";
 import { buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type PromptContext } from "../src/agent/prompt.ts";
 import { failureMessage } from "../src/copy/failures.ts";
 import { lines, relayLines } from "../src/copy/lines.ts";
-// @ts-ignore TS7016: implicit any for a .mjs module is fine in this test.
+// @ts-expect-error TS7016: implicit any for a .mjs module is fine in this test.
 import { OLD_SERVICE_LABEL, install, migrateOldInstall } from "../scripts/install.mjs";
 
 // Restored key by key: replacing process.env with a plain object cuts it off from the real environment.

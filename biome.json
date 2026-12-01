@@ -1,0 +1,51 @@
+{
+	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+	"files": {
+		"includes": ["src/**", "scripts/**", "test/**"]
+	},
+	"formatter": {
+		"enabled": false
+	},
+	"assist": {
+		"enabled": false
+	},
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "recommended",
+			"style": {
+				"noNonNullAssertion": "off",
+				"useTemplate": "off",
+				"noDescendingSpecificity": "off"
+			},
+			"complexity": {
+				"noCommaOperator": "off",
+				"noBannedTypes": "off"
+			},
+			"correctness": {
+				"noVoidTypeReturn": "off"
+			},
+			"suspicious": {
+				"noExplicitAny": "off",
+				"noImplicitAnyLet": "off",
+				"noAssignInExpressions": "off",
+				"useIterableCallbackReturn": "off"
+			},
+			"a11y": {
+				"noAutofocus": "off"
+			}
+		}
+	},
+	"overrides": [
+		{
+			"includes": ["src/relay/admin/**"],
+			"linter": {
+				"rules": {
+					"suspicious": {
+						"noRedundantUseStrict": "off"
+					}
+				}
+			}
+		}
+	]
+}
