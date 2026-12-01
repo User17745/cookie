@@ -297,6 +297,8 @@ describe("Supervisor", () => {
     const row = await sup.submitNew(input());
     const out = sup.outputsDir(row.id);
     writeFileSync(path.join(out, "after.png"), "png");
+    const outside = path.join(out, "..", "hosts");
+    writeFileSync(outside, "x");
     t3.finish(
       "run:1",
       "Here are the shots." +
@@ -305,7 +307,7 @@ describe("Supervisor", () => {
           media: [
             { kind: "after", path: path.join(out, "after.png") },
             { kind: "before", path: path.join(out, "before.png") },
-            { kind: "secret", path: "/etc/hosts" },
+            { kind: "secret", path: outside },
           ],
         }),
     );

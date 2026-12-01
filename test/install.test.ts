@@ -248,7 +248,7 @@ describe("env file", () => {
     expect(fs.readFileSync(backup, "utf8")).toBe("RELAY_URL=old\n");
     expect(fs.readFileSync(envFile, "utf8")).toContain("RELAY_URL=old\n");
     expect(fs.readFileSync(envFile, "utf8")).toContain("# Written by scripts/install.mjs");
-    expect(fs.statSync(path.join(home, ".cookiebot")).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") expect(fs.statSync(path.join(home, ".cookiebot")).mode & 0o777).toBe(0o700);
 
     // Second run: same content, so no new backup and nothing lost.
     const second = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"]);
@@ -283,7 +283,8 @@ describe("service files", () => {
     expect(p).toMatch(/<key>ProcessType<\/key>\s*<string>Standard<\/string>/);
     expect(p).toContain(path.join("/h", "Library", "Logs", "cookiebot.log"));
   });
-  it("systemd unit", () => {
+  // The unit is only ever written on Linux, where paths use "/".
+  it.skipIf(process.platform === "win32")("systemd unit", () => {
     const u = systemdUnit(opts);
     expect(u).toContain(`ExecStart="/n/bin/node" "${path.join("/app", "src", "index.ts")}"`);
     expect(u).toContain("WorkingDirectory=/app\n");
@@ -319,7 +320,7 @@ describe("install() dry run", () => {
       expect(mutating(calls)).toEqual([]);
       // First word (basename) plus the second word unless it's a path, e.g. "tar -xzf", "node".
       const planned = [...output.matchAll(/would run: (\S+) ?(\S*)/g)].map((m) =>
-        [path.basename(m[1]!), /^\/.+\//.test(m[2]!) ? "" : m[2]].filter(Boolean).join(" "),
+        [path.basename(m[1]!), /^(\/|\\|[A-Za-z]:\\).*[\\/]/.test(m[2]!) ? "" : m[2]].filter(Boolean).join(" "),
       );
       expect(planned).toEqual(expected);
       expect(output).toContain("would write");
