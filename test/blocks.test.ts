@@ -36,7 +36,9 @@ describe("tables", () => {
 describe("broadcast mentions", () => {
   const J = "\u2060";
   it("turns @here, @channel, @everyone and group tokens into text that doesn't notify", () => {
-    expect(defuseBroadcasts("<!here> <!channel> <!everyone|everyone> <!subteam^S0123|@devs> <!subteam^S0456>")).toBe(`@${J}here @${J}channel @${J}everyone @${J}devs @${J}group`);
+    expect(defuseBroadcasts("<!here> <!channel> <!everyone|everyone> <!subteam^S0123|@devs> <!subteam^S0456>")).toBe(
+      `@${J}here @${J}channel @${J}everyone @${J}devs @${J}group`,
+    );
     expect(defuseBroadcasts("ping @here, @Channel and @everyone.")).toBe(`ping @${J}here, @${J}Channel and @${J}everyone.`);
     // After punctuation too: Slack converts these.
     expect(defuseBroadcasts("*@channel* (@here) a.@here ~@everyone~ @here!")).toBe(`*@${J}channel* (@${J}here) a.@${J}here ~@${J}everyone~ @${J}here!`);
@@ -47,7 +49,16 @@ describe("broadcast mentions", () => {
   });
 
   it("leaves people, addresses, longer words and already-safe text alone", () => {
-    const same = ["<@U0123ABCD> said hi", "mail me@here.com", "x@here", "_@here_", "@heretic @channels", `@${J}here`, "&lt;!here&gt;", "<!date^1392734382^{date}|Feb 18>"];
+    const same = [
+      "<@U0123ABCD> said hi",
+      "mail me@here.com",
+      "x@here",
+      "_@here_",
+      "@heretic @channels",
+      `@${J}here`,
+      "&lt;!here&gt;",
+      "<!date^1392734382^{date}|Feb 18>",
+    ];
     for (const t of same) expect(defuseBroadcasts(t)).toBe(t);
   });
 });

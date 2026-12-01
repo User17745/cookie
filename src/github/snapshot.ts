@@ -191,7 +191,8 @@ export function parseSnapshot(raw: unknown, bots: ReadonlySet<string>): PrSnapsh
  */
 export function bodyFindings(body: string): Severity | null {
   const text = body.replace(/<!--[\s\S]*?-->/g, "");
-  const outside = !/no (?:findings|comments) outside (?:of )?the diff/i.test(text) && /outside (?:of )?(?:the )?diff range|comments? outside (?:the )?diff/i.test(text);
+  const outside =
+    !/no (?:findings|comments) outside (?:of )?the diff/i.test(text) && /outside (?:of )?(?:the )?diff range|comments? outside (?:the )?diff/i.test(text);
   if (outside) return "major";
   return /nitpick comments? \((?!0\))\d+\)/i.test(text) ? "minor" : null;
 }

@@ -20,7 +20,8 @@ export interface Opening {
   run: boolean;
 }
 
-const PRAISE = /\b(thanks?( you)?|thx|ty|cheers|great( job| work)?|awesome|perfect|nice( one| work)?|good job|well done|nailed it|love (it|this)|brilliant|amazing|excellent|fantastic|superb|lgtm|kudos)\b|🙌|🎉|❤️/i;
+const PRAISE =
+  /\b(thanks?( you)?|thx|ty|cheers|great( job| work)?|awesome|perfect|nice( one| work)?|good job|well done|nailed it|love (it|this)|brilliant|amazing|excellent|fantastic|superb|lgtm|kudos)\b|🙌|🎉|❤️/i;
 
 // Checked in order; the first match wins. Each rule picks one of its reactions at random, so
 // The bot doesn't answer every message with the same emoji.
@@ -79,7 +80,11 @@ export function clipStep(note: string, max = STEP_CHARS): string {
 
 /** Adds a progress note to a timeline, merging it into the last step when it's the same note reworded or extended. */
 export function addStep(items: readonly string[], note: string): string[] {
-  const key = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const key = (t: string) =>
+    t
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
   const last = items.at(-1);
   if (last !== undefined) {
     const a = key(last);
@@ -121,8 +126,7 @@ export const lines = {
   compacting: "⏳ Tidying up my notes on this conversation so far (it got long). Back in a minute or two.",
   done: (minutes: number) => `Done in ${minutes} min. Answer below.`,
   /** Reply to a check-in: the note is what the agent is doing right now. */
-  progress: (minutes: number, latest: string) =>
-    latest ? `⏳ (${minutes} min) _${latest}_` : `⏳ Still on it, ${minutes} min in. Nothing to show yet.`,
+  progress: (minutes: number, latest: string) => (latest ? `⏳ (${minutes} min) _${latest}_` : `⏳ Still on it, ${minutes} min in. Nothing to show yet.`),
   get stalled() {
     return `I stopped before finishing this one. Reply \`@${brand.handle} continue\` and I'll pick it up from where I left off.`;
   },
@@ -167,7 +171,8 @@ export const lines = {
   freshStart: "Fresh start: your next message here begins a new conversation. The last one stays in T3 Code.",
   nothingToRefresh: "Already fresh: your next message here begins a new conversation.",
   /** Some of the owner's own attachments didn't come through; the agent is told the same. */
-  filesMissed: (list: string) => `Heads-up: I couldn't get ${list}, so I'm going ahead without ${list.includes(",") ? "them" : "it"}. Re-send smaller files or a link if they matter.`,
+  filesMissed: (list: string) =>
+    `Heads-up: I couldn't get ${list}, so I'm going ahead without ${list.includes(",") ? "them" : "it"}. Re-send smaller files or a link if they matter.`,
   /** Files the agent made that couldn't be posted. */
   mediaMissed: (list: string) => `I couldn't attach ${list} here. ${list.includes(",") ? "They're" : "It's"} in the outputs folder on your machine.`,
 } as const;
@@ -206,7 +211,9 @@ const MISSED_REASON = { too_large: "over 50 MB", limit: "only 10 files per messa
 
 /** "`a.pdf` (over 50 MB), `b.png` (the download failed)", at most 8 named. The relay masks it like any post. */
 export function missedList(missed: ReadonlyArray<{ name: string; reason: keyof typeof MISSED_REASON | string }>): string {
-  const shown = missed.slice(0, 8).map((m) => `\`${m.name.replace(/`/g, "'").slice(0, 80)}\` (${MISSED_REASON[m.reason as keyof typeof MISSED_REASON] ?? m.reason})`);
+  const shown = missed
+    .slice(0, 8)
+    .map((m) => `\`${m.name.replace(/`/g, "'").slice(0, 80)}\` (${MISSED_REASON[m.reason as keyof typeof MISSED_REASON] ?? m.reason})`);
   return [...shown, ...(missed.length > 8 ? [`${missed.length - 8} more`] : [])].join(", ");
 }
 

@@ -51,7 +51,13 @@ interface FakeOptions {
   agentCheck?: { code: number; stdout: string; stderr?: string };
 }
 
-const JIRA_PROFILES = JSON.stringify({ active_profile: "site-b", profiles: [{ name: "site-a", site: "https://a.example.atlassian.net" }, { name: "site-b", site: "https://b.example.atlassian.net" }] });
+const JIRA_PROFILES = JSON.stringify({
+  active_profile: "site-b",
+  profiles: [
+    { name: "site-a", site: "https://a.example.atlassian.net" },
+    { name: "site-b", site: "https://b.example.atlassian.net" },
+  ],
+});
 
 /** A runner that records every command and never executes anything. */
 function fakeRunner(o: FakeOptions = {}) {
@@ -65,7 +71,8 @@ function fakeRunner(o: FakeOptions = {}) {
     if (cmd === "gh" && args[0] === "auth") {
       if (o.ghAuthCode) return fail(o.ghAuthCode);
       // Recent gh versions print the status on stderr.
-      if (args.includes("--active") && o.ghActive) return { ...ok, stderr: `github.com\n  ✓ Logged in to github.com account ${o.ghActive} (keyring)\n  - Active account: true\n` };
+      if (args.includes("--active") && o.ghActive)
+        return { ...ok, stderr: `github.com\n  ✓ Logged in to github.com account ${o.ghActive} (keyring)\n  - Active account: true\n` };
       return ok;
     }
     if (cmd === "tar") {
@@ -77,7 +84,7 @@ function fakeRunner(o: FakeOptions = {}) {
     // Anthropic's installer puts claude on PATH; package managers do the same for gh.
     if (cmd === "sh" && args[1]?.includes("claude.ai/install.sh")) return (onPath.add("claude"), ok);
     if (cmd === "powershell" && args.at(-1)?.includes("claude.ai/install.ps1")) return (onPath.add("claude"), ok);
-    if (["brew", "winget", "sudo"].includes(cmd) && args.includes("gh") || (cmd === "winget" && args.includes("GitHub.cli"))) return (onPath.add("gh"), ok);
+    if ((["brew", "winget", "sudo"].includes(cmd) && args.includes("gh")) || (cmd === "winget" && args.includes("GitHub.cli"))) return (onPath.add("gh"), ok);
     if (path.basename(cmd) === "claude" && args[0] === "auth") {
       const signedIn = o.claudeSignedIn ?? true;
       return { code: signedIn ? 0 : 1, stdout: JSON.stringify({ loggedIn: signedIn, authMethod: signedIn ? "claude.ai" : "none" }), stderr: "" };
@@ -138,7 +145,14 @@ function fakeFetch(rest?: Parameters<typeof install>[0]["fetch"], release?: () =
   }) as typeof globalThis.fetch;
 }
 
-async function runInstall(platform: string, home: string, argv: string[], fake = fakeRunner(), fetchFn?: Parameters<typeof install>[0]["fetch"], release?: () => Response) {
+async function runInstall(
+  platform: string,
+  home: string,
+  argv: string[],
+  fake = fakeRunner(),
+  fetchFn?: Parameters<typeof install>[0]["fetch"],
+  release?: () => Response,
+) {
   const lines: string[] = [];
   fetched = [];
   const code: number = await install({
@@ -340,7 +354,12 @@ describe("install() dry run", () => {
 describe("install() real run with a fake runner", () => {
   it("Linux without the desktop app: uses the t3 CLI found on PATH", async () => {
     const home = tempHome(null);
-    const { code, output, calls } = await runInstall("linux", home, ["--yes", "--no-service"], fakeRunner({ onPath: ["gh", "t3"], paths: { t3: "/usr/bin/t3" } }));
+    const { code, output, calls } = await runInstall(
+      "linux",
+      home,
+      ["--yes", "--no-service"],
+      fakeRunner({ onPath: ["gh", "t3"], paths: { t3: "/usr/bin/t3" } }),
+    );
     expect(code).toBe(0);
     expect(output).toMatch(/T3 Code CLI\s+found\s+\/usr\/bin\/t3/);
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("T3_BIN=/usr/bin/t3");
@@ -351,7 +370,9 @@ describe("install() real run with a fake runner", () => {
     const noProject = fakeRunner();
     const run = noProject.run;
     noProject.run = async (cmd, args, opts) =>
-      args.includes("thread") ? { code: 1, stdout: "", stderr: "No T3 Code project matches '.'. Pass a project id or a path inside a project." } : run(cmd, args, opts);
+      args.includes("thread")
+        ? { code: 1, stdout: "", stderr: "No T3 Code project matches '.'. Pass a project id or a path inside a project." }
+        : run(cmd, args, opts);
     const fresh = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"], noProject);
     expect(fresh.output).not.toContain("`t3 thread list` failed");
 
@@ -403,7 +424,9 @@ describe("install() real run with a fake runner", () => {
     const run = fake.run;
     let listed = 0;
     fake.run = async (cmd, args, opts) =>
-      cmd === "/usr/bin/t3" && args.includes("thread") && listed++ === 0 ? { code: 1, stdout: "", stderr: "No running T3 Code server uses ~/.t3." } : run(cmd, args, opts);
+      cmd === "/usr/bin/t3" && args.includes("thread") && listed++ === 0
+        ? { code: 1, stdout: "", stderr: "No running T3 Code server uses ~/.t3." }
+        : run(cmd, args, opts);
     const { code, calls } = await runInstall("linux", home, ["--yes", "--no-skills", "--no-service"], fake);
     expect(code).toBe(0);
     expect(calls.some((c) => c.args.includes("--global") || c.cmd === "sh")).toBe(false);
@@ -422,13 +445,20 @@ describe("install() real run with a fake runner", () => {
     const appT3 = t3Path("darwin", home);
     let waits = 0;
     const code = await install({
-      home, platform: "darwin", argv: ["--no-skills", "--no-service"], run: fake.run, log: () => {},
-      prompt: async (_q: string, d: string) => d, interactive: true,
+      home,
+      platform: "darwin",
+      argv: ["--no-skills", "--no-service"],
+      run: fake.run,
+      log: () => {},
+      prompt: async (_q: string, d: string) => d,
+      interactive: true,
       // The person installs T3 while the installer waits.
       sleep: async () => {
-        if (++waits === 3) (fs.mkdirSync(path.dirname(appT3), { recursive: true }), fs.writeFileSync(appT3, ""));
+        if (++waits === 3) fs.mkdirSync(path.dirname(appT3), { recursive: true }), fs.writeFileSync(appT3, "");
       },
-      nodePath: NODE, nodeVersion: "24.1.0", appDir: APP,
+      nodePath: NODE,
+      nodeVersion: "24.1.0",
+      appDir: APP,
     });
     expect(code).toBe(0);
     expect(fake.calls.some((c) => c.cmd === "open" && c.args[0] === "https://t3.codes")).toBe(true);
@@ -479,7 +509,12 @@ describe("install() real run with a fake runner", () => {
     expect(code).toBe(0);
     expect(fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot.service"), "utf8")).toContain("Restart=on-failure");
     // restart, not start: a re-run (an update) has the old code running.
-    expect(short(mutating(calls)).slice(-4)).toEqual(["systemctl --user daemon-reload", "systemctl --user enable", "systemctl --user restart", "loginctl enable-linger"]);
+    expect(short(mutating(calls)).slice(-4)).toEqual([
+      "systemctl --user daemon-reload",
+      "systemctl --user enable",
+      "systemctl --user restart",
+      "loginctl enable-linger",
+    ]);
     expect(output).not.toContain("sudo loginctl");
   });
 
@@ -525,7 +560,13 @@ describe("install() real run with a fake runner", () => {
   });
 
   it("pairs as usual when the key isn't paired or the relay can't be asked", async () => {
-    for (const answer of [() => Response.json({ paired: false }), () => new Response("old relay", { status: 404 }), () => { throw new TypeError("fetch failed"); }]) {
+    for (const answer of [
+      () => Response.json({ paired: false }),
+      () => new Response("old relay", { status: 404 }),
+      () => {
+        throw new TypeError("fetch failed");
+      },
+    ]) {
       const home = tempHome("linux");
       fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
       fs.writeFileSync(path.join(home, ".cookiebot", "key"), "k-123\n");
@@ -578,7 +619,13 @@ describe("install() real run with a fake runner", () => {
   it.each([
     ["the API errors", () => new Response("rate limited", { status: 403 }), "HTTP 403"],
     ["the release has no tarball", () => Response.json({ assets: [] }), "no .tar.gz"],
-    ["the network is down", () => { throw new TypeError("fetch failed"); }, "fetch failed"],
+    [
+      "the network is down",
+      () => {
+        throw new TypeError("fetch failed");
+      },
+      "fetch failed",
+    ],
   ])("only warns when %s", async (_why, release, says) => {
     const home = tempHome("darwin");
     const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner(), undefined, release);
@@ -692,7 +739,16 @@ describe("install() failures", () => {
     const home = tempHome("darwin");
     const fake = fakeRunner();
     const lines: string[] = [];
-    const code = await install({ home, platform: "darwin", argv: ["--yes"], run: fake.run, log: (l: string) => lines.push(l), nodePath: NODE, nodeVersion: "23.11.0", appDir: APP });
+    const code = await install({
+      home,
+      platform: "darwin",
+      argv: ["--yes"],
+      run: fake.run,
+      log: (l: string) => lines.push(l),
+      nodePath: NODE,
+      nodeVersion: "23.11.0",
+      appDir: APP,
+    });
     expect(code).toBe(1);
     expect(lines.join("\n")).toContain("Node 24 or newer");
     expect(mutating(fake.calls)).toEqual([]);
@@ -727,7 +783,12 @@ describe("Claude Code, gh and the agent check", () => {
   });
 
   it("stops when Claude Code is signed out, before installing anything else", async () => {
-    const { code, output, calls } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"], fakeRunner({ claudeSignedIn: false }));
+    const { code, output, calls } = await runInstall(
+      "darwin",
+      tempHome("darwin"),
+      ["--yes", "--no-skills", "--no-service"],
+      fakeRunner({ claudeSignedIn: false }),
+    );
     expect(code).toBe(1);
     expect(output).toContain("Claude Code isn't signed in. Run `claude` once and sign in");
     expect(calls.some((c) => c.args[0] === "install" && c.args[1] === "--omit=dev")).toBe(false);
@@ -778,7 +839,12 @@ describe("Claude Code, gh and the agent check", () => {
   });
 
   it("installs a missing gh with brew, winget or the distro's package manager, and leaves sign-in to the person", async () => {
-    const mac = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["claude", "brew"], ghAuthCode: 1 }));
+    const mac = await runInstall(
+      "darwin",
+      tempHome("darwin"),
+      ["--yes", "--no-skills", "--no-service"],
+      fakeRunner({ onPath: ["claude", "brew"], ghAuthCode: 1 }),
+    );
     expect(mac.calls.some((c) => c.cmd === "brew" && c.args.join(" ") === "install gh")).toBe(true);
     expect(mac.output).toContain("run: gh auth login");
 
@@ -802,7 +868,12 @@ describe("Claude Code, gh and the agent check", () => {
   });
 
   it("macOS without brew: gh stays a warning with the link", async () => {
-    const { code, output, calls } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["claude"] }));
+    const { code, output, calls } = await runInstall(
+      "darwin",
+      tempHome("darwin"),
+      ["--yes", "--no-skills", "--no-service"],
+      fakeRunner({ onPath: ["claude"] }),
+    );
     expect(code).toBe(0);
     expect(calls.some((c) => c.cmd === "brew")).toBe(false);
     expect(output).toContain("GitHub CLI (gh) not found");
@@ -857,7 +928,10 @@ describe("settings kept on a re-run", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kept-"));
     homes.push(dir);
     const env = path.join(dir, ".env");
-    fs.writeFileSync(env, "# Written by scripts/install.mjs\nRELAY_URL=x\nGITHUB_ACCOUNT=me\nGITHUB_AUTO_REVIEW=on\nJIRA_PROJECTS='BUG, OPS'\n# a note\nexport MAX_CONCURRENT_RUNS=2\n");
+    fs.writeFileSync(
+      env,
+      "# Written by scripts/install.mjs\nRELAY_URL=x\nGITHUB_ACCOUNT=me\nGITHUB_AUTO_REVIEW=on\nJIRA_PROJECTS='BUG, OPS'\n# a note\nexport MAX_CONCURRENT_RUNS=2\n",
+    );
     expect(keptSettings(env)).toEqual(["GITHUB_AUTO_REVIEW=on", "JIRA_PROJECTS='BUG, OPS'", "export MAX_CONCURRENT_RUNS=2"]);
     expect(keptSettings(path.join(dir, "missing"))).toEqual([]);
   });
@@ -896,7 +970,9 @@ describe("Jira", () => {
   it("says what Jira will watch: every profile and project by default, narrowed by kept settings", () => {
     expect(jiraSummary(JIRA_PROFILES, {})).toBe("Jira: on for profiles site-a, site-b (all projects)");
     expect(jiraSummary(JIRA_PROFILES, { profiles: "site-b" })).toBe("Jira: on for profiles site-b (all projects)");
-    expect(jiraSummary(JIRA_PROFILES, { projects: "BUG=org/app@https://staging.example.com, RD" })).toBe("Jira: on for profiles site-a, site-b (projects BUG, RD)");
+    expect(jiraSummary(JIRA_PROFILES, { projects: "BUG=org/app@https://staging.example.com, RD" })).toBe(
+      "Jira: on for profiles site-a, site-b (projects BUG, RD)",
+    );
     expect(jiraSummary(JIRA_PROFILES, { off: "off" })).toBe("Jira: off (JIRA=off)");
     expect(jiraSummary(JIRA_PROFILES, { profiles: "nope" })).toMatch(/^Jira: off \(JIRA_PROFILE names nope/);
     expect(jiraSummary("", {})).toMatch(/^Jira: off \(the jira CLI has no profiles/);
@@ -951,7 +1027,13 @@ describe("GitHub App", () => {
   it("checks a downloaded key with GitHub, files it away owner-only, and writes both settings", async () => {
     const home = tempHome("darwin");
     const key = downloaded(home);
-    const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--github-app-id", "5938906", "--github-app-key", key], fakeRunner(), github(200));
+    const { code, output } = await runInstall(
+      "darwin",
+      home,
+      ["--yes", "--no-skills", "--no-service", "--github-app-id", "5938906", "--github-app-key", key],
+      fakeRunner(),
+      github(200),
+    );
     expect(code).toBe(0);
     const target = path.join(home, ".cookiebot", "github-app.pem");
     expect(fs.readFileSync(target, "utf8")).toBe(PEM);
@@ -996,7 +1078,13 @@ describe("GitHub App", () => {
   it("still writes it when GitHub can't be reached (the worker checks again at start)", async () => {
     const home = tempHome("darwin");
     const key = downloaded(home);
-    const { output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service", "--github-app-id", "7", "--github-app-key", key], fakeRunner(), github(0));
+    const { output } = await runInstall(
+      "darwin",
+      home,
+      ["--yes", "--no-skills", "--no-service", "--github-app-id", "7", "--github-app-key", key],
+      fakeRunner(),
+      github(0),
+    );
     expect(output).toContain("couldn't check the GitHub App with GitHub");
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("GITHUB_APP_ID=7\n");
   });
@@ -1004,7 +1092,13 @@ describe("GitHub App", () => {
   it("a dry run copies nothing", async () => {
     const home = tempHome("darwin");
     const key = downloaded(home);
-    const { output } = await runInstall("darwin", home, ["--dry-run", "--yes", "--no-skills", "--no-service", "--github-app-id", "7", "--github-app-key", key], fakeRunner(), github(200));
+    const { output } = await runInstall(
+      "darwin",
+      home,
+      ["--dry-run", "--yes", "--no-skills", "--no-service", "--github-app-id", "7", "--github-app-key", key],
+      fakeRunner(),
+      github(200),
+    );
     expect(output).toContain("[dry-run] would copy");
     expect(fs.existsSync(path.join(home, ".cookiebot", "github-app.pem"))).toBe(false);
   });

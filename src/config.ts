@@ -35,7 +35,10 @@ export interface JiraConfig {
 /** "BUG=org/app@https://staging.example.com, RD" → BUG (repo, QA URL) and RD. */
 export function parseJiraProjects(raw: string): Map<string, { repo?: string; qaUrl?: string }> {
   const out = new Map<string, { repo?: string; qaUrl?: string }>();
-  for (const part of raw.split(",").map((p) => p.trim()).filter(Boolean)) {
+  for (const part of raw
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean)) {
     const [key, rest = ""] = part.split(/=(.*)/s);
     if (!/^[A-Z][A-Z0-9_]+$/.test(key!.trim())) throw new Error(`JIRA_PROJECTS: "${key}" isn't a project key (e.g. BUG)`);
     const at = rest.search(/@https?:\/\//);
@@ -54,13 +57,19 @@ export function jiraOff(env: NodeJS.ProcessEnv): boolean {
 function loadJira(env: NodeJS.ProcessEnv): JiraConfig | undefined {
   if (jiraOff(env)) return undefined;
   const opt = (k: string) => env[k]?.trim() || undefined;
-  const profiles = (env.JIRA_PROFILE ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+  const profiles = (env.JIRA_PROFILE ?? "")
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
   return {
     profiles: profiles.filter((p, i) => profiles.indexOf(p) === i),
     bin: expandHome(env.JIRA_BIN?.trim() || "jira"),
     projects: parseJiraProjects(env.JIRA_PROJECTS ?? ""),
     trigger: (env.JIRA_TRIGGER?.trim() || brand.name.toLowerCase()).replace(/^[@/]/, ""),
-    qaStatuses: (env.JIRA_QA_STATUSES ?? "Ready for QA").split(",").map((s) => s.trim()).filter(Boolean),
+    qaStatuses: (env.JIRA_QA_STATUSES ?? "Ready for QA")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
     moves: { start: opt("JIRA_ON_START"), pr: opt("JIRA_ON_PR"), merge: opt("JIRA_ON_MERGE"), pass: opt("JIRA_QA_PASS"), fail: opt("JIRA_QA_FAIL") },
     pollMs: intEnv(env, "JIRA_POLL_MS", 60_000),
   };
@@ -126,7 +135,10 @@ export interface GithubConfig {
 export const DEFAULT_REVIEW_BOTS = ["coderabbitai", "greptile-apps", "macroscopeapp"];
 
 function list(raw: string | undefined): string[] {
-  return (raw ?? "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  return (raw ?? "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 export function expandHome(p: string): string {
@@ -171,8 +183,12 @@ const oldHome = () => path.join(os.homedir(), `.${OLD_SLUG}`);
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const relayUrl = env.RELAY_URL?.trim() || undefined;
   const standalone = !relayUrl;
-  const workspace = path.resolve(expandHome(setting(env, "WORKER_WORKSPACE", "SLACKO_WORKSPACE") || orOld(path.join(workerHome(), "workspace"), path.join(oldHome(), "workspace"))));
-  const [provider, model] = (env.AGENT_MODEL?.includes("/") ? env.AGENT_MODEL : `${env.AGENT_PROVIDER?.trim() || "claudeAgent"}/${env.AGENT_MODEL?.trim() || "claude-opus-5-5"}`)
+  const workspace = path.resolve(
+    expandHome(setting(env, "WORKER_WORKSPACE", "SLACKO_WORKSPACE") || orOld(path.join(workerHome(), "workspace"), path.join(oldHome(), "workspace"))),
+  );
+  const [provider, model] = (
+    env.AGENT_MODEL?.includes("/") ? env.AGENT_MODEL : `${env.AGENT_PROVIDER?.trim() || "claudeAgent"}/${env.AGENT_MODEL?.trim() || "claude-opus-5-5"}`
+  )
     .split("/")
     .map((s) => s.trim());
   if (!provider || !model) throw new Error(`AGENT_MODEL must be a model name or "provider/model", got "${env.AGENT_MODEL}"`);
@@ -208,7 +224,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       maxRounds: intEnv(env, "GITHUB_MAX_ROUNDS", 3),
       maxCiFixes: intEnv(env, "GITHUB_MAX_CI_FIXES", 3),
     },
-    dbPath: path.resolve(expandHome(setting(env, "WORKER_DB", "SLACKO_DB") || orOld(path.join(workspace, `${SLUG}.db`), path.join(workspace, `${OLD_SLUG}.db`)))),
+    dbPath: path.resolve(
+      expandHome(setting(env, "WORKER_DB", "SLACKO_DB") || orOld(path.join(workspace, `${SLUG}.db`), path.join(workspace, `${OLD_SLUG}.db`))),
+    ),
     jira: loadJira(env),
   };
 }

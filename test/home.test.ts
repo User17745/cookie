@@ -9,7 +9,19 @@ const H = 3600_000;
 function rows(now: number) {
   const store = new Store(":memory:", () => now);
   const mk = (id: string, status: string, over: Record<string, unknown> = {}) =>
-    store.create({ id, channel: "C1", threadTs: id, requesterId: "U1", requesterName: "P", channelKind: "channel", channelName: "web", permalink: `https://x.slack.com/p/${id}`, status: status as never, requestText: `do ${id}\nmore`, ...over });
+    store.create({
+      id,
+      channel: "C1",
+      threadTs: id,
+      requesterId: "U1",
+      requesterName: "P",
+      channelKind: "channel",
+      channelName: "web",
+      permalink: `https://x.slack.com/p/${id}`,
+      status: status as never,
+      requestText: `do ${id}\nmore`,
+      ...over,
+    });
   mk("run", "running", { turnStartedAt: now - 12 * 60_000, turns: 1 });
   mk("q", "queued");
   mk("ask", "needs_input", { channelKind: "dm" });
@@ -24,7 +36,10 @@ describe("Home tab: the owner's other conversations", () => {
   it("sorts Slack and GitHub conversations into waiting, running and recent, with turn-bound buttons", () => {
     const now = 1_000 * H;
     const w = otherWork(rows(now), now, true);
-    expect(w.running.map((l) => l.text)).toEqual(["*<https://x.slack.com/p/run|do run>* · #web\nWorking, 12 min in.", "*<https://x.slack.com/p/q|do q>* · #web\nWaiting for a free slot."]);
+    expect(w.running.map((l) => l.text)).toEqual([
+      "*<https://x.slack.com/p/run|do run>* · #web\nWorking, 12 min in.",
+      "*<https://x.slack.com/p/q|do q>* · #web\nWaiting for a free slot.",
+    ]);
     expect(w.running[0]!.widget!.buttons![0]).toMatchObject({ action: "run_stop", ref: "run:run:1" });
     expect(w.waiting.map((l) => l.text)).toEqual([
       "*<https://x.slack.com/p/ask|do ask>* · DM\nThe agent asked you something. Reply in the thread.",
@@ -54,8 +69,14 @@ describe("Home tab: the owner's other conversations", () => {
     const plain = cleanHome(plainHome(w));
     expect(plain.title).toBe("Your work");
     expect(plain.sections.map((s) => s.items.length)).toEqual([2, 2, 2]);
-    const merged = cleanHome(homeSpec({ waiting: [], running: [{ key: "BUG-1", url: "https://j/BUG-1", summary: "Fix", line: "Building." }], recent: [], otherRunning: 2, other: w }));
-    expect(merged.sections[1]!.items.map((i) => i.text.split("\n")[0])).toEqual(["*<https://j/BUG-1|BUG-1>* · Fix", "*<https://x.slack.com/p/run|do run>* · #web", "*<https://x.slack.com/p/q|do q>* · #web"]);
+    const merged = cleanHome(
+      homeSpec({ waiting: [], running: [{ key: "BUG-1", url: "https://j/BUG-1", summary: "Fix", line: "Building." }], recent: [], otherRunning: 2, other: w }),
+    );
+    expect(merged.sections[1]!.items.map((i) => i.text.split("\n")[0])).toEqual([
+      "*<https://j/BUG-1|BUG-1>* · Fix",
+      "*<https://x.slack.com/p/run|do run>* · #web",
+      "*<https://x.slack.com/p/q|do q>* · #web",
+    ]);
     // Listed, so not counted again in the note.
     expect(merged.note).not.toContain("other conversation");
   });

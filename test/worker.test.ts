@@ -72,9 +72,23 @@ describe("Worker", () => {
       },
     } as unknown as JiraBridge;
     const { worker, store, calls } = setup({ jira });
-    store.create({ id: "j1", channel: "D0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "dm", channelName: null, permalink: null, status: "needs_input" });
+    store.create({
+      id: "j1",
+      channel: "D0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      status: "needs_input",
+    });
     store.update("j1", { jiraKey: "BUG-1" });
-    await worker.handle({ id: "r", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "use the blue one", ts: "1700000000.000009", thread_ts: "1700000000.000001" }] });
+    await worker.handle({
+      id: "r",
+      trigger: "dm",
+      messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "use the blue one", ts: "1700000000.000009", thread_ts: "1700000000.000001" }],
+    });
     expect(ticket).toEqual([]);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.kind).toBe("followUp");
@@ -94,7 +108,11 @@ describe("Worker", () => {
     const { t, worker, calls } = setup();
     const big = { id: "F0000001", name: "huge.mov", size: 60 * 1024 * 1024 };
     const broken = { id: "F0000002", name: "shot.png", size: 10 };
-    await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> see these", ts: "1700000000.000001", files: [big, broken] }] });
+    await worker.handle({
+      id: "r",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> see these", ts: "1700000000.000001", files: [big, broken] }],
+    });
     const req = calls[0]!.args[0] as { messages: string[]; attachments: string[]; missed: string };
     // Kept out of the owner's words (Jira and GitHub copy those onward); the prompt says it.
     expect(req.messages).toEqual(["see these"]);
@@ -102,13 +120,28 @@ describe("Worker", () => {
     expect(req.attachments).toEqual([]);
     const note = t.calls.find((c) => c.method === "chat.postMessage")!;
     expect(note.args).toMatchObject({ channel: "C0000001", thread_ts: "1700000000.000001" });
-    expect(note.args.text).toBe("Heads-up: I couldn't get `huge.mov` (over 50 MB), `shot.png` (the download failed), so I'm going ahead without them. Re-send smaller files or a link if they matter.");
+    expect(note.args.text).toBe(
+      "Heads-up: I couldn't get `huge.mov` (over 50 MB), `shot.png` (the download failed), so I'm going ahead without them. Re-send smaller files or a link if they matter.",
+    );
   });
 
   it("says nothing extra when every file came through", async () => {
     const { t, worker, calls } = setup();
     t.download = async () => true;
-    await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> see this", ts: "1700000000.000001", files: [{ id: "F0000003", name: "ok.png", size: 10 }] }] });
+    await worker.handle({
+      id: "r",
+      trigger: "mention",
+      messages: [
+        {
+          channel: "C0000001",
+          channel_type: "channel",
+          user: OWNER,
+          text: "<@U0BOT001> see this",
+          ts: "1700000000.000001",
+          files: [{ id: "F0000003", name: "ok.png", size: 10 }],
+        },
+      ],
+    });
     expect(calls[0]!.args[0]).toMatchObject({ messages: ["see this"], missed: undefined });
     expect(t.calls.some((c) => c.method === "chat.postMessage")).toBe(false);
   });
@@ -125,17 +158,40 @@ describe("Worker", () => {
     });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.kind).toBe("new");
-    expect(calls[0]!.args[0]).toMatchObject({ messages: ["change the hero:", "make it green."], threadTs: "1700000000.000002", topLevel: true, requester: { id: OWNER, name: "Priya" } });
+    expect(calls[0]!.args[0]).toMatchObject({
+      messages: ["change the hero:", "make it green."],
+      threadTs: "1700000000.000002",
+      topLevel: true,
+      requester: { id: OWNER, name: "Priya" },
+    });
   });
 
   it("treats a bare tag as pointing at the message before it, new request or follow-up", async () => {
     const { worker, store, calls } = setup();
-    await worker.handle({ id: "r", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001>", ts: "1700000000.000002" }] });
+    await worker.handle({
+      id: "r",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001>", ts: "1700000000.000002" }],
+    });
     expect(calls[0]!.kind).toBe("new");
     expect(calls[0]!.args[0]).toMatchObject({ messages: [BARE_TAG] });
 
-    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "done" });
-    await worker.handle({ id: "s", trigger: "mention", messages: [{ channel: "C0000001", user: OWNER, text: " <@U0BOT001> ", ts: "1700000000.000009", thread_ts: "1700000000.000001" }] });
+    store.create({
+      id: "q1",
+      channel: "C0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "done",
+    });
+    await worker.handle({
+      id: "s",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", user: OWNER, text: " <@U0BOT001> ", ts: "1700000000.000009", thread_ts: "1700000000.000001" }],
+    });
     expect(calls[1]!.kind).toBe("followUp");
     expect(calls[1]!.args[2]).toEqual([BARE_TAG]);
   });
@@ -143,16 +199,41 @@ describe("Worker", () => {
   it("routes `stop` to the request in that thread, or the one running at the top level", async () => {
     const { worker, store, calls } = setup();
     const mk = (id: string, threadTs: string, status: "running" | "done") =>
-      store.create({ id, channel: "C0000001", threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status });
+      store.create({
+        id,
+        channel: "C0000001",
+        threadTs,
+        requesterId: OWNER,
+        requesterName: "Priya",
+        channelKind: "channel",
+        channelName: null,
+        permalink: null,
+        status,
+      });
     mk("q1", "1700000000.000001", "done");
     mk("q2", "1700000000.000005", "running");
     // In a thread: that thread's request, whatever its state (the supervisor says if nothing's running).
-    await worker.handle({ id: "a", trigger: "mention", messages: [{ channel: "C0000001", user: OWNER, text: "<@U0BOT001> stop", ts: "1700000000.000009", thread_ts: "1700000000.000001" }] });
+    await worker.handle({
+      id: "a",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", user: OWNER, text: "<@U0BOT001> stop", ts: "1700000000.000009", thread_ts: "1700000000.000001" }],
+    });
     // At the top level: their running request in this channel.
-    await worker.handle({ id: "b", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> please stop!", ts: "1700000000.000010" }] });
-    expect(calls.map((c) => [c.kind, (c.args[0] as { id: string }).id])).toEqual([["stop", "q1"], ["stop", "q2"]]);
+    await worker.handle({
+      id: "b",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> please stop!", ts: "1700000000.000010" }],
+    });
+    expect(calls.map((c) => [c.kind, (c.args[0] as { id: string }).id])).toEqual([
+      ["stop", "q1"],
+      ["stop", "q2"],
+    ]);
     // "stop the build when tests fail" is a request, not a stop.
-    await worker.handle({ id: "c", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> stop the build when tests fail", ts: "1700000000.000011" }] });
+    await worker.handle({
+      id: "c",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> stop the build when tests fail", ts: "1700000000.000011" }],
+    });
     expect(calls.at(-1)!.kind).toBe("new");
   });
 
@@ -163,7 +244,17 @@ describe("Worker", () => {
       command: async (_row: unknown, text: string) => (text === "pause" ? "⏸️ Paused" : null),
       onStop: (row: { id: string }) => void paused.push(row.id),
     } as never);
-    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "done" });
+    store.create({
+      id: "q1",
+      channel: "C0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "done",
+    });
     const inThread = (text: string) => ({ channel: "C0000001", user: OWNER, text, ts: "1700000000.000009", thread_ts: "1700000000.000001" });
     await worker.handle({ id: "a", trigger: "mention", messages: [inThread("<@U0BOT001> pause")] });
     for (const c of t.calls) if (c.method === "chat.postMessage") said.push(c.args.text);
@@ -178,7 +269,17 @@ describe("Worker", () => {
 
   it("sends messages in an existing Slacko thread as a follow-up, and `retry` as a retry", async () => {
     const { worker, store, calls } = setup();
-    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "failed" });
+    store.create({
+      id: "q1",
+      channel: "C0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "failed",
+    });
     const inThread = (text: string) => ({ channel: "C0000001", user: OWNER, text, ts: "1700000000.000009", thread_ts: "1700000000.000001" });
     await worker.handle({ id: "a", trigger: "mention", messages: [inThread("<@U0BOT001> retry")] });
     await worker.handle({ id: "b", trigger: "mention", messages: [inThread("<@U0BOT001> make it bigger")] });
@@ -188,8 +289,23 @@ describe("Worker", () => {
   it("continues a 1:1 DM conversation for a new top-level message soon after, and starts fresh after a gap", async () => {
     let now = 1_000_000;
     const { worker, store, calls } = setup({ dmSessionMs: 30 * 60_000, now: () => now });
-    const dm = (text: string, ts: string, extra = {}) => ({ id: ts, trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text, ts, ...extra }] });
-    store.create({ id: "q1", channel: "D0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "dm", channelName: null, permalink: null, status: "done", topLevel: 1 });
+    const dm = (text: string, ts: string, extra = {}) => ({
+      id: ts,
+      trigger: "dm" as const,
+      messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text, ts, ...extra }],
+    });
+    store.create({
+      id: "q1",
+      channel: "D0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      status: "done",
+      topLevel: 1,
+    });
 
     now += 10 * 60_000;
     await worker.handle(dm("what do you mean 42?", "1700000600.000001"));
@@ -211,8 +327,25 @@ describe("Worker", () => {
   it("continues a conversation in a channel where the owner is the only person, like a DM", async () => {
     let now = 1_000_000;
     const { worker, store, calls } = setup({ dmSessionMs: 30 * 60_000, now: () => now });
-    const msg = (text: string, ts: string, solo: boolean) => ({ id: ts, trigger: "mention" as const, ...(solo ? { solo } : {}), messages: [{ channel: "C0000002", channel_type: "group", user: OWNER, text, ts }] });
-    store.create({ id: "q1", channel: "C0000002", threadTs: "1.1", requesterId: OWNER, requesterName: "Priya", channelKind: "private_channel", channelName: null, permalink: null, status: "done", topLevel: 1, solo: 1 });
+    const msg = (text: string, ts: string, solo: boolean) => ({
+      id: ts,
+      trigger: "mention" as const,
+      ...(solo ? { solo } : {}),
+      messages: [{ channel: "C0000002", channel_type: "group", user: OWNER, text, ts }],
+    });
+    store.create({
+      id: "q1",
+      channel: "C0000002",
+      threadTs: "1.1",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "private_channel",
+      channelName: null,
+      permalink: null,
+      status: "done",
+      topLevel: 1,
+      solo: 1,
+    });
 
     now += 10 * 60_000;
     await worker.handle(msg("<@U0BOT001> and the footer?", "2.1", true));
@@ -229,14 +362,36 @@ describe("Worker", () => {
     const now = 1_000_000;
     const make = (dmSessionMs: number) => {
       const s = setup({ dmSessionMs, now: () => now });
-      for (const [id, channel, kind] of [["c", "C0000001", "channel"], ["g", "G0000001", "group_dm"], ["d", "D0000001", "dm"]] as const) {
-        s.store.create({ id, channel, threadTs: "1.1", requesterId: OWNER, requesterName: "Priya", channelKind: kind, channelName: null, permalink: null, status: "done" });
+      for (const [id, channel, kind] of [
+        ["c", "C0000001", "channel"],
+        ["g", "G0000001", "group_dm"],
+        ["d", "D0000001", "dm"],
+      ] as const) {
+        s.store.create({
+          id,
+          channel,
+          threadTs: "1.1",
+          requesterId: OWNER,
+          requesterName: "Priya",
+          channelKind: kind,
+          channelName: null,
+          permalink: null,
+          status: "done",
+        });
       }
       return s;
     };
     const on = make(30 * 60_000);
-    await on.worker.handle({ id: "1", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> hi", ts: "2.1" }] });
-    await on.worker.handle({ id: "2", trigger: "mention", messages: [{ channel: "G0000001", channel_type: "mpim", user: OWNER, text: "<@U0BOT001> hi", ts: "2.2" }] });
+    await on.worker.handle({
+      id: "1",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> hi", ts: "2.1" }],
+    });
+    await on.worker.handle({
+      id: "2",
+      trigger: "mention",
+      messages: [{ channel: "G0000001", channel_type: "mpim", user: OWNER, text: "<@U0BOT001> hi", ts: "2.2" }],
+    });
     expect(on.calls.map((c) => c.kind)).toEqual(["new", "new"]);
     const off = make(0);
     await off.worker.handle({ id: "3", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi", ts: "2.3" }] });
@@ -246,7 +401,17 @@ describe("Worker", () => {
   it("saves a private value to a file only its owner can read, and tells the agent where (not what)", async () => {
     const { generateSealKeys, seal, sealAad } = await import("../src/shared/seal.ts");
     const { store, worker, calls } = setup();
-    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
+    store.create({
+      id: "q1",
+      channel: "C0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "needs_input",
+    });
     const keys = generateSealKeys();
     const sealed = seal(keys.publicKey, "sk_test_123", sealAad(OWNER, "q1"));
     expect(await worker.receiveSecret({ id: "s1", requestId: "q1", label: "Stripe test key", sealed }, keys)).toBe(true);
@@ -263,14 +428,33 @@ describe("Worker", () => {
     const other = generateSealKeys();
     expect(await worker.receiveSecret({ id: "s2", requestId: "q1", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q2")) }, keys)).toBe(false);
     expect(await worker.receiveSecret({ id: "s3", requestId: "q1", label: "x", sealed: seal(other.publicKey, "v", sealAad(OWNER, "q1")) }, keys)).toBe(false);
-    store.create({ id: "q9", channel: "C0000001", threadTs: "1.1", requesterId: "U0000009", requesterName: "Bhanu", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
+    store.create({
+      id: "q9",
+      channel: "C0000001",
+      threadTs: "1.1",
+      requesterId: "U0000009",
+      requesterName: "Bhanu",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "needs_input",
+    });
     expect(await worker.receiveSecret({ id: "s4", requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
   });
 
   it("deletes private values after a day, without waiting for another one to arrive", () => {
     let now = Date.now();
     const workspace = mkdtempSync(path.join(os.tmpdir(), "slacko-w-"));
-    const worker = new Worker({ slack: new SlackAdapter(new FakeTransport()), supervisor: {} as Supervisor, store: new Store(":memory:"), workspace, botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {}, now: () => now });
+    const worker = new Worker({
+      slack: new SlackAdapter(new FakeTransport()),
+      supervisor: {} as Supervisor,
+      store: new Store(":memory:"),
+      workspace,
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: () => {},
+      now: () => now,
+    });
     // No value saved yet: nothing to do.
     worker.sweepSecrets();
     const dir = path.join(workspace, "secrets");
@@ -294,10 +478,29 @@ describe("Worker", () => {
     let followUp: (v?: unknown) => void = () => {};
     let fail: (e: Error) => void = () => {};
     const supervisor = { submitFollowUp: () => new Promise((resolve, reject) => ((followUp = resolve), (fail = reject))) } as unknown as Supervisor;
-    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: (m) => void logs.push(m) });
-    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "needs_input" });
+    const worker = new Worker({
+      slack: new SlackAdapter(t),
+      supervisor,
+      store,
+      workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")),
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: (m) => void logs.push(m),
+    });
+    store.create({
+      id: "q1",
+      channel: "C0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "needs_input",
+    });
     const keys = generateSealKeys();
-    const send = (id: string) => worker.receiveSecret({ id, requestId: "q1", label: "Stripe test key", sealed: seal(keys.publicKey, "sk", sealAad(OWNER, "q1")) }, keys);
+    const send = (id: string) =>
+      worker.receiveSecret({ id, requestId: "q1", label: "Stripe test key", sealed: seal(keys.publicKey, "sk", sealAad(OWNER, "q1")) }, keys);
     // The agent's turn hasn't started (it may take longer than the relay waits): still confirmed.
     const ok = await Promise.race([send("s1"), new Promise((r) => setTimeout(() => r("timed out"), 500))]);
     expect(ok).toBe(true);
@@ -310,7 +513,9 @@ describe("Worker", () => {
     fail(new Error("boom"));
     await worker.settle(1000);
     expect(logs.some((l) => l.includes("private value"))).toBe(true);
-    expect(t.calls.filter((c) => c.method === "chat.postMessage").map((c) => [c.args.thread_ts, c.args.text])).toEqual([["1700000000.000001", expect.stringContaining("haven't started on it")]]);
+    expect(t.calls.filter((c) => c.method === "chat.postMessage").map((c) => [c.args.thread_ts, c.args.text])).toEqual([
+      ["1700000000.000001", expect.stringContaining("haven't started on it")],
+    ]);
   });
 
   it("takes two batches for the same thread one at a time, so the second is a follow-up", async () => {
@@ -320,13 +525,37 @@ describe("Worker", () => {
     const supervisor = {
       // Like the real one: the row is created, keyed by (channel, threadTs).
       submitNew: async (input: { channel: string; threadTs: string }) => {
-        store.create({ id: `q${calls.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null });
+        store.create({
+          id: `q${calls.length}`,
+          channel: input.channel,
+          threadTs: input.threadTs,
+          requesterId: OWNER,
+          requesterName: "Priya",
+          channelKind: "channel",
+          channelName: null,
+          permalink: null,
+        });
         calls.push("new");
       },
       submitFollowUp: async () => void calls.push("followUp"),
     } as unknown as Supervisor;
-    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
-    const msg = (text: string, ts: string, thread_ts?: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, ...(thread_ts ? { thread_ts } : {}) });
+    const worker = new Worker({
+      slack: new SlackAdapter(t),
+      supervisor,
+      store,
+      workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")),
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: () => {},
+    });
+    const msg = (text: string, ts: string, thread_ts?: string) => ({
+      channel: "C0000001",
+      channel_type: "channel",
+      user: OWNER,
+      text,
+      ts,
+      ...(thread_ts ? { thread_ts } : {}),
+    });
     // Two tags in one thread at once.
     await Promise.all([
       worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> first", "1700000000.000002", "1700000000.000001")] }),
@@ -356,8 +585,19 @@ describe("Worker", () => {
         events.push("started");
       },
     } as unknown as Supervisor;
-    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
-    const done = worker.handle({ id: "r", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi there", ts: "1700000000.000001" }] }, () => events.push("saved"));
+    const worker = new Worker({
+      slack: new SlackAdapter(t),
+      supervisor,
+      store,
+      workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")),
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: () => {},
+    });
+    const done = worker.handle(
+      { id: "r", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi there", ts: "1700000000.000001" }] },
+      () => events.push("saved"),
+    );
     await new Promise((r) => setTimeout(r, 30));
     expect(events).toEqual(["saved", "created"]);
     release();
@@ -373,7 +613,17 @@ describe("Worker", () => {
     const supervisor = {
       // Like the real one: the row is created under the batch's thread, then onCreated.
       submitNew: async (input: { channel: string; threadTs: string; onCreated?: (row: unknown) => void }) => {
-        const row = store.create({ id: `q${calls.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "dm", channelName: null, permalink: null, status: "running" });
+        const row = store.create({
+          id: `q${calls.length}`,
+          channel: input.channel,
+          threadTs: input.threadTs,
+          requesterId: OWNER,
+          requesterName: "Priya",
+          channelKind: "dm",
+          channelName: null,
+          permalink: null,
+          status: "running",
+        });
         input.onCreated?.(row);
         calls.push("new");
       },
@@ -381,12 +631,38 @@ describe("Worker", () => {
     } as unknown as Supervisor;
     const workspace = mkdtempSync(path.join(os.tmpdir(), "slacko-w-"));
     // A fresh Worker on the same database: the process restarted, so nothing is remembered in memory.
-    const run = () => new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace, botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {}, dmSessionMs: 30 * 60_000, now: () => now });
+    const run = () =>
+      new Worker({
+        slack: new SlackAdapter(t),
+        supervisor,
+        store,
+        workspace,
+        botName: "Slacko",
+        identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+        log: () => {},
+        dmSessionMs: 30 * 60_000,
+        now: () => now,
+      });
     const msg = (text: string, ts: string, extra = {}) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, ...extra });
     const burst = { id: "burst", trigger: "mention" as const, messages: [msg("<@U0BOT001> one", "1700000000.000001"), msg("two", "1700000000.000002")] };
     const reply = { id: "reply", trigger: "mention" as const, messages: [msg("<@U0BOT001> fix it", "1700000001.000002", { thread_ts: "1700000001.000001" })] };
-    const dm = { id: "dm", trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "and the footer", ts: "1700000002.000001" }] };
-    store.create({ id: "d1", channel: "D0000001", threadTs: "1700000000.000009", requesterId: OWNER, requesterName: "Priya", channelKind: "dm", channelName: null, permalink: null, status: "done", topLevel: 1 });
+    const dm = {
+      id: "dm",
+      trigger: "dm" as const,
+      messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "and the footer", ts: "1700000002.000001" }],
+    };
+    store.create({
+      id: "d1",
+      channel: "D0000001",
+      threadTs: "1700000000.000009",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      status: "done",
+      topLevel: 1,
+    });
     for (const req of [burst, reply, dm]) await run().handle(req, () => {});
     expect(calls).toEqual(["new", "new", "followUp"]);
     // Restarted, and the relay resends all three: each is acknowledged, none handled again.
@@ -396,7 +672,11 @@ describe("Worker", () => {
     expect(calls).toEqual(["new", "new", "followUp"]);
     expect(t.calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
     // A standalone worker's ids (local-1, …) start again each run: never treated as seen.
-    const local = { id: "local-1", trigger: "dm" as const, messages: [{ channel: "D0000002", channel_type: "im", user: OWNER, text: "hi", ts: "1700000003.000001" }] };
+    const local = {
+      id: "local-1",
+      trigger: "dm" as const,
+      messages: [{ channel: "D0000002", channel_type: "im", user: OWNER, text: "hi", ts: "1700000003.000001" }],
+    };
     await run().handle(local);
     now += 31 * 60_000;
     await run().handle({ ...local, messages: [{ ...local.messages[0]!, ts: "1700000004.000001" }] });
@@ -406,7 +686,17 @@ describe("Worker", () => {
   it("a lone stop in a thread acts at once, without waiting behind a slow pickup there", async () => {
     const t = new FakeTransport();
     const store = new Store(":memory:");
-    store.create({ id: "q1", channel: "C0000001", threadTs: "1700000000.000001", requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "running" });
+    store.create({
+      id: "q1",
+      channel: "C0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "running",
+    });
     const calls: string[] = [];
     let release!: () => void;
     const supervisor = {
@@ -414,7 +704,15 @@ describe("Worker", () => {
       submitFollowUp: () => new Promise<void>((r) => (release = () => (calls.push("followUp"), r()))),
       stop: async () => void calls.push("stop"),
     } as unknown as Supervisor;
-    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const worker = new Worker({
+      slack: new SlackAdapter(t),
+      supervisor,
+      store,
+      workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")),
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: () => {},
+    });
     const msg = (text: string, ts: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, thread_ts: "1700000000.000001" });
     const slow = worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> what does the footer do?", "1700000000.000002")] });
     await new Promise((r) => setTimeout(r, 20));
@@ -433,12 +731,30 @@ describe("Worker", () => {
     const supervisor = {
       submitNew: async (input: { channel: string; threadTs: string }) => {
         await new Promise<void>((r) => (release = r));
-        store.create({ id: "q1", channel: input.channel, threadTs: input.threadTs, requesterId: OWNER, requesterName: "Priya", channelKind: "channel", channelName: null, permalink: null, status: "running" });
+        store.create({
+          id: "q1",
+          channel: input.channel,
+          threadTs: input.threadTs,
+          requesterId: OWNER,
+          requesterName: "Priya",
+          channelKind: "channel",
+          channelName: null,
+          permalink: null,
+          status: "running",
+        });
         calls.push("new");
       },
       stop: async (row: { id: string }) => void calls.push(`stop ${row.id}`),
     } as unknown as Supervisor;
-    const worker = new Worker({ slack: new SlackAdapter(t), supervisor, store, workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")), botName: "Slacko", identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }), log: () => {} });
+    const worker = new Worker({
+      slack: new SlackAdapter(t),
+      supervisor,
+      store,
+      workspace: mkdtempSync(path.join(os.tmpdir(), "slacko-w-")),
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: () => {},
+    });
     const msg = (text: string, ts: string) => ({ channel: "C0000001", channel_type: "channel", user: OWNER, text, ts, thread_ts: "1700000000.000001" });
     const first = worker.handle({ id: "a", trigger: "mention", messages: [msg("<@U0BOT001> fix the footer", "1700000000.000002")] });
     await new Promise((r) => setTimeout(r, 20));
@@ -462,7 +778,11 @@ describe("Worker", () => {
       identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
       log: () => {},
     });
-    const req = (id: string, ts: string) => ({ id, trigger: "dm" as const, messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi", ts }] });
+    const req = (id: string, ts: string) => ({
+      id,
+      trigger: "dm" as const,
+      messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi", ts }],
+    });
     void slow.handle(req("a", "1700000000.000001"));
     let settled = false;
     const waiting = slow.settle(5000).then(() => (settled = true));
@@ -495,7 +815,11 @@ describe("Worker", () => {
       identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
       log: () => {},
     });
-    await broken.handle({ id: "r", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi there", ts: "1700000000.000001" }] });
+    await broken.handle({
+      id: "r",
+      trigger: "dm",
+      messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi there", ts: "1700000000.000001" }],
+    });
     expect(t.calls.filter((c) => c.method === "chat.postMessage").at(-1)!.args.text).toContain("haven't started on it");
   });
 });
@@ -623,7 +947,15 @@ describe("relay client connection handling", () => {
     });
     const port = (wss.address() as AddressInfo).port;
     const got: string[] = [];
-    const client = new RelayClient({ url: `ws://127.0.0.1:${port}`, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: (r) => got.push(r.id), log: () => {}, deadAfterMs: 200 });
+    const client = new RelayClient({
+      url: `ws://127.0.0.1:${port}`,
+      key: "k".repeat(43),
+      onHello: () => {},
+      onPairCode: () => {},
+      onRequest: (r) => got.push(r.id),
+      log: () => {},
+      deadAfterMs: 200,
+    });
     client.start();
     try {
       const end = Date.now() + 5000;
@@ -719,7 +1051,14 @@ describe("relay client connection handling", () => {
     });
     const port = (wss.address() as AddressInfo).port;
     const got: string[] = [];
-    const client = new RelayClient({ url: `ws://127.0.0.1:${port}`, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: (r) => void got.push(r.id), log: () => {} });
+    const client = new RelayClient({
+      url: `ws://127.0.0.1:${port}`,
+      key: "k".repeat(43),
+      onHello: () => {},
+      onPairCode: () => {},
+      onRequest: (r) => void got.push(r.id),
+      log: () => {},
+    });
     client.start();
     const settle = () => new Promise((r) => setTimeout(r, 50));
     try {
@@ -752,7 +1091,14 @@ describe("relay client connection handling", () => {
     });
     const port = (wss.address() as AddressInfo).port;
     let hello = false;
-    const client = new RelayClient({ url: `ws://127.0.0.1:${port}`, key: "k".repeat(43), onHello: () => (hello = true), onPairCode: () => {}, onRequest: () => {}, log: () => {} });
+    const client = new RelayClient({
+      url: `ws://127.0.0.1:${port}`,
+      key: "k".repeat(43),
+      onHello: () => (hello = true),
+      onPairCode: () => {},
+      onRequest: () => {},
+      log: () => {},
+    });
     client.start();
     try {
       const end = Date.now() + 2000;
@@ -782,10 +1128,20 @@ describe("relay client protocol revision", () => {
   }
 
   it("sends its revision, and stops (without a pairing hint) on a relay older than it accepts", async () => {
-    const relay = await fakeRelay((ws) => ws.send(JSON.stringify({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" }, protocol: PROTOCOL.accepts - 1 })));
+    const relay = await fakeRelay((ws) =>
+      ws.send(JSON.stringify({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" }, protocol: PROTOCOL.accepts - 1 })),
+    );
     const fatal: Array<[string, boolean]> = [];
     let hellos = 0;
-    const client = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => hellos++, onPairCode: () => {}, onRequest: () => {}, onFatal: (why, pairAgain) => fatal.push([why, pairAgain]), log: () => {} });
+    const client = new RelayClient({
+      url: relay.url,
+      key: "k".repeat(43),
+      onHello: () => hellos++,
+      onPairCode: () => {},
+      onRequest: () => {},
+      onFatal: (why, pairAgain) => fatal.push([why, pairAgain]),
+      log: () => {},
+    });
     client.start();
     try {
       const end = Date.now() + 3000;
@@ -821,7 +1177,15 @@ describe("relay client protocol revision", () => {
   it("stops without reconnecting when the relay closes it as outdated", async () => {
     const relay = await fakeRelay((ws) => ws.close(CLOSE.outdated, "protocol 1 is too old; this relay accepts 2 and up"));
     const fatal: Array<[string, boolean]> = [];
-    const client = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: () => {}, onFatal: (why, pairAgain) => fatal.push([why, pairAgain]), log: () => {} });
+    const client = new RelayClient({
+      url: relay.url,
+      key: "k".repeat(43),
+      onHello: () => {},
+      onPairCode: () => {},
+      onRequest: () => {},
+      onFatal: (why, pairAgain) => fatal.push([why, pairAgain]),
+      log: () => {},
+    });
     client.start();
     try {
       const end = Date.now() + 3000;
@@ -843,7 +1207,15 @@ describe("relay client handshake", () => {
     const server = createNetServer((s) => void sockets.push(s));
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const port = (server.address() as AddressInfo).port;
-    const client = new RelayClient({ url: `ws://127.0.0.1:${port}`, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: () => {}, log: () => {}, handshakeTimeoutMs: 100 });
+    const client = new RelayClient({
+      url: `ws://127.0.0.1:${port}`,
+      key: "k".repeat(43),
+      onHello: () => {},
+      onPairCode: () => {},
+      onRequest: () => {},
+      log: () => {},
+      handshakeTimeoutMs: 100,
+    });
     client.start();
     try {
       // The first retry comes about 1 s after the first attempt times out.
@@ -862,7 +1234,16 @@ describe("Worker.onTurnButton", () => {
   it("passes the owner's own Stop to the supervisor with the turn it was made for", async () => {
     const stopped: string[] = [];
     const { worker, store, calls } = setup({ onStop: (row) => void stopped.push(row.id) });
-    const row = store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null });
+    const row = store.create({
+      id: "r1",
+      channel: "C0000001",
+      threadTs: "1.0",
+      requesterId: OWNER,
+      requesterName: "P",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+    });
     await worker.onTurnButton({ action: "run_stop", ref: `run:${row.id}:0`, channel: "C0000001", ts: "1.5" });
     expect(stopped).toEqual(["r1"]);
     expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 0] }]);
@@ -871,7 +1252,17 @@ describe("Worker.onTurnButton", () => {
   it("doesn't pause GitHub's fixes for a Stop from an earlier turn, and still lets the supervisor say so", async () => {
     const stopped: string[] = [];
     const { worker, store, calls } = setup({ onStop: (row) => void stopped.push(row.id) });
-    store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null, turns: 2 });
+    store.create({
+      id: "r1",
+      channel: "C0000001",
+      threadTs: "1.0",
+      requesterId: OWNER,
+      requesterName: "P",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      turns: 2,
+    });
     await worker.onTurnButton({ action: "run_stop", ref: "run:r1:1", channel: "C0000001" });
     expect(stopped).toEqual([]);
     expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 1] }]);
@@ -879,16 +1270,47 @@ describe("Worker.onTurnButton", () => {
 
   it("treats a Stop made before turns were tracked (run:<id>) as the current turn, and routes Retry", async () => {
     const { worker, store, calls } = setup();
-    store.create({ id: "r1", channel: "C0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null, turns: 3 });
+    store.create({
+      id: "r1",
+      channel: "C0000001",
+      threadTs: "1.0",
+      requesterId: OWNER,
+      requesterName: "P",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      turns: 3,
+    });
     await worker.onTurnButton({ action: "run_stop", ref: "run:r1" });
     await worker.onTurnButton({ action: "run_retry", ref: "retry:r1:3" });
-    expect(calls.map((c) => c.args.slice(1))).toEqual([["run", 3], ["retry", 3]]);
+    expect(calls.map((c) => c.args.slice(1))).toEqual([
+      ["run", 3],
+      ["retry", 3],
+    ]);
   });
 
   it("ignores someone else's request, another channel, a mismatched or bad ref", async () => {
     const { worker, store, calls } = setup();
-    store.create({ id: "theirs", channel: "C0000001", threadTs: "1.0", requesterId: "U0000009", requesterName: "B", channelKind: "channel", channelName: null, permalink: null });
-    store.create({ id: "r1", channel: "C0000001", threadTs: "2.0", requesterId: OWNER, requesterName: "P", channelKind: "channel", channelName: null, permalink: null });
+    store.create({
+      id: "theirs",
+      channel: "C0000001",
+      threadTs: "1.0",
+      requesterId: "U0000009",
+      requesterName: "B",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+    });
+    store.create({
+      id: "r1",
+      channel: "C0000001",
+      threadTs: "2.0",
+      requesterId: OWNER,
+      requesterName: "P",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+    });
     await worker.onTurnButton({ action: "run_stop", ref: "run:theirs:0" });
     await worker.onTurnButton({ action: "run_stop", ref: "run:r1:0", channel: "C0000002" });
     await worker.onTurnButton({ action: "run_stop", ref: "gh:r1:7" });
@@ -902,11 +1324,23 @@ describe("DM usage", () => {
   it("`usage` reports this worker's own turns by model, unknown tokens as unknown, and starts nothing", async () => {
     let now = 100 * 24 * 3600_000;
     const { t, worker, store, calls } = setup({ now: () => now });
-    store.recordTurn({ requestId: "a", turn: 1, model: "claude-opus-5-5", durationMs: 30 * 60_000, inputTokens: 12_000, cacheReadTokens: 400_000, outputTokens: 3_000 });
+    store.recordTurn({
+      requestId: "a",
+      turn: 1,
+      model: "claude-opus-5-5",
+      durationMs: 30 * 60_000,
+      inputTokens: 12_000,
+      cacheReadTokens: 400_000,
+      outputTokens: 3_000,
+    });
     store.recordTurn({ requestId: "a", turn: 2, model: "claude-opus-5-5", durationMs: 30 * 60_000 });
     now += 10 * 24 * 3600_000;
     store.recordTurn({ requestId: "b", turn: 1, model: "gpt-6.2-sol", durationMs: 5 * 60_000 });
-    await worker.handle({ id: "u", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "usage", ts: "1700000000.000001" }] });
+    await worker.handle({
+      id: "u",
+      trigger: "dm",
+      messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "usage", ts: "1700000000.000001" }],
+    });
     expect(calls).toEqual([]);
     expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).toBe(
       [
@@ -922,8 +1356,16 @@ describe("DM usage", () => {
 
   it("only in a DM, and only on its own", async () => {
     const { worker, calls } = setup();
-    await worker.handle({ id: "u", trigger: "mention", messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> usage", ts: "1700000000.000001" }] });
-    await worker.handle({ id: "v", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "usage of the API in prod?", ts: "1700000001.000001" }] });
+    await worker.handle({
+      id: "u",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> usage", ts: "1700000000.000001" }],
+    });
+    await worker.handle({
+      id: "v",
+      trigger: "dm",
+      messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "usage of the API in prod?", ts: "1700000001.000001" }],
+    });
     expect(calls.map((c) => c.kind)).toEqual(["new", "new"]);
   });
 });
@@ -934,7 +1376,17 @@ describe("DM fresh start", () => {
   it("`new` ends the DM conversation in progress, so the next message starts a new agent thread", async () => {
     let now = 1_000_000;
     const { t, worker, store, calls } = setup({ dmSessionMs: 30 * 60_000, now: () => now });
-    store.create({ id: "chat", channel: "D0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "dm", channelName: null, permalink: null, status: "done" });
+    store.create({
+      id: "chat",
+      channel: "D0000001",
+      threadTs: "1.0",
+      requesterId: OWNER,
+      requesterName: "P",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      status: "done",
+    });
     await worker.handle(dm("new", "1700000001.000001"));
     expect(store.get("chat")!.sessionClosed).toBe(1);
     expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).toContain("Fresh start");
@@ -945,7 +1397,17 @@ describe("DM fresh start", () => {
 
   it("only on its own, at the top level of a DM: 'new feature for X' is a request", async () => {
     const { worker, store, calls } = setup({ dmSessionMs: 30 * 60_000 });
-    store.create({ id: "chat", channel: "D0000001", threadTs: "1.0", requesterId: OWNER, requesterName: "P", channelKind: "dm", channelName: null, permalink: null, status: "done" });
+    store.create({
+      id: "chat",
+      channel: "D0000001",
+      threadTs: "1.0",
+      requesterId: OWNER,
+      requesterName: "P",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      status: "done",
+    });
     await worker.handle(dm("new feature for the footer", "1700000003.000001"));
     expect(store.get("chat")!.sessionClosed).toBe(0);
     expect(calls.map((c) => c.kind)).toEqual(["followUp"]);
@@ -1010,7 +1472,10 @@ describe("SlackAdapter.conversation", () => {
       if (method === "conversations.history") return { messages: [{ ts: "1700000001.000000", user: OWNER, text: "recent" }], has_more: true };
       // A thread of over 1000 replies: every page says there's another.
       pages++;
-      return { messages: Array.from({ length: 200 }, (_, i) => ({ ts: `1700000000.${String(pages * 1000 + i).padStart(6, "0")}`, user: OWNER, text: "x" })), response_metadata: { next_cursor: "more" } };
+      return {
+        messages: Array.from({ length: 200 }, (_, i) => ({ ts: `1700000000.${String(pages * 1000 + i).padStart(6, "0")}`, user: OWNER, text: "x" })),
+        response_metadata: { next_cursor: "more" },
+      };
     };
     const slack = new SlackAdapter(t);
     expect(await slack.conversation("C1", "1700000009.000000", null, "Slacko")).toEqual({ chat: [], files: [], history: "unavailable" });
@@ -1030,7 +1495,11 @@ describe("logRateLimits", () => {
     try {
       const client = new EventEmitter();
       const logs: string[] = [];
-      logRateLimits(client as never, (m) => logs.push(m), () => Date.now());
+      logRateLimits(
+        client as never,
+        (m) => logs.push(m),
+        () => Date.now(),
+      );
       client.emit("rate_limited", 30, { url: "https://slack.com/api/conversations.history" });
       vi.advanceTimersByTime(10_000);
       // A second limit during the wait, ending later: the end moves, and is logged once.
@@ -1059,7 +1528,16 @@ describe("run reports from the store (protocol 4)", () => {
     let now = 1_000_000;
     const store = new Store(":memory:", () => now);
     const make = (id: string, status: "running" | "done" | "queued", patch: Record<string, unknown> = {}) => {
-      store.create({ id, channel: "C0000001", threadTs: `100.${id}`, requesterId: "U1", requesterName: "Priya", channelKind: "channel", channelName: "general", permalink: "https://x.slack.com/archives/C0000001/p1" });
+      store.create({
+        id,
+        channel: "C0000001",
+        threadTs: `100.${id}`,
+        requesterId: "U1",
+        requesterName: "Priya",
+        channelKind: "channel",
+        channelName: "general",
+        permalink: "https://x.slack.com/archives/C0000001/p1",
+      });
       store.update(id, { status, requestText: "secret plans", ...patch } as never);
     };
     make("old", "done");
@@ -1069,7 +1547,17 @@ describe("run reports from the store (protocol 4)", () => {
     make("fresh", "done", { statusMsgTs: "1700000000.000300" });
     const runs = store.runReports(now - 86_400_000);
     expect(runs.map((r) => r.id).sort()).toEqual(["fresh", "jira", "live"]);
-    expect(runs.find((r) => r.id === "live")).toEqual({ id: "live", status: "running", source: "slack", channel: "C0000001", updatedAt: now, turns: 2, statusTs: "1700000000.000100", startedAt: now - 5000, link: "https://x.slack.com/archives/C0000001/p1" });
+    expect(runs.find((r) => r.id === "live")).toEqual({
+      id: "live",
+      status: "running",
+      source: "slack",
+      channel: "C0000001",
+      updatedAt: now,
+      turns: 2,
+      statusTs: "1700000000.000100",
+      startedAt: now - 5000,
+      link: "https://x.slack.com/archives/C0000001/p1",
+    });
     expect(runs.find((r) => r.id === "jira")).toMatchObject({ source: "jira", statusTs: "1700000000.000200" });
     // A finished request's old status line isn't offered for the relay to edit.
     expect(runs.find((r) => r.id === "fresh")!.statusTs).toBeUndefined();

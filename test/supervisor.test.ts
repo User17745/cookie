@@ -213,7 +213,9 @@ describe("Supervisor", () => {
     secret = "Customer email";
     await sup.tick();
     expect(slack.posts).toHaveLength(1);
-    expect(slack.last()).toBe("<@U1> 🔒 I need a private detail from you: *Customer email*. To keep it safe it doesn't go through Slack: <https://app.t3.codes/t1|enter it in T3 Code> on your computer or phone.");
+    expect(slack.last()).toBe(
+      "<@U1> 🔒 I need a private detail from you: *Customer email*. To keep it safe it doesn't go through Slack: <https://app.t3.codes/t1|enter it in T3 Code> on your computer or phone.",
+    );
     await sup.tick();
     expect(slack.posts).toHaveLength(1); // once per turn
   });
@@ -222,7 +224,9 @@ describe("Supervisor", () => {
     await sup.submitNew(input());
     t3.view = { ...t3.view, pendingRequestCount: 1, link: "https://app.t3.codes/t1" };
     await sup.tick();
-    expect(slack.last()).toBe("<@U1> ✋ I need something from you before I can carry on. <https://app.t3.codes/t1|Open it in T3 Code> on your computer or phone to answer.");
+    expect(slack.last()).toBe(
+      "<@U1> ✋ I need something from you before I can carry on. <https://app.t3.codes/t1|Open it in T3 Code> on your computer or phone to answer.",
+    );
   });
 
   it("doesn't ask the owner for anything while the thread only waits on its own background agents", async () => {
@@ -280,7 +284,9 @@ describe("Supervisor", () => {
 
   it("tells the agent, in the owner's voice, which attached files didn't come through", async () => {
     await sup.submitNew(input({ messages: ["see the logs"], missed: "`a.log` (over 50 MB)" }));
-    expect(t3.started[0]!.prompt).toContain("For you:\nsee the logs\n\nThese files I attached didn't come through: `a.log` (over 50 MB). Ask me if you need them.");
+    expect(t3.started[0]!.prompt).toContain(
+      "For you:\nsee the logs\n\nThese files I attached didn't come through: `a.log` (over 50 MB). Ask me if you need them.",
+    );
   });
 
   it("makes the outputs folder again for a later turn if it was cleaned up", async () => {
@@ -313,13 +319,24 @@ describe("Supervisor", () => {
     );
     await sup.tick();
     expect(slack.uploads[0]!.map((f) => path.basename(f.path))).toEqual(["after.png"]);
-    expect(slack.last()).toBe("I couldn't attach `before.png` (not found), `hosts` (outside the outputs folder) here. They're in the outputs folder on your machine.");
+    expect(slack.last()).toBe(
+      "I couldn't attach `before.png` (not found), `hosts` (outside the outputs folder) here. They're in the outputs folder on your machine.",
+    );
   });
 
   it("says so when Slack refuses the upload, and still hands the files on (Jira attaches them)", async () => {
     let seen: string[] = [];
     sup = new Supervisor({
-      config: { botName: "Cookie", workspace, maxConcurrentRuns: 5, heartbeatMs: 180_000, longRunNoticeMs: 45 * 60_000, statusDelayMs: STATUS_DELAY, agent: { provider: "claudeAgent", model: "m" }, draftFollowUpMs: 4 * 3600_000 },
+      config: {
+        botName: "Cookie",
+        workspace,
+        maxConcurrentRuns: 5,
+        heartbeatMs: 180_000,
+        longRunNoticeMs: 45 * 60_000,
+        statusDelayMs: STATUS_DELAY,
+        agent: { provider: "claudeAgent", model: "m" },
+        draftFollowUpMs: 4 * 3600_000,
+      },
       store,
       t3,
       slack,
@@ -424,7 +441,9 @@ describe("Supervisor", () => {
       await sup.submitNew(input());
       t3.showError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
       for (let i = 0; i < 5; i++) await sup.tick();
-      expect(slack.last()).toBe("<@U1> ⚠️ I can't reach T3 Code right now, so I can't see how this is going. The agent is probably still working. I'll carry on once I can reach it.");
+      expect(slack.last()).toBe(
+        "<@U1> ⚠️ I can't reach T3 Code right now, so I can't see how this is going. The agent is probably still working. I'll carry on once I can reach it.",
+      );
     });
 
     it("fails once T3 Code has been out of reach for about half an hour", async () => {
@@ -556,7 +575,12 @@ describe("Supervisor", () => {
   });
 
   describe("status line buttons", () => {
-    const stop = { action: "run_stop", label: "⏹️ Stop", ref: "", confirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" } };
+    const stop = {
+      action: "run_stop",
+      label: "⏹️ Stop",
+      ref: "",
+      confirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" },
+    };
 
     it("a running request's status line has Stop (asks first) and Open in T3", async () => {
       make(5, true);
@@ -604,7 +628,16 @@ describe("Supervisor", () => {
 
     it("no Retry button for a relay too old to know it (it would refuse the whole post)", async () => {
       sup = new Supervisor({
-        config: { botName: "Cookie", workspace, maxConcurrentRuns: 5, heartbeatMs: 180_000, longRunNoticeMs: 45 * 60_000, statusDelayMs: STATUS_DELAY, agent: { provider: "claudeAgent", model: "m" }, draftFollowUpMs: 4 * 3600_000 },
+        config: {
+          botName: "Cookie",
+          workspace,
+          maxConcurrentRuns: 5,
+          heartbeatMs: 180_000,
+          longRunNoticeMs: 45 * 60_000,
+          statusDelayMs: STATUS_DELAY,
+          agent: { provider: "claudeAgent", model: "m" },
+          draftFollowUpMs: 4 * 3600_000,
+        },
         store,
         t3,
         slack,
@@ -724,7 +757,11 @@ describe("Supervisor", () => {
 
   it("says plainly when a T3 run stops on the Claude usage limit", async () => {
     const row = await sup.submitNew(input());
-    t3.finish("run:1", "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later. (reset after 1h53m19s)", "error");
+    t3.finish(
+      "run:1",
+      "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later. (reset after 1h53m19s)",
+      "error",
+    );
     await sup.tick();
     expect(store.get(row.id)!.status).toBe("failed");
     expect(slack.last()).toBe("<@U1> ⚠️ Your Claude usage limit was reached, so I stopped. Reply `@cookie retry` once it resets.");
@@ -750,9 +787,7 @@ describe("Supervisor", () => {
   });
 
   it("answers a short top-level DM inline, and replies under that answer continue the conversation", async () => {
-    const row = await sup.submitNew(
-      input({ channel: "D1", channelKind: "dm", threadTs: "5.5", topLevel: true, messages: ["yo cook"] }),
-    );
+    const row = await sup.submitNew(input({ channel: "D1", channelKind: "dm", threadTs: "5.5", topLevel: true, messages: ["yo cook"] }));
     t3.finish("run:1", "Hey Priya! What's up?" + result({ status: "answered" }));
     await sup.tick();
 
@@ -833,7 +868,12 @@ describe("Supervisor", () => {
 
   it("answers a status question itself while the agent works, without queueing it", async () => {
     const row = await sup.submitNew(input());
-    t3.view = { ...t3.view, latestRunId: "run:1", activeRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: "Running the browser tests now." }] };
+    t3.view = {
+      ...t3.view,
+      latestRunId: "run:1",
+      activeRunId: "run:1",
+      messages: [{ role: "assistant", runId: "run:1", text: "Running the browser tests now." }],
+    };
     now += 7 * 60_000;
     await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["how are we doing?"]);
     expect(t3.sent).toEqual([]);
@@ -874,7 +914,13 @@ describe("Supervisor", () => {
         { role: "assistant", runId: r(1), text: "first" },
         // A run that ended unfinished (waiting for tests): a progress note, never posted.
         { role: "assistant", runId: r(2), text: "The e2e suite is running; I'll report when it finishes." },
-        { role: "assistant", runId: r(2), text: "PR is up with screenshots." + result({ status: "done", prUrl: "https://github.com/o/r/pull/9", media: [{ kind: "after", path: path.join(out, "after.png") }] }) },
+        {
+          role: "assistant",
+          runId: r(2),
+          text:
+            "PR is up with screenshots." +
+            result({ status: "done", prUrl: "https://github.com/o/r/pull/9", media: [{ kind: "after", path: path.join(out, "after.png") }] }),
+        },
         { role: "assistant", runId: r(3), text: "No worries, all done." + result({ status: "answered" }) },
       ],
     };
@@ -922,7 +968,12 @@ describe("Supervisor", () => {
 
   it("shows the agent's latest progress note in the heartbeat", async () => {
     await sup.submitNew(input());
-    t3.view = { ...t3.view, status: "running", latestRunId: "run:1", messages: [{ role: "assistant", runId: "run:1", text: "All checks green, running the code review." }] };
+    t3.view = {
+      ...t3.view,
+      status: "running",
+      latestRunId: "run:1",
+      messages: [{ role: "assistant", runId: "run:1", text: "All checks green, running the code review." }],
+    };
     now += 181_000;
     await sup.tick();
     expect(slack.last()).toBe("⏳ _All checks green, running the code review._ (3 min)");
@@ -968,7 +1019,10 @@ describe("Supervisor", () => {
     t3.view = { ...t3.view, messages: [{ role: "assistant", runId: "run:1", text: long }] };
     now += 60_000;
     await sup.tick();
-    const live = slack.last().split("\n")[0]!.replace(/^⏳ _|_ \(4 min\)$/g, "");
+    const live = slack
+      .last()
+      .split("\n")[0]!
+      .replace(/^⏳ _|_ \(4 min\)$/g, "");
     expect(live.endsWith("…")).toBe(true);
     expect(live.length).toBeLessThanOrEqual(300);
     // What's before the "…" is the note's own text, ending on a whole word.
@@ -1043,11 +1097,16 @@ describe("Supervisor", () => {
       ],
     };
     t3.askReply = "fetchFlow picks which MF Central flow the app uses; tests need the mock one.";
-    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["can you explain the fetchFlow bit?"], undefined, [{ who: "Bhanu", text: "same question" }]);
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["can you explain the fetchFlow bit?"], undefined, [
+      { who: "Bhanu", text: "same question" },
+    ]);
 
     expect(t3.sent).toEqual([]);
     expect(store.get(row.id)!.pendingTurns).toBe(1);
-    expect(slack.posts.at(-1)).toMatchObject({ text: "fetchFlow picks which MF Central flow the app uses; tests need the mock one.", footer: "claude-opus-5-5 · quick answer while I keep working" });
+    expect(slack.posts.at(-1)).toMatchObject({
+      text: "fetchFlow picks which MF Central flow the app uses; tests need the mock one.",
+      footer: "claude-opus-5-5 · quick answer while I keep working",
+    });
     const asked = t3.asked.at(-1)!;
     expect(asked.title).toBe("Cookie btw: can you explain the fetchFlow bit?");
     expect(asked.prompt).toContain("Agent: Decision for you: keep fetchFlow settable for test builds?");
@@ -1078,7 +1137,10 @@ describe("Supervisor", () => {
 
   it("follows up once on a draft that wasn't finalized", async () => {
     const row = await sup.submitNew(input());
-    t3.finish("run:1", "Made the button pulse gently, screenshots attached." + result({ status: "done", draft: true, repo: "retirement tool", branch: "slacko/cta-pulse" }));
+    t3.finish(
+      "run:1",
+      "Made the button pulse gently, screenshots attached." + result({ status: "done", draft: true, repo: "retirement tool", branch: "slacko/cta-pulse" }),
+    );
     await sup.tick();
     expect(store.get(row.id)!.draftAt).toBe(now);
     expect(slack.posts.some((p) => p.text.includes("ready for review"))).toBe(false);
@@ -1088,7 +1150,9 @@ describe("Supervisor", () => {
     expect(slack.posts.some((p) => p.text.includes("still waiting"))).toBe(false);
     now += 3600_000;
     await sup.tick();
-    expect(slack.last()).toBe("<@U1> the draft change (retirement tool · slacko/cta-pulse) is still waiting here. Want me to finalize it (full checks, then a PR), or keep iterating?");
+    expect(slack.last()).toBe(
+      "<@U1> the draft change (retirement tool · slacko/cta-pulse) is still waiting here. Want me to finalize it (full checks, then a PR), or keep iterating?",
+    );
     now += 5 * 3600_000;
     await sup.tick();
     expect(slack.posts.filter((p) => p.text.includes("still waiting"))).toHaveLength(1);
@@ -1513,7 +1577,14 @@ describe("Supervisor", () => {
       expect(p.threadTs).toBeNull();
       expect(p.text.length).toBeLessThanOrEqual(12_000);
     }
-    expect(words(slack.posts.slice(1).map((p) => p.text).join(" "))).toBe(words(long));
+    expect(
+      words(
+        slack.posts
+          .slice(1)
+          .map((p) => p.text)
+          .join(" "),
+      ),
+    ).toBe(words(long));
     expect(slack.posts.map((p) => !!p.footer)).toEqual([...slack.posts.slice(1).map(() => false), true]);
   });
 
@@ -1538,7 +1609,10 @@ describe("Supervisor", () => {
 
     // The earlier run's parts, then the latest run's answer.
     expect(slack.posts.at(-1)!.text).toBe("You're welcome.");
-    const parts = slack.posts.slice(slack.posts.findIndex((p) => p.text.startsWith("Section 1.")), -1);
+    const parts = slack.posts.slice(
+      slack.posts.findIndex((p) => p.text.startsWith("Section 1.")),
+      -1,
+    );
     expect(parts.length).toBeGreaterThan(2);
     for (const p of parts) expect(p.text.length).toBeLessThanOrEqual(12_000);
     expect(words(parts.map((p) => p.text).join(" "))).toBe(words(long));
@@ -1550,7 +1624,8 @@ describe("Supervisor", () => {
     const realPost = slack.post.bind(slack);
     slack.post = async (...args) => {
       // The shape @slack/web-api's WebAPIHTTPError has: a code of its own, no Slack `data.error`.
-      if (args[2] === "Done.") throw Object.assign(new Error("An HTTP protocol error occurred: statusCode = 503"), { code: "slack_webapi_http_error", statusCode: 503 });
+      if (args[2] === "Done.")
+        throw Object.assign(new Error("An HTTP protocol error occurred: statusCode = 503"), { code: "slack_webapi_http_error", statusCode: 503 });
       return realPost(...args);
     };
     await sup.tick();
@@ -1814,7 +1889,13 @@ describe("Supervisor", () => {
   it("shows a retried turn's first status line even when it reads like the stopped turn's last one", async () => {
     const row = await sup.submitNew(input());
     const note = (runId: string) => {
-      t3.view = { ...t3.view, status: "running", latestRunId: runId, activeRunId: runId, messages: [{ role: "assistant", runId, text: "Reading the ticket." }] };
+      t3.view = {
+        ...t3.view,
+        status: "running",
+        latestRunId: runId,
+        activeRunId: runId,
+        messages: [{ role: "assistant", runId, text: "Reading the ticket." }],
+      };
     };
     note("run:1");
     now += 30_000;
@@ -1931,12 +2012,23 @@ describe("splitBubbles", () => {
 });
 
 describe("isStatusQuestion", () => {
-  it.each(["how are we doing?", "Slacko, any update?", "status?", "how's it going", "ETA?", "still working on it?", "is it done yet?", "Where we at?", "where are we at", "what's the status?", "any luck?", "how much longer?", "How much time?", "nearly there?"])(
-    "status: %s",
-    (t) => expect(isStatusQuestion([t])).toBe(true),
-  );
-  it.each(["how are we doing on the signup numbers this week?", "make it lighter", "update the footer text to say hello"])(
-    "not status: %s",
-    (t) => expect(isStatusQuestion([t])).toBe(false),
+  it.each([
+    "how are we doing?",
+    "Slacko, any update?",
+    "status?",
+    "how's it going",
+    "ETA?",
+    "still working on it?",
+    "is it done yet?",
+    "Where we at?",
+    "where are we at",
+    "what's the status?",
+    "any luck?",
+    "how much longer?",
+    "How much time?",
+    "nearly there?",
+  ])("status: %s", (t) => expect(isStatusQuestion([t])).toBe(true));
+  it.each(["how are we doing on the signup numbers this week?", "make it lighter", "update the footer text to say hello"])("not status: %s", (t) =>
+    expect(isStatusQuestion([t])).toBe(false),
   );
 });

@@ -38,7 +38,16 @@ export function extractForwarded(attachments: unknown): Forwarded {
     const id = a.author_id ? ` (${a.author_id})` : "";
     const body = (a.text || a.fallback || "").trim();
     const fileNote = a.files?.length ? `\n> [${a.files.length} attached file${a.files.length > 1 ? "s" : ""}]` : "";
-    parts.push(`Forwarded message from ${who}${id}:\n${body ? body.split("\n").map((l) => `> ${l}`).join("\n") : "> (no text)"}${fileNote}`);
+    parts.push(
+      `Forwarded message from ${who}${id}:\n${
+        body
+          ? body
+              .split("\n")
+              .map((l) => `> ${l}`)
+              .join("\n")
+          : "> (no text)"
+      }${fileNote}`,
+    );
     if (Array.isArray(a.files)) files.push(...a.files);
   }
   return { text: parts.join("\n\n"), files };
@@ -75,5 +84,12 @@ export function parseMessageLinks(text: string): MessageLink[] {
 export function formatLinked(who: string, text: string, fileCount: number, label = "Linked message"): string {
   const body = text.trim();
   const fileNote = fileCount ? `\n> [${fileCount} attached file${fileCount > 1 ? "s" : ""}]` : "";
-  return `${label} from ${who}:\n${body ? body.split("\n").map((l) => `> ${l}`).join("\n") : "> (no text)"}${fileNote}`;
+  return `${label} from ${who}:\n${
+    body
+      ? body
+          .split("\n")
+          .map((l) => `> ${l}`)
+          .join("\n")
+      : "> (no text)"
+  }${fileNote}`;
 }

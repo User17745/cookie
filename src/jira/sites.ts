@@ -18,7 +18,9 @@ export interface JiraSitesDeps {
   store: Store;
   slack: Pick<JiraSlack, "post" | "publishHome">;
   widgets?: () => boolean;
-  otherWork?: () => { waiting: Array<{ text: string; widget?: Widget }>; running: Array<{ text: string; widget?: Widget }>; recent: Array<{ text: string; widget?: Widget }> } | undefined;
+  otherWork?: () =>
+    | { waiting: Array<{ text: string; widget?: Widget }>; running: Array<{ text: string; widget?: Widget }>; recent: Array<{ text: string; widget?: Widget }> }
+    | undefined;
   log?: (msg: string, extra?: unknown) => void;
 }
 
@@ -67,7 +69,14 @@ export class JiraSites {
     for (const b of this.bridges) if (await b.watches(project)) owners.push(b);
     if (owners.length === 1) return owners[0]!.startFromSlack(text, origin);
     if (!owners.length) return false;
-    await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.whichSite(m[2]!, owners.map((b) => b.profile)));
+    await this.#d.slack.post(
+      origin.channel,
+      origin.threadTs,
+      jiraLines.whichSite(
+        m[2]!,
+        owners.map((b) => b.profile),
+      ),
+    );
     return true;
   }
 
@@ -117,7 +126,9 @@ export function migrateOldJobs(store: Store, wanted: string[], found: string[], 
   if (!left.jobs && !left.state) return;
   const target = wanted.length === 1 ? wanted[0] : !wanted.length && found.length === 1 ? found[0] : undefined;
   if (!target) {
-    log(`jira: ${left.jobs} job(s) from before several sites were supported aren't tied to a profile yet. Set JIRA_PROFILE to the one profile you used then, restart once, and they're kept.`);
+    log(
+      `jira: ${left.jobs} job(s) from before several sites were supported aren't tied to a profile yet. Set JIRA_PROFILE to the one profile you used then, restart once, and they're kept.`,
+    );
     return;
   }
   const moved = store.migrateJira(target);

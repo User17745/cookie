@@ -83,7 +83,12 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
   if (Array.isArray(r.options) && result.questions?.length) {
     result.options = result.questions.map((_, i) => {
       const o = (r.options as unknown[])[i];
-      return Array.isArray(o) ? o.filter((c): c is string => typeof c === "string" && !!c.trim()).map((c) => c.trim().slice(0, 75)).slice(0, 20) : [];
+      return Array.isArray(o)
+        ? o
+            .filter((c): c is string => typeof c === "string" && !!c.trim())
+            .map((c) => c.trim().slice(0, 75))
+            .slice(0, 20)
+        : [];
     });
   }
   if (r.tests && typeof r.tests === "object") result.tests = r.tests as AgentResult["tests"];

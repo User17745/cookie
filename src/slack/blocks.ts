@@ -63,12 +63,14 @@ const WORD_JOINER = "⁠";
  * doesn't ping anyone.
  */
 export function defuseBroadcasts(text: string): string {
-  return text
-    .replace(/<!(here|channel|everyone)(?:\|[^>]*)?>/gi, (_m, word: string) => `@${WORD_JOINER}${word.toLowerCase()}`)
-    .replace(/<!subteam\^[A-Z0-9]+(?:\|@?([^>]*))?>/gi, (_m, name?: string) => `@${WORD_JOINER}${name || "group"}`)
-    // Slack leaves an @ straight after a letter, digit or underscore alone (x@here, _@here_), and
-    // converts it after anything else, a dot or a bracket included (checked 2026-11-30).
-    .replace(/(?<!\w)@(here|channel|everyone)\b/gi, `@${WORD_JOINER}$1`);
+  return (
+    text
+      .replace(/<!(here|channel|everyone)(?:\|[^>]*)?>/gi, (_m, word: string) => `@${WORD_JOINER}${word.toLowerCase()}`)
+      .replace(/<!subteam\^[A-Z0-9]+(?:\|@?([^>]*))?>/gi, (_m, name?: string) => `@${WORD_JOINER}${name || "group"}`)
+      // Slack leaves an @ straight after a letter, digit or underscore alone (x@here, _@here_), and
+      // converts it after anything else, a dot or a bracket included (checked 2026-11-30).
+      .replace(/(?<!\w)@(here|channel|everyone)\b/gi, `@${WORD_JOINER}$1`)
+  );
 }
 
 /** Slack's table block limits (docs.slack.dev, "Table block"). */
@@ -118,7 +120,9 @@ export function splitTables(text: string): Segment[] {
       let j = i + 2;
       while (j < lines.length && lines[j]!.trim().startsWith("|")) j++;
       const header = cells(line);
-      const align = cells(next).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left")) as Array<"left" | "center" | "right">;
+      const align = cells(next).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left")) as Array<
+        "left" | "center" | "right"
+      >;
       const body = lines.slice(i + 2, j).map(cells);
       const width = header.length;
       const rows = [header, ...body].map((r) => Array.from({ length: width }, (_, k) => plainCell(r[k] ?? "")));

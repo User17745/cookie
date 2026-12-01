@@ -74,9 +74,7 @@ function transcriptLines(ctx: PromptContext): string[] {
   const firstRecent = ctx.transcript.length - RECENT;
   return [
     ...(ctx.history === "partial" ? ["(Only the latest messages are here; there are earlier ones. If they matter, ask me.)"] : []),
-    ...ctx.transcript.map((m, i) =>
-      i >= firstRecent ? `${m.who}: ${m.text.trim()}` : `${m.who}: ${clip(m.text.replace(/\s+/g, " "), OLDER_CHARS)}`,
-    ),
+    ...ctx.transcript.map((m, i) => (i >= firstRecent ? `${m.who}: ${m.text.trim()}` : `${m.who}: ${clip(m.text.replace(/\s+/g, " "), OLDER_CHARS)}`)),
   ];
 }
 
@@ -122,15 +120,7 @@ export function footerLines(ctx: PromptContext): string[] {
 
 /** The first message in a new T3 thread. */
 export function buildInitialPrompt(ctx: PromptContext): string {
-  return [
-    "Here's my slack chat transcript:",
-    ...transcriptLines(ctx),
-    "",
-    "For you:",
-    ...forYouLines(ctx),
-    "",
-    ...footerLines(ctx),
-  ].join("\n");
+  return ["Here's my slack chat transcript:", ...transcriptLines(ctx), "", "For you:", ...forYouLines(ctx), "", ...footerLines(ctx)].join("\n");
 }
 
 /** A follow-up (same Slack thread, or the next message of a DM conversation): only the new messages, in the same T3 thread. */
@@ -166,12 +156,10 @@ export const BTW_QUEUE = "QUEUE";
  * (reply QUEUE) and goes to the busy agent as its next turn.
  */
 export function buildBtwPrompt(ctx: BtwContext): string {
-  const items = ctx.history
-    .filter((m) => m.text.trim())
-    .map((m) => `${m.role === "user" ? "Prompt" : "Agent"}: ${m.text.trim().slice(0, BTW_ITEM_CHARS)}`);
+  const items = ctx.history.filter((m) => m.text.trim()).map((m) => `${m.role === "user" ? "Prompt" : "Agent"}: ${m.text.trim().slice(0, BTW_ITEM_CHARS)}`);
   while (items.length > 1 && items.join("\n\n").length > BTW_HISTORY_CHARS) items.shift();
   return [
-    "A quick side question from Slack (a \"btw\"). Another agent is busy on this request in a different T3 thread. Its conversation is below. Don't interrupt or redo its work.",
+    'A quick side question from Slack (a "btw"). Another agent is busy on this request in a different T3 thread. Its conversation is below. Don\'t interrupt or redo its work.',
     "",
     "- If the message is a question you can answer from that conversation, or by quickly reading files, answer it. Keep it short, in plain Slack formatting, and start with the answer.",
     "- Read only: don't edit files, run builds or tests, commit, push, or change anything.",

@@ -53,7 +53,10 @@ describe("prompts", () => {
     channelName: "dev",
     outputsDir: "/tmp/out",
     messages: ["fix the build"],
-    transcript: [{ who: "Priya (U2)", text: "x".repeat(900) }, { who: "Abhishek (U1)", text: "fix the build" }],
+    transcript: [
+      { who: "Priya (U2)", text: "x".repeat(900) },
+      { who: "Abhishek (U1)", text: "fix the build" },
+    ],
     redacted: true,
     secretForm: true,
   };
@@ -111,10 +114,7 @@ describe("migrateOldInstall", () => {
     fs.writeFileSync(path.join(old, "key"), "secret-key");
     fs.writeFileSync(path.join(old, "workspace", `${OLD_SLUG}.db`), "db");
     fs.writeFileSync(path.join(old, "workspace", `${OLD_SLUG}.db-wal`), "wal");
-    fs.writeFileSync(
-      path.join(old, ".env"),
-      `RELAY_URL=https://r\nSLACKO_WORKSPACE=${path.join(old, "workspace")}\nSLACKO_EMOJI=slacko\nT3_BIN=/t3\n`,
-    );
+    fs.writeFileSync(path.join(old, ".env"), `RELAY_URL=https://r\nSLACKO_WORKSPACE=${path.join(old, "workspace")}\nSLACKO_EMOJI=slacko\nT3_BIN=/t3\n`);
     const plist = path.join(home, "Library", "LaunchAgents", `${OLD_SERVICE_LABEL}.plist`);
     fs.mkdirSync(path.dirname(plist), { recursive: true });
     fs.writeFileSync(plist, "<plist/>");
@@ -130,12 +130,23 @@ describe("migrateOldInstall", () => {
     const home = temp();
     const { old, plist } = oldInstall(home);
     const r = runner();
-    const out = await migrateOldInstall({ home, platform: "darwin", appDir: path.join(old, "app"), dry: false, log: () => {}, act: r.act, exec: r.exec, uid: 501 });
+    const out = await migrateOldInstall({
+      home,
+      platform: "darwin",
+      appDir: path.join(old, "app"),
+      dry: false,
+      log: () => {},
+      act: r.act,
+      exec: r.exec,
+      uid: 501,
+    });
     const neu = path.join(home, `.${SLUG}`);
     expect(out).toEqual({ appDir: path.join(neu, "app") });
     expect(fs.existsSync(old)).toBe(false);
     expect(fs.readFileSync(path.join(neu, "key"), "utf8")).toBe("secret-key");
-    expect(fs.readFileSync(path.join(neu, ".env"), "utf8")).toBe(`RELAY_URL=https://r\nWORKER_WORKSPACE=${path.join(neu, "workspace")}\nBOT_EMOJI=slacko\nT3_BIN=/t3\n`);
+    expect(fs.readFileSync(path.join(neu, ".env"), "utf8")).toBe(
+      `RELAY_URL=https://r\nWORKER_WORKSPACE=${path.join(neu, "workspace")}\nBOT_EMOJI=slacko\nT3_BIN=/t3\n`,
+    );
     expect(fs.readdirSync(path.join(neu, "workspace")).sort()).toEqual([`${SLUG}.db`, `${SLUG}.db-wal`]);
     expect(r.calls).toContain(`launchctl bootout gui/501/${OLD_SERVICE_LABEL}`);
     expect(fs.existsSync(plist)).toBe(false);
@@ -144,10 +155,14 @@ describe("migrateOldInstall", () => {
   it("does nothing when there's no old install, or the new home already exists", async () => {
     const home = temp();
     const r = runner();
-    expect(await migrateOldInstall({ home, platform: "darwin", appDir: "/app", dry: false, log: () => {}, act: r.act, exec: r.exec })).toEqual({ appDir: "/app" });
+    expect(await migrateOldInstall({ home, platform: "darwin", appDir: "/app", dry: false, log: () => {}, act: r.act, exec: r.exec })).toEqual({
+      appDir: "/app",
+    });
     const { old } = oldInstall(home);
     fs.mkdirSync(path.join(home, `.${SLUG}`));
-    expect(await migrateOldInstall({ home, platform: "darwin", appDir: "/app", dry: false, log: () => {}, act: r.act, exec: r.exec })).toEqual({ appDir: "/app" });
+    expect(await migrateOldInstall({ home, platform: "darwin", appDir: "/app", dry: false, log: () => {}, act: r.act, exec: r.exec })).toEqual({
+      appDir: "/app",
+    });
     expect(fs.existsSync(old)).toBe(true);
     expect(r.calls).toEqual([]);
   });
@@ -157,7 +172,17 @@ describe("migrateOldInstall", () => {
     const { old } = oldInstall(home);
     const logs: string[] = [];
     const ok = { code: 0, stdout: "", stderr: "" };
-    await install({ home, platform: "darwin", argv: ["--yes", "--dry-run", "--no-skills"], run: async () => ok, log: (l: string) => void logs.push(l), nodePath: "/n", nodeVersion: "v24.1.0", appDir: path.join(old, "app"), uid: 501 });
+    await install({
+      home,
+      platform: "darwin",
+      argv: ["--yes", "--dry-run", "--no-skills"],
+      run: async () => ok,
+      log: (l: string) => void logs.push(l),
+      nodePath: "/n",
+      nodeVersion: "v24.1.0",
+      appDir: path.join(old, "app"),
+      uid: 501,
+    });
     expect(logs).toContain(`  workspace: ${path.join(old, "workspace")}`);
   });
 
@@ -165,7 +190,15 @@ describe("migrateOldInstall", () => {
     const home = temp();
     const { old, plist } = oldInstall(home);
     const r = runner();
-    const out = await migrateOldInstall({ home, platform: "darwin", appDir: path.join(old, "app"), dry: true, log: () => {}, act: async () => ({ code: 0, stdout: "", stderr: "" }), exec: r.exec });
+    const out = await migrateOldInstall({
+      home,
+      platform: "darwin",
+      appDir: path.join(old, "app"),
+      dry: true,
+      log: () => {},
+      act: async () => ({ code: 0, stdout: "", stderr: "" }),
+      exec: r.exec,
+    });
     expect(out?.appDir).toBe(path.join(home, `.${SLUG}`, "app"));
     expect(fs.existsSync(old)).toBe(true);
     expect(fs.existsSync(plist)).toBe(true);

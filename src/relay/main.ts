@@ -132,9 +132,22 @@ async function start(): Promise<void> {
   app.action(WIDGET_ACTION_ID, async ({ ack, action, body, respond }) => {
     await ack();
     const a = action as { action_id?: string; value?: string; selected_option?: { value?: string } };
-    const b = body as { user: { id: string }; trigger_id?: string; channel?: { id?: string }; message?: { ts?: string }; container?: { is_ephemeral?: boolean } };
+    const b = body as {
+      user: { id: string };
+      trigger_id?: string;
+      channel?: { id?: string };
+      message?: { ts?: string };
+      container?: { is_ephemeral?: boolean };
+    };
     const handled = await relay
-      .onWidgetClick({ actionId: a.action_id ?? "", value: a.value ?? a.selected_option?.value, userId: b.user.id, triggerId: b.trigger_id, channel: b.channel?.id, ts: b.container?.is_ephemeral ? undefined : b.message?.ts })
+      .onWidgetClick({
+        actionId: a.action_id ?? "",
+        value: a.value ?? a.selected_option?.value,
+        userId: b.user.id,
+        triggerId: b.trigger_id,
+        channel: b.channel?.id,
+        ts: b.container?.is_ephemeral ? undefined : b.message?.ts,
+      })
       .catch((err) => {
         console.log("[relay] widget click failed", err?.data?.error ?? err?.message);
         return false;
@@ -165,8 +178,23 @@ async function start(): Promise<void> {
   const password = env.RELAY_ADMIN_PASSWORD ?? "";
   const passwordOk = password.length >= MIN_ADMIN_PASSWORD;
   if (adminPort > 0 && !passwordOk) log(`admin page is off: set RELAY_ADMIN_PASSWORD (${MIN_ADMIN_PASSWORD}+ characters) in .env and restart`);
-  const adminHosts = (env.RELAY_ADMIN_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
-  const admin = adminPort > 0 && passwordOk ? adminServer({ relay, db, startedAt, password, hosts: adminHosts, log: (line) => log(line), recentLog: () => recentLog, settings: settings(port, adminPort, adminId) }) : null;
+  const adminHosts = (env.RELAY_ADMIN_HOSTS ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  const admin =
+    adminPort > 0 && passwordOk
+      ? adminServer({
+          relay,
+          db,
+          startedAt,
+          password,
+          hosts: adminHosts,
+          log: (line) => log(line),
+          recentLog: () => recentLog,
+          settings: settings(port, adminPort, adminId),
+        })
+      : null;
   if (admin) {
     admin.on("error", (err) => log(`the admin page couldn't start on 127.0.0.1:${adminPort}`, err));
     admin.listen(adminPort, "127.0.0.1", () => log(`admin page on http://127.0.0.1:${adminPort}${adminHosts.map((h) => ` and https://${h}`).join("")}`));
@@ -225,7 +253,10 @@ function admin(cmd: string, args: string[]): void {
       const n = Number(user) || 50;
       const rows = db.auditLog(n);
       if (!rows.length) console.log("No admin changes recorded yet.");
-      for (const r of rows) console.log(`${new Date(r.at).toISOString().slice(0, 16).replace("T", " ")}  ${r.action.padEnd(7)} ${r.target}  by ${r.actor}${r.detail ? `  (${r.detail})` : ""}`);
+      for (const r of rows)
+        console.log(
+          `${new Date(r.at).toISOString().slice(0, 16).replace("T", " ")}  ${r.action.padEnd(7)} ${r.target}  by ${r.actor}${r.detail ? `  (${r.detail})` : ""}`,
+        );
       return;
     }
     if (cmd === "pause" || cmd === "resume") {

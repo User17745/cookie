@@ -33,7 +33,9 @@ function runSh(fakes: Record<string, string>, opts: { args?: string[]; env?: Rec
   const all = { uname: 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac', sha256sum: sha, ...fakes };
   for (const [name, body] of Object.entries(all)) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   for (const tool of REAL_TOOLS) {
-    const real = execFileSync("/bin/sh", ["-c", `command -v ${tool}`]).toString().trim();
+    const real = execFileSync("/bin/sh", ["-c", `command -v ${tool}`])
+      .toString()
+      .trim();
     if (!fs.existsSync(path.join(bin, tool))) fs.symlinkSync(real, path.join(bin, tool));
   }
   try {
@@ -56,8 +58,13 @@ function fakeNodeDist(opts: { badSum?: boolean } = {}): string {
   fs.mkdirSync(path.join(dist, name, "bin"), { recursive: true });
   fs.writeFileSync(path.join(dist, name, "bin", "node"), '#!/bin/sh\ncase "$1" in -p) echo 24;; *) echo "node $*";; esac\n', { mode: 0o755 });
   execFileSync("tar", ["-czf", `${name}.tar.gz`, name], { cwd: dist });
-  const sum = createHash("sha256").update(fs.readFileSync(path.join(dist, `${name}.tar.gz`))).digest("hex");
-  fs.writeFileSync(path.join(dist, "SHASUMS256.txt"), `${opts.badSum ? "0".repeat(64) : sum}  ${name}.tar.gz\n${"1".repeat(64)}  node-v24.9.0-darwin-arm64.tar.gz\n`);
+  const sum = createHash("sha256")
+    .update(fs.readFileSync(path.join(dist, `${name}.tar.gz`)))
+    .digest("hex");
+  fs.writeFileSync(
+    path.join(dist, "SHASUMS256.txt"),
+    `${opts.badSum ? "0".repeat(64) : sum}  ${name}.tar.gz\n${"1".repeat(64)}  node-v24.9.0-darwin-arm64.tar.gz\n`,
+  );
   return `file://${dist}`;
 }
 

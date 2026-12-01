@@ -1,7 +1,19 @@
 // The widget kit (src/slack/widgets.ts) and Jira's widget builders (src/jira/widgets.ts): Slack's
 // limits, token checks, and the pure helpers. The relay end to end is in relay.test.ts.
 import { describe, expect, it } from "vitest";
-import { LIMITS, TOKEN_TTL_MS, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WidgetKit, answerText, answerWidget, blockProblems, cleanHome, cleanWidget, linkedTickets } from "../src/slack/widgets.ts";
+import {
+  LIMITS,
+  TOKEN_TTL_MS,
+  WIDGET_EXPIRED,
+  WIDGET_NOT_YOURS,
+  WidgetKit,
+  answerText,
+  answerWidget,
+  blockProblems,
+  cleanHome,
+  cleanWidget,
+  linkedTickets,
+} from "../src/slack/widgets.ts";
 import { card, failedChecks, signOffWidget } from "../src/jira/widgets.ts";
 import type { RequestRow } from "../src/store/db.ts";
 
@@ -11,7 +23,13 @@ describe("cleanWidget", () => {
   it("cuts every text to Slack's limits, so a long label never breaks a post", () => {
     const kit = new WidgetKit();
     const w = cleanWidget({
-      buttons: Array.from({ length: 30 }, (_, i) => ({ action: "jira_test", label: long, ref: `r${i}`, confirm: { title: long, text: long, yes: long }, form: { title: long, submit: long, intro: long, fields: [{ label: long, choices: Array.from({ length: 150 }, () => long) }] } })),
+      buttons: Array.from({ length: 30 }, (_, i) => ({
+        action: "jira_test",
+        label: long,
+        ref: `r${i}`,
+        confirm: { title: long, text: long, yes: long },
+        form: { title: long, submit: long, intro: long, fields: [{ label: long, choices: Array.from({ length: 150 }, () => long) }] },
+      })),
       menu: { action: "jira_move", placeholder: long, ref: "BUG-1", options: Array.from({ length: 150 }, (_, i) => ({ label: long, value: `v${i}` })) },
       links: [{ label: long, url: `https://x.dev/${"a".repeat(10)}` }],
     });
@@ -28,12 +46,25 @@ describe("cleanWidget", () => {
     expect(() => cleanWidget(null)).toThrow();
     expect(() => cleanWidget({ buttons: [{ action: "jira_test", label: "x", ref: "" }] })).toThrow(/ref/);
     expect(() => cleanWidget({ buttons: [{ action: "jira_test", label: "x", ref: "r", form: { fields: [] } }] })).toThrow(/form/);
-    expect(cleanWidget({ links: [{ label: "x", url: "https://ok.dev/a" }, { label: "y", url: "https://bad.dev/<script>" }] }).links).toEqual([{ label: "x", url: "https://ok.dev/a" }]);
+    expect(
+      cleanWidget({
+        links: [
+          { label: "x", url: "https://ok.dev/a" },
+          { label: "y", url: "https://bad.dev/<script>" },
+        ],
+      }).links,
+    ).toEqual([{ label: "x", url: "https://ok.dev/a" }]);
   });
 
   it("a Home spec is cut to size too", () => {
     const kit = new WidgetKit();
-    const home = cleanHome({ title: long, sections: Array.from({ length: 10 }, () => ({ title: long, items: Array.from({ length: 20 }, () => ({ text: long, widget: { buttons: [{ action: "jira_test", label: "t", ref: "r" }] } })) })) });
+    const home = cleanHome({
+      title: long,
+      sections: Array.from({ length: 10 }, () => ({
+        title: long,
+        items: Array.from({ length: 20 }, () => ({ text: long, widget: { buttons: [{ action: "jira_test", label: "t", ref: "r" }] } })),
+      })),
+    });
     expect(home.sections).toHaveLength(6);
     expect(blockProblems(kit.homeView("U1", home))).toEqual([]);
   });
@@ -43,10 +74,16 @@ describe("WidgetKit tokens", () => {
   it("only the owner's click counts, and old buttons expire", () => {
     let now = 0;
     const kit = new WidgetKit(() => now);
-    const [actions] = kit.blocks("U1", { buttons: [{ action: "jira_test", label: "Test", ref: "row1" }] }) as Array<{ elements: Array<{ action_id: string; value: string }> }>;
+    const [actions] = kit.blocks("U1", { buttons: [{ action: "jira_test", label: "Test", ref: "row1" }] }) as Array<{
+      elements: Array<{ action_id: string; value: string }>;
+    }>;
     const b = actions!.elements[0]!;
     expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U2" })).toEqual({ kind: "notice", text: WIDGET_NOT_YOURS });
-    expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U1", channel: "D1", ts: "1.2" })).toEqual({ kind: "deliver", owner: "U1", event: { action: "jira_test", ref: "row1", channel: "D1", ts: "1.2" } });
+    expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U1", channel: "D1", ts: "1.2" })).toEqual({
+      kind: "deliver",
+      owner: "U1",
+      event: { action: "jira_test", ref: "row1", channel: "D1", ts: "1.2" },
+    });
     expect(kit.click({ actionId: b.action_id, value: "made-up", userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
     now += TOKEN_TTL_MS + 1;
     expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
@@ -60,16 +97,25 @@ describe("WidgetKit tokens", () => {
     });
     const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ action_id: string; value?: string; url?: string }> }>;
     expect(a!.elements.map((e) => e.url ?? e.action_id)).toEqual(["w:button:0", "https://github.com/acme/app/pull/42"]);
-    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1", channel: "C1", ts: "1.2" })).toEqual({ kind: "deliver", owner: "U1", event: { action: "gh_ready", ref: "gh:mf1x2-a1b2c3:42", channel: "C1", ts: "1.2" } });
+    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1", channel: "C1", ts: "1.2" })).toEqual({
+      kind: "deliver",
+      owner: "U1",
+      event: { action: "gh_ready", ref: "gh:mf1x2-a1b2c3:42", channel: "C1", ts: "1.2" },
+    });
     expect(() => cleanWidget({ buttons: [{ action: "gh_deploy", label: "x", ref: "gh:r:1" }] })).toThrow("invalid widget action");
   });
 
   it("the status line's Stop asks first and comes back as run_stop", () => {
     const kit = new WidgetKit();
-    const w = cleanWidget({ buttons: [{ action: "run_stop", label: "⏹️ Stop", ref: "run:mf1x2-a1b2c3", confirm: { title: "Stop this request?", text: "Sure?", yes: "Stop" } }] });
+    const w = cleanWidget({
+      buttons: [{ action: "run_stop", label: "⏹️ Stop", ref: "run:mf1x2-a1b2c3", confirm: { title: "Stop this request?", text: "Sure?", yes: "Stop" } }],
+    });
     const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ value: string; confirm?: unknown }> }>;
     expect(a!.elements[0]!.confirm).toBeTruthy();
-    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1" })).toMatchObject({ kind: "deliver", event: { action: "run_stop", ref: "run:mf1x2-a1b2c3" } });
+    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1" })).toMatchObject({
+      kind: "deliver",
+      event: { action: "run_stop", ref: "run:mf1x2-a1b2c3" },
+    });
   });
 
   it("a full map drops tokens from older renders first; a form opened from one still works until then", () => {
@@ -84,20 +130,28 @@ describe("WidgetKit tokens", () => {
     kit.shown("C1:2.0", first);
     const form = click((first as Els)[0]!.elements[1]!.value) as unknown as { view: { private_metadata: string } };
     kit.shown("C1:2.0", kit.blocks("U1", cleanWidget(signOffWidget("r:1", "fail", {}, ""))));
-    expect(kit.submit({ privateMetadata: form.view.private_metadata, userId: "U1", state: { reason: { v: { value: "x" } } } })).toMatchObject({ kind: "deliver" });
+    expect(kit.submit({ privateMetadata: form.view.private_metadata, userId: "U1", state: { reason: { v: { value: "x" } } } })).toMatchObject({
+      kind: "deliver",
+    });
     // A status line re-rendered until the map fills (20,000 tokens).
     let status: unknown[] = [];
     for (let i = 0; i < 20_000; i++) kit.shown("C1:3.0", (status = kit.blocks("U1", { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] })));
     // Old renders went; everything on screen is still live.
     expect(click(tokenOf(card))).toMatchObject({ kind: "deliver", event: { ref: "card" } });
     expect(click(tokenOf(status))).toMatchObject({ kind: "deliver", event: { ref: "run:r1" } });
-    expect(kit.submit({ privateMetadata: form.view.private_metadata, userId: "U1", state: { reason: { v: { value: "x" } } } })).toMatchObject({ kind: "errors" });
+    expect(kit.submit({ privateMetadata: form.view.private_metadata, userId: "U1", state: { reason: { v: { value: "x" } } } })).toMatchObject({
+      kind: "errors",
+    });
   });
 
   it("a full map of tokens all on screen still makes room, oldest first", () => {
     const kit = new WidgetKit();
     const values: string[] = [];
-    for (let i = 0; i < 20_001; i++) values.push((kit.blocks("U1", { buttons: [{ action: "jira_test", label: "T", ref: "r" }] }) as Array<{ elements: Array<{ value: string }> }>)[0]!.elements[0]!.value);
+    for (let i = 0; i < 20_001; i++)
+      values.push(
+        (kit.blocks("U1", { buttons: [{ action: "jira_test", label: "T", ref: "r" }] }) as Array<{ elements: Array<{ value: string }> }>)[0]!.elements[0]!
+          .value,
+      );
     expect(kit.click({ actionId: "w:button:0", value: values[0]!, userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
     expect(kit.click({ actionId: "w:button:0", value: values.at(-1)!, userId: "U1" })).toMatchObject({ kind: "deliver" });
   });
@@ -106,8 +160,14 @@ describe("WidgetKit tokens", () => {
     const kit = new WidgetKit();
     const w = cleanWidget(answerWidget("jira_answer", "row1:1", "Your answer is posted on the ticket.", ["Colour?"], [["Blue", "Red"]]));
     const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ action_id: string; value: string }> }>;
-    const out = kit.click({ actionId: a!.elements[0]!.action_id, value: a!.elements[0]!.value, userId: "U1" }) as unknown as { view: { private_metadata: string } };
-    const got = kit.submit({ privateMetadata: out.view.private_metadata, userId: "U1", state: { q0: { v: { selected_option: { value: "1" } } }, more: { v: { value: "" } } } });
+    const out = kit.click({ actionId: a!.elements[0]!.action_id, value: a!.elements[0]!.value, userId: "U1" }) as unknown as {
+      view: { private_metadata: string };
+    };
+    const got = kit.submit({
+      privateMetadata: out.view.private_metadata,
+      userId: "U1",
+      state: { q0: { v: { selected_option: { value: "1" } } }, more: { v: { value: "" } } },
+    });
     expect(got).toMatchObject({ kind: "deliver", event: { values: { q0: "Red" } } });
     const forged = kit.submit({ privateMetadata: out.view.private_metadata, userId: "U1", state: { q0: { v: { selected_option: { value: "9" } } } } });
     expect(forged).toMatchObject({ kind: "deliver", event: { values: {} } });
@@ -117,16 +177,25 @@ describe("WidgetKit tokens", () => {
 describe("the ✍️ Answer form (Jira and GitHub)", () => {
   it("GitHub's form passes the check, and only its owner can open or send it", () => {
     const kit = new WidgetKit();
-    const w = cleanWidget(answerWidget("gh_answer", "gh:mf1x2-a1b2c3:1", "Your answer is posted on the issue or PR, then sent to the agent.", ["Which browser?"]));
+    const w = cleanWidget(
+      answerWidget("gh_answer", "gh:mf1x2-a1b2c3:1", "Your answer is posted on the issue or PR, then sent to the agent.", ["Which browser?"]),
+    );
     const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ action_id: string; value: string }> }>;
     const b = a!.elements[0]!;
     expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U2" })).toEqual({ kind: "notice", text: WIDGET_NOT_YOURS });
-    const out = kit.click({ actionId: b.action_id, value: b.value, userId: "U1", channel: "D1", ts: "1.2" }) as unknown as { kind: string; view: { private_metadata: string } };
+    const out = kit.click({ actionId: b.action_id, value: b.value, userId: "U1", channel: "D1", ts: "1.2" }) as unknown as {
+      kind: string;
+      view: { private_metadata: string };
+    };
     expect(out.kind).toBe("form");
     const state = { q0: { v: { value: "Safari" } }, more: { v: { value: "" } } };
     // A form someone else got hold of is refused when sent.
     expect(kit.submit({ privateMetadata: out.view.private_metadata, userId: "U2", state })).toMatchObject({ kind: "errors", errors: { q0: WIDGET_NOT_YOURS } });
-    expect(kit.submit({ privateMetadata: out.view.private_metadata, userId: "U1", state })).toMatchObject({ kind: "deliver", owner: "U1", event: { action: "gh_answer", ref: "gh:mf1x2-a1b2c3:1", values: { q0: "Safari" } } });
+    expect(kit.submit({ privateMetadata: out.view.private_metadata, userId: "U1", state })).toMatchObject({
+      kind: "deliver",
+      owner: "U1",
+      event: { action: "gh_answer", ref: "gh:mf1x2-a1b2c3:1", values: { q0: "Safari" } },
+    });
   });
 
   it("the button reads plain 'Answer': the line above it already has the ✍️", () => {
@@ -138,7 +207,8 @@ describe("the ✍️ Answer form (Jira and GitHub)", () => {
 
 describe("Jira widget helpers", () => {
   it("failedChecks keeps the failed rows of a table or list", () => {
-    const report = "| Check | Result |\n|---|---|\n| Login on iPad | Fail: hidden |\n| Login on web | Pass |\n- Logout: failed, stays signed in\n- Profile: pass";
+    const report =
+      "| Check | Result |\n|---|---|\n| Login on iPad | Fail: hidden |\n| Login on web | Pass |\n- Logout: failed, stays signed in\n- Profile: pass";
     expect(failedChecks(report)).toBe("Login on iPad · Fail: hidden\nLogout: failed, stays signed in");
     expect(failedChecks("all good")).toBe("");
   });
@@ -154,14 +224,24 @@ describe("Jira widget helpers", () => {
   });
 
   it("the card has no Test button while a job runs", () => {
-    const row = { id: "r1", jiraKey: "BUG-1", jiraMode: "build", status: "running", prUrl: null, prState: null, jiraQa: null, jiraSigned: 0 } as unknown as RequestRow;
+    const row = {
+      id: "r1",
+      jiraKey: "BUG-1",
+      jiraMode: "build",
+      status: "running",
+      prUrl: null,
+      prState: null,
+      jiraQa: null,
+      jiraSigned: 0,
+    } as unknown as RequestRow;
     const c = card({ row, url: "https://x/browse/BUG-1", summary: "s", via: "Jira", build: row, unwatched: false, moves: [] });
     expect(c.widget.buttons!.map((b) => b.action)).toEqual(["jira_unfollow"]);
     expect(c.widget.menu).toBeUndefined();
   });
 
   it("linkedTickets finds links to the watched projects on the owner's site only", () => {
-    const text = "see https://acme.atlassian.net/browse/BUG-1 and <https://acme.atlassian.net/browse/BUG-2|BUG-2>, not https://evil.dev/browse/BUG-3 or https://acme.atlassian.net/browse/OPS-4 or BUG-5";
+    const text =
+      "see https://acme.atlassian.net/browse/BUG-1 and <https://acme.atlassian.net/browse/BUG-2|BUG-2>, not https://evil.dev/browse/BUG-3 or https://acme.atlassian.net/browse/OPS-4 or BUG-5";
     expect(linkedTickets(text, "https://acme.atlassian.net", ["BUG"])).toEqual(["BUG-1", "BUG-2"]);
   });
 });

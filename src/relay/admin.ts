@@ -117,14 +117,18 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  );
   const url = new URL(req.url ?? "/", "http://admin");
   const now = (o.now ?? Date.now)();
   const log = o.log ?? (() => {});
   const session = sessionOf(req, gate, now);
   const origin = req.headers.origin;
   const origins = [...local.map((h) => `http://${h}`), ...proxied.map((h) => `https://${h}`)];
-  const fromPage = req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || origins.includes(origin));
+  const fromPage =
+    req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || origins.includes(origin));
 
   if (req.method === "POST" && url.pathname === "/login") {
     if (!fromPage) return json(res, 403, { error: "sign in from the admin page" });
@@ -160,7 +164,8 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
   // Not signed in: the sign-in page (any page path), its files, and nothing else.
   if (!session) {
     if (req.method === "GET" && PUBLIC.has(url.pathname)) return asset(res, url.pathname);
-    if (req.method === "GET" && !url.pathname.startsWith("/api/")) return void res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(readFileSync(path.join(here, "admin", "login.html")));
+    if (req.method === "GET" && !url.pathname.startsWith("/api/"))
+      return void res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(readFileSync(path.join(here, "admin", "login.html")));
     return json(res, 401, { error: "signed out" });
   }
 
@@ -225,7 +230,14 @@ export async function state(o: AdminOptions) {
   const conns = new Map(view.connected.map((c) => [c.owner, c]));
   return {
     now,
-    relay: { version: VERSION, protocol: PROTOCOL, startedAt: o.startedAt, ...view.readiness, delivering: view.delivering, pairingWaiting: view.pairingWaiting },
+    relay: {
+      version: VERSION,
+      protocol: PROTOCOL,
+      startedAt: o.startedAt,
+      ...view.readiness,
+      delivering: view.delivering,
+      pairingWaiting: view.pairingWaiting,
+    },
     names,
     people: roster.map((r) => ({
       ...r,

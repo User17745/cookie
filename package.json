@@ -1,6 +1,6 @@
 {
   "name": "cookie",
-  "version": "0.34.2",
+  "version": "0.34.3",
   "private": true,
   "description": "Cookie: hands a conversation to your own coding agent on your own machine and posts its answer back. Starts with Slack; one relay routes each person's requests to their own worker.",
   "type": "module",
@@ -17,7 +17,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "lint": "biome lint --error-on-warnings"
+    "lint": "biome check --error-on-warnings",
+    "format": "biome format --write"
   },
   "dependencies": {
     "@slack/bolt": "^5.1.0",

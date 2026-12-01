@@ -110,7 +110,15 @@ async function watchedJiraProfiles(cfg: Config): Promise<{ profiles: string[]; f
   return { profiles: profiles.map((p) => p.name), found: all.map((p) => p.name) };
 }
 
-function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackAdapter>[0], identity: () => { botUserId: string; ownerId: string }, jiraOn: { profiles: string[]; found: string[] }, secretForm = false, widgets = false, relayProtocol: number = PROTOCOL.speaks) {
+function buildWorker(
+  cfg: Config,
+  transport: ConstructorParameters<typeof SlackAdapter>[0],
+  identity: () => { botUserId: string; ownerId: string },
+  jiraOn: { profiles: string[]; found: string[] },
+  secretForm = false,
+  widgets = false,
+  relayProtocol: number = PROTOCOL.speaks,
+) {
   const retry = relayProtocol >= REVISION.retryButton;
   const store = new Store(cfg.dbPath);
   const gh = new GhCli(ghBin, undefined, cfg.github.account, githubApp(cfg), (msg, err) => log(msg, err));
@@ -124,14 +132,14 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
   // Each integration's hooks (GitHub's, then Jira's), so both see every turn.
   const hooks = combineHooks(
     {
-    isQuiet: (id) => github?.isQuiet(id) ?? false,
-    isAuto: (id) => github?.isAuto(id) ?? false,
-    slackReplacement: (id, failed) => github?.slackReplacement(id, failed),
-    ownerJoined: (id, said) => github?.ownerJoined(id, said),
-    afterReply: async (row, info) => github?.afterReply(row, info),
-    progress: async (row, info) => github?.progress(row, info),
-    ended: async (row, how) => github?.ended(row, how),
-    announcePr: async (row, url) => (github ? github.announcePr(row, url) : false),
+      isQuiet: (id) => github?.isQuiet(id) ?? false,
+      isAuto: (id) => github?.isAuto(id) ?? false,
+      slackReplacement: (id, failed) => github?.slackReplacement(id, failed),
+      ownerJoined: (id, said) => github?.ownerJoined(id, said),
+      afterReply: async (row, info) => github?.afterReply(row, info),
+      progress: async (row, info) => github?.progress(row, info),
+      ended: async (row, how) => github?.ended(row, how),
+      announcePr: async (row, url) => (github ? github.announcePr(row, url) : false),
     },
     {
       notes: (row) => jira?.hooks().notes?.(row),
@@ -139,7 +147,19 @@ function buildWorker(cfg: Config, transport: ConstructorParameters<typeof SlackA
       prChanged: async (row, state) => jira?.hooks().prChanged?.(row, state),
     },
   );
-  const supervisor = new Supervisor({ config: cfg, store, t3: new T3Cli(cfg.t3Bin), slack, prState, compacting: (id) => activity.compacting(id), waitingSecret: (id) => activity.waitingSecret(id), secretForm: () => secretForm, widgets: () => widgets, retryButton: () => retry, hooks });
+  const supervisor = new Supervisor({
+    config: cfg,
+    store,
+    t3: new T3Cli(cfg.t3Bin),
+    slack,
+    prState,
+    compacting: (id) => activity.compacting(id),
+    waitingSecret: (id) => activity.waitingSecret(id),
+    secretForm: () => secretForm,
+    widgets: () => widgets,
+    retryButton: () => retry,
+    hooks,
+  });
   const gstore = cfg.github.enabled ? new GithubStore(cfg.dbPath) : null;
   if (cfg.github.enabled) {
     github = new GithubWatcher({
@@ -220,7 +240,8 @@ function startGithub(cfg: Config, github: GithubWatcher | null): void {
 function startJira(jira: JiraSites | null, cfg: Config): void {
   if (!cfg.jira) return log("jira off (JIRA=off)");
   if (!jira) return;
-  for (const b of jira.bridges) polls.push(repeat(() => b.poll(), cfg.jira.pollMs, { now: true, onError: (err) => log(`Jira poll (${b.profile}) failed`, err) }));
+  for (const b of jira.bridges)
+    polls.push(repeat(() => b.poll(), cfg.jira.pollMs, { now: true, onError: (err) => log(`Jira poll (${b.profile}) failed`, err) }));
   const projects = cfg.jira.projects.size ? [...cfg.jira.projects.keys()].join(", ") : "all projects";
   log(`jira on for profiles ${jira.bridges.map((b) => b.profile).join(", ")} (${projects})`);
 }
@@ -278,7 +299,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
       }
       started = true;
       widgetsOn = !!hello.features.widgets;
-      if (relayProtocol < PROTOCOL.speaks) log(`the relay speaks protocol ${relayProtocol} (this worker ${PROTOCOL.speaks}): newer buttons are left off until it's updated`);
+      if (relayProtocol < PROTOCOL.speaks)
+        log(`the relay speaks protocol ${relayProtocol} (this worker ${PROTOCOL.speaks}): newer buttons are left off until it's updated`);
       parts = buildWorker(cfg, client, () => identity, jiraOn, !!hello.features.secretForm, widgetsOn, relayProtocol);
       await parts.supervisor.recover();
       startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
@@ -296,7 +318,10 @@ async function runRelayMode(cfg: Config): Promise<void> {
         : GithubWatcher.handles(event.action)
           ? parts?.github?.onAction(event)
           : parts?.jira?.onAction(event)),
-    onHomeOpened: () => void (parts?.jira ? parts.jira.homeOpened() : parts?.slack.publishHome(plainHome(otherWork(parts.store, Date.now(), widgetsOn, relayProtocol >= REVISION.retryButton))).catch(() => {})),
+    onHomeOpened: () =>
+      void (parts?.jira
+        ? parts.jira.homeOpened()
+        : parts?.slack.publishHome(plainHome(otherWork(parts.store, Date.now(), widgetsOn, relayProtocol >= REVISION.retryButton))).catch(() => {})),
     onRequest: (req, saved) => {
       // The relay only sends requests after hello, and hello sets up `parts` synchronously.
       if (!parts) return log("request arrived before hello; ignored");
@@ -397,7 +422,15 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 /** `--doctor`: a read-only check of this worker; exits 1 when something needs fixing. */
 async function doctor(cfg: Config): Promise<void> {
   const exec: DoctorExec = (bin, args) =>
-    new Promise((resolve) => execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : "")) })));
+    new Promise((resolve) =>
+      execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) =>
+        resolve({
+          code: err ? ((err as { code?: number }).code ?? 1) : 0,
+          stdout: String(stdout),
+          stderr: String(stderr || (err && !stdout ? err.message : "")),
+        }),
+      ),
+    );
   // Read, never created: the doctor changes nothing.
   const key = cfg.relayUrl && existsSync(cfg.keyFile) ? readFileSync(cfg.keyFile, "utf8").trim() || undefined : undefined;
   const checks = await runDoctor({ config: cfg, exec, key, ghBin, fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(10_000) }) });

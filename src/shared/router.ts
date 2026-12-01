@@ -104,7 +104,12 @@ export class Batcher {
     this.#bursts = new BurstCollector<Item>(
       // "fix this @bot" should be judged by "fix this", not by the mention at the end.
       (item) => quietWindowFor((item.message.text ?? "").replace(/<@[A-Z0-9]+>/g, " ").trim(), quietMs),
-      (_key, items) => onBatch(items[0]!.owner, items[0]!.trigger, items.map((i) => i.message)),
+      (_key, items) =>
+        onBatch(
+          items[0]!.owner,
+          items[0]!.trigger,
+          items.map((i) => i.message),
+        ),
     );
   }
 

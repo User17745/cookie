@@ -27,8 +27,7 @@ export const jiraLines = {
   comment: (who: string, text: string, url: string) => `💬 *Jira* · ${who} (<${url}|comment>):\n${quote(text)}`,
   restrictedComment: (who: string, url: string) => `💬 *Jira* · ${who} left a restricted comment. <${url}|Open it in Jira>.`,
   sentAsAnswer: "↪️ Sent to the agent as an answer.",
-  notAnAnswer: (who: string) =>
-    `Not sent to the agent: from Jira, only the reporter or you can answer its questions. Reply here to pass on what ${who} said.`,
+  notAnAnswer: (who: string) => `Not sent to the agent: from Jira, only the reporter or you can answer its questions. Reply here to pass on what ${who} said.`,
   moved: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}.`,
   movedToQa: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}. Reply \`test\` here to have it tested.`,
   closedNow: (key: string, to: string) => `🔀 ${key} is now *${to}* (closed). I've stopped following it; nothing more goes on the ticket.`,
@@ -42,12 +41,15 @@ export const jiraLines = {
   pickedUp: (key: string, url: string, extra: string[]) => `📌 Picked up ${link(url, key)}${extra.length ? `: ${extra.join(" · ")}` : ""}.`,
   receiptPosted: "noted on the ticket",
   answerCopied: (key: string, url: string) => `↪️ Copied to ${link(url, key)} as your answer.`,
-  answerHeld: (key: string, why: string) => `⚠️ I couldn't copy your answer to ${key} (${why}), so I haven't sent it to the agent either. Send it again to retry.`,
+  answerHeld: (key: string, why: string) =>
+    `⚠️ I couldn't copy your answer to ${key} (${why}), so I haven't sent it to the agent either. Send it again to retry.`,
   testRunning: "A test is running; wait for its result.",
   testWaiting: "The test is waiting on an answer to its questions, so the earlier result can't be signed off now. Answer them first.",
   buildRunning: (key: string) => `The build job for ${key} is still working, so its fix isn't in yet. Reply \`test\` once it's done.`,
   signOffElsewhere: (key: string, permalink: string | undefined) =>
-    permalink ? `Sign off ${key} in <${permalink}|its test thread>, where the result is.` : `${key} has no test result yet. Reply \`test\` here to have it tested.`,
+    permalink
+      ? `Sign off ${key} in <${permalink}|its test thread>, where the result is.`
+      : `${key} has no test result yet. Reply \`test\` here to have it tested.`,
   ticketUnreadable: (key: string, why: string) => `⚠️ I couldn't read ${key} 3 times in a row, so I'm skipping what happened on it: ${why}`,
   alreadySigned: "This test result is already signed off. A new test run gives a new result to sign off.",
   moveFailed: (name: string, why: string) => `couldn't move it to "${name}": ${why}`,
@@ -65,10 +67,13 @@ export const jiraLines = {
     const approve = `\`approve\`${pass ? ` (moves it to *${pass}*)` : ""}`;
     const back = `\`send back\`${fail ? ` (moves it to *${fail}*)` : ""}`;
     const tip = "To send it back with a reason, write `send back: …`.";
-    return verdict === "pass" ? `Passed. Reply ${approve} to sign it off, or ${back}. ${tip}` : `Failed. Reply ${back} to sign it off, or ${approve} to pass it anyway. ${tip}`;
+    return verdict === "pass"
+      ? `Passed. Reply ${approve} to sign it off, or ${back}. ${tip}`
+      : `Failed. Reply ${back} to sign it off, or ${approve} to pass it anyway. ${tip}`;
   },
   nothingToSignOff: "There's no test result here to sign off yet.",
-  signedOff: (key: string, pass: boolean, extra: string[]) => `${pass ? "✅ Approved" : "↩️ Sent back"}: ${key}${extra.length ? ` · ${extra.join(" · ")}` : ""}.`,
+  signedOff: (key: string, pass: boolean, extra: string[]) =>
+    `${pass ? "✅ Approved" : "↩️ Sent back"}: ${key}${extra.length ? ` · ${extra.join(" · ")}` : ""}.`,
   prMerged: (key: string, extra: string[], canTest: boolean) =>
     `🔀 Jira: noted the merge on ${key}${extra.length ? ` · ${extra.join(" · ")}` : ""}.${canTest ? " Reply `test` here once it's deployed to have it tested." : ""}`,
   jiraDown: (profile: string, why: string) =>
@@ -96,7 +101,8 @@ export const jiraLines = {
   replaced: "_Replaced by a newer test result._",
   retestVoid: "_Testing again; this result no longer counts._",
   signedOffBy: (pass: boolean) => (pass ? "_✅ Approved._" : "_↩️ Sent back._"),
-  unfollowedByYou: (key: string) => `🛑 Stopped following ${key}: running work stopped, and nothing more goes on the ticket. Put the label back to follow it again.`,
+  unfollowedByYou: (key: string) =>
+    `🛑 Stopped following ${key}: running work stopped, and nothing more goes on the ticket. Put the label back to follow it again.`,
   movedByYou: (key: string, line: string) => `🔀 ${key}: ${line} (from the card).`,
   card: (c: {
     key: string;
@@ -134,7 +140,8 @@ export const jiraLines = {
   slackAnswer: (who: string, text: string) => `Answer from ${who} (in Slack):\n\n${text}`,
   slackNote: (who: string, text: string) => `From ${who} (in Slack):\n\n${text}`,
   prComment: (state: "MERGED" | "CLOSED", url: string) => (state === "MERGED" ? `PR merged: ${url}` : `PR closed without merging: ${url}`),
-  verdictComment: (who: string, pass: boolean, reason?: string) => (pass ? `QA approved by ${who}.` : `QA: sent back by ${who}.${reason ? `\n\nReason: ${reason}` : ""}`),
+  verdictComment: (who: string, pass: boolean, reason?: string) =>
+    pass ? `QA approved by ${who}.` : `QA: sent back by ${who}.${reason ? `\n\nReason: ${reason}` : ""}`,
   footer: (owner: string, prUrl?: string | null) => `Posted by ${owner}'s ${footerMark()}${prUrl ? ` · PR: ${prUrl}` : ""}`,
 };
 

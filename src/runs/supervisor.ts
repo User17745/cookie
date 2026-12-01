@@ -341,7 +341,12 @@ export class Supervisor {
     });
     input.onCreated?.(row);
     mkdirSync(this.outputsDir(id), { recursive: true });
-    const ctx = this.#ctx(row, input.requester, input.messages, { transcript: input.transcript, history: input.history, attachments: input.attachments, missed: input.missed });
+    const ctx = this.#ctx(row, input.requester, input.messages, {
+      transcript: input.transcript,
+      history: input.history,
+      attachments: input.attachments,
+      missed: input.missed,
+    });
     const prompt = input.prompt ? input.prompt(ctx) : buildInitialPrompt(ctx);
     row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.messages.join("\n") });
     await this.#queueNotice(row);
@@ -449,7 +454,13 @@ export class Supervisor {
       const main = await t3.show(row.t3ThreadId!, 40);
       const prompt = buildBtwPrompt({ history: main.messages, messages, transcript: since });
       const first = (messages[0] ?? "").replace(/\s+/g, " ").trim();
-      const reply = (await t3.ask(config.workspace, prompt, { title: `${config.botName} btw: ${first}`.slice(0, 80), provider: config.agent.provider, model: config.agent.model })).trim();
+      const reply = (
+        await t3.ask(config.workspace, prompt, {
+          title: `${config.botName} btw: ${first}`.slice(0, 80),
+          provider: config.agent.provider,
+          model: config.agent.model,
+        })
+      ).trim();
       if (!reply || reply === BTW_QUEUE || reply.startsWith(`${BTW_QUEUE}\n`)) return false;
       await slack.post(row.channel, anchorOf(row), reply, { footer: footerOf(main.model ?? config.agent.model, "quick answer while I keep working") });
       this.#d.log(`btw answered for ${row.id}`);
@@ -469,7 +480,16 @@ export class Supervisor {
     const current = this.#d.store.get(row.id);
     // Not while the agent waits on the owner: an automatic turn would replace that question.
     if (!current || current.status === "running" || current.status === "queued" || current.status === "needs_input") return false;
-    this.#d.store.update(row.id, { status: "queued", pendingPrompt: prompt, lastPrompt: prompt, statusMsgTs: null, pendingStatus: null, error: null, interimAt: null, nudges: 0 });
+    this.#d.store.update(row.id, {
+      status: "queued",
+      pendingPrompt: prompt,
+      lastPrompt: prompt,
+      statusMsgTs: null,
+      pendingStatus: null,
+      error: null,
+      interimAt: null,
+      nudges: 0,
+    });
     await this.pump();
     return true;
   }
@@ -486,12 +506,16 @@ export class Supervisor {
     // as it was; otherwise the agent is asked to pick up where it stopped.
     const prompt =
       row.pendingPrompt ??
-      (row.t3ThreadId
-        ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.`
-        : row.lastPrompt);
+      (row.t3ThreadId ? `The previous attempt failed (${row.error ?? "unknown error"}). Please retry the last request from where it stopped.` : row.lastPrompt);
     // An automatic turn (GitHub) is retried quietly too: no queue notice or status line.
     const quiet = this.#isQuiet(row.id);
-    const updated = store.update(row.id, { status: "queued", pendingPrompt: prompt, statusMsgTs: null, pendingStatus: quiet ? null : lines.retrying, error: null });
+    const updated = store.update(row.id, {
+      status: "queued",
+      pendingPrompt: prompt,
+      statusMsgTs: null,
+      pendingStatus: quiet ? null : lines.retrying,
+      error: null,
+    });
     if (!quiet) await this.#queueNotice(updated);
     await this.pump();
   }
@@ -568,7 +592,14 @@ export class Supervisor {
     // A turn stopped by the owner ends without a reply: GitHub support undoes what an automatic turn
     // booked, even one the owner joined (no longer quiet). Jira ignores a turn without a result.
     await this.#hook("afterReply", row, () =>
-      this.#d.hooks.afterReply?.(store.get(row.id)!, { reply: "Stopped by you.", result: null, media: [], prOpened: false, quiet: false, auto: this.#isAuto(row.id) }),
+      this.#d.hooks.afterReply?.(store.get(row.id)!, {
+        reply: "Stopped by you.",
+        result: null,
+        media: [],
+        prOpened: false,
+        quiet: false,
+        auto: this.#isAuto(row.id),
+      }),
     );
     await this.pump();
   }
@@ -1026,7 +1057,9 @@ export class Supervisor {
       replied.done.add("pr");
     }
 
-    await this.#hook("afterReply", row, () => hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn, runId: view.latestRunId }));
+    await this.#hook("afterReply", row, () =>
+      hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn, runId: view.latestRunId }),
+    );
 
     // Re-read: a follow-up may have been sent to T3 while this reply was being posted.
     remaining = Math.max(0, store.get(row.id)!.pendingTurns - finishedRuns);
@@ -1051,7 +1084,13 @@ export class Supervisor {
       error: failed ? (result?.summary ?? `T3 run ${view.status}`) : null,
     });
     // Tags the owner: a failure needs them to act, and Slack only notifies on a mention.
-    if (failed) await slack.post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent")}`, this.#retryWidget(store.get(row.id)!));
+    if (failed)
+      await slack.post(
+        row.channel,
+        anchorOf(row),
+        `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent")}`,
+        this.#retryWidget(store.get(row.id)!),
+      );
     await this.pump();
   }
 
@@ -1202,7 +1241,9 @@ export class Supervisor {
       }
     }
     if (missed.length) {
-      await this.#d.slack.post(row.channel, anchorOf(row), lines.mediaMissed(missedList(missed))).catch((err) => this.#d.log(`missed-media note failed for ${row.id}`, err));
+      await this.#d.slack
+        .post(row.channel, anchorOf(row), lines.mediaMissed(missedList(missed)))
+        .catch((err) => this.#d.log(`missed-media note failed for ${row.id}`, err));
     }
     return files.map((f) => f.path);
   }
@@ -1316,7 +1357,14 @@ export class Supervisor {
     // GitHub support still needs to hear it ended, to undo what an automatic turn booked, even one the
     // owner joined (no longer quiet). Jira ignores a turn without a result.
     await this.#hook("afterReply", row, () =>
-      this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, { reply: raw, result: null, media: [], prOpened: false, quiet: false, auto: this.#isAuto(row.id) }),
+      this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, {
+        reply: raw,
+        result: null,
+        media: [],
+        prOpened: false,
+        quiet: false,
+        auto: this.#isAuto(row.id),
+      }),
     );
     await this.pump();
   }
@@ -1364,7 +1412,10 @@ function splitLong(text: string): string[] {
 
 /** Splits an inline reply into at most MAX_BUBBLES chat-style messages at "---" lines. */
 export function splitBubbles(text: string): string[] {
-  const parts = text.split(/\n\s*-{3,}\s*\n/).map((t) => t.trim()).filter(Boolean);
+  const parts = text
+    .split(/\n\s*-{3,}\s*\n/)
+    .map((t) => t.trim())
+    .filter(Boolean);
   if (parts.length <= MAX_BUBBLES) return parts.length ? parts : [text];
   return [...parts.slice(0, MAX_BUBBLES - 1), parts.slice(MAX_BUBBLES - 1).join("\n\n")];
 }
@@ -1378,7 +1429,11 @@ const CHANGE_REQUEST = /\b(change|update|replace|fix|add|remove|delete|rename|im
  * to asking for something ("update the footer", "how are signups doing this week?").
  */
 export function isStatusQuestion(messages: string[]): boolean {
-  const text = messages.join(" ").replace(/<@[A-Z0-9]+>/g, " ").replace(/\s+/g, " ").trim();
+  const text = messages
+    .join(" ")
+    .replace(/<@[A-Z0-9]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!text || text.length > 50 || text.split(" ").length > 8) return false;
   if (CHANGE_REQUEST.test(text)) return false;
   const shortQuestion = text.split(" ").length <= 5 && /\?\s*$/.test(text);

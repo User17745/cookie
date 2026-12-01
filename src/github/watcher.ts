@@ -14,7 +14,22 @@ import type { GhComment, GhPort, GhReviewRequest } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
 import type { Answered, GithubStore, Origin, Watch } from "./store.ts";
-import { AUTO_REVIEW_ASK, autoReviewHead, cardControls, ciPrompt, ghLines, githubBody, openList, parseTrigger, progressLines, renderCard, reviewPrompt, triggerFollowUp, triggerNote, triggerPrompt } from "./text.ts";
+import {
+  AUTO_REVIEW_ASK,
+  autoReviewHead,
+  cardControls,
+  ciPrompt,
+  ghLines,
+  githubBody,
+  openList,
+  parseTrigger,
+  progressLines,
+  renderCard,
+  reviewPrompt,
+  triggerFollowUp,
+  triggerNote,
+  triggerPrompt,
+} from "./text.ts";
 import type { PromptContext } from "../agent/prompt.ts";
 import { lines, renderTimeline } from "../copy/lines.ts";
 import { GH_BUTTONS, type GhCommand, type Signer } from "./text.ts";
@@ -46,7 +61,15 @@ export interface GithubRuns {
   /** Runs a failed turn again (the `retry` reply). */
   retry(row: RequestRow): Promise<void>;
   submitNew(input: NewRequestInput): Promise<RequestRow>;
-  submitFollowUp(row: RequestRow, requester: Requester, messages: string[], attachments?: string[], since?: Array<{ who: string; text: string }>, source?: "slack" | "github", custom?: (ctx: PromptContext) => string): Promise<void>;
+  submitFollowUp(
+    row: RequestRow,
+    requester: Requester,
+    messages: string[],
+    attachments?: string[],
+    since?: Array<{ who: string; text: string }>,
+    source?: "slack" | "github",
+    custom?: (ctx: PromptContext) => string,
+  ): Promise<void>;
   outputsDir(requestId: string): string;
 }
 
@@ -119,7 +142,13 @@ export class GithubWatcher implements SupervisorHooks {
   readonly #stepsShown = new Set<number>();
 
   constructor(deps: WatcherDeps) {
-    this.#d = { now: Date.now, log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""), widgets: () => false, answerForm: () => false, ...deps };
+    this.#d = {
+      now: Date.now,
+      log: (msg, extra) => console.log(`${brand.tag} github: ${msg}`, extra ?? ""),
+      widgets: () => false,
+      answerForm: () => false,
+      ...deps,
+    };
   }
 
   /** The owner's GitHub login (cached once known). */
@@ -286,12 +315,16 @@ export class GithubWatcher implements SupervisorHooks {
       // It asked the owner something: still attached, so the turn that answers it posts the outcomes.
       if (info.result.status === "needs_input") gstore.setOrigin({ ...origin, joined: 1 });
       // A `retry` that worked: the budget given back when it failed is used again.
-      if (watch?.stuck === "failed") gstore.updateWatch(row.id, { stuck: null, ...(origin.major ? { rounds: watch.rounds + 1 } : { polish: watch.polish + 1 }) });
+      if (watch?.stuck === "failed")
+        gstore.updateWatch(row.id, { stuck: null, ...(origin.major ? { rounds: watch.rounds + 1 } : { polish: watch.polish + 1 }) });
       await this.#postFindingReplies(row, origin, info.result);
     }
     if (origin.kind === "ci" && watch) {
       // The commit the CI fix pushed (or the same one, if it pushed nothing).
-      const head = await this.#d.gh.pr(watch.prUrl, this.#d.settings.bots).then((s) => s.headSha).catch(() => null);
+      const head = await this.#d.gh
+        .pr(watch.prUrl, this.#d.settings.bots)
+        .then((s) => s.headSha)
+        .catch(() => null);
       if (head) gstore.updateWatch(row.id, { ciFixSha: head });
     }
     if (origin.kind === "trigger" && (!info.result || info.result.status === "failed")) {
@@ -319,7 +352,10 @@ export class GithubWatcher implements SupervisorHooks {
       // Questions now on GitHub get the ✍️ Answer form in Slack (not a private-value ask: that has its own form).
       if (asks && posted && !info.result.secret) await this.#offerAnswer(row, origin, info.result);
       if (info.quiet) {
-        const where = origin.commentKind === "review" ? `https://github.com/${origin.repo}/pull/${origin.number}` : `https://github.com/${origin.repo}/issues/${origin.number}`;
+        const where =
+          origin.commentKind === "review"
+            ? `https://github.com/${origin.repo}/pull/${origin.number}`
+            : `https://github.com/${origin.repo}/issues/${origin.number}`;
         await this.#d.slack.post(row.channel, anchorOf(row), ghLines.answeredOnGithub(where, `${origin.repo}#${origin.number}`)).catch(() => {});
       }
     }
@@ -345,7 +381,9 @@ export class GithubWatcher implements SupervisorHooks {
     gstore.setProgress(row.id, { progressAt: now });
     if (info.steps.length) this.#stepsShown.add(o.progressId);
     if (!body) return;
-    await gh.editComment(o.repo, o.progressKind ?? "issue", o.progressId, body).catch((err) => this.#d.log(`progress on ${o.repo}#${o.number} not updated`, err));
+    await gh
+      .editComment(o.repo, o.progressKind ?? "issue", o.progressId, body)
+      .catch((err) => this.#d.log(`progress on ${o.repo}#${o.number} not updated`, err));
   }
 
   /** A turn was stopped or failed before it replied: the "working on it" comment says so. */
@@ -510,7 +548,12 @@ export class GithubWatcher implements SupervisorHooks {
     if (!pr || !commands.length || !this.#d.widgets()) return undefined;
     const ref = `gh:${row.id}:${pr.number}`;
     return {
-      buttons: commands.map((c) => ({ action: `${ACTION_PREFIX}${c}` as WidgetAction, label: GH_BUTTONS[c].label, ref, ...(GH_BUTTONS[c].style ? { style: GH_BUTTONS[c].style } : {}) })),
+      buttons: commands.map((c) => ({
+        action: `${ACTION_PREFIX}${c}` as WidgetAction,
+        label: GH_BUTTONS[c].label,
+        ref,
+        ...(GH_BUTTONS[c].style ? { style: GH_BUTTONS[c].style } : {}),
+      })),
       links: [{ label: "Open on GitHub ↗", url: `https://github.com/${pr.repo}/pull/${pr.number}` }],
     };
   }
@@ -638,12 +681,19 @@ export class GithubWatcher implements SupervisorHooks {
       if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {
-          if (w.stuck === "rounds" || (await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds), this.#buttons(row, snap.url, ["resume"])))) patch.stuck = "rounds";
+          if (w.stuck === "rounds" || (await this.#ping(row, ghLines.stuckRounds(who, snap.url, settings.maxRounds), this.#buttons(row, snap.url, ["resume"]))))
+            patch.stuck = "rounds";
         } else if (!major && w.polish >= MAX_POLISH) {
           // Minor findings after the polish turns are used up: left for the owner (listed when ready).
           gstore.markSeen(...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`));
         } else {
-          const prompt = reviewPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap, findings: fresh, reviewIds: bodyReviews.map((r) => r.id) });
+          const prompt = reviewPrompt({
+            requestId: row.id,
+            outputsDir: this.#d.runs.outputsDir(row.id),
+            snap,
+            findings: fresh,
+            reviewIds: bodyReviews.map((r) => r.id),
+          });
           const items = [...fresh.map((f) => `finding:${f.commentId}`), ...bodyReviews.map((r) => `review:${r.id}`)];
           // Booked before the turn is queued (handled, and its budget used). However the turn ends
           // without a reply (it never starts, fails later in the queue, or the worker restarts),
@@ -670,11 +720,32 @@ export class GithubWatcher implements SupervisorHooks {
     const waited = now - headSeenAt;
     // No AI review yet at all: give the reviewers longer to start.
     const caughtUp = !snap.botReviews.length ? waited >= READY_NO_REVIEW_MS : botsCaughtUp(snap) ? waited >= READY_MIN_MS : waited >= READY_MAX_WAIT_MS;
-    const unhandled = snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) || snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
+    const unhandled =
+      snap.findings.some((f) => !f.resolved && !f.outdated && !gstore.seen(`finding:${f.commentId}`)) ||
+      snap.botReviews.some((r) => !gstore.seen(`review:${r.id}`));
     const readySaid = patch.readySha !== undefined ? patch.readySha : cur.readySha;
-    if (mine && idle && !started && !cur.paused && cur.stuck !== "failed" && row.status !== "needs_input" && (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) && !unhandled && caughtUp && !readySaid && !snap.changesPending) {
+    if (
+      mine &&
+      idle &&
+      !started &&
+      !cur.paused &&
+      cur.stuck !== "failed" &&
+      row.status !== "needs_input" &&
+      (snap.ci === "SUCCESS" || (snap.ci === null && !snap.checks.length)) &&
+      !unhandled &&
+      caughtUp &&
+      !readySaid &&
+      !snap.changesPending
+    ) {
       const open = openList(snap, gstore.findings(snap.url));
-      if (await this.#ping(row, ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered), this.#buttons(row, snap.url, snap.isDraft ? ["ready"] : []))) patch.readySha = head;
+      if (
+        await this.#ping(
+          row,
+          ghLines.ready(who, snap.url, open.text, snap.isDraft, open.unanswered),
+          this.#buttons(row, snap.url, snap.isDraft ? ["ready"] : []),
+        )
+      )
+        patch.readySha = head;
     }
 
     await this.#card(row, { ...cur, ...patch }, snap, mine, started, firstLook);
@@ -696,7 +767,18 @@ export class GithubWatcher implements SupervisorHooks {
 
     // Also failing on the base branch: not this PR's fault.
     if (failing.length && failing.every((c) => snap.baseFailing.includes(c.name))) {
-      if (w.ciStuck === `base:${snap.headSha}` || (await this.#ping(row, ghLines.baseRed(who, snap.url, failing.map((c) => c.name))))) patch.ciStuck = `base:${snap.headSha}`;
+      if (
+        w.ciStuck === `base:${snap.headSha}` ||
+        (await this.#ping(
+          row,
+          ghLines.baseRed(
+            who,
+            snap.url,
+            failing.map((c) => c.name),
+          ),
+        ))
+      )
+        patch.ciStuck = `base:${snap.headSha}`;
       return false;
     }
     if (stage === 0) {
@@ -717,11 +799,24 @@ export class GithubWatcher implements SupervisorHooks {
       // A fix turn on this commit couldn't start (the owner was told): not again every minute.
       if (w.ciStuck === `nofix:${snap.headSha}`) return false;
       if (failing.every((c) => isInfraFailure(c.state))) {
-        if (w.ciStuck === `infra:${snap.headSha}` || (await this.#ping(row, ghLines.infraRed(who, snap.url, failing.map((c) => c.name)), this.#buttons(row, snap.url, ["rerun"])))) patch.ciStuck = `infra:${snap.headSha}`;
+        if (
+          w.ciStuck === `infra:${snap.headSha}` ||
+          (await this.#ping(
+            row,
+            ghLines.infraRed(
+              who,
+              snap.url,
+              failing.map((c) => c.name),
+            ),
+            this.#buttons(row, snap.url, ["rerun"]),
+          ))
+        )
+          patch.ciStuck = `infra:${snap.headSha}`;
         return false;
       }
       if (w.ciFixes >= settings.maxCiFixes) {
-        if (w.ciStuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes), this.#buttons(row, snap.url, ["resume"])))) patch.ciStuck = "ci";
+        if (w.ciStuck === "ci" || (await this.#ping(row, ghLines.stuckCi(who, snap.url, settings.maxCiFixes), this.#buttons(row, snap.url, ["resume"]))))
+          patch.ciStuck = "ci";
         return false;
       }
       const prompt = ciPrompt({ requestId: row.id, outputsDir: this.#d.runs.outputsDir(row.id), snap });
@@ -733,7 +828,8 @@ export class GithubWatcher implements SupervisorHooks {
       return true;
     }
     // Stage 2: a fix turn ran on this commit and pushed nothing (no new commit): say why, once.
-    if (w.ciStuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note), this.#buttons(row, snap.url, ["rerun"])))) patch.ciStuck = `nofix:${snap.headSha}`;
+    if (w.ciStuck === `nofix:${snap.headSha}` || (await this.#ping(row, ghLines.ciNotFixed(who, snap.url, w.note), this.#buttons(row, snap.url, ["rerun"]))))
+      patch.ciStuck = `nofix:${snap.headSha}`;
     return false;
   }
 
@@ -742,10 +838,26 @@ export class GithubWatcher implements SupervisorHooks {
    * queued but couldn't reach the agent (the supervisor tagged the owner with why); its origin is
    * kept so `retry` runs it quietly.
    */
-  async #auto(row: RequestRow, kind: "review" | "ci", snap: PrSnapshot, prompt: string, items: string[] = [], major = false): Promise<"started" | "busy" | "failed"> {
+  async #auto(
+    row: RequestRow,
+    kind: "review" | "ci",
+    snap: PrSnapshot,
+    prompt: string,
+    items: string[] = [],
+    major = false,
+  ): Promise<"started" | "busy" | "failed"> {
     const { gstore, runs, store } = this.#d;
     const pr = parsePrUrl(snap.url)!;
-    gstore.setOrigin({ requestId: row.id, kind, repo: pr.repo, number: pr.number, commentId: null, commentKind: null, items: JSON.stringify(items), major: major ? 1 : 0 });
+    gstore.setOrigin({
+      requestId: row.id,
+      kind,
+      repo: pr.repo,
+      number: pr.number,
+      commentId: null,
+      commentKind: null,
+      items: JSON.stringify(items),
+      major: major ? 1 : 0,
+    });
     const ok = await runs.submitAuto(row, prompt).catch((err) => {
       this.#d.log(`starting a ${kind} turn for ${row.id} failed`, err);
       return false;
@@ -788,7 +900,8 @@ export class GithubWatcher implements SupervisorHooks {
       }
       gstore.recordFinding({ url: f.url, prUrl, bot: bots.get(f.url) ?? "unknown", outcome: f.outcome, reason: f.reason ?? null });
       const body = githubBody(f.reply ?? (f.outcome === "fixed" ? "Fixed." : `Not changed: ${f.reason ?? "see the PR"}.`), signer);
-      if (body) gstore.enqueue({ requestId: row.id, kind: "finding", repo: origin.repo, number: origin.number, commentId: null, url: f.url, outcome: f.outcome, body });
+      if (body)
+        gstore.enqueue({ requestId: row.id, kind: "finding", repo: origin.repo, number: origin.number, commentId: null, url: f.url, outcome: f.outcome, body });
     }
     await this.#flush();
   }
@@ -808,12 +921,30 @@ export class GithubWatcher implements SupervisorHooks {
     }
     // The answer replaces the "working on it" comment.
     if (origin.progressId) {
-      this.#d.gstore.enqueue({ requestId: row.id, kind: origin.progressKind === "review" ? "edit-review" : "edit-issue", repo: origin.repo, number: origin.number, commentId: origin.progressId, url: null, outcome: null, body });
+      this.#d.gstore.enqueue({
+        requestId: row.id,
+        kind: origin.progressKind === "review" ? "edit-review" : "edit-issue",
+        repo: origin.repo,
+        number: origin.number,
+        commentId: origin.progressId,
+        url: null,
+        outcome: null,
+        body,
+      });
       await this.#flush();
       return true;
     }
     const inThread = origin.commentKind === "review" && !!origin.commentId;
-    this.#d.gstore.enqueue({ requestId: row.id, kind: inThread ? "reply" : "comment", repo: origin.repo, number: origin.number, commentId: inThread ? origin.commentId : null, url: null, outcome: null, body });
+    this.#d.gstore.enqueue({
+      requestId: row.id,
+      kind: inThread ? "reply" : "comment",
+      repo: origin.repo,
+      number: origin.number,
+      commentId: inThread ? origin.commentId : null,
+      url: null,
+      outcome: null,
+      body,
+    });
     await this.#flush();
     return true;
   }
@@ -822,7 +953,8 @@ export class GithubWatcher implements SupervisorHooks {
 
   /** Where a /cook was written, as a link and a label ("acme/app#3"). */
   #where(origin: Origin): { url: string; label: string } {
-    const url = origin.commentKind === "review" ? `https://github.com/${origin.repo}/pull/${origin.number}` : `https://github.com/${origin.repo}/issues/${origin.number}`;
+    const url =
+      origin.commentKind === "review" ? `https://github.com/${origin.repo}/pull/${origin.number}` : `https://github.com/${origin.repo}/issues/${origin.number}`;
     return { url, label: `${origin.repo}#${origin.number}` };
   }
 
@@ -835,7 +967,9 @@ export class GithubWatcher implements SupervisorHooks {
     const { url, label } = this.#where(origin);
     const text = ghLines.answerOffer(url, label);
     const widget = answerWidget("gh_answer", `gh:${row.id}:${seq}`, ghLines.answerIntro, questions, options);
-    const ts = await this.#d.slack.post(row.channel, anchorOf(row), text, { widget }).catch((err) => this.#d.log(`couldn't post the answer form on ${row.id}`, err));
+    const ts = await this.#d.slack
+      .post(row.channel, anchorOf(row), text, { widget })
+      .catch((err) => this.#d.log(`couldn't post the answer form on ${row.id}`, err));
     if (ts) this.#d.gstore.setAskMessage(row.id, { channel: row.channel, ts, text });
   }
 
@@ -881,7 +1015,16 @@ export class GithubWatcher implements SupervisorHooks {
     if (!origin.progressId) return;
     const body = githubBody(text, await this.#sign(), { autoReview: !!origin.auto && !origin.joined });
     if (!body) return;
-    this.#d.gstore.enqueue({ requestId: row.id, kind: origin.progressKind === "review" ? "edit-review" : "edit-issue", repo: origin.repo, number: origin.number, commentId: origin.progressId, url: null, outcome: null, body });
+    this.#d.gstore.enqueue({
+      requestId: row.id,
+      kind: origin.progressKind === "review" ? "edit-review" : "edit-issue",
+      repo: origin.repo,
+      number: origin.number,
+      commentId: origin.progressId,
+      url: null,
+      outcome: null,
+      body,
+    });
     await this.#flush();
   }
 
@@ -890,12 +1033,16 @@ export class GithubWatcher implements SupervisorHooks {
    * conversation), or on the PR for a requested review. Null when it couldn't be posted: the
    * answer is then a new comment, as before.
    */
-  async #startProgress(origin: Pick<Origin, "repo" | "number" | "commentId" | "commentKind" | "auto">): Promise<Pick<Origin, "progressId" | "progressKind" | "progressAt">> {
+  async #startProgress(
+    origin: Pick<Origin, "repo" | "number" | "commentId" | "commentKind" | "auto">,
+  ): Promise<Pick<Origin, "progressId" | "progressKind" | "progressAt">> {
     const body = githubBody(progressLines.start, await this.#sign(), { autoReview: !!origin.auto });
     if (!body) return {};
     const inThread = origin.commentKind === "review" && !!origin.commentId;
     try {
-      const id = inThread ? await this.#d.gh.replyToReview(origin.repo, origin.number, origin.commentId!, body) : await this.#d.gh.comment(origin.repo, origin.number, body);
+      const id = inThread
+        ? await this.#d.gh.replyToReview(origin.repo, origin.number, origin.commentId!, body)
+        : await this.#d.gh.comment(origin.repo, origin.number, body);
       return id ? { progressId: id, progressKind: inThread ? "review" : "issue", progressAt: this.#d.now() } : {};
     } catch (err) {
       this.#d.log(`"working on it" not posted on ${origin.repo}#${origin.number}`, err);
@@ -1186,7 +1333,12 @@ export class GithubWatcher implements SupervisorHooks {
    * handled like one it did (a card, AI findings and red CI). What's on it already counts as seen.
    */
   async #enroll(requestId: string, c: GhComment, viewer: string, author?: string): Promise<void> {
-    const prAuthor = author ?? (await this.#d.gh.issue(c.repo, c.number).then((i) => i.author).catch(() => ""));
+    const prAuthor =
+      author ??
+      (await this.#d.gh
+        .issue(c.repo, c.number)
+        .then((i) => i.author)
+        .catch(() => ""));
     if (prAuthor.toLowerCase() !== viewer.toLowerCase()) return;
     const prUrl = `https://github.com/${c.repo}/pull/${c.number}`;
     this.#d.gstore.addWatch(requestId, prUrl, true);
@@ -1210,7 +1362,11 @@ export class GithubWatcher implements SupervisorHooks {
       // Seen straight away (👀, and the comment copied into the Slack thread), even while busy.
       const busy = row.status === "running" || row.status === "queued";
       try {
-        await slack.post(row.channel, anchorOf(row), triggerNote({ url: c.url, repo: c.repo, number: c.number, text, busy, linkOnly: row.channelKind !== "dm" }));
+        await slack.post(
+          row.channel,
+          anchorOf(row),
+          triggerNote({ url: c.url, repo: c.repo, number: c.number, text, busy, linkOnly: row.channelKind !== "dm" }),
+        );
         await gh.react(c.repo, c, "eyes").catch(() => {});
         gstore.markSeen(ackKey);
       } catch (err) {
@@ -1231,7 +1387,10 @@ export class GithubWatcher implements SupervisorHooks {
       // joins it ("Answered in Slack") rather than slipping into a GitHub answer.
       // Tried before and the turn couldn't be queued: its "working on it" comment is reused.
       const prev = gstore.origin(row.id);
-      const reuse = prev?.commentId === c.id && prev.commentKind === c.kind && prev.progressId ? { progressId: prev.progressId, progressKind: prev.progressKind, progressAt: 0 } : null;
+      const reuse =
+        prev?.commentId === c.id && prev.commentKind === c.kind && prev.progressId
+          ? { progressId: prev.progressId, progressKind: prev.progressKind, progressAt: 0 }
+          : null;
       const started = { ...origin, ...(reuse ?? (await this.#startProgress(origin))) };
       gstore.setOrigin({ requestId: row.id, ...started });
       try {
@@ -1252,7 +1411,11 @@ export class GithubWatcher implements SupervisorHooks {
     const issue = await gh.issue(c.repo, c.number);
     const channel = await slack.openDm(ownerId);
     if (!channel) throw new Error("couldn't open the owner's DM");
-    const threadTs = await slack.post(channel, null, `🍪 \`/cook\` on <${issue.url}|${c.repo}#${c.number}> · ${issue.title}\n>${text.slice(0, 600).replace(/\n/g, "\n>")}`);
+    const threadTs = await slack.post(
+      channel,
+      null,
+      `🍪 \`/cook\` on <${issue.url}|${c.repo}#${c.number}> · ${issue.title}\n>${text.slice(0, 600).replace(/\n/g, "\n>")}`,
+    );
     if (!threadTs) throw new Error("couldn't post in the owner's DM");
     // Marked handled once the request is saved (onCreated), or once starting it failed (said in the DM
     // thread): never a second conversation. Not before, so a worker that stops in between picks the

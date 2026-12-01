@@ -60,7 +60,12 @@ export class FakeJira implements JiraPort {
   }
   label(key: string, by: JiraUser, add = true) {
     const i = this.issues.get(key)!;
-    i.histories.push({ id: String(++this.#n), author: by, created: iso(this.now()), items: [{ field: "labels", from: add ? "" : "cookie", to: add ? "cookie" : "" }] });
+    i.histories.push({
+      id: String(++this.#n),
+      author: by,
+      created: iso(this.now()),
+      items: [{ field: "labels", from: add ? "" : "cookie", to: add ? "cookie" : "" }],
+    });
   }
   move(key: string, to: string, by: JiraUser, category = "indeterminate") {
     const i = this.issues.get(key)!;

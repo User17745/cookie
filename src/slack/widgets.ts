@@ -241,7 +241,14 @@ export function cleanWidget(raw: unknown, mask: (s: string) => string = (s) => s
       })
       .filter((o): o is { label: string; value: string } => !!o)
       .slice(0, LIMITS.options);
-    if (options.length) menu = { action: action(m.action), placeholder: text(m.placeholder, LIMITS.placeholder) ?? "Choose…", ref: ref(m.ref), options, ...(confirm(m.confirm) ? { confirm: confirm(m.confirm) } : {}) };
+    if (options.length)
+      menu = {
+        action: action(m.action),
+        placeholder: text(m.placeholder, LIMITS.placeholder) ?? "Choose…",
+        ref: ref(m.ref),
+        options,
+        ...(confirm(m.confirm) ? { confirm: confirm(m.confirm) } : {}),
+      };
   }
   return { ...(buttons.length ? { buttons } : {}), ...(links.length ? { links } : {}), ...(menu ? { menu } : {}) };
 }
@@ -318,7 +325,8 @@ export class WidgetKit {
     if (!force || this.#tokens.size < MAX_TOKENS) return;
     for (const [id, t] of this.#tokens) if (t.old) this.#tokens.delete(id);
     // Freeing a quarter keeps sweeps rare; otherwise make room as before, oldest first.
-    if (this.#tokens.size > (MAX_TOKENS * 3) / 4) [...this.#tokens.keys()].slice(0, this.#tokens.size - MAX_TOKENS / 2).forEach((id) => this.#tokens.delete(id));
+    if (this.#tokens.size > (MAX_TOKENS * 3) / 4)
+      [...this.#tokens.keys()].slice(0, this.#tokens.size - MAX_TOKENS / 2).forEach((id) => this.#tokens.delete(id));
   }
 
   /** An actions block for this owner's widget (empty when there's nothing to show). */
@@ -372,9 +380,11 @@ export class WidgetKit {
   }
 
   /** A widget form was submitted. Returns the event to deliver, or field errors to show. */
-  submit(s: { privateMetadata: string; userId: string; state: Record<string, Record<string, { value?: string | null; selected_option?: { value?: string } | null }>> }):
-    | { kind: "deliver"; owner: string; event: WidgetEvent }
-    | { kind: "errors"; errors: Record<string, string> } {
+  submit(s: {
+    privateMetadata: string;
+    userId: string;
+    state: Record<string, Record<string, { value?: string | null; selected_option?: { value?: string } | null }>>;
+  }): { kind: "deliver"; owner: string; event: WidgetEvent } | { kind: "errors"; errors: Record<string, string> } {
     let meta: { id?: string; channel?: string; ts?: string } = {};
     try {
       meta = JSON.parse(s.privateMetadata) as typeof meta;
@@ -441,7 +451,12 @@ export class WidgetKit {
           optional: !!x.optional,
           label: plain(x.label, LIMITS.inputLabel),
           element: x.choices
-            ? { type: "static_select", action_id: "v", placeholder: plain("Choose…", LIMITS.placeholder), options: x.choices.map((c, i) => ({ text: plain(c, LIMITS.optionText), value: String(i) })) }
+            ? {
+                type: "static_select",
+                action_id: "v",
+                placeholder: plain("Choose…", LIMITS.placeholder),
+                options: x.choices.map((c, i) => ({ text: plain(c, LIMITS.optionText), value: String(i) })),
+              }
             : { type: "plain_text_input", action_id: "v", multiline: true, max_length: LIMITS.inputValue, ...(x.initial ? { initial_value: x.initial } : {}) },
         })),
       ].slice(0, LIMITS.viewBlocks),
@@ -463,7 +478,12 @@ function tokenIds(blocks: unknown[]): string[] {
 }
 
 function confirmObject(c: { title: string; text: string; yes: string }) {
-  return { title: plain(c.title, LIMITS.confirmTitle), text: plain(c.text, LIMITS.confirmText), confirm: plain(c.yes, LIMITS.confirmButton), deny: plain("Cancel", LIMITS.confirmButton) };
+  return {
+    title: plain(c.title, LIMITS.confirmTitle),
+    text: plain(c.text, LIMITS.confirmText),
+    confirm: plain(c.yes, LIMITS.confirmButton),
+    deny: plain("Cancel", LIMITS.confirmButton),
+  };
 }
 
 /**
@@ -511,7 +531,10 @@ export function answerText(questions: string[], values: Record<string, string>):
  * watches. Only links: a bare "BUG-1" in chat is too common to prompt about.
  */
 export function linkedTickets(text: string, site: string, projects: string[]): string[] {
-  const host = site.replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase();
+  const host = site
+    .replace(/^https?:\/\//, "")
+    .replace(/\/.*$/, "")
+    .toLowerCase();
   const keys = new Set<string>();
   for (const m of text.matchAll(/https?:\/\/([\w.-]+)\/browse\/([A-Z][A-Z0-9_]+-\d+)/g)) {
     if (m[1]!.toLowerCase() === host && projects.includes(m[2]!.split("-")[0]!)) keys.add(m[2]!);
@@ -533,7 +556,7 @@ export function blockProblems(blocks: unknown, path = "blocks"): string[] {
     if (Array.isArray(v)) return v.forEach((x, i) => walk(x, `${p}[${i}]`, parent));
     if (!v || typeof v !== "object") return;
     const o = v as Record<string, unknown>;
-    const len = (x: unknown) => (typeof x === "object" && x && typeof (x as { text?: unknown }).text === "string" ? ((x as { text: string }).text.length) : 0);
+    const len = (x: unknown) => (typeof x === "object" && x && typeof (x as { text?: unknown }).text === "string" ? (x as { text: string }).text.length : 0);
     if (o.type === "actions" && Array.isArray(o.elements) && o.elements.length > LIMITS.actionsElements) out.push(`${p}: too many elements`);
     if (o.type === "button") {
       if (len(o.text) > LIMITS.buttonText) out.push(`${p}: button text`);
@@ -554,7 +577,8 @@ export function blockProblems(blocks: unknown, path = "blocks"): string[] {
     if (o.type === "section" && len(o.text) > LIMITS.sectionText) out.push(`${p}: section text`);
     if (o.confirm && typeof o.confirm === "object") {
       const c = o.confirm as Record<string, unknown>;
-      if (len(c.title) > LIMITS.confirmTitle || len(c.text) > LIMITS.confirmText || len(c.confirm) > LIMITS.confirmButton || len(c.deny) > LIMITS.confirmButton) out.push(`${p}: confirm`);
+      if (len(c.title) > LIMITS.confirmTitle || len(c.text) > LIMITS.confirmText || len(c.confirm) > LIMITS.confirmButton || len(c.deny) > LIMITS.confirmButton)
+        out.push(`${p}: confirm`);
     }
     for (const [k, x] of Object.entries(o)) if (x && typeof x === "object") walk(x, `${p}.${k}`, o);
   };

@@ -162,12 +162,12 @@ export interface TurnMetrics {
 }
 
 /** The columns the Home tab reads (see Store.homeRows). */
-export type HomeRow = Pick<RequestRow, "id" | "status" | "channelKind" | "channelName" | "permalink" | "prUrl" | "error" | "turns" | "turnStartedAt" | "updatedAt" | "requestText">;
-
-export type NewRequest = Pick<
+export type HomeRow = Pick<
   RequestRow,
-  "id" | "channel" | "threadTs" | "requesterId" | "requesterName" | "channelKind" | "channelName" | "permalink"
-> &
+  "id" | "status" | "channelKind" | "channelName" | "permalink" | "prUrl" | "error" | "turns" | "turnStartedAt" | "updatedAt" | "requestText"
+>;
+
+export type NewRequest = Pick<RequestRow, "id" | "channel" | "threadTs" | "requesterId" | "requesterName" | "channelKind" | "channelName" | "permalink"> &
   Partial<RequestRow>;
 
 /** One `jira` CLI profile's view of the store (Store.jira): its jobs, handled events and state. */
@@ -196,9 +196,7 @@ export class Store {
     this.#db.exec(`PRAGMA journal_mode = WAL;`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS requests (${COLUMNS.map(([c, t]) => `${c} ${t}`).join(", ")});`);
     // Add columns introduced after a database was created.
-    const existing = new Set(
-      (this.#db.prepare(`PRAGMA table_info(requests)`).all() as Array<{ name: string }>).map((c) => c.name),
-    );
+    const existing = new Set((this.#db.prepare(`PRAGMA table_info(requests)`).all() as Array<{ name: string }>).map((c) => c.name));
     for (const [c, t] of COLUMNS) if (!existing.has(c)) this.#db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t};`);
     this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS requests_thread ON requests(channel, threadTs);`);
     // One row per agent turn: what ran, why, and what it cost. Everything else is derived later.
@@ -239,15 +237,22 @@ export class Store {
       profile,
       jiraSeen: (id) => !!db.prepare(`SELECT 1 FROM jira_profile_seen WHERE profile = ? AND id = ?`).get(profile, id),
       markJiraSeen: (id) => void db.prepare(`INSERT OR IGNORE INTO jira_profile_seen (profile, id, at) VALUES (?, ?, ?)`).run(profile, id, now()),
-      jiraState: (key) => (db.prepare(`SELECT value FROM jira_profile_state WHERE profile = ? AND key = ?`).get(profile, key) as { value: string } | undefined)?.value,
+      jiraState: (key) =>
+        (db.prepare(`SELECT value FROM jira_profile_state WHERE profile = ? AND key = ?`).get(profile, key) as { value: string } | undefined)?.value,
       setJiraState: (key, value) =>
-        void db.prepare(`INSERT INTO jira_profile_state (profile, key, value) VALUES (?, ?, ?) ON CONFLICT(profile, key) DO UPDATE SET value = excluded.value`).run(profile, key, value),
+        void db
+          .prepare(`INSERT INTO jira_profile_state (profile, key, value) VALUES (?, ?, ?) ON CONFLICT(profile, key) DO UPDATE SET value = excluded.value`)
+          .run(profile, key, value),
       findByJira: (key, mode) =>
         (mode
           ? db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey = ? AND jiraMode = ? ORDER BY createdAt DESC LIMIT 1`).get(profile, key, mode)
-          : db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey = ? ORDER BY updatedAt DESC LIMIT 1`).get(profile, key)) as RequestRow | undefined,
-      jiraJobs: (key) => db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey = ? ORDER BY updatedAt DESC`).all(profile, key) as unknown as RequestRow[],
-      jiraRequests: () => db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey IS NOT NULL ORDER BY updatedAt DESC`).all(profile) as unknown as RequestRow[],
+          : db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey = ? ORDER BY updatedAt DESC LIMIT 1`).get(profile, key)) as
+          | RequestRow
+          | undefined,
+      jiraJobs: (key) =>
+        db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey = ? ORDER BY updatedAt DESC`).all(profile, key) as unknown as RequestRow[],
+      jiraRequests: () =>
+        db.prepare(`SELECT * FROM requests WHERE jiraProfile = ? AND jiraKey IS NOT NULL ORDER BY updatedAt DESC`).all(profile) as unknown as RequestRow[],
     };
   }
 
@@ -299,7 +304,9 @@ export class Store {
    * Turns since `sinceMs`, by model: how many, total time, and tokens where they were measured.
    * `unmeasured` counts turns with no token figures (unknown, not zero).
    */
-  usageSince(sinceMs: number): Array<{ model: string; turns: number; durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; unmeasured: number }> {
+  usageSince(
+    sinceMs: number,
+  ): Array<{ model: string; turns: number; durationMs: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; unmeasured: number }> {
     return this.#db
       .prepare(
         `SELECT COALESCE(model, 'unknown model') AS model, COUNT(*) AS turns, COALESCE(SUM(durationMs), 0) AS durationMs,
@@ -329,9 +336,7 @@ export class Store {
 
   /** Requests with an open PR that the bot should keep an eye on. */
   openPrRequests(): RequestRow[] {
-    return this.#db
-      .prepare(`SELECT * FROM requests WHERE prUrl IS NOT NULL AND (prState IS NULL OR prState = 'OPEN')`)
-      .all() as unknown as RequestRow[];
+    return this.#db.prepare(`SELECT * FROM requests WHERE prUrl IS NOT NULL AND (prState IS NULL OR prState = 'OPEN')`).all() as unknown as RequestRow[];
   }
 
   create(input: NewRequest): RequestRow {
@@ -457,7 +462,9 @@ export class Store {
         `SELECT id, status, channel, statusMsgTs, turnStartedAt, updatedAt, turns, permalink, jiraKey FROM requests
          WHERE status IN ('queued','running','needs_input') OR updatedAt >= ? ORDER BY updatedAt DESC LIMIT ${MAX_RUN_REPORTS}`,
       )
-      .all(sinceMs) as unknown as Array<Pick<RequestRow, "id" | "status" | "channel" | "statusMsgTs" | "turnStartedAt" | "updatedAt" | "turns" | "permalink" | "jiraKey">>;
+      .all(sinceMs) as unknown as Array<
+      Pick<RequestRow, "id" | "status" | "channel" | "statusMsgTs" | "turnStartedAt" | "updatedAt" | "turns" | "permalink" | "jiraKey">
+    >;
     return rows.map((r) => ({
       id: r.id,
       status: r.status,

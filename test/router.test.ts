@@ -3,7 +3,14 @@ import { Batcher, batchKey, decide, mentionAddedByEdit, SeenEvents, type DecideC
 import type { SlackMessage } from "../src/shared/protocol.ts";
 
 const BOT = "UBOT";
-const msg = (over: Partial<SlackMessage> = {}): SlackMessage => ({ channel: "C1", channel_type: "channel", user: "U1", text: "hello there", ts: "100.000001", ...over });
+const msg = (over: Partial<SlackMessage> = {}): SlackMessage => ({
+  channel: "C1",
+  channel_type: "channel",
+  user: "U1",
+  text: "hello there",
+  ts: "100.000001",
+  ...over,
+});
 const ctx = (over: Partial<DecideContext> = {}): DecideContext => ({ botUserId: BOT, hasOpenBatch: () => false, isSolo: async () => false, ...over });
 
 describe("decide: when Slacko acts", () => {
@@ -64,7 +71,14 @@ describe("mentionAddedByEdit", () => {
     ...(before === undefined ? {} : { previous_message: { user: "U1", text: before, ts: "100.000001" } }),
   });
   it("returns the edited message when the edit adds the tag, keeping its place", () => {
-    expect(mentionAddedByEdit(changed("hi <@U2>", `hi <@${BOT}>`), BOT)).toMatchObject({ channel: "C1", channel_type: "channel", user: "U1", text: `hi <@${BOT}>`, ts: "100.000001", thread_ts: "99.000001" });
+    expect(mentionAddedByEdit(changed("hi <@U2>", `hi <@${BOT}>`), BOT)).toMatchObject({
+      channel: "C1",
+      channel_type: "channel",
+      user: "U1",
+      text: `hi <@${BOT}>`,
+      ts: "100.000001",
+      thread_ts: "99.000001",
+    });
     expect(mentionAddedByEdit(changed(undefined, `hi <@${BOT}>`), BOT)).not.toBeNull();
   });
   it("ignores edits that keep, remove or never add the tag, and other events", () => {

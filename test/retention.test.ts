@@ -30,8 +30,28 @@ describe("cleanup", () => {
     const newInbox = mk("inbox/new", 2);
     const doneRun = mk("runs/done1", 40);
     const runningRun = mk("runs/run1", 40);
-    store.create({ id: "done1", channel: "C1", threadTs: "1", requesterId: "U1", requesterName: "P", channelKind: "dm", channelName: null, permalink: null, status: "done" });
-    store.create({ id: "run1", channel: "C1", threadTs: "2", requesterId: "U1", requesterName: "P", channelKind: "dm", channelName: null, permalink: null, status: "running" });
+    store.create({
+      id: "done1",
+      channel: "C1",
+      threadTs: "1",
+      requesterId: "U1",
+      requesterName: "P",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      status: "done",
+    });
+    store.create({
+      id: "run1",
+      channel: "C1",
+      threadTs: "2",
+      requesterId: "U1",
+      requesterName: "P",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      status: "running",
+    });
     // A folder whose own date is old but holds a recent file is still in use.
     const touched = mk("runs/touched", 40);
     writeFileSync(path.join(touched, "new.txt"), "x");
@@ -39,7 +59,13 @@ describe("cleanup", () => {
     const plan = planCleanup(ws, store, 14, now);
     expect(plan.map((i) => path.relative(ws, i.path)).sort()).toEqual([path.join("inbox", "old"), path.join("runs", "done1")]);
     expect(formatPlan(plan, 14)).toBe(
-      ["Older than 14 days, would be removed:", "- downloaded Slack files (inbox): 1 (2 KB)", "- request outputs folders (runs): 1 (10 B)", "", "Nothing in Slack, Jira, GitHub or T3 is touched. Run again with --yes to remove them."].join("\n"),
+      [
+        "Older than 14 days, would be removed:",
+        "- downloaded Slack files (inbox): 1 (2 KB)",
+        "- request outputs folders (runs): 1 (10 B)",
+        "",
+        "Nothing in Slack, Jira, GitHub or T3 is touched. Run again with --yes to remove them.",
+      ].join("\n"),
     );
     // The preview removed nothing.
     expect(existsSync(oldInbox)).toBe(true);

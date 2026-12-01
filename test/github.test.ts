@@ -3,7 +3,17 @@ import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { parseSnapshot, severityOf, bodyFindings, ticketKey, parsePrUrl, botsCaughtUp, isReviewBot, type PrSnapshot, type Finding } from "../src/github/snapshot.ts";
+import {
+  parseSnapshot,
+  severityOf,
+  bodyFindings,
+  ticketKey,
+  parsePrUrl,
+  botsCaughtUp,
+  isReviewBot,
+  type PrSnapshot,
+  type Finding,
+} from "../src/github/snapshot.ts";
 import { parseTrigger, slackToMarkdown, githubBody, MARKER, looksSecret, CARD_FOOTER, ghLines } from "../src/github/text.ts";
 import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
@@ -104,7 +114,9 @@ describe("snapshot helpers", () => {
   });
 
   it("finds Actions run ids in check links", () => {
-    expect(runIdsOf(["https://github.com/o/r/actions/runs/11/job/5", "https://github.com/o/r/actions/runs/11/job/6", null, "https://ci.example.com/x"])).toEqual([11]);
+    expect(
+      runIdsOf(["https://github.com/o/r/actions/runs/11/job/5", "https://github.com/o/r/actions/runs/11/job/6", null, "https://ci.example.com/x"]),
+    ).toEqual([11]);
   });
 });
 
@@ -129,7 +141,9 @@ describe("the /cook trigger", () => {
 
 describe("posting on GitHub", () => {
   it("turns Slack formatting into GitHub Markdown", () => {
-    expect(slackToMarkdown("*Done.* See <https://x.io/a|the PR> and <https://x.io/b>. <@U123> ~old~")).toBe("**Done.** See [the PR](https://x.io/a) and https://x.io/b.  ~~old~~");
+    expect(slackToMarkdown("*Done.* See <https://x.io/a|the PR> and <https://x.io/b>. <@U123> ~old~")).toBe(
+      "**Done.** See [the PR](https://x.io/a) and https://x.io/b.  ~~old~~",
+    );
   });
 
   it("masks personal details and adds the marker", () => {
@@ -140,7 +154,9 @@ describe("posting on GitHub", () => {
   });
 
   it("signs with the owner's name and a linked login, never an @mention", () => {
-    expect(githubBody("ok", { login: "ada-l", name: "Ada Lovelace" })).toContain("<sub>Cookie, on behalf of Ada Lovelace ([ada-l](https://github.com/ada-l))</sub>");
+    expect(githubBody("ok", { login: "ada-l", name: "Ada Lovelace" })).toContain(
+      "<sub>Cookie, on behalf of Ada Lovelace ([ada-l](https://github.com/ada-l))</sub>",
+    );
     expect(githubBody("ok", { login: "ada-l" })).toContain("on behalf of [ada-l](https://github.com/ada-l)</sub>");
     expect(githubBody("ok")).toContain("on behalf of its owner</sub>");
     // A profile name is free text: no links, mentions or HTML get through.
@@ -151,7 +167,11 @@ describe("posting on GitHub", () => {
 
   it("opens an automatic review with a fixed notice, before the agent's text", () => {
     const body = githubBody("**Verdict:** fine", { login: "ada-l", name: "Ada" }, { autoReview: true })!;
-    expect(body.startsWith("> [!NOTE]\n> This is an automatic AI review, written on behalf of Ada ([ada-l](https://github.com/ada-l)) because their review was requested.")).toBe(true);
+    expect(
+      body.startsWith(
+        "> [!NOTE]\n> This is an automatic AI review, written on behalf of Ada ([ada-l](https://github.com/ada-l)) because their review was requested.",
+      ),
+    ).toBe(true);
     expect(body).toContain("validate them before acting on them.\n\n**Verdict:** fine");
     expect(githubBody("ok", { login: "ada-l" })).not.toContain("[!NOTE]");
   });
@@ -167,7 +187,8 @@ describe("posting on GitHub", () => {
 
 describe("the agent's findings report", () => {
   it("reads fixed and pushed-back findings, dropping malformed ones", () => {
-    const text = 'ok\n```json reply-result\n{"status":"done","findings":[{"url":"u1","outcome":"fixed"},{"url":"u2","outcome":"pushed_back","reason":"style only"},{"url":"u3","outcome":"maybe"},{"outcome":"fixed"}]}\n```';
+    const text =
+      'ok\n```json reply-result\n{"status":"done","findings":[{"url":"u1","outcome":"fixed"},{"url":"u2","outcome":"pushed_back","reason":"style only"},{"url":"u3","outcome":"maybe"},{"outcome":"fixed"}]}\n```';
     expect(parseAgentReply(text).result?.findings).toEqual([
       { url: "u1", outcome: "fixed" },
       { url: "u2", outcome: "pushed_back", reason: "style only" },
@@ -180,7 +201,9 @@ describe("GithubStore", () => {
     const { DatabaseSync } = await import("node:sqlite");
     const file = path.join(mkdtempSync(path.join(os.tmpdir(), "gh-store-")), "w.db");
     const old = new DatabaseSync(file);
-    old.exec(`CREATE TABLE gh_origin (requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT);`);
+    old.exec(
+      `CREATE TABLE gh_origin (requestId TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, commentKind TEXT);`,
+    );
     old.exec(`CREATE TABLE gh_watch (requestId TEXT PRIMARY KEY, prUrl TEXT NOT NULL, updatedAt INTEGER NOT NULL);`);
     old.close();
     const g = new GithubStore(file);
@@ -286,21 +309,33 @@ describe("GhCli", () => {
   });
   it("uses the GITHUB_ACCOUNT login's token for every call, looked up once", async () => {
     const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
-    const gh = new GhCli("gh", async (_b, args, _stdin, env) => {
-      calls.push({ args, env });
-      if (args[0] === "auth") return { stdout: "tok-work\n", stderr: "", code: 0 };
-      return { stdout: "work-login\n", stderr: "", code: 0 };
-    }, "work-login");
+    const gh = new GhCli(
+      "gh",
+      async (_b, args, _stdin, env) => {
+        calls.push({ args, env });
+        if (args[0] === "auth") return { stdout: "tok-work\n", stderr: "", code: 0 };
+        return { stdout: "work-login\n", stderr: "", code: 0 };
+      },
+      "work-login",
+    );
     expect(await gh.viewer()).toBe("work-login");
     await gh.viewer();
-    expect(calls.map((c) => c.args.slice(0, 2))).toEqual([["auth", "token"], ["api", "user"], ["api", "user"]]);
+    expect(calls.map((c) => c.args.slice(0, 2))).toEqual([
+      ["auth", "token"],
+      ["api", "user"],
+      ["api", "user"],
+    ]);
     expect(calls[0]!.args).toEqual(["auth", "token", "--hostname", "github.com", "--user", "work-login"]);
     expect(calls[0]!.env?.GH_TOKEN).toBeUndefined();
     expect(calls[1]!.env?.GH_TOKEN).toBe("tok-work");
     expect(calls[2]!.env?.GH_TOKEN).toBe("tok-work");
   });
   it("says which login is missing when gh has no token for GITHUB_ACCOUNT", async () => {
-    const gh = new GhCli("gh", async (_b, args) => (args[0] === "auth" ? { stdout: "", stderr: "no account found", code: 1 } : { stdout: "x", stderr: "", code: 0 }), "gone-login");
+    const gh = new GhCli(
+      "gh",
+      async (_b, args) => (args[0] === "auth" ? { stdout: "", stderr: "no account found", code: 1 } : { stdout: "x", stderr: "", code: 0 }),
+      "gone-login",
+    );
     await expect(gh.viewer()).rejects.toThrow(/GITHUB_ACCOUNT=gone-login/);
   });
   it("leaves gh's environment alone without GITHUB_ACCOUNT", async () => {
@@ -316,14 +351,47 @@ describe("GhCli", () => {
   it("reads the owner's comments from their activity feed: issue, inline and review comments, from `since` on", async () => {
     const calls: string[][] = [];
     const at = (m: number) => new Date(Date.parse("2026-11-26T10:00:00Z") + m * 60_000).toISOString();
-    const comment = (id: number, url: string, m: number) => ({ id, node_id: `N${id}`, user: { login: "me", type: "User" }, body: "/cook hi", html_url: url, created_at: at(m), updated_at: at(m) });
+    const comment = (id: number, url: string, m: number) => ({
+      id,
+      node_id: `N${id}`,
+      user: { login: "me", type: "User" },
+      body: "/cook hi",
+      html_url: url,
+      created_at: at(m),
+      updated_at: at(m),
+    });
     const page1 = [
-      { type: "IssueCommentEvent", created_at: at(5), repo: { name: "Org/Repo" }, payload: { action: "created", issue: { number: 3, pull_request: {} }, comment: comment(30, "https://github.com/Org/Repo/pull/3#issuecomment-30", 5) } },
+      {
+        type: "IssueCommentEvent",
+        created_at: at(5),
+        repo: { name: "Org/Repo" },
+        payload: { action: "created", issue: { number: 3, pull_request: {} }, comment: comment(30, "https://github.com/Org/Repo/pull/3#issuecomment-30", 5) },
+      },
       { type: "PushEvent", created_at: at(4), repo: { name: "Org/Repo" }, payload: {} },
-      { type: "PullRequestReviewEvent", created_at: at(3), repo: { name: "Org/Repo" }, payload: { action: "created", review: { id: 77 }, pull_request: { number: 8 } } },
-      { type: "PullRequestReviewCommentEvent", created_at: at(2), repo: { name: "Org/Other" }, payload: { action: "created", comment: comment(20, "https://github.com/Org/Other/pull/9#discussion_r20", 2) } },
-      { type: "IssueCommentEvent", created_at: at(1), repo: { name: "Org/Repo" }, payload: { action: "created", issue: { number: 4 }, comment: comment(10, "https://github.com/Org/Repo/issues/4#issuecomment-10", 1) } },
-      { type: "IssueCommentEvent", created_at: at(-5), repo: { name: "Org/Repo" }, payload: { action: "created", issue: { number: 4 }, comment: comment(1, "https://github.com/Org/Repo/issues/4#issuecomment-1", -5) } },
+      {
+        type: "PullRequestReviewEvent",
+        created_at: at(3),
+        repo: { name: "Org/Repo" },
+        payload: { action: "created", review: { id: 77 }, pull_request: { number: 8 } },
+      },
+      {
+        type: "PullRequestReviewCommentEvent",
+        created_at: at(2),
+        repo: { name: "Org/Other" },
+        payload: { action: "created", comment: comment(20, "https://github.com/Org/Other/pull/9#discussion_r20", 2) },
+      },
+      {
+        type: "IssueCommentEvent",
+        created_at: at(1),
+        repo: { name: "Org/Repo" },
+        payload: { action: "created", issue: { number: 4 }, comment: comment(10, "https://github.com/Org/Repo/issues/4#issuecomment-10", 1) },
+      },
+      {
+        type: "IssueCommentEvent",
+        created_at: at(-5),
+        repo: { name: "Org/Repo" },
+        payload: { action: "created", issue: { number: 4 }, comment: comment(1, "https://github.com/Org/Repo/issues/4#issuecomment-1", -5) },
+      },
     ];
     const gh = new GhCli("gh", async (_b, args) => {
       calls.push(args);
@@ -359,7 +427,19 @@ const PR = "https://github.com/acme/app/pull/7";
 let fid = 0;
 function finding(over: Partial<Finding> = {}): Finding {
   const id = ++fid;
-  return { threadId: `T${id}`, commentId: id, bot: "coderabbitai", path: "a.ts", line: 3, url: `${PR}#discussion_r${id}`, body: "**Major** bug", severity: "major", resolved: false, outdated: false, ...over };
+  return {
+    threadId: `T${id}`,
+    commentId: id,
+    bot: "coderabbitai",
+    path: "a.ts",
+    line: 3,
+    url: `${PR}#discussion_r${id}`,
+    body: "**Major** bug",
+    severity: "major",
+    resolved: false,
+    outdated: false,
+    ...over,
+  };
 }
 function snapOf(over: Partial<PrSnapshot> = {}): PrSnapshot {
   return {
@@ -541,16 +621,41 @@ class FakeRuns implements GithubRuns {
   }
   /** The prompts the agent would get, rendered with a sample context. */
   prompts: string[] = [];
-  ctx = (id: string): PromptContext => ({ requestId: id, ownerId: "U1", ownerName: "Owner", channelKind: "dm", outputsDir: `/tmp/out/${id}`, messages: [], redacted: true });
+  ctx = (id: string): PromptContext => ({
+    requestId: id,
+    ownerId: "U1",
+    ownerName: "Owner",
+    channelKind: "dm",
+    outputsDir: `/tmp/out/${id}`,
+    messages: [],
+    redacted: true,
+  });
   async submitNew(input: NewRequestInput) {
     this.news.push(input);
     if (input.prompt) this.prompts.push(input.prompt(this.ctx(`new${this.news.length}`)));
-    const row = this.store.create({ id: `new${this.news.length}`, channel: input.channel, threadTs: input.threadTs, requesterId: input.requester.id, requesterName: input.requester.name, channelKind: input.channelKind, channelName: null, permalink: null });
+    const row = this.store.create({
+      id: `new${this.news.length}`,
+      channel: input.channel,
+      threadTs: input.threadTs,
+      requesterId: input.requester.id,
+      requesterName: input.requester.name,
+      channelKind: input.channelKind,
+      channelName: null,
+      permalink: null,
+    });
     input.onCreated?.(row);
     return row;
   }
   sources: string[] = [];
-  async submitFollowUp(row: RequestRow, _r: Requester, messages: string[], _a?: string[], _s?: unknown, source = "slack", custom?: (ctx: PromptContext) => string) {
+  async submitFollowUp(
+    row: RequestRow,
+    _r: Requester,
+    messages: string[],
+    _a?: string[],
+    _s?: unknown,
+    source = "slack",
+    custom?: (ctx: PromptContext) => string,
+  ) {
     this.followUps.push({ id: row.id, messages });
     if (custom) this.prompts.push(custom(this.ctx(row.id)));
     this.sources.push(source);
@@ -600,7 +705,16 @@ describe("GithubWatcher", () => {
     gh = new FakeGh();
     slack = new FakeSlack();
     runs = new FakeRuns(store);
-    row = store.create({ id: "r1", channel: "C1", threadTs: "100.1", requesterId: "U1", requesterName: "Owner", channelKind: "dm", channelName: null, permalink: null });
+    row = store.create({
+      id: "r1",
+      channel: "C1",
+      threadTs: "100.1",
+      requesterId: "U1",
+      requesterName: "Owner",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+    });
     row = store.update("r1", { status: "done", prUrl: PR, prState: "OPEN" });
     w = make();
   });
@@ -876,14 +990,40 @@ describe("GithubWatcher", () => {
     expect(gh.readied).toEqual([PR]);
     expect(await w.command(row, "ready to go?")).toBeNull();
     expect(await w.command(row, "please pause the deploy")).toBeNull();
-    const noPr = store.create({ id: "r2", channel: "C1", threadTs: "200.1", requesterId: "U1", requesterName: "O", channelKind: "dm", channelName: null, permalink: null });
+    const noPr = store.create({
+      id: "r2",
+      channel: "C1",
+      threadTs: "200.1",
+      requesterId: "U1",
+      requesterName: "O",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+    });
     expect(await w.command(noPr, "pause")).toBeNull();
   });
 
   describe("buttons", () => {
-    const press = (command: string, ts?: string, pr = 7, ref = `gh:r1:${pr}`): WidgetEvent => ({ action: `gh_${command}` as WidgetEvent["action"], ref, channel: "C1", ...(ts ? { ts } : {}) });
+    const press = (command: string, ts?: string, pr = 7, ref = `gh:r1:${pr}`): WidgetEvent => ({
+      action: `gh_${command}` as WidgetEvent["action"],
+      ref,
+      channel: "C1",
+      ...(ts ? { ts } : {}),
+    });
     const cmds = () => slack.card().opts.widget?.buttons?.map((b) => b.action.slice(3));
-    const withWidgets = () => (w = new GithubWatcher({ gh, gstore, store, runs, slack, settings: { bots: BOTS, maxRounds: 2, maxCiFixes: 2 }, ownerId: () => "U1", now: () => now, log: () => {}, widgets: () => true }));
+    const withWidgets = () =>
+      (w = new GithubWatcher({
+        gh,
+        gstore,
+        store,
+        runs,
+        slack,
+        settings: { bots: BOTS, maxRounds: 2, maxCiFixes: 2 },
+        ownerId: () => "U1",
+        now: () => now,
+        log: () => {},
+        widgets: () => true,
+      }));
     beforeEach(withWidgets);
 
     it("the card names the reply commands and carries buttons that follow its state", async () => {
@@ -1007,7 +1147,16 @@ describe("GithubWatcher", () => {
 
     it("ignores a press on someone else's conversation, an unknown one, or a forged ref", async () => {
       await w.announcePr(row, PR);
-      store.create({ id: "theirs", channel: "C1", threadTs: "300.1", requesterId: "U9", requesterName: "B", channelKind: "channel", channelName: null, permalink: null });
+      store.create({
+        id: "theirs",
+        channel: "C1",
+        threadTs: "300.1",
+        requesterId: "U9",
+        requesterName: "B",
+        channelKind: "channel",
+        channelName: null,
+        permalink: null,
+      });
       const before = slack.posts.length;
       await w.onAction(press("pause", undefined, 7, "gh:theirs:7"));
       await w.onAction(press("pause", undefined, 7, "gh:nope:7"));
@@ -1119,7 +1268,10 @@ describe("GithubWatcher", () => {
     minutes(4);
     await w.poll();
     expect(runs.autos).toHaveLength(1);
-    await w.afterReply(store.get("r1")!, { reply: "Flaky: the date test depends on the timezone.", result: { status: "done", summary: "Flaky date test, not this change." } });
+    await w.afterReply(store.get("r1")!, {
+      reply: "Flaky: the date test depends on the timezone.",
+      result: { status: "done", summary: "Flaky date test, not this change." },
+    });
     idle();
     await w.poll();
     await w.poll();
@@ -1383,7 +1535,20 @@ describe("GithubWatcher", () => {
 
   it("keeps a GitHub post that failed and sends it later; gives up after 6 hours and tags the owner", async () => {
     w = make(["acme/app"]);
-    const c = { id: 501, kind: "issue" as const, author: "owner-gh", authorType: "User", body: "/cook hi", url: "https://github.com/acme/app/issues/3#issuecomment-501", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "IC_501" };
+    const c = {
+      id: 501,
+      kind: "issue" as const,
+      author: "owner-gh",
+      authorType: "User",
+      body: "/cook hi",
+      url: "https://github.com/acme/app/issues/3#issuecomment-501",
+      repo: "acme/app",
+      number: 3,
+      onPr: false,
+      createdAt: now,
+      updatedAt: now,
+      nodeId: "IC_501",
+    };
     gh.comments_ = [c];
     await w.poll();
     // The answer replaces the "working on it" comment: that edit is what fails here.
@@ -1457,7 +1622,20 @@ describe("GithubWatcher", () => {
   });
 
   it("keeps a post it gave up on until the owner has been told", async () => {
-    const c = { id: 503, kind: "issue" as const, author: "owner-gh", authorType: "User", body: "/cook hi", url: "https://github.com/acme/app/issues/3#issuecomment-503", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "IC_503" };
+    const c = {
+      id: 503,
+      kind: "issue" as const,
+      author: "owner-gh",
+      authorType: "User",
+      body: "/cook hi",
+      url: "https://github.com/acme/app/issues/3#issuecomment-503",
+      repo: "acme/app",
+      number: 3,
+      onPr: false,
+      createdAt: now,
+      updatedAt: now,
+      nodeId: "IC_503",
+    };
     gh.comments_ = [c];
     await w.poll();
     gh.failPosts = 99;
@@ -1479,7 +1657,20 @@ describe("GithubWatcher", () => {
   });
 
   it("drops a post it gave up on after a day of Slack refusing the ping", async () => {
-    const c = { id: 504, kind: "issue" as const, author: "owner-gh", authorType: "User", body: "/cook hi", url: "https://github.com/acme/app/issues/3#issuecomment-504", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "IC_504" };
+    const c = {
+      id: 504,
+      kind: "issue" as const,
+      author: "owner-gh",
+      authorType: "User",
+      body: "/cook hi",
+      url: "https://github.com/acme/app/issues/3#issuecomment-504",
+      repo: "acme/app",
+      number: 3,
+      onPr: false,
+      createdAt: now,
+      updatedAt: now,
+      nodeId: "IC_504",
+    };
     gh.comments_ = [c];
     await w.poll();
     gh.failPosts = 999;
@@ -1500,7 +1691,10 @@ describe("GithubWatcher", () => {
     await w.announcePr(row, PR);
     gh.snap.botReviews = [{ id: 55, bot: "coderabbitai", state: "COMMENTED", body: "⚠️ Outside diff range comments (1)", commit: "h1" }];
     await w.poll();
-    await w.afterReply(store.get("r1")!, { reply: "done", result: { status: "done", findings: [{ url: `${PR}#pullrequestreview-55`, outcome: "fixed", reply: "Moved the import." }] } });
+    await w.afterReply(store.get("r1")!, {
+      reply: "done",
+      result: { status: "done", findings: [{ url: `${PR}#pullrequestreview-55`, outcome: "fixed", reply: "Moved the import." }] },
+    });
     expect(gh.posted).toEqual([{ repo: "acme/app", number: 7, body: expect.stringContaining("Moved the import.") }]);
   });
 
@@ -1587,7 +1781,10 @@ describe("GithubWatcher", () => {
     w.ownerJoined("r1"); // the owner answers in Slack
     expect(w.isQuiet("r1")).toBe(false); // their answer's reply is posted for them
     store.update("r1", { status: "running" });
-    await w.afterReply(store.get("r1")!, { reply: "Used 3.", result: { status: "done", findings: [{ url: f.url, outcome: "fixed", reply: "Now 3 retries." }] } });
+    await w.afterReply(store.get("r1")!, {
+      reply: "Used 3.",
+      result: { status: "done", findings: [{ url: f.url, outcome: "fixed", reply: "Now 3 retries." }] },
+    });
     expect(gh.replies).toEqual([{ commentId: f.commentId, body: expect.stringContaining("Now 3 retries.") }]);
   });
 
@@ -1612,7 +1809,20 @@ describe("GithubWatcher", () => {
     let n = 600;
     const cookOnPr = (body = "/cook look at this") => {
       const id = ++n;
-      gh.comments_.push({ id, kind: "issue", author: "owner-gh", authorType: "User", body, url: `${PR}#issuecomment-${id}`, repo: "acme/app", number: 7, onPr: true, createdAt: now, updatedAt: now, nodeId: `IC_${id}` });
+      gh.comments_.push({
+        id,
+        kind: "issue",
+        author: "owner-gh",
+        authorType: "User",
+        body,
+        url: `${PR}#issuecomment-${id}`,
+        repo: "acme/app",
+        number: 7,
+        onPr: true,
+        createdAt: now,
+        updatedAt: now,
+        nodeId: `IC_${id}`,
+      });
     };
 
     it("a /cook after a failed review turn moves on from it: no dead Retry, and its findings go to a fresh turn", async () => {
@@ -1727,9 +1937,24 @@ describe("GithubWatcher", () => {
 
   describe("review requests (GITHUB_AUTO_REVIEW)", () => {
     const auto = () =>
-      new GithubWatcher({ gh, gstore, store, runs, slack, settings: { bots: BOTS, autoReview: true, maxRounds: 2, maxCiFixes: 2 }, ownerId: () => "U1", now: () => now, log: () => {} });
+      new GithubWatcher({
+        gh,
+        gstore,
+        store,
+        runs,
+        slack,
+        settings: { bots: BOTS, autoReview: true, maxRounds: 2, maxCiFixes: 2 },
+        ownerId: () => "U1",
+        now: () => now,
+        log: () => {},
+      });
     const req = (number: number, repo = "acme/api"): GhReviewRequest => ({ repo, number, title: `PR ${number}` });
-    const prOf = (number: number, repo = "acme/api") => ({ isPr: true, url: `https://github.com/${repo}/pull/${number}`, author: "teammate", title: `PR ${number}` });
+    const prOf = (number: number, repo = "acme/api") => ({
+      isPr: true,
+      url: `https://github.com/${repo}/pull/${number}`,
+      author: "teammate",
+      title: `PR ${number}`,
+    });
 
     it("is off unless turned on: notifications aren't read", async () => {
       gh.reviewRequests_ = [req(1)];
@@ -1786,7 +2011,22 @@ describe("GithubWatcher", () => {
       await w.poll();
       await w.afterReply(store.get("new1")!, { reply: "Review", result: { status: "answered" } });
       store.update("new1", { status: "done" });
-      gh.comments_ = [{ id: 900, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook what about the tests?", url: "https://github.com/acme/api/pull/2#issuecomment-900", repo: "acme/api", number: 2, onPr: true, createdAt: now, updatedAt: now, nodeId: "IC_900" }];
+      gh.comments_ = [
+        {
+          id: 900,
+          kind: "issue",
+          author: "owner-gh",
+          authorType: "User",
+          body: "/cook what about the tests?",
+          url: "https://github.com/acme/api/pull/2#issuecomment-900",
+          repo: "acme/api",
+          number: 2,
+          onPr: true,
+          createdAt: now,
+          updatedAt: now,
+          nodeId: "IC_900",
+        },
+      ];
       await w.poll();
       expect(runs.followUps).toEqual([{ id: "new1", messages: ["what about the tests?"] }]);
       await w.afterReply(store.get("new1")!, { reply: "Tests are missing", result: { status: "answered" } });
@@ -1804,7 +2044,10 @@ describe("GithubWatcher", () => {
       w.ownerJoined("new2");
       await w.afterReply(store.get("new2")!, { reply: "Here's the review you asked about", result: { status: "answered" } });
       // Only the "working on it" comments, which now say it carries on in Slack.
-      expect(gh.postedNow.map((p) => p.body)).toEqual([expect.stringContaining("continues with its owner in Slack"), expect.stringContaining("continues with its owner in Slack")]);
+      expect(gh.postedNow.map((p) => p.body)).toEqual([
+        expect.stringContaining("continues with its owner in Slack"),
+        expect.stringContaining("continues with its owner in Slack"),
+      ]);
       expect(gh.postedNow.map((p) => p.body).join()).not.toMatch(/Which environment|Here's the review/);
     });
 
@@ -1897,7 +2140,9 @@ describe("GithubWatcher", () => {
       expect(runs.news[0]!.channel).toBe("D1");
       expect(runs.news[0]!.messages[0]).toContain("why does login break on Safari?");
       // Written as the owner would type it: the ask and the link, their note, the skill. No title or issue text.
-      expect(runs.prompts[0]).toMatch(/^Can you please check this GitHub issue\? https:\/\/github\.com\/acme\/app\/issues\/3#issuecomment-501\n\nFor you:\nwhy does login break on Safari\?\n\nUse the 'github-issue-support' skill\.\n/);
+      expect(runs.prompts[0]).toMatch(
+        /^Can you please check this GitHub issue\? https:\/\/github\.com\/acme\/app\/issues\/3#issuecomment-501\n\nFor you:\nwhy does login break on Safari\?\n\nUse the 'github-issue-support' skill\.\n/,
+      );
       expect(runs.prompts[0]).not.toContain("slack chat transcript");
       expect(slack.posts[0]!.text).toContain("`/cook` on <https://github.com/acme/app/issues/3|acme/app#3>");
       expect(gh.reactions).toEqual([501]);
@@ -1918,13 +2163,18 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(runs.news).toHaveLength(1);
       expect(runs.followUps).toEqual([{ id: "new1", messages: ["and on Firefox?"] }]);
-      expect(runs.prompts[1]).toMatch(/^A new comment on the GitHub issue: \S+\nYour reply is posted there too\.\n\nFor you:\nand on Firefox\?\n\nUse the 'github-issue-support' skill\./);
+      expect(runs.prompts[1]).toMatch(
+        /^A new comment on the GitHub issue: \S+\nYour reply is posted there too\.\n\nFor you:\nand on Firefox\?\n\nUse the 'github-issue-support' skill\./,
+      );
       expect(slack.posts.at(-1)!.text).toContain("↪️ From GitHub");
     });
 
     it("masks personal details in the /cook note, and a bare /cook sends just the ask", async () => {
       w = make(["acme/app"]);
-      gh.comments_ = [comment({ body: "/cook mail jane@example.com about it" }), comment({ id: 502, number: 4, url: "https://github.com/acme/app/issues/4#issuecomment-502", body: "/cook" })];
+      gh.comments_ = [
+        comment({ body: "/cook mail jane@example.com about it" }),
+        comment({ id: 502, number: 4, url: "https://github.com/acme/app/issues/4#issuecomment-502", body: "/cook" }),
+      ];
       await w.poll();
       expect(runs.prompts[0]).toContain("For you:\nmail [email] about it");
       expect(runs.prompts[0]).not.toContain("jane@example.com");
@@ -1958,7 +2208,10 @@ describe("GithubWatcher", () => {
         gh.comments_ = [comment()];
         await w.poll();
         store.update("new1", { status: "needs_input" });
-        await w.afterReply(store.get("new1")!, { reply: "Two questions.", result: { status: "needs_input", questions: ["Which browser?", "Which page?"], options: [["Safari", "Chrome"], []], ...extra } });
+        await w.afterReply(store.get("new1")!, {
+          reply: "Two questions.",
+          result: { status: "needs_input", questions: ["Which browser?", "Which page?"], options: [["Safari", "Chrome"], []], ...extra },
+        });
         return slack.posts.find((p) => p.opts.widget?.buttons?.[0]?.action === "gh_answer");
       };
 
@@ -2056,7 +2309,11 @@ describe("GithubWatcher", () => {
       it("an answer that looks like a token isn't copied, but still reaches the agent", async () => {
         const form = await asked();
         const posted = gh.posted.length;
-        await w.onAction({ action: "gh_answer", ref: form!.opts.widget!.buttons![0]!.ref, values: { q0: "Safari", q1: "use ghp_abcdefghijklmnopqrstuvwxyz0123456789" } });
+        await w.onAction({
+          action: "gh_answer",
+          ref: form!.opts.widget!.buttons![0]!.ref,
+          values: { q0: "Safari", q1: "use ghp_abcdefghijklmnopqrstuvwxyz0123456789" },
+        });
         expect(gh.posted).toHaveLength(posted);
         expect(slack.posts.some((p) => p.text.includes("I didn't copy your answer"))).toBe(true);
         expect(runs.followUps).toHaveLength(1);
@@ -2482,7 +2739,7 @@ describe("GithubWatcher", () => {
       expect(slack.posts.at(-1)!.text).toContain("looked like it contained a token");
     });
 
-    describe("the \"working on it\" comment", () => {
+    describe('the "working on it" comment', () => {
       it("is posted straight away, shows the first step at once and then every 2 minutes, then becomes the answer", async () => {
         w = make(["acme/app"]);
         gh.comments_ = [comment()];
@@ -2548,7 +2805,7 @@ describe("GithubWatcher", () => {
         expect(gh.edits.filter((e) => e.body.includes("couldn't finish this"))).toHaveLength(2);
       });
 
-      it("a late \"stopped\" edit that failed never replaces the answer of the retry that followed", async () => {
+      it('a late "stopped" edit that failed never replaces the answer of the retry that followed', async () => {
         gh.comments_ = [comment()];
         await w.poll();
         // Stopped: editing the comment fails, so it waits a minute in the outbox.
@@ -2586,7 +2843,7 @@ describe("GithubWatcher", () => {
         expect(gh.edits[0]!.body).toMatch(/^> \[!NOTE\]/);
       });
 
-      it("posts the answer as a new comment when the \"working on it\" one was deleted or never posted", async () => {
+      it('posts the answer as a new comment when the "working on it" one was deleted or never posted', async () => {
         w = make(["acme/app"]);
         gh.comments_ = [comment()];
         await w.poll();
@@ -2632,7 +2889,9 @@ describe("GithubWatcher", () => {
         await w.poll();
         minutes(4);
         await w.progress(store.get("new1")!, { steps: [], elapsedMs: 240_000 });
-        expect(gh.edits.map((e) => e.body)).toEqual([expect.stringContaining("**Working on it**\n\n⏳ Still working (4 min)\n\nThe answer replaces this comment.")]);
+        expect(gh.edits.map((e) => e.body)).toEqual([
+          expect.stringContaining("**Working on it**\n\n⏳ Still working (4 min)\n\nThe answer replaces this comment."),
+        ]);
       });
 
       it("is a reply in the review thread for an inline /cook, edited there", async () => {
@@ -2700,17 +2959,42 @@ async function supWorld() {
   const t3 = new SupT3();
   let watcher: GithubWatcher;
   const sup = new Supervisor({
-    config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-supw-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+    config: {
+      botName: "Cookie",
+      workspace: mkdtempSync(path.join(os.tmpdir(), "gh-supw-")),
+      agent: { provider: "claudeAgent", model: "m" },
+      maxConcurrentRuns: 2,
+      heartbeatMs: 1e9,
+      longRunNoticeMs: 1e9,
+      statusDelayMs: 0,
+      draftFollowUpMs: 1e9,
+    },
     store,
     t3,
     slack,
     usage: () => null,
     now: () => now,
     log: () => {},
-    hooks: { isQuiet: (id) => watcher.isQuiet(id), isAuto: (id) => watcher.isAuto(id), ownerJoined: (id) => watcher.ownerJoined(id), afterReply: (r, e) => watcher.afterReply(r, e), announcePr: (r, u) => watcher.announcePr(r, u) },
+    hooks: {
+      isQuiet: (id) => watcher.isQuiet(id),
+      isAuto: (id) => watcher.isAuto(id),
+      ownerJoined: (id) => watcher.ownerJoined(id),
+      afterReply: (r, e) => watcher.afterReply(r, e),
+      announcePr: (r, u) => watcher.announcePr(r, u),
+    },
   });
   const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
-  watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+  watcher = new GithubWatcher({
+    gh,
+    gstore,
+    store,
+    runs: sup,
+    slack: ghSlack,
+    settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 },
+    ownerId: () => "U1",
+    now: () => now,
+    log: () => {},
+  });
   await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["add retry"] });
   t3.finish("run:1", `Opened it.\n\`\`\`json reply-result\n${JSON.stringify({ status: "done", prUrl: PR })}\n\`\`\``);
   now += 1000;
@@ -2723,7 +3007,16 @@ async function supWorld() {
 function bootWorker(w: { store: Store; gstore: GithubStore; gh: FakeGh; slack: SupSlack; t3: SupT3; now: () => number }) {
   let watcher: GithubWatcher;
   const sup = new Supervisor({
-    config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-boot-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+    config: {
+      botName: "Cookie",
+      workspace: mkdtempSync(path.join(os.tmpdir(), "gh-boot-")),
+      agent: { provider: "claudeAgent", model: "m" },
+      maxConcurrentRuns: 2,
+      heartbeatMs: 1e9,
+      longRunNoticeMs: 1e9,
+      statusDelayMs: 0,
+      draftFollowUpMs: 1e9,
+    },
     store: w.store,
     t3: w.t3,
     slack: w.slack,
@@ -2742,7 +3035,17 @@ function bootWorker(w: { store: Store; gstore: GithubStore; gh: FakeGh; slack: S
     }),
   });
   const ghSlack: GithubSlack = { post: (c, t, x) => w.slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
-  watcher = new GithubWatcher({ gh: w.gh, gstore: w.gstore, store: w.store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: w.now, log: () => {} });
+  watcher = new GithubWatcher({
+    gh: w.gh,
+    gstore: w.gstore,
+    store: w.store,
+    runs: sup,
+    slack: ghSlack,
+    settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 },
+    ownerId: () => "U1",
+    now: w.now,
+    log: () => {},
+  });
   return { sup, watcher };
 }
 
@@ -2755,7 +3058,14 @@ describe("Supervisor with GitHub support", () => {
      */
     async function stopWhileAnswering(kind: "channel" | "dm", reply: string, status: string, opts: { followUp?: boolean } = {}) {
       let now = 5_000_000;
-      const world = { store: new Store(":memory:", () => now), gstore: new GithubStore(":memory:", () => now), gh: new FakeGh(), slack: new SupSlack(), t3: new SupT3(), now: () => now };
+      const world = {
+        store: new Store(":memory:", () => now),
+        gstore: new GithubStore(":memory:", () => now),
+        gh: new FakeGh(),
+        slack: new SupSlack(),
+        t3: new SupT3(),
+        now: () => now,
+      };
       const { store, gstore, gh, slack, t3 } = world;
       let { sup, watcher } = bootWorker(world);
       let run = 1;
@@ -2766,7 +3076,22 @@ describe("Supervisor with GitHub support", () => {
         await sup.tick();
         gstore.link("acme/app#3", store.listByStatus("done")[0]!.id);
       }
-      gh.comments_ = [{ id: 9, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook why?", url: "https://github.com/acme/app/issues/3#issuecomment-9", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "N9" }];
+      gh.comments_ = [
+        {
+          id: 9,
+          kind: "issue",
+          author: "owner-gh",
+          authorType: "User",
+          body: "/cook why?",
+          url: "https://github.com/acme/app/issues/3#issuecomment-9",
+          repo: "acme/app",
+          number: 3,
+          onPr: false,
+          createdAt: now,
+          updatedAt: now,
+          nodeId: "N9",
+        },
+      ];
       await watcher.poll();
       const id = store.listByStatus("running")[0]!.id;
       // The owner writes in the thread while it runs: sent on to T3, its run follows this one.
@@ -2785,7 +3110,15 @@ describe("Supervisor with GitHub support", () => {
       ({ sup, watcher } = bootWorker(world));
       await sup.recover();
       // The follow-up's run finished meanwhile: it's the one the restarted worker sees end.
-      if (opts.followUp) t3.view = { ...t3.view, messages: [...t3.view.messages, { role: "assistant", runId: `run:${run + 1}`, text: `Firefox too.\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered" })}\n\`\`\`` }], latestRunId: `run:${run + 1}` };
+      if (opts.followUp)
+        t3.view = {
+          ...t3.view,
+          messages: [
+            ...t3.view.messages,
+            { role: "assistant", runId: `run:${run + 1}`, text: `Firefox too.\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered" })}\n\`\`\`` },
+          ],
+          latestRunId: `run:${run + 1}`,
+        };
       await sup.tick();
       await watcher.poll();
       return { store, gh, slack, t3, sup, watcher, id, slackAfter: slack.posts.slice(before).map((p) => p.text), advance: (ms: number) => (now += ms) };
@@ -2831,7 +3164,14 @@ describe("Supervisor with GitHub support", () => {
 
   it("a /cook on an existing conversation that the worker stopped before T3 had it: failed after the restart, not run again by itself, and `retry` sends it once", async () => {
     let now = 5_000_000;
-    const world = { store: new Store(":memory:", () => now), gstore: new GithubStore(":memory:", () => now), gh: new FakeGh(), slack: new SupSlack(), t3: new SupT3(), now: () => now };
+    const world = {
+      store: new Store(":memory:", () => now),
+      gstore: new GithubStore(":memory:", () => now),
+      gh: new FakeGh(),
+      slack: new SupSlack(),
+      t3: new SupT3(),
+      now: () => now,
+    };
     const { store, gstore, gh, t3 } = world;
     let { sup, watcher } = bootWorker(world);
     await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["look at #3"] });
@@ -2840,7 +3180,22 @@ describe("Supervisor with GitHub support", () => {
     await sup.tick();
     const id = store.listByStatus("done")[0]!.id;
     gstore.link("acme/app#3", id);
-    gh.comments_ = [{ id: 9, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook check Safari", url: "https://github.com/acme/app/issues/3#issuecomment-9", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "N9" }];
+    gh.comments_ = [
+      {
+        id: 9,
+        kind: "issue",
+        author: "owner-gh",
+        authorType: "User",
+        body: "/cook check Safari",
+        url: "https://github.com/acme/app/issues/3#issuecomment-9",
+        repo: "acme/app",
+        number: 3,
+        onPr: false,
+        createdAt: now,
+        updatedAt: now,
+        nodeId: "N9",
+      },
+    ];
     // The worker stops while the /cook's prompt is being sent to T3.
     const send = t3.send.bind(t3);
     t3.send = () => new Promise<void>(() => {});
@@ -2917,17 +3272,42 @@ describe("Supervisor with GitHub support", () => {
     const t3 = new SupT3();
     let watcher: GithubWatcher;
     const sup = new Supervisor({
-      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup4-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      config: {
+        botName: "Cookie",
+        workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup4-")),
+        agent: { provider: "claudeAgent", model: "m" },
+        maxConcurrentRuns: 2,
+        heartbeatMs: 1e9,
+        longRunNoticeMs: 1e9,
+        statusDelayMs: 0,
+        draftFollowUpMs: 1e9,
+      },
       store,
       t3,
       slack,
       usage: () => null,
       now: () => now,
       log: () => {},
-      hooks: { isQuiet: (id) => watcher.isQuiet(id), isAuto: (id) => watcher.isAuto(id), ownerJoined: (id) => watcher.ownerJoined(id), afterReply: (r, e) => watcher.afterReply(r, e), announcePr: (r, u) => watcher.announcePr(r, u) },
+      hooks: {
+        isQuiet: (id) => watcher.isQuiet(id),
+        isAuto: (id) => watcher.isAuto(id),
+        ownerJoined: (id) => watcher.ownerJoined(id),
+        afterReply: (r, e) => watcher.afterReply(r, e),
+        announcePr: (r, u) => watcher.announcePr(r, u),
+      },
     });
     const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
-    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    watcher = new GithubWatcher({
+      gh,
+      gstore,
+      store,
+      runs: sup,
+      slack: ghSlack,
+      settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 },
+      ownerId: () => "U1",
+      now: () => now,
+      log: () => {},
+    });
     await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["add retry"] });
     t3.finish("run:1", `Opened it.\n\`\`\`json reply-result\n${JSON.stringify({ status: "done", prUrl: PR })}\n\`\`\``);
     now += 1000;
@@ -2956,7 +3336,16 @@ describe("Supervisor with GitHub support", () => {
     const t3 = new SupT3();
     let watcher: GithubWatcher;
     const sup = new Supervisor({
-      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup5-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      config: {
+        botName: "Cookie",
+        workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup5-")),
+        agent: { provider: "claudeAgent", model: "m" },
+        maxConcurrentRuns: 2,
+        heartbeatMs: 1e9,
+        longRunNoticeMs: 1e9,
+        statusDelayMs: 0,
+        draftFollowUpMs: 1e9,
+      },
       store,
       t3,
       slack,
@@ -2975,7 +3364,17 @@ describe("Supervisor with GitHub support", () => {
       }),
     });
     const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
-    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    watcher = new GithubWatcher({
+      gh,
+      gstore,
+      store,
+      runs: sup,
+      slack: ghSlack,
+      settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 },
+      ownerId: () => "U1",
+      now: () => now,
+      log: () => {},
+    });
     // A channel conversation linked to issue #3, idle.
     await sup.submitNew({ channel: "C1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "channel", messages: ["look at #3"] });
     t3.finish("run:1", `Looked.\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered" })}\n\`\`\``);
@@ -2983,7 +3382,22 @@ describe("Supervisor with GitHub support", () => {
     await sup.tick();
     const id = store.listByStatus("done")[0]!.id;
     gstore.link("acme/app#3", id);
-    gh.comments_ = [{ id: 9, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook secret plan?", url: "https://github.com/acme/app/issues/3#issuecomment-9", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "N9" }];
+    gh.comments_ = [
+      {
+        id: 9,
+        kind: "issue",
+        author: "owner-gh",
+        authorType: "User",
+        body: "/cook secret plan?",
+        url: "https://github.com/acme/app/issues/3#issuecomment-9",
+        repo: "acme/app",
+        number: 3,
+        onPr: false,
+        createdAt: now,
+        updatedAt: now,
+        nodeId: "N9",
+      },
+    ];
     await watcher.poll();
     t3.finish("run:2", "API Error: overloaded", "failed");
     await sup.tick();
@@ -3010,7 +3424,16 @@ describe("Supervisor with GitHub support", () => {
     const t3 = new SupT3();
     let watcher: GithubWatcher;
     const sup = new Supervisor({
-      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup6-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      config: {
+        botName: "Cookie",
+        workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup6-")),
+        agent: { provider: "claudeAgent", model: "m" },
+        maxConcurrentRuns: 2,
+        heartbeatMs: 1e9,
+        longRunNoticeMs: 1e9,
+        statusDelayMs: 0,
+        draftFollowUpMs: 1e9,
+      },
       store,
       t3,
       slack,
@@ -3027,14 +3450,39 @@ describe("Supervisor with GitHub support", () => {
       }),
     });
     const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
-    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    watcher = new GithubWatcher({
+      gh,
+      gstore,
+      store,
+      runs: sup,
+      slack: ghSlack,
+      settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 },
+      ownerId: () => "U1",
+      now: () => now,
+      log: () => {},
+    });
     await sup.submitNew({ channel: "C1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "channel", messages: ["look at #3"] });
     t3.finish("run:1", `Looked.\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered" })}\n\`\`\``);
     now += 1000;
     await sup.tick();
     const id = store.listByStatus("done")[0]!.id;
     gstore.link("acme/app#3", id);
-    gh.comments_ = [{ id: 9, kind: "issue", author: "owner-gh", authorType: "User", body: "/cook why?", url: "https://github.com/acme/app/issues/3#issuecomment-9", repo: "acme/app", number: 3, onPr: false, createdAt: now, updatedAt: now, nodeId: "N9" }];
+    gh.comments_ = [
+      {
+        id: 9,
+        kind: "issue",
+        author: "owner-gh",
+        authorType: "User",
+        body: "/cook why?",
+        url: "https://github.com/acme/app/issues/3#issuecomment-9",
+        repo: "acme/app",
+        number: 3,
+        onPr: false,
+        createdAt: now,
+        updatedAt: now,
+        nodeId: "N9",
+      },
+    ];
     await watcher.poll();
     expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("Working on it.")]);
     expect(watcher.isQuiet(id)).toBe(true); // no Slack status line, but GitHub still shows progress
@@ -3059,7 +3507,16 @@ describe("Supervisor with GitHub support", () => {
     const t3 = new SupT3();
     const store = new Store(":memory:");
     const sup = new Supervisor({
-      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup3-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      config: {
+        botName: "Cookie",
+        workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup3-")),
+        agent: { provider: "claudeAgent", model: "m" },
+        maxConcurrentRuns: 2,
+        heartbeatMs: 1e9,
+        longRunNoticeMs: 1e9,
+        statusDelayMs: 0,
+        draftFollowUpMs: 1e9,
+      },
       store,
       t3,
       slack: new SupSlack(),
@@ -3079,7 +3536,16 @@ describe("Supervisor with GitHub support", () => {
     const t3 = new SupT3();
     const store = new Store(":memory:");
     const sup = new Supervisor({
-      config: { botName: "Cookie", workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup6-")), agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      config: {
+        botName: "Cookie",
+        workspace: mkdtempSync(path.join(os.tmpdir(), "gh-sup6-")),
+        agent: { provider: "claudeAgent", model: "m" },
+        maxConcurrentRuns: 2,
+        heartbeatMs: 1e9,
+        longRunNoticeMs: 1e9,
+        statusDelayMs: 0,
+        draftFollowUpMs: 1e9,
+      },
       store,
       t3,
       slack: new SupSlack(),
@@ -3107,7 +3573,16 @@ describe("Supervisor with GitHub support", () => {
     const t3 = new SupT3();
     let watcher: GithubWatcher;
     const sup = new Supervisor({
-      config: { botName: "Cookie", workspace, agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 2, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      config: {
+        botName: "Cookie",
+        workspace,
+        agent: { provider: "claudeAgent", model: "m" },
+        maxConcurrentRuns: 2,
+        heartbeatMs: 1e9,
+        longRunNoticeMs: 1e9,
+        statusDelayMs: 0,
+        draftFollowUpMs: 1e9,
+      },
       store,
       t3,
       slack,
@@ -3122,7 +3597,17 @@ describe("Supervisor with GitHub support", () => {
       },
     });
     const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
-    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    watcher = new GithubWatcher({
+      gh,
+      gstore,
+      store,
+      runs: sup,
+      slack: ghSlack,
+      settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 },
+      ownerId: () => "U1",
+      now: () => now,
+      log: () => {},
+    });
 
     await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["add retry"] });
     t3.finish("run:1", `Opened it.\n\`\`\`json reply-result\n${JSON.stringify({ status: "done", prUrl: PR })}\n\`\`\``);
@@ -3184,17 +3669,41 @@ describe("Supervisor with GitHub support", () => {
     const t3 = new SupT3();
     let watcher: GithubWatcher;
     const sup = new Supervisor({
-      config: { botName: "Cookie", workspace, agent: { provider: "claudeAgent", model: "m" }, maxConcurrentRuns: 1, heartbeatMs: 1e9, longRunNoticeMs: 1e9, statusDelayMs: 0, draftFollowUpMs: 1e9 },
+      config: {
+        botName: "Cookie",
+        workspace,
+        agent: { provider: "claudeAgent", model: "m" },
+        maxConcurrentRuns: 1,
+        heartbeatMs: 1e9,
+        longRunNoticeMs: 1e9,
+        statusDelayMs: 0,
+        draftFollowUpMs: 1e9,
+      },
       store,
       t3,
       slack,
       usage: () => null,
       now: () => now,
       log: () => {},
-      hooks: { isQuiet: (id) => watcher.isQuiet(id), ownerJoined: (id) => watcher.ownerJoined(id), afterReply: (r, e) => watcher.afterReply(r, e), announcePr: (r, u) => watcher.announcePr(r, u) },
+      hooks: {
+        isQuiet: (id) => watcher.isQuiet(id),
+        ownerJoined: (id) => watcher.ownerJoined(id),
+        afterReply: (r, e) => watcher.afterReply(r, e),
+        announcePr: (r, u) => watcher.announcePr(r, u),
+      },
     });
     const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
-    watcher = new GithubWatcher({ gh, gstore, store, runs: sup, slack: ghSlack, settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 }, ownerId: () => "U1", now: () => now, log: () => {} });
+    watcher = new GithubWatcher({
+      gh,
+      gstore,
+      store,
+      runs: sup,
+      slack: ghSlack,
+      settings: { bots: BOTS, maxRounds: 3, maxCiFixes: 3 },
+      ownerId: () => "U1",
+      now: () => now,
+      log: () => {},
+    });
 
     await sup.submitNew({ channel: "D1", threadTs: "1.1", requester: { id: "U1", name: "Owner" }, channelKind: "dm", messages: ["add retry"] });
     t3.finish("run:1", `Opened it.\n\`\`\`json reply-result\n${JSON.stringify({ status: "done", prUrl: PR })}\n\`\`\``);
@@ -3231,7 +3740,16 @@ describe("Supervisor with GitHub support", () => {
 
     // A real restart: a quiet turn left "running" with no T3 thread is failed by recover().
     gstore.updateWatch(id, { stuck: null, rounds: 1 });
-    gstore.setOrigin({ requestId: id, kind: "review", repo: "acme/app", number: 7, commentId: null, commentKind: null, items: JSON.stringify([`finding:${gh.snap.findings[1]!.commentId}`]), major: 1 });
+    gstore.setOrigin({
+      requestId: id,
+      kind: "review",
+      repo: "acme/app",
+      number: 7,
+      commentId: null,
+      commentKind: null,
+      items: JSON.stringify([`finding:${gh.snap.findings[1]!.commentId}`]),
+      major: 1,
+    });
     gstore.markSeen(`finding:${gh.snap.findings[1]!.commentId}`);
     store.update(id, { status: "running", t3ThreadId: null });
     await sup.recover();

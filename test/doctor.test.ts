@@ -14,7 +14,15 @@ const PROFILES = JSON.stringify({
   ],
 });
 
-function setup(over: { relay?: Record<string, { status: number; body: unknown }>; exec?: Record<string, { code: number; stdout?: string; stderr?: string }>; skills?: string[]; jira?: boolean | { profiles?: string[]; projects?: string[] }; keyMode?: number } = {}) {
+function setup(
+  over: {
+    relay?: Record<string, { status: number; body: unknown }>;
+    exec?: Record<string, { code: number; stdout?: string; stderr?: string }>;
+    skills?: string[];
+    jira?: boolean | { profiles?: string[]; projects?: string[] };
+    keyMode?: number;
+  } = {},
+) {
   const home = mkdtempSync(path.join(os.tmpdir(), "doctor-"));
   const workspace = path.join(home, "ws");
   mkdirSync(path.join(workspace, "inbox"), { recursive: true });
@@ -32,7 +40,11 @@ function setup(over: { relay?: Record<string, { status: number; body: unknown }>
     t3Bin: "t3",
     github: { enabled: true },
     jira: over.jira
-      ? { bin: "jira", profiles: (typeof over.jira === "object" && over.jira.profiles) || [], projects: new Map(((typeof over.jira === "object" && over.jira.projects) || []).map((p) => [p, {}])) }
+      ? {
+          bin: "jira",
+          profiles: (typeof over.jira === "object" && over.jira.profiles) || [],
+          projects: new Map(((typeof over.jira === "object" && over.jira.projects) || []).map((p) => [p, {}])),
+        }
       : undefined,
   } as unknown as Config;
   const calls: string[] = [];
@@ -40,10 +52,21 @@ function setup(over: { relay?: Record<string, { status: number; body: unknown }>
     const k = `${bin} ${args.join(" ")}`;
     calls.push(k);
     const hit = Object.entries(over.exec ?? {}).find(([p]) => k.startsWith(p))?.[1];
-    const fallback = bin === "launchctl" ? "state = running" : k.startsWith("jira profile list") ? PROFILES : k.startsWith("jira auth status") ? '{"authenticated": true}' : "";
+    const fallback =
+      bin === "launchctl"
+        ? "state = running"
+        : k.startsWith("jira profile list")
+          ? PROFILES
+          : k.startsWith("jira auth status")
+            ? '{"authenticated": true}'
+            : "";
     return { code: hit?.code ?? 0, stdout: hit?.stdout ?? fallback, stderr: hit?.stderr ?? "" };
   };
-  const relay = { "/ready": { status: 200, body: { ready: true, checks: { slack: true, db: true } } }, "/me": { status: 200, body: { paired: true, online: true } }, ...over.relay };
+  const relay = {
+    "/ready": { status: 200, body: { ready: true, checks: { slack: true, db: true } } },
+    "/me": { status: 200, body: { paired: true, online: true } },
+    ...over.relay,
+  };
   const fetched: Array<{ url: string; auth?: string }> = [];
   const deps: DoctorDeps = {
     config,
@@ -100,7 +123,10 @@ describe("doctor", () => {
 
   it("tells 'paired but not running' apart from 'not paired', and falls back to /health on an older relay", async () => {
     const a = setup({ relay: { "/me": { status: 200, body: { paired: true, online: false } } } });
-    expect((await runDoctor(a.deps)).find((c) => c.name === "Pairing")).toMatchObject({ status: "fail", detail: "paired, but no worker is connected with this key right now" });
+    expect((await runDoctor(a.deps)).find((c) => c.name === "Pairing")).toMatchObject({
+      status: "fail",
+      detail: "paired, but no worker is connected with this key right now",
+    });
     const b = setup({ relay: { "/ready": { status: 404, body: "" }, "/health": { status: 200, body: "ok" }, "/me": { status: 404, body: "" } } });
     const checks = await runDoctor(b.deps);
     expect(checks.find((c) => c.name === "Relay")).toMatchObject({ status: "ok" });
@@ -124,9 +150,14 @@ describe("doctor", () => {
   });
 
   it("shows which Jira profiles and projects are watched: all by default, narrowed by settings", async () => {
-    const all = await runDoctor(setup({ jira: true, skills: ["slack-reply", "jira-build-support", "jira-test-support", "github-issue-support", "github-pr-support"] }).deps);
+    const all = await runDoctor(
+      setup({ jira: true, skills: ["slack-reply", "jira-build-support", "jira-test-support", "github-issue-support", "github-pr-support"] }).deps,
+    );
     expect(all.find((c) => c.name === "Jira")).toMatchObject({ status: "ok", detail: "watching profiles site-a, site-b (all projects)" });
-    expect(all.filter((c) => c.name === "Jira login").map((c) => c.detail)).toEqual(["profile site-a (https://a.example.atlassian.net)", "profile site-b (https://b.example.atlassian.net)"]);
+    expect(all.filter((c) => c.name === "Jira login").map((c) => c.detail)).toEqual([
+      "profile site-a (https://a.example.atlassian.net)",
+      "profile site-b (https://b.example.atlassian.net)",
+    ]);
     expect(all.find((c) => c.name === "Skills")).toMatchObject({ status: "ok" });
 
     const narrow = await runDoctor(setup({ jira: { profiles: ["site-b"], projects: ["OPS", "RD"] } }).deps);
@@ -150,8 +181,11 @@ describe("doctor", () => {
   });
 
   it("checks systemd on Linux and the scheduled task on Windows", async () => {
-    const lin = setup({ exec: { "systemctl": { code: 3, stdout: "inactive\n" } } });
-    expect((await runDoctor({ ...lin.deps, platform: "linux" })).find((c) => c.name === "Service")).toMatchObject({ status: "warn", detail: "cookiebot.service is inactive" });
+    const lin = setup({ exec: { systemctl: { code: 3, stdout: "inactive\n" } } });
+    expect((await runDoctor({ ...lin.deps, platform: "linux" })).find((c) => c.name === "Service")).toMatchObject({
+      status: "warn",
+      detail: "cookiebot.service is inactive",
+    });
     const win = setup();
     expect((await runDoctor({ ...win.deps, platform: "win32" })).find((c) => c.name === "Service")).toMatchObject({ status: "ok" });
   });

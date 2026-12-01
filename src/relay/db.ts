@@ -55,16 +55,22 @@ export class RelayDb {
     this.#db.exec(`PRAGMA journal_mode = WAL;`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS allowed (user TEXT PRIMARY KEY, addedAt INTEGER NOT NULL);`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS keys (user TEXT PRIMARY KEY, keyHash TEXT NOT NULL UNIQUE, pairedAt INTEGER NOT NULL);`);
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS codes (code TEXT PRIMARY KEY, keyHash TEXT NOT NULL, expiresAt INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);`);
+    this.#db.exec(
+      `CREATE TABLE IF NOT EXISTS codes (code TEXT PRIMARY KEY, keyHash TEXT NOT NULL, expiresAt INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);`,
+    );
     // Which owner's worker posted a message: only that worker may edit or delete it.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS posts (channel TEXT NOT NULL, ts TEXT NOT NULL, user TEXT NOT NULL, PRIMARY KEY (channel, ts));`);
     // DM channels with the bot, learned from events and conversations.open: channel → the person.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS dms (channel TEXT PRIMARY KEY, user TEXT NOT NULL);`);
     // Each person's worker connection as the running relay last saw it, so `relay list` (another
     // process) can show who's online. No message content.
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS workers (user TEXT PRIMARY KEY, online INTEGER NOT NULL, since INTEGER NOT NULL, lastSeen INTEGER NOT NULL, version TEXT, protocol INTEGER, closeReason TEXT);`);
+    this.#db.exec(
+      `CREATE TABLE IF NOT EXISTS workers (user TEXT PRIMARY KEY, online INTEGER NOT NULL, since INTEGER NOT NULL, lastSeen INTEGER NOT NULL, version TEXT, protocol INTEGER, closeReason TEXT);`,
+    );
     // Admin changes: who was allowed, revoked, paired, unpaired or paused, when, and by whom.
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT);`);
+    this.#db.exec(
+      `CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT);`,
+    );
     // Channels (or "*" for everywhere) where new requests are held back for now. See `relay pause`.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS pauses (scope TEXT PRIMARY KEY, reason TEXT, at INTEGER NOT NULL);`);
     // Each worker's requests as it last reported them (protocol revision 4): state, place and times,
@@ -83,8 +89,11 @@ export class RelayDb {
     this.#db.exec("BEGIN");
     try {
       this.#db.prepare(`DELETE FROM runs WHERE owner = ?`).run(owner);
-      const add = this.#db.prepare(`INSERT OR REPLACE INTO runs (owner, id, status, source, channel, statusTs, startedAt, updatedAt, turns, link, reportedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const r of runs) add.run(owner, r.id, r.status, r.source, r.channel, r.statusTs ?? null, r.startedAt ?? null, r.updatedAt, r.turns, r.link ?? null, now);
+      const add = this.#db.prepare(
+        `INSERT OR REPLACE INTO runs (owner, id, status, source, channel, statusTs, startedAt, updatedAt, turns, link, reportedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const r of runs)
+        add.run(owner, r.id, r.status, r.source, r.channel, r.statusTs ?? null, r.startedAt ?? null, r.updatedAt, r.turns, r.link ?? null, now);
       this.#db.exec("COMMIT");
     } catch (err) {
       this.#db.exec("ROLLBACK");
@@ -94,9 +103,11 @@ export class RelayDb {
 
   /** Every reported request, live ones first, then the most recently changed. */
   runs(): Array<RunReport & { owner: string; reportedAt: number; heldAt: number | null }> {
-    return (this.#db
-      .prepare(`SELECT * FROM runs ORDER BY status IN ('queued','running','needs_input') DESC, updatedAt DESC LIMIT 500`)
-      .all() as Array<Record<string, unknown>>).map((r) => ({
+    return (
+      this.#db.prepare(`SELECT * FROM runs ORDER BY status IN ('queued','running','needs_input') DESC, updatedAt DESC LIMIT 500`).all() as Array<
+        Record<string, unknown>
+      >
+    ).map((r) => ({
       owner: String(r.owner),
       id: String(r.id),
       status: r.status as RunReport["status"],
@@ -186,13 +197,24 @@ export class RelayDb {
   }
 
   /** Everyone allowed, with their pairing and last known connection. */
-  roster(): Array<{ user: string; paired: boolean; online: boolean; since: number | null; lastSeen: number | null; version: string | null; protocol: number | null; closeReason: string | null }> {
-    return (this.#db
-      .prepare(
-        `SELECT a.user, k.keyHash IS NOT NULL AS paired, w.online, w.since, w.lastSeen, w.version, w.protocol, w.closeReason
+  roster(): Array<{
+    user: string;
+    paired: boolean;
+    online: boolean;
+    since: number | null;
+    lastSeen: number | null;
+    version: string | null;
+    protocol: number | null;
+    closeReason: string | null;
+  }> {
+    return (
+      this.#db
+        .prepare(
+          `SELECT a.user, k.keyHash IS NOT NULL AS paired, w.online, w.since, w.lastSeen, w.version, w.protocol, w.closeReason
          FROM allowed a LEFT JOIN keys k ON k.user = a.user LEFT JOIN workers w ON w.user = a.user ORDER BY a.addedAt`,
-      )
-      .all() as Array<Record<string, unknown>>).map((r) => ({
+        )
+        .all() as Array<Record<string, unknown>>
+    ).map((r) => ({
       user: String(r.user),
       paired: !!r.paired,
       online: !!r.online,
@@ -208,7 +230,9 @@ export class RelayDb {
 
   /** Holds back new requests in a channel, or everywhere ("*"). Runs already going carry on. */
   pause(scope: string, reason: string | undefined, actor: string): void {
-    this.#db.prepare(`INSERT INTO pauses (scope, reason, at) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET reason = excluded.reason, at = excluded.at`).run(scope, reason ?? null, this.#now());
+    this.#db
+      .prepare(`INSERT INTO pauses (scope, reason, at) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET reason = excluded.reason, at = excluded.at`)
+      .run(scope, reason ?? null, this.#now());
     this.audit("pause", scope, actor, reason);
   }
 
@@ -233,10 +257,12 @@ export class RelayDb {
   }
 
   listAllowed(): Array<{ user: string; paired: boolean }> {
-    return (this.#db.prepare(`SELECT a.user, k.keyHash IS NOT NULL AS paired FROM allowed a LEFT JOIN keys k ON k.user = a.user ORDER BY a.addedAt`).all() as Array<{
-      user: string;
-      paired: number;
-    }>).map((r) => ({ user: r.user, paired: !!r.paired }));
+    return (
+      this.#db.prepare(`SELECT a.user, k.keyHash IS NOT NULL AS paired FROM allowed a LEFT JOIN keys k ON k.user = a.user ORDER BY a.addedAt`).all() as Array<{
+        user: string;
+        paired: number;
+      }>
+    ).map((r) => ({ user: r.user, paired: !!r.paired }));
   }
 
   /** Drops the person's key. Returns true if they had one. */
@@ -248,9 +274,7 @@ export class RelayDb {
 
   /** The owner of a key, if it's paired and they're still allowed. */
   ownerOf(keyHash: string): string | undefined {
-    const r = this.#db
-      .prepare(`SELECT k.user FROM keys k JOIN allowed a ON a.user = k.user WHERE k.keyHash = ?`)
-      .get(keyHash) as { user: string } | undefined;
+    const r = this.#db.prepare(`SELECT k.user FROM keys k JOIN allowed a ON a.user = k.user WHERE k.keyHash = ?`).get(keyHash) as { user: string } | undefined;
     return r?.user;
   }
 
