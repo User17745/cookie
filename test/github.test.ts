@@ -719,6 +719,44 @@ describe("GithubWatcher", () => {
     w = make();
   });
 
+  it("logs a missing gh in one line, without a stack trace; other gh errors keep theirs", async () => {
+    const logs: unknown[][] = [];
+    const missing = Object.assign(new Error("spawn gh ENOENT"), { code: "ENOENT" });
+    gh.viewer = async () => {
+      throw missing;
+    };
+    await new GithubWatcher({
+      gh,
+      gstore,
+      store,
+      runs,
+      slack,
+      settings: { bots: BOTS, maxRounds: 2, maxCiFixes: 2 },
+      ownerId: () => "U1",
+      now: () => now,
+      log: (...a: unknown[]) => logs.push(a),
+    }).viewer();
+    expect(logs).toEqual([["gh isn't installed"]]);
+
+    const other = new Error("HTTP 401");
+    gh.viewer = async () => {
+      throw other;
+    };
+    logs.length = 0;
+    await new GithubWatcher({
+      gh,
+      gstore,
+      store,
+      runs,
+      slack,
+      settings: { bots: BOTS, maxRounds: 2, maxCiFixes: 2 },
+      ownerId: () => "U1",
+      now: () => now,
+      log: (...a: unknown[]) => logs.push(a),
+    }).viewer();
+    expect(logs).toEqual([["can't read the gh login; is gh signed in?", other]]);
+  });
+
   it("posts one PR card when the agent opens a PR, instead of the plain message", async () => {
     store.update("r1", { status: "running" });
     expect(await w.announcePr(store.get("r1")!, PR)).toBe(true);
