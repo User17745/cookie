@@ -157,7 +157,9 @@ export class GithubWatcher implements SupervisorHooks {
     try {
       this.#viewer = await this.#d.gh.viewer();
     } catch (err) {
-      this.#d.log("can't read the gh login; is gh signed in?", err);
+      // A missing gh is expected (GitHub is optional): say so in one line, without a stack trace.
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") this.#d.log("gh isn't installed");
+      else this.#d.log("can't read the gh login; is gh signed in?", err);
     }
     return this.#viewer;
   }

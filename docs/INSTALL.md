@@ -136,7 +136,7 @@ With a GitHub App, Cookie's comments on GitHub show as the App instead of you (s
 "Posting as Cookie"). The installer sets it up from the App ID and its private key:
 
 ```sh
-node ~/.cookiebot/app/scripts/install.mjs --github-app-id 5938906 --github-app-key ~/Downloads/<app>.private-key.pem
+node ~/.cookiebot/app/scripts/install.mjs --github-app-id <app id> --github-app-key ~/Downloads/<app>.private-key.pem
 ```
 
 - It checks with GitHub that the key belongs to that App, copies the key to

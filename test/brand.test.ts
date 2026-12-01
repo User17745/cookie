@@ -40,7 +40,7 @@ describe("brand", () => {
     expect(brand.handle).toBe("cook");
     expect(failureMessage("quota")).toContain("`@cook retry`");
     expect(lines.stalled).toContain("`@cook continue`");
-    expect(relayLines.paired).toBe("Paired. Your Biscuit is connected: DM me or tag @cook anywhere to use it.");
+    expect(relayLines.paired).toBe(`Paired. Your Biscuit is connected: DM me or tag @cook anywhere to use it. To try it now, DM me "what's in my workspace?"`);
   });
 });
 
