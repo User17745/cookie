@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
 import { loadConfig, type Config } from "./config.ts";
 import { OLD_SLUG, brand, workerHome } from "./brand.ts";
-import { T3Cli } from "./agent/t3.ts";
+import { T3Cli, winQuote } from "./agent/t3.ts";
 import { T3Activity } from "./agent/t3-activity.ts";
 import { Store } from "./store/db.ts";
 import { Supervisor } from "./runs/supervisor.ts";
@@ -421,14 +421,20 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
 /** `--doctor`: a read-only check of this worker; exits 1 when something needs fixing. */
 async function doctor(cfg: Config): Promise<void> {
+  // Windows starts a .cmd (T3's CLI there is t3.cmd) only through the shell, as the worker does.
+  const viaShell = (bin: string) => process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
   const exec: DoctorExec = (bin, args) =>
     new Promise((resolve) =>
-      execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) =>
-        resolve({
-          code: err ? ((err as { code?: number }).code ?? 1) : 0,
-          stdout: String(stdout),
-          stderr: String(stderr || (err && !stdout ? err.message : "")),
-        }),
+      execFile(
+        viaShell(bin) ? winQuote(bin) : bin,
+        viaShell(bin) ? args.map(winQuote) : args,
+        { timeout: 20_000, shell: viaShell(bin), windowsVerbatimArguments: viaShell(bin) },
+        (err, stdout, stderr) =>
+          resolve({
+            code: err ? ((err as { code?: number }).code ?? 1) : 0,
+            stdout: String(stdout),
+            stderr: String(stderr || (err && !stdout ? err.message : "")),
+          }),
       ),
     );
   // Read, never created: the doctor changes nothing.
