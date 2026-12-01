@@ -152,6 +152,8 @@ export const REVISION = { retryButton: 2, answerForm: 3, runReports: 4 } as cons
 export const PROTOCOL_HEADER = "x-relay-protocol";
 /** The header a worker sends its release version in (package.json), for the admin's roster. */
 export const VERSION_HEADER = "x-worker-version";
+/** An invite token (from the admin's invite DM): pairs the connecting key with no code. Older relays ignore it. */
+export const INVITE_HEADER = "x-worker-invite";
 
 /** A peer's revision as sent. Peers from before revisions send none, and count as revision 1. */
 export function peerRevision(sent: unknown): number {

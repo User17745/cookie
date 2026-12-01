@@ -305,6 +305,19 @@ once per person per day, as an ephemeral message only they see:
 This is how someone links their worker to their Slack account, without anyone handing out secrets.
 The installer runs it as one step.
 
+**With an invite** (the usual way): the admin clicks Allow on the admin page, which allows the
+person and DMs them an invite: the one-line install for each OS with a one-use token
+(`--invite …`). The installer sends the token when it pairs, and the relay links the new key to the
+person the invite was for, with no code. Slack already showed that DM to that person only, which
+stands in for them DMing a code back. A token works once, expires after 7 days, is stored only as a
+hash, and stops working if the person is revoked; a new invite replaces an unused one. A bad token
+falls back to a code. `pnpm relay invite U0123ABCD` does the same from the command line, but prints
+the invite for the admin to send (the command line has no Slack connection). Set `RELAY_PUBLIC_URL`
+when workers reach the relay at another address than the installer's default, so invites add
+`--relay`.
+
+**With a code:**
+
 1. **Admin allows them once:** `pnpm relay allow U0123ABCD` (their Slack member ID). This keeps it
    to the people we've invited.
 2. **They start their worker.** On first start it generates a random key on their machine and

@@ -188,8 +188,9 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
     case "/api/allow": {
       const user = str("user");
       if (!USER.test(user)) return json(res, 400, { error: "a Slack member ID looks like U0123ABCD" });
-      o.db.allow(user, ADMIN_ACTOR);
-      return json(res, 200, { ok: true });
+      // Allowing someone also DMs them an invite (the one-line install that pairs them, no code).
+      const invited = await o.relay.invite(user, ADMIN_ACTOR);
+      return json(res, 200, { ok: true, invited });
     }
     case "/api/revoke": {
       const user = str("user");

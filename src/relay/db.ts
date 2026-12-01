@@ -3,12 +3,15 @@
 // reports them (where and when, for the admin page). No message content is stored.
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { createHash, randomInt } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { RunReport } from "../shared/protocol.ts";
 
 /** Pairing codes work once and expire after this long. */
 export const CODE_TTL_MS = 10 * 60_000;
+
+/** Invites (`relay invite`) work once and expire after this long. */
+export const INVITE_TTL_MS = 7 * 24 * 3600_000;
 
 /** One-way hash of a worker key. Only the hash is stored. */
 export function hashKey(key: string): string {
@@ -57,6 +60,11 @@ export class RelayDb {
     this.#db.exec(`CREATE TABLE IF NOT EXISTS keys (user TEXT PRIMARY KEY, keyHash TEXT NOT NULL UNIQUE, pairedAt INTEGER NOT NULL);`);
     this.#db.exec(
       `CREATE TABLE IF NOT EXISTS codes (code TEXT PRIMARY KEY, keyHash TEXT NOT NULL, expiresAt INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);`,
+    );
+    // Invites: a one-use token the admin's invite DMs to one person. A worker that connects with it
+    // pairs as that person, with no code to DM back. Only the token's hash is stored.
+    this.#db.exec(
+      `CREATE TABLE IF NOT EXISTS invites (tokenHash TEXT PRIMARY KEY, user TEXT NOT NULL, expiresAt INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);`,
     );
     // Which owner's worker posted a message: only that worker may edit or delete it.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS posts (channel TEXT NOT NULL, ts TEXT NOT NULL, user TEXT NOT NULL, PRIMARY KEY (channel, ts));`);
@@ -149,6 +157,7 @@ export class RelayDb {
   /** Removes the person from the list and drops their key. */
   revoke(user: string, actor?: string): void {
     this.#db.prepare(`DELETE FROM allowed WHERE user = ?`).run(user);
+    this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
     this.unpair(user);
     if (actor) this.audit("revoke", user, actor);
   }
@@ -325,6 +334,38 @@ export class RelayDb {
     this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(row.keyHash, user);
     this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(user, row.keyHash, this.#now());
     return { ok: true, keyHash: row.keyHash };
+  }
+
+  /**
+   * A new invite for an allowed person: a one-use token, replacing any unused one they had. The
+   * token itself is returned once, to send to them; only its hash is kept.
+   */
+  createInvite(user: string): { token: string; expiresAt: number } {
+    const now = this.#now();
+    this.#db.prepare(`DELETE FROM invites WHERE user = ? OR expiresAt < ?`).run(user, now);
+    const token = randomBytes(24).toString("base64url");
+    const expiresAt = now + INVITE_TTL_MS;
+    this.#db.prepare(`INSERT INTO invites (tokenHash, user, expiresAt) VALUES (?, ?, ?)`).run(hashKey(token), user, expiresAt);
+    return { token, expiresAt };
+  }
+
+  /**
+   * Pairs `keyHash` to the person an invite was for. The token was sent only to them, in a Slack
+   * DM, so holding it stands in for DMing a code. Works once, before it expires, while they're
+   * still allowed. Pairing replaces their old key, as with a code.
+   */
+  redeemInvite(token: string, keyHash: string): { ok: true; user: string } | { ok: false; reason: "unknown" | "used" | "expired" | "not allowed" } {
+    const row = this.#db.prepare(`SELECT user, expiresAt, used FROM invites WHERE tokenHash = ?`).get(hashKey(token)) as
+      | { user: string; expiresAt: number; used: number }
+      | undefined;
+    if (!row) return { ok: false, reason: "unknown" };
+    if (row.used) return { ok: false, reason: "used" };
+    if (row.expiresAt < this.#now()) return { ok: false, reason: "expired" };
+    if (!this.isAllowed(row.user)) return { ok: false, reason: "not allowed" };
+    this.#db.prepare(`UPDATE invites SET used = 1 WHERE tokenHash = ?`).run(hashKey(token));
+    this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(keyHash, row.user);
+    this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(row.user, keyHash, this.#now());
+    return { ok: true, user: row.user };
   }
 
   recordPost(channel: string, ts: string, user: string): void {

@@ -94,7 +94,8 @@ On the machine that hosts it (this Mac for now, behind the Cloudflare tunnel; la
 pnpm install
 cp .env.example .env     # SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID
 pnpm relay start         # Socket Mode + the worker endpoint on 127.0.0.1:8787
-pnpm relay allow U0123ABCD   # let a teammate pair (their Slack member ID)
+pnpm relay invite U0123ABCD  # allow a teammate and print an invite to DM them (the admin page's Allow sends it)
+pnpm relay allow U0123ABCD   # let a teammate pair with a code (their Slack member ID)
 pnpm relay revoke U0123ABCD  # remove them and disconnect their worker
 pnpm relay list
 ```
