@@ -10,6 +10,7 @@ import * as installer from "../scripts/install.mjs";
 const {
   parseArgs,
   npmCommand,
+  windowsTaskXml,
   checkNode,
   t3Path,
   winQuote,
@@ -207,6 +208,23 @@ describe("parseArgs", () => {
     expect(parseArgs(["--invite", "AbC_d-".repeat(6)]).invite).toBe("AbC_d-".repeat(6));
     expect(() => parseArgs(["--invite", "short"])).toThrow(/invite token/);
     expect(() => parseArgs(["--invite", "x".repeat(30) + ";rm"])).toThrow(/invite token/);
+  });
+});
+
+describe("windowsTaskXml", () => {
+  it("keeps the worker running: on battery, with no time limit, restarted after a failure, one at a time", () => {
+    const xml = windowsTaskXml({ launcher: "C:\\Users\\A & B\\.cookiebot\\cookiebot-worker.cmd", user: "CORP\\ana" });
+    expect(xml).toContain("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>");
+    expect(xml).toContain("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>");
+    expect(xml).toContain("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
+    expect(xml).toContain("<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>");
+    expect(xml).toContain("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>");
+    // This user's logon, as this user, without admin rights.
+    expect(xml).toContain("<LogonTrigger><Enabled>true</Enabled><UserId>CORP\\ana</UserId></LogonTrigger>");
+    expect(xml).toContain("<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>");
+    // A path with & stays valid XML.
+    expect(xml).toContain('<Command>"C:\\Users\\A &amp; B\\.cookiebot\\cookiebot-worker.cmd"</Command>');
+    expect(windowsTaskXml({ launcher: "C:\\x.cmd" })).not.toContain("<UserId>");
   });
 });
 
@@ -591,20 +609,37 @@ describe("install() real run with a fake runner", () => {
     expect(b.calls.some((c) => c.args[0] === "project")).toBe(false);
   });
 
-  it("pairs as usual when the key isn't paired or the relay can't be asked", async () => {
-    for (const answer of [
-      () => Response.json({ paired: false }),
-      () => new Response("old relay", { status: 404 }),
-      () => {
-        throw new TypeError("fetch failed");
-      },
-    ]) {
+  it("pairs when the key isn't paired, or there's no key yet", async () => {
+    const home = tempHome("linux");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", "key"), "k-123\n");
+    const f = (async () => Response.json({ paired: false })) as Parameters<typeof install>[0]["fetch"];
+    const a = await runInstall("linux", home, ["--yes", "--no-skills", "--relay", "https://relay.example"], fakeRunner(), f);
+    expect(a.calls.some((c) => c.args.includes("--pair"))).toBe(true);
+    const b = await runInstall("linux", tempHome("linux"), ["--yes", "--no-skills", "--relay", "https://relay.example"], fakeRunner(), f);
+    expect(b.calls.some((c) => c.args.includes("--pair"))).toBe(true);
+  });
+
+  it("stops instead of pairing when the relay can't say whether the key is paired (pairing could knock the running worker off)", async () => {
+    for (const [answer, says] of [
+      [() => new Response("bad gateway", { status: 502 }), "HTTP 502"],
+      [
+        () => {
+          throw new TypeError("fetch failed");
+        },
+        "fetch failed",
+      ],
+    ] as Array<[() => Response, string]>) {
       const home = tempHome("linux");
       fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
       fs.writeFileSync(path.join(home, ".cookiebot", "key"), "k-123\n");
       const f = (async () => answer()) as Parameters<typeof install>[0]["fetch"];
-      const { calls } = await runInstall("linux", home, ["--yes", "--no-skills", "--relay", "https://relay.example"], fakeRunner(), f);
-      expect(calls.some((c) => c.args.includes("--pair"))).toBe(true);
+      const { code, calls, output } = await runInstall("linux", home, ["--yes", "--no-skills", "--relay", "https://relay.example"], fakeRunner(), f);
+      expect(code).toBe(1);
+      expect(output).toContain(says);
+      expect(output).toContain("run the install again");
+      expect(calls.some((c) => c.args.includes("--pair"))).toBe(false);
+      expect(calls.some((c) => c.cmd === "systemctl" && c.args.includes("restart"))).toBe(false);
     }
   });
 
@@ -615,7 +650,12 @@ describe("install() real run with a fake runner", () => {
     const launcher = path.join(home, ".cookiebot", "cookiebot-worker.cmd");
     expect(fs.readFileSync(launcher, "utf8")).toContain("worker.log");
     const create = calls.find((c) => c.args[0] === "/Create")!;
-    expect(create.args).toEqual(["/Create", "/SC", "ONLOGON", "/TN", "cookiebot", "/TR", `"${launcher}"`, "/F"]);
+    const xmlFile = path.join(home, ".cookiebot", "cookiebot-task.xml");
+    expect(create.args).toEqual(["/Create", "/TN", "cookiebot", "/XML", xmlFile, "/F"]);
+    // UTF-16 with its byte-order mark, as schtasks reads it.
+    const raw = fs.readFileSync(xmlFile);
+    expect([raw[0], raw[1]]).toEqual([0xff, 0xfe]);
+    expect(raw.toString("utf16le")).toContain(`<Command>"${launcher}"</Command>`);
     expect(calls.at(-2)!.args).toEqual(["/End", "/TN", "cookiebot"]);
     expect(calls.at(-1)!.args).toEqual(["/Run", "/TN", "cookiebot"]);
     const npm = calls.find((c) => c.args.includes('"--omit=dev"'))!;
@@ -737,7 +777,8 @@ describe("install() failures", () => {
     expect(calls.some((c) => c.cmd === "launchctl")).toBe(false);
     expect(fs.existsSync(path.join(home, "Library", "LaunchAgents"))).toBe(false);
     expect(output).toContain("Pairing failed");
-    expect(output).toContain(`node "${path.join(APP, "src", "index.ts")}" --pair`);
+    // The Node that ran the install (maybe one installed just for this app), not whatever `node` is.
+    expect(output).toContain(`"${NODE}" "${path.join(APP, "src", "index.ts")}" --pair`);
   });
 
   it("missing T3 fails with the guidance message and does nothing", async () => {

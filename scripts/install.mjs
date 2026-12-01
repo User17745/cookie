@@ -485,6 +485,38 @@ export function windowsCmd({ nodePath, appDir, home }) {
 }
 
 /**
+ * The Windows scheduled task, as Task Scheduler XML. Written out instead of `schtasks /SC ONLOGON`
+ * because that one keeps Windows' defaults, which suit short jobs, not a worker: it won't start on
+ * battery, stops when the laptop goes on battery, and is ended after 72 hours. Here it starts at
+ * this user's logon, as this user, without admin rights; runs on battery with no time limit;
+ * restarts after a failure; and never runs twice.
+ * @param {{ launcher: string, user?: string }} o `user`: DOMAIN\name (left out, any user's logon)
+ */
+export function windowsTaskXml({ launcher, user }) {
+  const esc = (/** @type {string} */ s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const userId = user ? `<UserId>${esc(user)}</UserId>` : "";
+  return [
+    '<?xml version="1.0" encoding="UTF-16"?>',
+    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+    `  <RegistrationInfo><Description>${esc(brand.name)} worker (written by scripts/install.mjs)</Description></RegistrationInfo>`,
+    `  <Triggers><LogonTrigger><Enabled>true</Enabled>${userId}</LogonTrigger></Triggers>`,
+    `  <Principals><Principal id="Author">${userId}<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>`,
+    "  <Settings>",
+    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+    "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+    "    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>",
+    "    <StartWhenAvailable>true</StartWhenAvailable>",
+    "    <Enabled>true</Enabled>",
+    "  </Settings>",
+    `  <Actions Context="Author"><Exec><Command>"${esc(launcher)}"</Command></Exec></Actions>`,
+    "</Task>",
+    "",
+  ].join("\r\n");
+}
+
+/**
  * Where the service file lives and where the worker logs, per OS.
  * @param {string} platform
  * @param {string} home
@@ -872,19 +904,26 @@ export async function install(opts) {
 
   // 6. Pairing ----------------------------------------------------------------------------------
   log("\n6. Pairing with Slack");
-  const pairCmd = `node "${path.join(appDir, "src", "index.ts")}" --pair`;
+  // The Node running this, which may be one the bootstrap installed just for this app.
+  const pairCmd = `"${nodePath}" "${path.join(appDir, "src", "index.ts")}" --pair`;
   // A re-run (an update) is usually already paired. Pairing again would open a second connection
   // with the same key, and the relay would close the running worker's one, stopping it.
   const keyFile = expandHome(currentSetting(envFile, "WORKER_KEY") ?? path.join(workerDir, "key"), home);
-  const pairedAs = dry ? undefined : await pairedOwner(relayUrl, keyFile, /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch));
-  const pair = pairedAs
-    ? (log(`  already paired as ${pairedAs}`), { code: 0, stdout: "", stderr: "" })
-    : await act(nodePath, [path.join(appDir, "src", "index.ts"), "--pair"], {
-        cwd: appDir,
-        // With an invite the relay pairs this machine at once; without one, it shows a code to DM.
-        env: { WORKER_ENV_FILE: envFile, ...(args.invite ? { WORKER_INVITE: args.invite } : {}) },
-        stdio: "inherit",
-      });
+  const paired = dry ? { state: "unpaired" } : await pairedOwner(relayUrl, keyFile, /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch));
+  if (paired.state === "unknown") {
+    log(`\nCouldn't ask the relay (${relayUrl}) whether this machine is paired: ${"why" in paired ? paired.why : ""}.`);
+    log("Check your internet connection, then run the install again. Nothing else was changed after the settings.");
+    return 1;
+  }
+  const pair =
+    paired.state === "paired"
+      ? (log(`  already paired as ${"owner" in paired ? paired.owner : "you"}`), { code: 0, stdout: "", stderr: "" })
+      : await act(nodePath, [path.join(appDir, "src", "index.ts"), "--pair"], {
+          cwd: appDir,
+          // With an invite the relay pairs this machine at once; without one, it shows a code to DM.
+          env: { WORKER_ENV_FILE: envFile, ...(args.invite ? { WORKER_INVITE: args.invite } : {}) },
+          stdio: "inherit",
+        });
   if (pair.code !== 0) {
     log(`\nPairing failed (exit ${pair.code}). Check that your admin has allowed your Slack ID, then retry with:`);
     log(`  ${withEnvFile(platform, envFile, pairCmd)}`);
@@ -911,7 +950,12 @@ export async function install(opts) {
       if (res.code !== 0) return failService(log, `launchctl bootstrap failed (exit ${res.code}). ${res.stderr}`.trim());
     } else if (platform === "win32") {
       write(svc.file, windowsCmd(svcOpts));
-      const created = await act("schtasks", ["/Create", "/SC", "ONLOGON", "/TN", TASK_NAME, "/TR", `"${svc.file}"`, "/F"]);
+      // schtasks reads task XML as UTF-16 (with its byte-order mark).
+      const xmlFile = path.join(path.dirname(svc.file), `${SLUG}-task.xml`);
+      const user = process.env.USERNAME ? `${process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\` : ""}${process.env.USERNAME}` : undefined;
+      if (dry) log(`  [dry-run] would write ${xmlFile}`);
+      else fs.writeFileSync(xmlFile, Buffer.from(`\ufeff${windowsTaskXml({ launcher: svc.file, user })}`, "utf16le"));
+      const created = await act("schtasks", ["/Create", "/TN", TASK_NAME, "/XML", xmlFile, "/F"]);
       if (created.code !== 0) return failService(log, `schtasks /Create failed (exit ${created.code}). ${created.stderr}`.trim());
       // On an update the old worker is still running the old code: end it first, so /Run starts
       // the new one (there's nothing to end on a first install; that failure is fine).
@@ -1248,30 +1292,30 @@ async function setUpT3Linux(o) {
 }
 
 /**
- * Who this machine's key is paired to, asked over the relay's `GET /me` (which, unlike pairing,
- * doesn't open a connection). Undefined when there's no key, it isn't paired, or the relay can't
- * say; the caller then pairs as usual.
+ * Whether this machine's key is paired, asked over the relay's `GET /me` (which, unlike pairing,
+ * doesn't open a connection). "unknown" when the relay can't say (unreachable, an error, or a
+ * relay too old to have /me): pairing then could replace the worker already running with this
+ * key, which stops it, so the caller stops instead.
  * @param {string} relayUrl RELAY_URL (https://, http://, wss:// or ws://)
  * @param {string} keyFile
  * @param {typeof globalThis.fetch} fetch
- * @returns {Promise<string | undefined>}
+ * @returns {Promise<{ state: "paired", owner: string } | { state: "unpaired" } | { state: "unknown", why: string }>}
  */
 export async function pairedOwner(relayUrl, keyFile, fetch) {
+  const key = fs.existsSync(keyFile) ? fs.readFileSync(keyFile, "utf8").trim() : "";
+  if (!key) return { state: "unpaired" };
   try {
-    if (!fs.existsSync(keyFile)) return undefined;
-    const key = fs.readFileSync(keyFile, "utf8").trim();
-    if (!key) return undefined;
     const u = new URL(relayUrl);
     const secure = u.protocol === "https:" || u.protocol === "wss:";
     const res = await fetch(`${secure ? "https" : "http"}://${u.host}/me`, {
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) return undefined;
+    if (!res.ok) return { state: "unknown", why: `it answered HTTP ${res.status}` };
     const me = /** @type {{ paired?: boolean, owner?: string }} */ (await res.json());
-    return me.paired ? me.owner || "you" : undefined;
-  } catch {
-    return undefined;
+    return me.paired ? { state: "paired", owner: me.owner || "you" } : { state: "unpaired" };
+  } catch (err) {
+    return { state: "unknown", why: err instanceof Error ? err.message : String(err) };
   }
 }
 

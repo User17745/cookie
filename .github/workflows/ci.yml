@@ -138,3 +138,8 @@ jobs:
           if (-not (Select-String -Quiet -Pattern "^RELAY_URL=$([regex]::Escape($env:RELAY))$" "$env:USERPROFILE\.cookiebot\.env")) { throw "the relay wasn't kept" }
           node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --doctor
           if ($LASTEXITCODE) { throw "doctor found a problem" }
+          # The task keeps the worker running (battery, no time limit), and the worker is running.
+          $task = schtasks /Query /TN cookiebot /XML | Out-String
+          if ($task -notmatch "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" -or $task -notmatch "<StopIfGoingOnBatteries>false") { throw "the task has Windows' default limits:`n$task" }
+          $worker = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'cookiebot\\app\\src\\index\.ts' }
+          if (-not $worker) { Get-Content "$env:USERPROFILE\.cookiebot\worker.log" -ErrorAction SilentlyContinue; throw "the worker isn't running" }
