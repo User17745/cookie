@@ -8,13 +8,26 @@
 # Missing git or Node 24 gets installed with winget (Git.Git, OpenJS.NodeJS.LTS, both from the
 # winget community source); anything already there is left alone.
 #
-# INSTALL_REF picks a branch or tag other than main (for testing a change before it merges).
+# It installs the latest release (a vX.Y.Z tag; see .github/workflows/release.yml), or main when
+# GitHub can't say which that is. INSTALL_REF picks another branch or tag (for testing a change
+# before it merges).
 # The folder name must match SLUG in src/brand.ts (test/install-bootstrap.test.ts checks this).
 $ErrorActionPreference = "Stop"
 
 $RepoUrl = "https://github.com/User17745/cookie.git"
 $AppDir = Join-Path $env:USERPROFILE ".cookiebot\app"
-$Ref = if ($env:INSTALL_REF) { $env:INSTALL_REF } else { "main" }
+$Ref = $env:INSTALL_REF
+if (-not $Ref) {
+  # The releases page redirects to releases/tag/vX.Y.Z (no hourly limit, unlike GitHub's API).
+  try {
+    $req = [System.Net.WebRequest]::Create("https://github.com/User17745/cookie/releases/latest")
+    $req.Method = "HEAD"
+    $resp = $req.GetResponse()
+    if ($resp.ResponseUri.AbsoluteUri -match '/tag/(v[0-9][0-9.]*)$') { $Ref = $Matches[1] }
+    $resp.Close()
+  } catch { $Ref = $null }
+  if (-not $Ref) { $Ref = "main" }
+}
 
 function Fail($msg) { Write-Host $msg -ForegroundColor Red; throw $msg }
 
@@ -47,9 +60,9 @@ if ($major -lt 24) { Fail "Node 24 or newer is needed, but this window finds $(i
 
 if (Test-Path (Join-Path $AppDir ".git")) {
   Write-Host "Updating $AppDir ($Ref)"
+  # A branch or a tag alike: fetch it, then check out exactly that commit.
   git -C $AppDir fetch --quiet origin $Ref; if ($LASTEXITCODE) { Fail "git fetch failed" }
-  git -C $AppDir checkout --quiet $Ref; if ($LASTEXITCODE) { Fail "git checkout failed" }
-  git -C $AppDir merge --quiet --ff-only FETCH_HEAD; if ($LASTEXITCODE) { Fail "git merge failed" }
+  git -C $AppDir checkout --quiet --detach FETCH_HEAD; if ($LASTEXITCODE) { Fail "git checkout failed" }
 } else {
   Write-Host "Downloading into $AppDir ($Ref)"
   New-Item -ItemType Directory -Force -Path (Split-Path $AppDir) | Out-Null

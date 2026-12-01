@@ -23,12 +23,14 @@ already exists.
 
 ## Before you start
 
-1. **Ask the admin to allow you.** They run this on the relay, with your Slack member ID (Slack:
-   your profile, then "⋮", then "Copy member ID"):
+1. **Get an invite.** Ask the admin: they allow you on the admin page (or run
+   `pnpm relay invite <your member ID>`), and the bot DMs you an invite. It holds the install
+   command for your OS with a one-use token, so the install pairs you by itself: there's no code
+   to DM. Run it as it is, and don't share it: anyone who runs it gets paired as you. It expires
+   after 7 days; ask again for a new one.
 
-   ```sh
-   pnpm relay allow U0123ABCD
-   ```
+   Without an invite, the admin can still allow you with `pnpm relay allow <your member ID>`
+   (Slack: your profile, then "⋮", then "Copy member ID"), and you pair with a code (see Pairing).
 
 2. **What you need.** The installer installs what's missing and leaves what's there:
    - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
@@ -65,7 +67,8 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex
 ```
 
-This downloads the app into `~/.cookiebot/app` (or updates it), then runs the installer. To pass
+This downloads the latest release of the app into `~/.cookiebot/app` (or updates it to it), then
+runs the installer. To try a branch or tag instead, set `INSTALL_REF` (e.g. `INSTALL_REF=main`). To pass
 options: `curl … | sh -s -- --yes` on macOS / Linux, or `$env:INSTALL_ARGS="--yes"` before the
 command on Windows.
 
@@ -75,7 +78,7 @@ writes `~/.cookiebot/.env`, pairs you with Slack and starts the worker as a back
 The model and GitHub account have defaults; change `AGENT_MODEL` or `GITHUB_ACCOUNT` in the `.env`
 and run the install again.
 
-Options: `--yes` (no questions: use the default workspace folder), `--dry-run` (show what it would do, change nothing),
+Options: `--invite <token>` (from the invite; pairs with no code), `--yes` (no questions: use the default workspace folder), `--dry-run` (show what it would do, change nothing),
 `--no-skills`, `--no-service`, `--relay <url>`.
 
 ## T3 Code's telemetry is turned off
@@ -101,7 +104,9 @@ to use. Your existing projects folder is usually the right choice. You can chang
 
 ## Pairing
 
-During install you'll see something like:
+With an invite, there's nothing to do: the install pairs you, and the bot DMs you "Paired".
+
+Without one, during install you'll see something like:
 
 ```
 DM @<bot>: pair 4829-1137
@@ -111,7 +116,8 @@ Send exactly that as a DM to the bot in Slack. The installer carries on once the
 Codes expire after 10 minutes. Your key stays on your machine (`~/.cookiebot/key`); nobody else
 sees it.
 
-If pairing fails, check the admin has allowed you, then re-pair:
+An invite that's expired or was already used falls back to a code. If pairing fails, check the
+admin has allowed you, then re-pair:
 
 ```sh
 WORKER_ENV_FILE="$HOME/.cookiebot/.env" node "$HOME/.cookiebot/app/src/index.ts" --pair
@@ -126,7 +132,8 @@ your old `.env` first and keeps the settings you added.
 
 ## Updating
 
-Run the same one-line install again: it pulls the latest version, re-runs the installer (keeping
+Run the same one-line install again: it pulls the latest release (each version merged to `main`
+becomes a GitHub release, `vX.Y.Z`), re-runs the installer (keeping
 your settings and pairing) and restarts the worker (on Windows it ends the running `cookiebot` task and starts it again).
 
 ### Settings you added are kept
