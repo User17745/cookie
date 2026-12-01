@@ -12,7 +12,7 @@
 #
 # It installs the latest release (a vX.Y.Z tag; see .github/workflows/release.yml), or main when
 # GitHub can't say which that is. INSTALL_REF picks another branch or tag (for testing a change
-# before it merges). RELEASES_API overrides where the latest release is looked up (tests).
+# before it merges). RELEASES_URL overrides where the latest release is looked up (tests).
 # NODE_DIST overrides where Node is downloaded from (tests use a local folder).
 # The folder name must match SLUG in src/brand.ts (test/install-bootstrap.test.ts checks this).
 set -eu
@@ -22,7 +22,9 @@ HOME_DIR="$HOME/.cookiebot"
 APP_DIR="$HOME_DIR/app"
 NODE_DIR="$HOME_DIR/node"
 NODE_DIST="${NODE_DIST:-https://nodejs.org/dist/latest-v24.x}"
-RELEASES_API="${RELEASES_API:-https://api.github.com/repos/User17745/cookie/releases/latest}"
+# The releases page redirects to releases/tag/vX.Y.Z; unlike GitHub's API it has no hourly limit
+# per address (shared by everyone behind an office network).
+RELEASES_URL="${RELEASES_URL:-https://github.com/User17745/cookie/releases/latest}"
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -82,7 +84,7 @@ fi
 if [ -n "${INSTALL_REF:-}" ]; then
   REF="$INSTALL_REF"
 else
-  REF=$(curl -fsSL "$RELEASES_API" 2>/dev/null | grep -o '"tag_name": *"v[0-9][0-9.]*"' | head -1 | grep -o 'v[0-9][0-9.]*') || REF=""
+  REF=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$RELEASES_URL" 2>/dev/null | grep -o '/tag/v[0-9][0-9.]*$' | grep -o 'v[0-9][0-9.]*') || REF=""
   [ -n "$REF" ] || REF=main
 fi
 

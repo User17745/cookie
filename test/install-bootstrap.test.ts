@@ -40,8 +40,8 @@ function runSh(fakes: Record<string, string>, opts: { args?: string[]; env?: Rec
   }
   try {
     const out = execFileSync("/bin/sh", [path.join(root, "install.sh"), ...(opts.args ?? ["--yes"])], {
-      // No test looks up GitHub's latest release unless it says where (RELEASES_API).
-      env: { PATH: bin, HOME: home, RELEASES_API: "file:///nonexistent-releases", ...opts.env },
+      // No test looks up GitHub's latest release unless it says where (RELEASES_URL).
+      env: { PATH: bin, HOME: home, RELEASES_URL: "file:///nonexistent-releases", ...opts.env },
       stdio: ["ignore", "pipe", "pipe"],
     }).toString();
     return { code: 0, out, home };
@@ -125,10 +125,13 @@ describe("one-line installers", () => {
   });
 
   itSh("install the latest release when GitHub names one", () => {
-    const api = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "releases-")), "latest.json");
-    temps.push(path.dirname(api));
-    fs.writeFileSync(api, JSON.stringify({ tag_name: "v1.2.3", name: "v1.2.3" }, null, 2));
-    const r = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac' }, { env: { RELEASES_API: `file://${api}` } });
+    // Where GitHub's releases/latest redirect ends up (curl reports a file URL as where it ended).
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "releases-"));
+    temps.push(dir);
+    const page = path.join(dir, "releases", "tag", "v1.2.3");
+    fs.mkdirSync(path.dirname(page), { recursive: true });
+    fs.writeFileSync(page, "release page");
+    const r = runSh({ git: GIT_CLONE, node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac' }, { env: { RELEASES_URL: `file://${page}` } });
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/git clone --quiet --branch v1\.2\.3 https:\/\/github\.com/);
   });

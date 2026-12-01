@@ -18,8 +18,15 @@ $RepoUrl = "https://github.com/User17745/cookie.git"
 $AppDir = Join-Path $env:USERPROFILE ".cookiebot\app"
 $Ref = $env:INSTALL_REF
 if (-not $Ref) {
-  try { $Ref = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/User17745/cookie/releases/latest").tag_name } catch { $Ref = $null }
-  if (-not ($Ref -match '^v[0-9][0-9.]*$')) { $Ref = "main" }
+  # The releases page redirects to releases/tag/vX.Y.Z (no hourly limit, unlike GitHub's API).
+  try {
+    $req = [System.Net.WebRequest]::Create("https://github.com/User17745/cookie/releases/latest")
+    $req.Method = "HEAD"
+    $resp = $req.GetResponse()
+    if ($resp.ResponseUri.AbsoluteUri -match '/tag/(v[0-9][0-9.]*)$') { $Ref = $Matches[1] }
+    $resp.Close()
+  } catch { $Ref = $null }
+  if (-not $Ref) { $Ref = "main" }
 }
 
 function Fail($msg) { Write-Host $msg -ForegroundColor Red; throw $msg }
