@@ -81,6 +81,19 @@ and run the install again.
 Options: `--invite <token>` (from the invite; pairs with no code), `--yes` (no questions: use the default workspace folder), `--dry-run` (show what it would do, change nothing),
 `--no-skills`, `--no-service`, `--relay <url>`.
 
+## T3 Code's telemetry is turned off
+
+T3 Code sends usage data unless `T3CODE_TELEMETRY_ENABLED` is `false`, so the installer sets it:
+
+- **macOS / Linux:** a marked block in your shell's startup file (`~/.zshenv` for zsh;
+  `~/.bash_profile` or `~/.profile` for bash), which the T3 Code app reads. Quit and reopen
+  T3 Code once for it to apply.
+- **Windows:** a user environment variable (`setx`). Quit and reopen T3 Code.
+- The worker's own service, and the `t3 serve` service the installer runs on Linux, set it too.
+
+If you've already set `T3CODE_TELEMETRY_ENABLED` yourself, it's left as it is. To turn telemetry
+back on, delete the block (or run `setx T3CODE_TELEMETRY_ENABLED true` on Windows).
+
 ## Your workspace folder
 
 The agent starts every request in the workspace folder (default `~/.cookiebot/workspace`), so it
