@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cookie</title>
 <meta name="description" content="Ask in Slack, on a Jira ticket or on a GitHub PR. Cookie copies the request to the coding agent on your own machine and posts its answer back where you asked.">
-<link rel="icon" type="image/png" href="cookie.png">
+<link rel="icon" type="image/png" href="favicon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wdth,wght@12..96,75..100,200..800&family=DM+Mono:wght@400;500&display=swap">
@@ -877,6 +877,20 @@ Personal details in Slack text (email addresses, phone numbers, card, Aadhaar an
 </footer>
 
 <script>
+/**
+ * The tab icon winks every few seconds: browsers other than Firefox don't animate GIF favicons,
+ * so this swaps between two PNG frames. Off with reduced motion.
+ */
+(() => {
+  const icon = document.querySelector('link[rel="icon"]');
+  if (!icon || !window.matchMedia("(prefers-reduced-motion: no-preference)").matches) return;
+  new Image().src = "favicon-wink.png"; // load the frame up front, so the first wink isn't blank
+  setInterval(() => {
+    icon.href = "favicon-wink.png";
+    setTimeout(() => { icon.href = "favicon.png"; }, 700);
+  }, 4000);
+})();
+
 /**
  * The round trip plays once when it scrolls into view, then offers Replay.
  * Without JS, or with reduced motion, the finished state shows as it is in the HTML.
