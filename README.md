@@ -173,3 +173,9 @@ Node 24+ runs the TypeScript directly, so there's no build step. CI ([.github/wo
 | `src/agent/prompt.ts`, `result.ts` | The fixed prompt, and parsing of the agent's `reply-result` block |
 | `src/copy/` | Everything the bot says |
 | `scripts/install.mjs` | The teammate installer (macOS, Linux, Windows) |
+| `site/` | The landing page: one static `index.html`, no build. Open it in a browser to preview |
+
+## Credits
+
+Cookie's avatar (the cookie images in `assets/` and `site/`):
+[Cookie icons created by Rohim - Flaticon](https://www.flaticon.com/free-icons/cookie).
