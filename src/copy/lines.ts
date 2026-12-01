@@ -241,7 +241,7 @@ export const relayLines = {
     return `⏸ Your ${brand.name} went offline (your machine may be asleep), so this is on hold. It carries on once it's back.`;
   },
   get paired() {
-    return `Paired. Your ${brand.name} is connected: DM me or tag @${brand.handle} anywhere to use it.`;
+    return `Paired. Your ${brand.name} is connected: DM me or tag @${brand.handle} anywhere to use it. To try it now, DM me "what's in my workspace?"`;
   },
   get badCode() {
     return `That code didn't work. Codes work once and expire after 10 minutes; restart your ${brand.name} to get a new one.`;
