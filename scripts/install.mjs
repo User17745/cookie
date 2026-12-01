@@ -59,6 +59,8 @@ export const DEFAULT_RELAY_URL = "https://cookie.abhishekaggarwal.com";
 export const DEFAULT_MODEL = "claude-opus-5-5";
 /** The team skills: the latest release of this public repo (see installSkills). */
 export const SKILLS_RELEASE_API = "https://api.github.com/repos/User17745/skill-issue/releases/latest";
+/** The same release's web page: it redirects to the tag, with no API rate limit (60 an hour per address). */
+export const SKILLS_RELEASE_PAGE = "https://github.com/User17745/skill-issue/releases/latest";
 export const SERVICE_LABEL = `com.${SLUG}.worker`;
 /** The service label before the rename, stopped and removed when an old install is moved over. */
 export const OLD_SERVICE_LABEL = `com.${OLD_SLUG}.worker`;
@@ -108,7 +110,7 @@ const AGENT_CHECK_TIMEOUT_MS = 180_000;
 /**
  * Parses command-line flags.
  * @param {string[]} argv Arguments after `node install.mjs`.
- * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
+ * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
  */
 export function parseArgs(argv) {
   /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
@@ -127,7 +129,11 @@ export function parseArgs(argv) {
     else if (flag === "--no-service") out.noService = true;
     else if (flag === "--no-skills") out.noSkills = true;
     else if (flag === "--relay") out.relay = value();
-    else if (flag === "--home") out.home = value();
+    else if (flag === "--invite") {
+      // From the admin's invite DM: pairs this machine with no code. Never written to disk.
+      out.invite = value();
+      if (!/^[\w-]{20,100}$/.test(out.invite)) throw new Error("--invite: that doesn't look like an invite token; copy the whole command from the invite");
+    } else if (flag === "--home") out.home = value();
     else if (flag === "--github-app-id") out.githubAppId = value();
     else if (flag === "--github-app-key") out.githubAppKey = value();
     else if (flag === "--help" || flag === "-h") out.help = true;
@@ -242,6 +248,19 @@ export function ghInstallCommand(platform, has, interactive) {
  * Strips `"`, `%` and `!`, which cmd.exe would otherwise interpret, then wraps in double quotes.
  * @param {string} arg
  */
+/**
+ * How to run npm. On Windows, npm.cmd by its full path, from the folder of the Node running this:
+ * started by its bare name in quotes (as commandFor does), cmd.exe gives the batch file the current
+ * folder as its own (%~dp0), so it looks for npm in the app folder and fails.
+ * @param {string} platform
+ * @param {string} nodePath
+ */
+export function npmCommand(platform, nodePath) {
+  if (platform !== "win32") return "npm";
+  const beside = path.join(path.dirname(nodePath), "npm.cmd");
+  return fs.existsSync(beside) ? beside : "npm.cmd";
+}
+
 export function winQuote(arg) {
   return `"${String(arg).replace(/["%!]/g, "")}"`;
 }
@@ -548,7 +567,7 @@ export async function install(opts) {
   const dry = args.dryRun;
   const workerDir = path.join(home, `.${SLUG}`);
   const envFile = path.join(workerDir, ".env");
-  const npm = platform === "win32" ? "npm.cmd" : "npm";
+  const npm = npmCommand(platform, nodePath);
 
   /** Runs a command through the runner (with .cmd handling on Windows). */
   const exec = (/** @type {string} */ cmd, /** @type {string[]} */ cmdArgs, /** @type {RunOptions} */ runOpts = {}) => {
@@ -591,7 +610,7 @@ export async function install(opts) {
   }
 
   if (args.help) {
-    log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>]");
+    log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>] [--invite <token>]");
     log("                                [--github-app-id <id>] [--github-app-key <file.pem>]");
     return 0;
   }
@@ -862,7 +881,8 @@ export async function install(opts) {
     ? (log(`  already paired as ${pairedAs}`), { code: 0, stdout: "", stderr: "" })
     : await act(nodePath, [path.join(appDir, "src", "index.ts"), "--pair"], {
         cwd: appDir,
-        env: { WORKER_ENV_FILE: envFile },
+        // With an invite the relay pairs this machine at once; without one, it shows a code to DM.
+        env: { WORKER_ENV_FILE: envFile, ...(args.invite ? { WORKER_INVITE: args.invite } : {}) },
         stdio: "inherit",
       });
   if (pair.code !== 0) {
@@ -1257,7 +1277,9 @@ export async function pairedOwner(relayUrl, keyFile, fetch) {
 
 /**
  * Step 3: download, extract and run the latest skill-issue release. Returns false on failure.
- * The repo is public, so this needs no GitHub login: one API call finds the release's .tar.gz.
+ * The repo is public, so this needs no GitHub login: one API call finds the release's .tar.gz, or,
+ * when the API turns this address away (its limit is shared by everyone behind the same IP, as on
+ * an office network or a CI runner), the release page's redirect names the tag.
  * @param {{ dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
  */
 async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
@@ -1273,11 +1295,9 @@ async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
     /** @type {{ name: string, browser_download_url: string } | undefined} */
     let asset;
     try {
-      const res = await fetch(SKILLS_RELEASE_API, { headers: { accept: "application/vnd.github+json" } });
-      if (!res.ok) return warn(log, `couldn't read the latest skills release (HTTP ${res.status})`);
-      const release = /** @type {{ assets?: Array<{ name: string, browser_download_url: string }> }} */ (await res.json());
-      asset = release.assets?.find((a) => a.name.endsWith(".tar.gz"));
-      if (!asset) return warn(log, "the release has no .tar.gz file");
+      const found = await latestSkillsAsset(fetch);
+      if (!found.asset) return warn(log, found.why);
+      asset = found.asset;
       log(`  downloading ${asset.browser_download_url}`);
       const file = await fetch(asset.browser_download_url);
       if (!file.ok) return warn(log, `the skills download failed (HTTP ${file.status})`);
@@ -1295,6 +1315,38 @@ async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+}
+
+/**
+ * The latest skill-issue release's .tar.gz: from the API, else from the release page's redirect
+ * (releases/tag/vX.Y.Z, whose file is skill-issue-X.Y.Z.tar.gz).
+ * @param {typeof globalThis.fetch} fetch
+ * @returns {Promise<{ asset?: { name: string, browser_download_url: string }, why: string }>}
+ */
+async function latestSkillsAsset(fetch) {
+  let why = "";
+  try {
+    const res = await fetch(SKILLS_RELEASE_API, { headers: { accept: "application/vnd.github+json" } });
+    if (res.ok) {
+      const release = /** @type {{ assets?: Array<{ name: string, browser_download_url: string }> }} */ (await res.json());
+      const asset = release.assets?.find((a) => a.name.endsWith(".tar.gz"));
+      return asset ? { asset, why } : { why: "the release has no .tar.gz file" };
+    }
+    why = `couldn't read the latest skills release (HTTP ${res.status})`;
+  } catch (err) {
+    why = `the skills download failed: ${err instanceof Error ? err.message : err}`;
+  }
+  try {
+    const page = await fetch(SKILLS_RELEASE_PAGE, { redirect: "manual" });
+    const tag = /\/releases\/tag\/v(\d+\.\d+\.\d+)$/.exec(page.headers.get("location") ?? "")?.[1];
+    if (tag) {
+      const name = `skill-issue-${tag}.tar.gz`;
+      return { asset: { name, browser_download_url: `${SKILLS_RELEASE_PAGE.replace(/latest$/, "")}download/v${tag}/${name}` }, why };
+    }
+  } catch {
+    // Keep the API's reason.
+  }
+  return { why };
 }
 
 /** Logs a warning and returns false. */

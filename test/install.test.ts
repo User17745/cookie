@@ -9,6 +9,7 @@ import * as installer from "../scripts/install.mjs";
 
 const {
   parseArgs,
+  npmCommand,
   checkNode,
   t3Path,
   winQuote,
@@ -22,6 +23,7 @@ const {
   windowsCmd,
   install,
   SKILLS_RELEASE_API,
+  SKILLS_RELEASE_PAGE,
 } = installer;
 
 interface Call {
@@ -134,11 +136,13 @@ const SKILLS_ASSET = "https://github.com/User17745/skill-issue/releases/download
  * A fetch that answers the skills release API and its download, and hands anything else to
  * `rest` (the GitHub App tests' fake). `release` overrides the API answer.
  */
-function fakeFetch(rest?: Parameters<typeof install>[0]["fetch"], release?: () => Response): typeof globalThis.fetch {
+function fakeFetch(rest?: Parameters<typeof install>[0]["fetch"], release?: () => Response, page?: () => Response): typeof globalThis.fetch {
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     fetched.push(url);
     if (url === SKILLS_RELEASE_API) return release?.() ?? Response.json({ assets: [{ name: "skill-issue-1.0.0.tar.gz", browser_download_url: SKILLS_ASSET }] });
+    if (url === SKILLS_RELEASE_PAGE)
+      return page?.() ?? new Response(null, { status: 302, headers: { location: "https://github.com/User17745/skill-issue/releases/tag/v1.0.0" } });
     if (url === SKILLS_ASSET) return new Response("fake");
     if (rest) return (rest as typeof globalThis.fetch)(input, init);
     throw new Error(`unexpected fetch ${url}`);
@@ -152,11 +156,12 @@ async function runInstall(
   fake = fakeRunner(),
   fetchFn?: Parameters<typeof install>[0]["fetch"],
   release?: () => Response,
+  page?: () => Response,
 ) {
   const lines: string[] = [];
   fetched = [];
   const code: number = await install({
-    fetch: fakeFetch(fetchFn, release) as Parameters<typeof install>[0]["fetch"],
+    fetch: fakeFetch(fetchFn, release, page) as Parameters<typeof install>[0]["fetch"],
     home,
     platform,
     argv,
@@ -197,6 +202,23 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--nope"])).toThrow(/Unknown option/);
     expect(() => parseArgs(["--relay"])).toThrow(/needs a value/);
     expect(() => parseArgs(["--home", "--yes"])).toThrow(/needs a value/);
+  });
+  it("takes an invite token, and refuses something that isn't one (a half-copied command)", () => {
+    expect(parseArgs(["--invite", "AbC_d-".repeat(6)]).invite).toBe("AbC_d-".repeat(6));
+    expect(() => parseArgs(["--invite", "short"])).toThrow(/invite token/);
+    expect(() => parseArgs(["--invite", "x".repeat(30) + ";rm"])).toThrow(/invite token/);
+  });
+});
+
+describe("npmCommand", () => {
+  it("on Windows, runs the npm.cmd beside this Node by its full path, else by name", () => {
+    expect(npmCommand("darwin", "/n/bin/node")).toBe("npm");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "npm-cmd-"));
+    const node = path.join(dir, "node.exe");
+    expect(npmCommand("win32", node)).toBe("npm.cmd");
+    fs.writeFileSync(path.join(dir, "npm.cmd"), "");
+    expect(npmCommand("win32", node)).toBe(path.join(dir, "npm.cmd"));
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -496,6 +518,16 @@ describe("install() real run with a fake runner", () => {
     expect(calls.find((c) => c.args[0] === "bootstrap")!.args).toEqual(["bootstrap", "gui/501", plist]);
   });
 
+  it("pairs with an invite: the token goes to the pairing step only, never into the .env or the log", async () => {
+    const home = tempHome("darwin");
+    const token = "T0ken_".repeat(6);
+    const { code, calls, output } = await runInstall("darwin", home, ["--yes", "--invite", token], fakeRunner({ loadedCode: 0 }));
+    expect(code).toBe(0);
+    expect(calls.find((c) => c.args.includes("--pair"))!.opts.env).toEqual({ WORKER_ENV_FILE: path.join(home, ".cookiebot", ".env"), WORKER_INVITE: token });
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain(token);
+    expect(output).not.toContain(token);
+  });
+
   it("macOS: skips bootout when the service isn't loaded", async () => {
     const home = tempHome("darwin");
     const { calls } = await runInstall("darwin", home, ["--yes", "--no-skills"]);
@@ -626,13 +658,24 @@ describe("install() real run with a fake runner", () => {
       },
       "fetch failed",
     ],
-  ])("only warns when %s", async (_why, release, says) => {
+  ])("only warns when %s and the release page can't say either", async (_why, release, says) => {
     const home = tempHome("darwin");
-    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner(), undefined, release);
+    const noRedirect = () => new Response("nope", { status: 500 });
+    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner(), undefined, release, noRedirect);
     expect(code).toBe(0);
     expect(output).toContain(says);
     expect(output).toContain("team skills were not installed");
     expect(calls.some((c) => c.cmd === "tar")).toBe(false);
+  });
+
+  it("finds the release from the release page when the API turns this address away (rate limit)", async () => {
+    const home = tempHome("darwin");
+    const limited = () => new Response("rate limited", { status: 403 });
+    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner(), undefined, limited);
+    expect(code).toBe(0);
+    expect(fetched).toEqual([SKILLS_RELEASE_API, SKILLS_RELEASE_PAGE, SKILLS_ASSET]);
+    expect(output).not.toContain("team skills were not installed");
+    expect(calls.find((c) => c.cmd === "tar")!.args[1]).toMatch(/skill-issue-1\.0\.0\.tar\.gz$/);
   });
 
   it("a failing skills installer only warns", async () => {

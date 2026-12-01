@@ -15,6 +15,7 @@ import {
   PROTOCOL,
   PROTOCOL_HEADER,
   VERSION_HEADER,
+  INVITE_HEADER,
   type RelayFeatures,
   type RelayToWorker,
   type RunReport,
@@ -70,6 +71,8 @@ export function backoffMs(attempt: number, rand: () => number = Math.random): nu
 export interface RelayClientOptions {
   url: string;
   key: string;
+  /** An invite token from the admin's invite DM: an unpaired key pairs with it, with no code. */
+  invite?: string;
   /** `protocol`: the relay's revision (1 for relays from before revisions). */
   onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures; protocol: number }) => void;
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
@@ -119,6 +122,7 @@ export class RelayClient implements SlackTransport {
       onSecret: async () => false,
       onAction: () => {},
       onHomeOpened: () => {},
+      invite: "",
       deadAfterMs: DEAD_AFTER_MS,
       handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
       ...opts,
@@ -163,7 +167,12 @@ export class RelayClient implements SlackTransport {
 
   #connect(): void {
     const ws = new WebSocket(this.#addr.ws, {
-      headers: { Authorization: `Bearer ${this.#o.key}`, [PROTOCOL_HEADER]: String(PROTOCOL.speaks), [VERSION_HEADER]: VERSION },
+      headers: {
+        Authorization: `Bearer ${this.#o.key}`,
+        [PROTOCOL_HEADER]: String(PROTOCOL.speaks),
+        [VERSION_HEADER]: VERSION,
+        ...(this.#o.invite ? { [INVITE_HEADER]: this.#o.invite } : {}),
+      },
       handshakeTimeout: this.#o.handshakeTimeoutMs,
     });
     this.#ws = ws;

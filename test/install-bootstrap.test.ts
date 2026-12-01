@@ -82,6 +82,10 @@ describe("one-line installers", () => {
 
   // No PowerShell in CI: this only checks the Windows script asks winget for the right packages
   // and re-reads PATH before looking for them again.
+  it("Windows: INSTALL_ARGS with a single option stays a list (PowerShell would pass a lone string a character at a time)", () => {
+    expect(ps1).toContain("$installArgs = @(if ($env:INSTALL_ARGS) { $env:INSTALL_ARGS.Trim() -split '\\s+' })");
+  });
+
   it("Windows: installs missing git and Node with winget, then re-reads PATH", () => {
     expect(ps1).toContain('Install-WithWinget "Git.Git" "git"');
     expect(ps1).toContain('Install-WithWinget "OpenJS.NodeJS.LTS"');
