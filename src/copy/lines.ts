@@ -246,6 +246,19 @@ export const relayLines = {
   get badCode() {
     return `That code didn't work. Codes work once and expire after 10 minutes; restart your ${brand.name} to get a new one.`;
   },
+  /**
+   * The invite DM: the one-line install for each OS, carrying a one-use token that pairs the
+   * machine as the person it was sent to. `relayUrl` is added when it isn't the installer's default.
+   */
+  invite: (o: { token: string; scriptBase: string; relayUrl?: string; days: number }) => {
+    const args = `--invite ${o.token}${o.relayUrl ? ` --relay ${o.relayUrl}` : ""}`;
+    return [
+      `You're invited to ${brand.name}: it runs what you ask me on your own machine, with your own Claude seat. To set it up, run this in a terminal. It pairs that machine with you, works once, and expires in ${o.days} days.`,
+      `*macOS / Linux:*\n\`\`\`curl -fsSL ${o.scriptBase}/install.sh | sh -s -- ${args}\`\`\``,
+      `*Windows (PowerShell):*\n\`\`\`$env:INSTALL_ARGS="${args}"; irm ${o.scriptBase}/install.ps1 | iex\`\`\``,
+      "Don't share this message: anyone who runs it gets paired as you.",
+    ].join("\n\n");
+  },
   notAllowed: (admin: string) => `You're not on the ${brand.name} list yet. Ask <@${admin}> to add you.`,
   get unpaired() {
     return `Unpaired. Your ${brand.name} is disconnected; run its setup again to pair a new machine.`;

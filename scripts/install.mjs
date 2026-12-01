@@ -110,7 +110,7 @@ const AGENT_CHECK_TIMEOUT_MS = 180_000;
 /**
  * Parses command-line flags.
  * @param {string[]} argv Arguments after `node install.mjs`.
- * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
+ * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
  */
 export function parseArgs(argv) {
   /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
@@ -129,7 +129,11 @@ export function parseArgs(argv) {
     else if (flag === "--no-service") out.noService = true;
     else if (flag === "--no-skills") out.noSkills = true;
     else if (flag === "--relay") out.relay = value();
-    else if (flag === "--home") out.home = value();
+    else if (flag === "--invite") {
+      // From the admin's invite DM: pairs this machine with no code. Never written to disk.
+      out.invite = value();
+      if (!/^[\w-]{20,100}$/.test(out.invite)) throw new Error("--invite: that doesn't look like an invite token; copy the whole command from the invite");
+    } else if (flag === "--home") out.home = value();
     else if (flag === "--github-app-id") out.githubAppId = value();
     else if (flag === "--github-app-key") out.githubAppKey = value();
     else if (flag === "--help" || flag === "-h") out.help = true;
@@ -638,7 +642,7 @@ export async function install(opts) {
   }
 
   if (args.help) {
-    log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>]");
+    log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>] [--invite <token>]");
     log("                                [--github-app-id <id>] [--github-app-key <file.pem>]");
     return 0;
   }
@@ -916,7 +920,8 @@ export async function install(opts) {
       ? (log(`  already paired as ${"owner" in paired ? paired.owner : "you"}`), { code: 0, stdout: "", stderr: "" })
       : await act(nodePath, [path.join(appDir, "src", "index.ts"), "--pair"], {
           cwd: appDir,
-          env: { WORKER_ENV_FILE: envFile },
+          // With an invite the relay pairs this machine at once; without one, it shows a code to DM.
+          env: { WORKER_ENV_FILE: envFile, ...(args.invite ? { WORKER_INVITE: args.invite } : {}) },
           stdio: "inherit",
         });
   if (pair.code !== 0) {

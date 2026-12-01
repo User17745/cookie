@@ -5,7 +5,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
-import { type RelayDb, securityLine, hashKey } from "./db.ts";
+import { type RelayDb, securityLine, hashKey, INVITE_TTL_MS } from "./db.ts";
 import { PolicyError, vetCall } from "./policy.ts";
 import { redactDeep, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
@@ -19,6 +19,7 @@ import {
   PROTOCOL,
   PROTOCOL_HEADER,
   VERSION_HEADER,
+  INVITE_HEADER,
   type RelayToWorker,
   type SlackMessage,
   type Trigger,
@@ -49,6 +50,8 @@ export interface RelayOptions {
   quietMs: number;
   /** Linked from "the bot isn't set up for you yet". */
   guideUrl: string;
+  /** For invite DMs: where install.sh and install.ps1 are served, and this relay's URL when the installer's default isn't it. */
+  invite?: { scriptBase: string; relayUrl?: string };
   displayName?: string;
   iconUrl?: string;
   signatureEmoji?: string;
@@ -139,6 +142,9 @@ interface Conn {
 }
 
 /** What a worker said about itself when it connected (headers), for the admin's roster. */
+/** Where invites point the one-line install by default. */
+export const DEFAULT_SCRIPT_BASE = "https://raw.githubusercontent.com/User17745/cookie/main";
+
 interface PeerInfo {
   ip: string;
   protocol: number;
@@ -237,6 +243,7 @@ export class Relay {
       secretForm: true,
       widgets: true,
       slackConnected: () => true,
+      invite: { scriptBase: DEFAULT_SCRIPT_BASE },
       ...opts,
     };
     this.#kit = new WidgetKit(this.#o.now);
@@ -384,7 +391,9 @@ export class Relay {
       }
       const v = req.headers[VERSION_HEADER];
       const version = typeof v === "string" && /^[\w.+-]{1,40}$/.test(v) ? v : undefined;
-      this.#onWorker(ws, hashKey(key), { ip: this.#clientIp(req), protocol: speaks, version });
+      const i = req.headers[INVITE_HEADER];
+      const invite = typeof i === "string" && /^[\w-]{20,100}$/.test(i) ? i : undefined;
+      this.#onWorker(ws, hashKey(key), { ip: this.#clientIp(req), protocol: speaks, version }, invite);
     });
   }
 
@@ -394,10 +403,17 @@ export class Relay {
     return (Array.isArray(cf) ? cf[0] : cf) || req.socket.remoteAddress || "unknown";
   }
 
-  #onWorker(ws: WebSocket, keyHash: string, peer: PeerInfo): void {
+  #onWorker(ws: WebSocket, keyHash: string, peer: PeerInfo, invite?: string): void {
     const { ip } = peer;
     const owner = this.#o.db.ownerOf(keyHash);
     if (owner) return void this.#connectOwner(ws, keyHash, owner, peer);
+
+    // An invite pairs the key at once. A bad one falls back to a code (and counts as an attempt).
+    if (invite) {
+      const r = this.#o.db.redeemInvite(invite, keyHash);
+      if (r.ok) return void this.#pairedByInvite(ws, keyHash, r.user, peer);
+      this.#o.log(securityLine("invite_refused", { reason: r.reason }));
+    }
 
     // Not paired yet: hand out a code, within limits (this socket needs no prior secret).
     const now = this.#o.now();
@@ -1282,6 +1298,46 @@ export class Relay {
     if (ws && ws.readyState === WebSocket.OPEN) {
       this.#pairingDone.get(ws)?.();
       await this.#connectOwner(ws, r.keyHash, user, this.#pairingPeer.get(ws));
+    }
+  }
+
+  /** A worker came with a good invite: it's paired as the person invited (see `invite`). */
+  async #pairedByInvite(ws: WebSocket, keyHash: string, user: string, peer: PeerInfo): Promise<void> {
+    const old = this.#conns.get(user);
+    const replaced = !!old && old.keyHash !== keyHash;
+    if (replaced) {
+      old!.closeWhy = "a different machine was paired";
+      old!.ws.close(CLOSE.revoked, "paired a different machine");
+    }
+    this.#o.db.audit("pair", user, user, `by invite${replaced ? "; replaced the machine paired before" : ""}`);
+    this.#o.log(`paired ${user} by invite`);
+    await this.#o.slack
+      .call("chat.postMessage", { channel: user, text: relayLines.paired })
+      .catch((err) => this.#o.log("reply failed", slackErrorCode(err) ?? err));
+    await this.#connectOwner(ws, keyHash, user, peer);
+  }
+
+  /**
+   * Allows someone and DMs them an invite: the one-line install, with a one-use token that pairs
+   * their machine as them. Returns false when the DM couldn't be sent (they're allowed either way,
+   * and can pair with a code).
+   */
+  async invite(user: string, actor: string): Promise<boolean> {
+    this.#o.db.allow(user, actor);
+    const { token } = this.#o.db.createInvite(user);
+    this.#o.db.audit("invite", user, actor);
+    const text = relayLines.invite({
+      token,
+      scriptBase: this.#o.invite.scriptBase,
+      relayUrl: this.#o.invite.relayUrl,
+      days: Math.round(INVITE_TTL_MS / 86_400_000),
+    });
+    try {
+      await this.#o.slack.call("chat.postMessage", { channel: user, text });
+      return true;
+    } catch (err) {
+      this.#o.log("invite DM failed", slackErrorCode(err) ?? err);
+      return false;
     }
   }
 

@@ -1,0 +1,34 @@
+# Each version that reaches main becomes a release: tag vX.Y.Z (package.json's version) on that
+# commit, with GitHub's generated notes. The one-line installers install the latest release, so
+# teammates get a version that passed CI and was merged, never a half-landed main.
+# A version already released is skipped, so merges that don't bump it do nothing here.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Tag and release this version, once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="v$(node -p 'require("./package.json").version')"
+          if git rev-parse -q --verify "refs/tags/$v" >/dev/null; then
+            echo "$v is already released"
+            exit 0
+          fi
+          gh release create "$v" --target "$GITHUB_SHA" --title "$v" --generate-notes
