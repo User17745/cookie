@@ -135,6 +135,11 @@ export const lines = {
   addedToQueue: "Noted, I'll include that when I start.",
   followUp: "⏳ Back on it with your notes.",
   retrying: "⏳ Trying again.",
+  /** T3 Code went out of reach mid-run; the run is still followed. */
+  outOfReach: (kind: "auth" | "network" | "timeout" | string) =>
+    kind === "auth"
+      ? "⚠️ T3 Code stopped letting me in, so I can't see how this is going. The agent is probably still working. Open T3 Code to check your login, and I'll carry on from there."
+      : "⚠️ I can't reach T3 Code right now, so I can't see how this is going. The agent is probably still working. I'll carry on once I can reach it.",
   waitingApproval: (link?: string) =>
     `✋ I need something from you before I can carry on. ${link ? `<${link}|Open it in T3 Code>` : "Open T3 Code"} on your computer or phone to answer.`,
   secretAskFailed: "I couldn't open the private form in Slack. Reply here to carry on, or enter the value in T3 Code.",
