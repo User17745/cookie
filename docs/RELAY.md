@@ -136,8 +136,8 @@ Use the 'slack-reply' skill to come up with the final response.
   compaction line. Steering a running turn isn't possible yet: `t3 thread send` only queues, and
   tokens a script can get are refused on full-access threads (T3 discussion #37269).
 - All decision-making, coding, drafting and git discipline live in the
-  [`slack-reply`](https://github.com/User17745/agent-skills/tree/main/skills/slack-reply) skill in
-  agent-skills, and PRs in its `pyar-e` skill. Nothing about identity or persona.
+  `slack-reply` skill (from the
+  [skill-issue](https://github.com/User17745/skill-issue) releases), and PRs in its `pyar-e` skill. Nothing about identity or persona.
 - **Reply contract:** the agent ends with the `reply-result` JSON block
   (`src/agent/result.ts`). The worker posts the text, attaches `media`, and uses `status`,
   `prUrl`, `draft` and `delivery`. The older tag, `cookie-result`, is still read, for agent threads
@@ -312,9 +312,10 @@ person the invite was for, with no code. Slack already showed that DM to that pe
 stands in for them DMing a code back. A token works once, expires after 7 days, is stored only as a
 hash, and stops working if the person is revoked; a new invite replaces an unused one. A bad token
 falls back to a code. `pnpm relay invite U0123ABCD` does the same from the command line, but prints
-the invite for the admin to send (the command line has no Slack connection). Set `RELAY_PUBLIC_URL`
-when workers reach the relay at another address than the installer's default, so invites add
-`--relay`.
+the invite for the admin to send (the command line has no Slack connection). Invites always
+carry `--relay` with `RELAY_PUBLIC_URL`, the relay's address for workers, which the relay needs to
+start (there's no default relay). With `RELAY_SKILLS=<owner/repo>`, they carry `--skills` too, so the
+team's own skills bundle is installed instead of skill-issue.
 
 **With a code:**
 

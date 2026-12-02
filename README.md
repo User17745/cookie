@@ -95,7 +95,7 @@ Node 24 and pnpm (`corepack enable pnpm`):
 
 ```bash
 pnpm install
-cp .env.example .env     # SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID
+cp .env.example .env     # SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID, RELAY_PUBLIC_URL
 pnpm relay start         # Socket Mode + the worker endpoint on 127.0.0.1:8787
 pnpm relay invite U0123ABCD  # allow a teammate and print an invite to DM them (the admin page's Allow sends it)
 pnpm relay allow U0123ABCD   # let a teammate pair with a code (their Slack member ID)
@@ -119,7 +119,7 @@ The installer does all of this: [docs/INSTALL.md](docs/INSTALL.md). By hand:
 
 ```bash
 pnpm install
-echo "RELAY_URL=https://cookie.abhishekaggarwal.com" >> ~/.cookiebot/.env
+echo "RELAY_URL=https://<your relay>" >> ~/.cookiebot/.env
 pnpm pair      # prints "DM @<bot>: pair 1234-5678"; send that DM
 pnpm start
 ```
@@ -127,12 +127,15 @@ pnpm start
 Without `RELAY_URL`, a worker runs **standalone** with its own Slack app (`SLACK_BOT_TOKEN`,
 `SLACK_APP_TOKEN`, `OWNER_SLACK_ID`), serving its owner only, with the same rules.
 
-## Skills (agent-skills)
+## Skills
 
 How the agent works and replies is set by skills, not by Cookie's prompts. A prompt says which
 skill to use: `slack-reply`, plus `jira-build-support` / `jira-test-support` for Jira and
-`github-issue-support` / `github-pr-support` for GitHub. The skills live in the
-private [agent-skills](https://github.com/User17745/agent-skills) repo, not here:
+`github-issue-support` / `github-pr-support` for GitHub. The installer gets them from the public
+[skill-issue](https://github.com/User17745/skill-issue) releases (skills only, never replacing
+yours; see [docs/INSTALL.md](docs/INSTALL.md)), or from your team's own repo with `--skills`.
+
+For the maintainers, they're made in the private agent-skills repo:
 
 - **On your machine:** agent-skills' `install.sh` links its skills into Claude Code, Codex,
   OpenCode and `~/.agents/skills`, so a `git pull` there updates every agent.

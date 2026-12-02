@@ -720,11 +720,12 @@ describe("relay", () => {
           adminId: ADMIN,
           quietMs: 20,
           guideUrl: "g",
-          invite: { scriptBase: "https://s", relayUrl: "https://relay.example" },
+          invite: { scriptBase: "https://s", relayUrl: "https://relay.example", skills: "acme/team-skills" },
         });
         await r2.invite(BHANU, ADMIN);
         const text = slack.texts().at(-1)!;
-        expect(text).toContain(`curl -fsSL https://s/install.sh | sh -s -- --invite ${tokenIn(text)} --relay https://relay.example`);
+        expect(text).toContain(`curl -fsSL https://s/install.sh | sh -s -- --invite ${tokenIn(text)} --relay https://relay.example --skills acme/team-skills`);
+        expect(text).toContain(`$env:INSTALL_ARGS="--invite ${tokenIn(text)} --relay https://relay.example --skills acme/team-skills"`);
         await r2.stop();
       });
 

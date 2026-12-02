@@ -16,6 +16,8 @@ In Slack you tag the bot by the app's bot name, written `@<bot>` below.
 
    Without an invite, the admin can still allow you with `pnpm relay allow <your member ID>`
    (Slack: your profile, then "⋮", then "Copy member ID"), and you pair with a code (see Pairing).
+   You also need your relay's address from them: there's no default relay. Tagging the bot before
+   you're set up shows it too.
 
 2. **What you need.** At least 2 GB of memory: T3 Code and the agent together don't fit in 1 GB
    (T3 Code gets killed and the agent never answers). The installer installs what's missing and
@@ -64,15 +66,26 @@ options: `curl … | sh -s -- --yes` on macOS / Linux, or `$env:INSTALL_ARGS="--
 command on Windows.
 
 The installer checks your tools (installing what's missing, leaving the rest alone), installs the worker's
-dependencies and the team skills, asks one question (your workspace folder, first install only),
+dependencies and the skills, asks for your workspace folder (first install only) and, without an
+invite, your relay's address,
 writes `~/.cookiebot/.env`, pairs you with Slack and starts the worker as a background service.
 The model and GitHub account have defaults; change `AGENT_MODEL` or `GITHUB_ACCOUNT` in the `.env`
 and run the install again. What that file sets wins over the same names in your shell, so a
 `RELAY_URL` or `SLACK_BOT_TOKEN` another tool left there can't change where the worker connects.
 
-Options: `--invite <token>` (from the invite; pairs with no code), `--yes` (no questions: use the default workspace folder), `--dry-run` (show what it would do, change nothing),
-`--no-skills`, `--no-service`, `--relay <url>`. With no terminal (a script, CI, or an agent's
-shell), it runs as if given `--yes`.
+Options: `--invite <token>` (from the invite; pairs with no code), `--relay <url>` (your relay; an
+invite carries it), `--yes` (no questions: use the default workspace folder), `--dry-run` (show what
+it would do, change nothing), `--skills <owner/repo>`, `--no-skills`, `--no-service`. With no terminal
+(a script, CI, or an agent's shell), it runs as if given `--yes`, and stops if it doesn't know the
+relay.
+
+**Skills.** The installer installs the latest [skill-issue](https://github.com/User17745/skill-issue)
+release: the skills Cookie's requests name (`slack-reply`, and the Jira and GitHub ones) plus a
+few general ones. It installs **only the skills**: your `AGENTS.md` and `CLAUDE.md` are left alone,
+and a skill you already have with the same name is kept (that one isn't installed; the installer
+says so). `--skills <owner/repo>` installs another repo's latest release instead, built the same
+way (e.g. your team's fork of skill-issue); invites carry it when the relay sets `RELAY_SKILLS`.
+`--no-skills` skips the step.
 
 ## Installing with a coding agent
 
@@ -117,9 +130,10 @@ agent uses it straight away, but if you'd rather not, leave it out and pair with
 3. **Run the install with `--yes`**, so it never waits on a question even if your shell has a
    terminal. With an invite, run the invite's command as it is and add `--yes`: on macOS / Linux
    append it after the token (`… | sh -s -- --invite <token> --yes`); on Windows add it to
-   `INSTALL_ARGS` (`$env:INSTALL_ARGS="--invite <token> --yes"`). Without an invite:
-   `curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --yes`, or on Windows
-   `$env:INSTALL_ARGS="--yes"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex`.
+   `INSTALL_ARGS` (`$env:INSTALL_ARGS="--invite <token> --yes"`). Without an invite, ask the
+   person for their relay's address and add it:
+   `curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --relay <address> --yes`, or on Windows
+   `$env:INSTALL_ARGS="--relay <address> --yes"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex`.
    It can take several minutes, so run it where you can read its output as it comes.
 4. **Pairing without an invite:** the install prints `DM @<bot>: pair XXXX-XXXX` and waits. Show
    the person that line exactly, and ask them to send it as a DM to the bot in Slack. The code

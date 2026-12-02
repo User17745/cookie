@@ -50,8 +50,8 @@ export interface RelayOptions {
   quietMs: number;
   /** Linked from "the bot isn't set up for you yet". */
   guideUrl: string;
-  /** For invite DMs: where install.sh and install.ps1 are served, and this relay's URL when the installer's default isn't it. */
-  invite?: { scriptBase: string; relayUrl?: string };
+  /** For invite DMs: where install.sh and install.ps1 are served, this relay's address for workers, and a skills repo other than the default. */
+  invite?: { scriptBase: string; relayUrl?: string; skills?: string };
   displayName?: string;
   iconUrl?: string;
   signatureEmoji?: string;
@@ -1054,7 +1054,7 @@ export class Relay {
     if (!this.#o.widgets) return;
     const conn = this.#conns.get(user);
     if (conn && this.#stillValid(conn) && this.#send(conn.ws, { type: "homeOpened" })) return;
-    const why = this.#o.db.isAllowed(user) && this.#o.db.hasKey(user) ? relayLines.homeOffline : relayLines.notSetUp(this.#o.guideUrl);
+    const why = this.#o.db.isAllowed(user) && this.#o.db.hasKey(user) ? relayLines.homeOffline : relayLines.notSetUp(this.#o.guideUrl, this.#o.invite.relayUrl);
     await this.#o.slack
       .call("views.publish", { user_id: user, view: { type: "home", blocks: [{ type: "section", text: { type: "mrkdwn", text: why } }] } })
       .catch((err) => this.#o.log("home tab publish failed", slackErrorCode(err) ?? err));
@@ -1152,7 +1152,7 @@ export class Relay {
   async #deliver(owner: string, trigger: Trigger, messages: SlackMessage[]): Promise<void> {
     const last = messages.at(-1)!;
     if (!this.#o.db.isAllowed(owner) || !this.#o.db.hasKey(owner)) {
-      await this.#noticeOnce(owner, "setup", last, relayLines.notSetUp(this.#o.guideUrl));
+      await this.#noticeOnce(owner, "setup", last, relayLines.notSetUp(this.#o.guideUrl, this.#o.invite.relayUrl));
       return;
     }
     // An admin paused new requests here (`relay pause`): held back, and the sender told why. A lone
@@ -1330,6 +1330,7 @@ export class Relay {
       token,
       scriptBase: this.#o.invite.scriptBase,
       relayUrl: this.#o.invite.relayUrl,
+      skills: this.#o.invite.skills,
       days: Math.round(INVITE_TTL_MS / 86_400_000),
     });
     try {

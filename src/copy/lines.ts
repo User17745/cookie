@@ -226,7 +226,8 @@ export const relayLines = {
   linkBuild: "Build it",
   linkTest: "Test it",
   linkDismiss: "Not now",
-  notSetUp: (guide: string) => `${brand.name} isn't set up for you yet. See ${guide}`,
+  notSetUp: (guide: string, relayUrl?: string) =>
+    `${brand.name} isn't set up for you yet. See ${guide}${relayUrl ? `; this team's relay is ${relayUrl} (the installer's --relay)` : ""}`,
   get offline() {
     return `Your ${brand.name} is offline (your machine may be asleep). I'll pass this on if it reconnects in the next 2 minutes.`;
   },
@@ -248,10 +249,11 @@ export const relayLines = {
   },
   /**
    * The invite DM: the one-line install for each OS, carrying a one-use token that pairs the
-   * machine as the person it was sent to. `relayUrl` is added when it isn't the installer's default.
+   * machine as the person it was sent to, with this relay's address (there's no default relay) and
+   * the team's skills repo when it has its own.
    */
-  invite: (o: { token: string; scriptBase: string; relayUrl?: string; days: number }) => {
-    const args = `--invite ${o.token}${o.relayUrl ? ` --relay ${o.relayUrl}` : ""}`;
+  invite: (o: { token: string; scriptBase: string; relayUrl?: string; skills?: string; days: number }) => {
+    const args = `--invite ${o.token}${o.relayUrl ? ` --relay ${o.relayUrl}` : ""}${o.skills ? ` --skills ${o.skills}` : ""}`;
     return [
       `You're invited to ${brand.name}: it runs what you ask me on your own machine, with your own Claude seat. To set it up, run this in a terminal. It pairs that machine with you, works once, and expires in ${o.days} days.`,
       `*macOS / Linux:*\n\`\`\`curl -fsSL ${o.scriptBase}/install.sh | sh -s -- ${args}\`\`\``,
