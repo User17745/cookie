@@ -517,7 +517,9 @@ export class JiraBridge {
     // The receipt and the start move tell people watching the ticket that it was picked up.
     const extra: string[] = [];
     try {
-      await this.#comment(issue.key, toAdf(jiraLines.receipt(m)), requester.name);
+      const id = await this.#comment(issue.key, toAdf(jiraLines.receipt(m)), requester.name);
+      // Deleted once the questions or the result are posted (see #dropReceipt).
+      this.#j.setJiraState(`receipt:${row.id}`, id);
       extra.push(jiraLines.receiptPosted);
     } catch (err) {
       extra.push(`couldn't comment on the ticket: ${errText(err)}`);
@@ -865,6 +867,7 @@ export class JiraBridge {
         if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };
       }
       await this.#comment(key, doc, row.requesterName, row.prUrl);
+      await this.#dropReceipt(row, key);
       if (info.media.length) {
         await jira.upload(key, info.media).catch((err) => extra.push(`couldn't attach the files: ${errText(err)}`));
         if (!extra.length) extra.push(`${info.media.length} file${info.media.length === 1 ? "" : "s"} attached`);
@@ -1326,12 +1329,24 @@ export class JiraBridge {
 
   // ---- Jira writes -------------------------------------------------------------------------
 
-  /** Posts a comment with the footer, and remembers it so it's never read back as an event. */
-  async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null): Promise<void> {
+  /** Posts a comment with the footer, and remembers it so it's never read back as an event. Returns its id. */
+  async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null): Promise<string> {
     // The last line of defence: nothing is posted on a ticket the owner stopped following.
     if (this.#unwatched(key)) throw new Error("you stopped following this ticket");
     const id = await this.#d.jira.comment(key, withAdfFooter(doc, jiraLines.footer(owner, prUrl)));
     this.#j.markJiraSeen(`comment:${id}`);
+    return id;
+  }
+
+  /**
+   * Deletes the job's "Picked up…" receipt once something more useful (questions or the result) is
+   * on the ticket. Tried once: a receipt that can't be deleted just stays.
+   */
+  async #dropReceipt(row: RequestRow, key: string): Promise<void> {
+    const id = this.#j.jiraState(`receipt:${row.id}`);
+    if (!id) return;
+    this.#j.setJiraState(`receipt:${row.id}`, "");
+    await this.#d.jira.deleteComment(key, id).catch((err) => this.#d.log(`couldn't delete the receipt on ${key}`, err));
   }
 
   /** Makes a move by transition or status name. Returns a short line saying what happened (never throws for a refused move). */
