@@ -28,8 +28,9 @@ const {
   systemdUnit,
   windowsCmd,
   install,
-  SKILLS_RELEASE_API,
-  SKILLS_RELEASE_PAGE,
+  DEFAULT_SKILLS_REPO,
+  skillsReleaseApi,
+  skillsReleasePage,
 } = installer;
 
 interface Call {
@@ -39,6 +40,8 @@ interface Call {
 }
 
 interface FakeOptions {
+  /** The folder in the skills release (default skill-issue-1.0.0). */
+  skillsDir?: string;
   /** Programs `which`/`where` reports as installed. */
   onPath?: string[];
   /** What `which`/`where` prints for a program on PATH (default: nothing). */
@@ -91,8 +94,9 @@ function fakeRunner(o: FakeOptions = {}) {
     }
     if (cmd === "tar") {
       const dir = args[args.indexOf("-C") + 1]!;
-      fs.mkdirSync(path.join(dir, "skill-issue-1.0.0"));
-      fs.writeFileSync(path.join(dir, "skill-issue-1.0.0", "install.mjs"), "");
+      const top = o.skillsDir ?? "skill-issue-1.0.0";
+      fs.mkdirSync(path.join(dir, top));
+      fs.writeFileSync(path.join(dir, top, "install.mjs"), "");
       return ok;
     }
     // Anthropic's installer puts claude on PATH; package managers do the same for gh.
@@ -109,7 +113,7 @@ function fakeRunner(o: FakeOptions = {}) {
     }
     if (args.some((a) => a.replace(/"/g, "") === "thread")) return o.t3Code ? fail(o.t3Code) : ok;
     if (args.includes("--pair")) return o.pairCode ? fail(o.pairCode) : ok;
-    if (args.some((a) => a.endsWith(path.join("skill-issue-1.0.0", "install.mjs")))) return o.skillsCode ? fail(o.skillsCode) : ok;
+    if (args.some((a) => a.endsWith(path.join(o.skillsDir ?? "skill-issue-1.0.0", "install.mjs")))) return o.skillsCode ? fail(o.skillsCode) : ok;
     if (cmd === "launchctl" && args[0] === "bootout") bootedOut = true;
     if (cmd === "launchctl" && args[0] === "print") {
       const still = o.loadedCode === 0 && (!bootedOut || lingering-- > 0);
@@ -150,6 +154,12 @@ const NODE = "/usr/local/bin/node";
 
 /** URLs the fake fetch was asked for, in order (reset per runInstall). */
 let fetched: string[] = [];
+const SKILLS_RELEASE_API = skillsReleaseApi(DEFAULT_SKILLS_REPO);
+const SKILLS_RELEASE_PAGE = skillsReleasePage(DEFAULT_SKILLS_REPO);
+/** A file's text, or "" when it isn't there. */
+const readIf = (p: string) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "");
+/** The relay test installs pair with, unless a test gives its own (there's no default relay). */
+const RELAY = "https://relay.test";
 const SKILLS_ASSET = "https://github.com/User17745/skill-issue/releases/download/v1.0.0/skill-issue-1.0.0.tar.gz";
 
 /**
@@ -178,6 +188,7 @@ async function runInstall(
   release?: () => Response,
   page?: () => Response,
   extra: Partial<Parameters<typeof install>[0]> = {},
+  noRelay = false,
 ) {
   const lines: string[] = [];
   fetched = [];
@@ -185,7 +196,12 @@ async function runInstall(
     fetch: fakeFetch(fetchFn, release, page) as Parameters<typeof install>[0]["fetch"],
     home,
     platform,
-    argv,
+    // Every install names its relay, as an invite does, unless the test gives one or the settings
+    // already have one (an update), or it's about the relay being missing.
+    argv:
+      noRelay || argv.some((a) => a.startsWith("--relay")) || argv.includes("--uninstall") || /^RELAY_URL=/m.test(readIf(path.join(home, ".cookiebot", ".env")))
+        ? argv
+        : [...argv, "--relay", RELAY],
     run: fake.run,
     log: (l: string) => lines.push(l),
     nodePath: NODE,
@@ -220,6 +236,14 @@ describe("parseArgs", () => {
   it("reads every flag, both value forms", () => {
     const a = parseArgs(["--yes", "--dry-run", "--no-service", "--no-skills", "--relay", "https://r", "--home=/h"]);
     expect(a).toMatchObject({ yes: true, dryRun: true, noService: true, noSkills: true, relay: "https://r", home: "/h" });
+  });
+  it("takes a skills repo, and checks it and the relay look right", () => {
+    expect(parseArgs(["--skills", "acme/team-skills", "--relay", "https://relay.acme.dev"])).toMatchObject({
+      skills: "acme/team-skills",
+      relay: "https://relay.acme.dev",
+    });
+    expect(() => parseArgs(["--skills", "not a repo"])).toThrow(/owner\/name/);
+    expect(() => parseArgs(["--relay", "relay.acme.dev"])).toThrow(/relay's address/);
   });
   it("rejects unknown flags and missing values", () => {
     expect(() => parseArgs(["--nope"])).toThrow(/Unknown option/);
@@ -627,7 +651,7 @@ describe("install() real run with a fake runner", () => {
     const code = await install({
       home,
       platform: "darwin",
-      argv: ["--no-skills", "--no-service"],
+      argv: ["--no-skills", "--no-service", "--relay", RELAY],
       run: fake.run,
       log: () => {},
       prompt: async (_q: string, d: string) => d,
@@ -664,7 +688,7 @@ describe("install() real run with a fake runner", () => {
     expect(short(mutating(calls))).toEqual([
       "npm install --omit=dev",
       "tar -xzf " + calls.find((c) => c.cmd === "tar")!.args[1],
-      "node " + calls.find((c) => c.args.some((a) => a.endsWith("install.mjs")))!.args[0] + " --yes",
+      "node " + calls.find((c) => c.args.some((a) => a.endsWith("install.mjs")))!.args[0] + " --skills-only",
       `node ${path.join(APP, "src", "index.ts")} --pair`,
       "launchctl bootout gui/501/com.cookiebot.worker",
       `launchctl bootstrap gui/501`,
@@ -873,6 +897,35 @@ describe("install() real run with a fake runner", () => {
     expect(calls.some((c) => c.cmd === "tar")).toBe(false);
   });
 
+  it("runs the skills installer with --skills-only and --keep-existing, so it never touches AGENTS.md or a skill of theirs", async () => {
+    const { calls } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-service"]);
+    expect(calls.find((c) => c.args.some((a) => a.endsWith("install.mjs")))!.args.slice(1)).toEqual(["--skills-only", "--keep-existing", "--yes"]);
+  });
+
+  it("--skills installs another repo's release, and an update keeps it", async () => {
+    const home = tempHome("darwin");
+    const api = skillsReleaseApi("acme/team-skills");
+    const asset = "https://github.com/acme/team-skills/releases/download/v3.0.0/team-skills-3.0.0.tar.gz";
+    const other = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === api) return Response.json({ assets: [{ name: "team-skills-3.0.0.tar.gz", browser_download_url: asset }] });
+      if (url === asset) return new Response("fake");
+      throw new Error(`unexpected fetch ${url}`);
+    }) as Parameters<typeof install>[0]["fetch"];
+    const fake = () => fakeRunner({ skillsDir: "team-skills-3.0.0" });
+    const first = await runInstall("darwin", home, ["--yes", "--no-service", "--skills", "acme/team-skills"], fake(), other);
+    expect(first.code).toBe(0);
+    expect(fetched).toEqual([api, asset]);
+    expect(first.calls.some((c) => c.args.some((a) => a.endsWith(path.join("team-skills-3.0.0", "install.mjs"))))).toBe(true);
+    expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain("SKILLS_REPO=acme/team-skills\n");
+    expect((await runInstall("darwin", home, ["--yes", "--no-service"], fake(), other)).code).toBe(0);
+    expect(fetched).toEqual([api, asset]);
+    // The default repo isn't written down.
+    const plain = tempHome("darwin");
+    await runInstall("darwin", plain, ["--yes", "--no-service"]);
+    expect(fs.readFileSync(path.join(plain, ".cookiebot", ".env"), "utf8")).not.toContain("SKILLS_REPO");
+  });
+
   it("downloads the skills from the public release with no gh command", async () => {
     const home = tempHome("darwin");
     const { code, calls } = await runInstall("darwin", home, ["--yes", "--no-service"]);
@@ -942,7 +995,7 @@ describe("install() real run with a fake runner", () => {
         nodeVersion: "24.0.0",
         appDir: APP,
       });
-    expect(await run(["--no-skills", "--no-service"])).toBe(0);
+    expect(await run(["--no-skills", "--no-service", "--relay", RELAY])).toBe(0);
     expect(asked).toEqual(["Workspace folder (where your repos are)"]);
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env).toContain("AGENT_MODEL=claude-opus-5-5");
@@ -1223,6 +1276,36 @@ describe("settings kept on a re-run", () => {
     const env = fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8");
     expect(env.match(/GITHUB_AUTO_REVIEW=on/g)).toHaveLength(1);
     expect(env).toContain("# Kept from the previous file:\nGITHUB_AUTO_REVIEW=on\nJIRA_PROFILE=site-a\n");
+  });
+
+  it("with no relay given or set, an install without a terminal stops at the checks and says where to get one", async () => {
+    const home = tempHome("darwin");
+    const { code, output, calls } = await runInstall("darwin", home, ["--yes", "--no-service"], fakeRunner(), undefined, undefined, undefined, {}, true);
+    expect(code).toBe(1);
+    expect(output).toContain("missing: which relay to pair with. Run the command from your invite as it is, or add --relay <address>");
+    expect(calls.some((c) => c.cmd === "npm")).toBe(false);
+    expect(fs.existsSync(path.join(home, ".cookiebot", ".env"))).toBe(false);
+  });
+
+  it("at a terminal, asks for the relay; three bad answers stop it, a good one is written", async () => {
+    const ask = (answers: string[]) => {
+      const home = tempHome("darwin");
+      const asked: string[] = [];
+      const prompt = async (q: string, d: string) => (asked.push(q), q.startsWith("Your relay") ? (answers.shift() ?? "") : d);
+      return {
+        home,
+        asked,
+        go: () =>
+          runInstall("darwin", home, ["--no-skills", "--no-service"], fakeRunner(), undefined, undefined, undefined, { prompt, interactive: true }, true),
+      };
+    };
+    const bad = ask(["", "relay.acme.dev", "nope"]);
+    expect((await bad.go()).code).toBe(1);
+    expect(bad.asked.filter((q) => q.startsWith("Your relay"))).toHaveLength(3);
+    expect(fs.existsSync(path.join(bad.home, ".cookiebot", ".env"))).toBe(false);
+    const good = ask(["", "https://relay.acme.dev"]);
+    expect((await good.go()).code).toBe(0);
+    expect(fs.readFileSync(path.join(good.home, ".cookiebot", ".env"), "utf8")).toContain("RELAY_URL=https://relay.acme.dev\n");
   });
 
   it("keeps the relay and model already set (a re-run is how people update), unless --relay is given", async () => {

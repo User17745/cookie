@@ -44,9 +44,29 @@ function log(message: string, err?: unknown): void {
   console.log(`[relay] ${message}`, err ?? "");
 }
 
+/**
+ * What invites need from the settings: where install.sh/.ps1 are served, this relay's address for
+ * workers (RELAY_PUBLIC_URL, required: there's no default relay), and a skills repo to install
+ * instead of the default one (RELAY_SKILLS, optional).
+ */
+function inviteSettings(): { scriptBase: string; relayUrl: string; skills?: string } {
+  const relayUrl = need("RELAY_PUBLIC_URL").replace(/\/+$/, "");
+  if (!/^(https?|wss?):\/\/[^\s/]+/.test(relayUrl)) {
+    console.error(`RELAY_PUBLIC_URL must be this relay's address for workers, like https://relay.example.com (got "${relayUrl}")`);
+    process.exit(1);
+  }
+  const skills = env.RELAY_SKILLS?.trim() || undefined;
+  if (skills && !/^[\w.-]+\/[\w.-]+$/.test(skills)) {
+    console.error(`RELAY_SKILLS must be a GitHub repo as owner/name (got "${skills}")`);
+    process.exit(1);
+  }
+  return { scriptBase: env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE, relayUrl, skills };
+}
+
 async function start(): Promise<void> {
   const startedAt = Date.now();
   const adminId = need("RELAY_ADMIN_SLACK_ID");
+  const invite = inviteSettings();
   const app = new bolt.App({ token: need("SLACK_BOT_TOKEN"), appToken: need("SLACK_APP_TOKEN"), socketMode: true, logLevel: bolt.LogLevel.INFO });
   logRateLimits(app.client, (m) => log(m));
   const auth = await app.client.auth.test();
@@ -68,8 +88,7 @@ async function start(): Promise<void> {
     adminId,
     quietMs: Number(env.BURST_QUIET_MS) || 15_000,
     guideUrl: env.RELAY_GUIDE_URL?.trim() || "https://github.com/User17745/cookie/blob/main/docs/INSTALL.md",
-    // RELAY_PUBLIC_URL: this relay's address for workers, put in invites when it isn't the installer's default.
-    invite: { scriptBase: env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE, relayUrl: env.RELAY_PUBLIC_URL?.trim() || undefined },
+    invite,
     displayName: env.BOT_DISPLAY_NAME?.trim() || brand.name,
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
     signatureEmoji: env.BOT_EMOJI?.trim().replace(/^:|:$/g, "") || "cookie",
@@ -289,10 +308,8 @@ function admin(cmd: string, args: string[]): void {
       db.allow(user, "admin");
       const { token } = db.createInvite(user);
       db.audit("invite", user, "admin");
-      const scriptBase = env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE;
-      const relayUrl = env.RELAY_PUBLIC_URL?.trim() || undefined;
       console.log(`${user} is allowed. Send them this in a DM (it works once, for 7 days):\n`);
-      console.log(relayLines.invite({ token, scriptBase, relayUrl, days: Math.round(INVITE_TTL_MS / 86_400_000) }));
+      console.log(relayLines.invite({ token, ...inviteSettings(), days: Math.round(INVITE_TTL_MS / 86_400_000) }));
     } else {
       db.revoke(user, "admin");
       console.log(`${user} removed. A running relay disconnects their worker on its next message.`);

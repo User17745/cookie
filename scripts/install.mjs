@@ -55,12 +55,23 @@ import { GithubApp } from "../src/github/app.ts";
 /** Folder of the repo this script belongs to (the parent of scripts/). */
 export const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-export const DEFAULT_RELAY_URL = "https://cookie.abhishekaggarwal.com";
 export const DEFAULT_MODEL = "claude-opus-5-5";
-/** The team skills: the latest release of this public repo (see installSkills). */
-export const SKILLS_RELEASE_API = "https://api.github.com/repos/User17745/skill-issue/releases/latest";
+/**
+ * Where the skills come from by default: the latest release of this public repo (see installSkills).
+ * `--skills <owner/repo>` (or SKILLS_REPO in the settings) uses another repo whose releases are
+ * built the same way, e.g. a team's fork of it.
+ */
+export const DEFAULT_SKILLS_REPO = "User17745/skill-issue";
+/** Passed to the skills installer: leave AGENTS.md and CLAUDE.md alone, and keep a skill the person already has. */
+export const SKILLS_FLAGS = ["--skills-only", "--keep-existing"];
+/** A skills repo's latest release, from the API. */
+export const skillsReleaseApi = (/** @type {string} */ repo) => `https://api.github.com/repos/${repo}/releases/latest`;
 /** The same release's web page: it redirects to the tag, with no API rate limit (60 an hour per address). */
-export const SKILLS_RELEASE_PAGE = "https://github.com/User17745/skill-issue/releases/latest";
+export const skillsReleasePage = (/** @type {string} */ repo) => `https://github.com/${repo}/releases/latest`;
+/** The install guide, named when the installer can't go on without something from the person. */
+export const GUIDE_URL = "https://github.com/User17745/cookie/blob/main/docs/INSTALL.md";
+/** A relay address the installer accepts. */
+export const RELAY_URL_RE = /^(https?|wss?):\/\/[^\s/]+/;
 export const SERVICE_LABEL = `com.${SLUG}.worker`;
 /** The service label before the rename, stopped and removed when an old install is moved over. */
 export const MIN_NODE_MAJOR = 24;
@@ -109,10 +120,10 @@ const AGENT_CHECK_TIMEOUT_MS = 180_000;
 /**
  * Parses command-line flags.
  * @param {string[]} argv Arguments after `node install.mjs`.
- * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, relay?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
+ * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, relay?: string, skills?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
  */
 export function parseArgs(argv) {
-  /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, relay?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
+  /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, relay?: string, skills?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
   const out = { yes: false, dryRun: false, noService: false, noSkills: false, uninstall: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -128,8 +139,13 @@ export function parseArgs(argv) {
     else if (flag === "--no-service") out.noService = true;
     else if (flag === "--no-skills") out.noSkills = true;
     else if (flag === "--uninstall") out.uninstall = true;
-    else if (flag === "--relay") out.relay = value();
-    else if (flag === "--invite") {
+    else if (flag === "--relay") {
+      out.relay = value().trim();
+      if (!RELAY_URL_RE.test(out.relay)) throw new Error("--relay needs the relay's address, like https://relay.example.com");
+    } else if (flag === "--skills") {
+      out.skills = value().trim();
+      if (!/^[\w.-]+\/[\w.-]+$/.test(out.skills)) throw new Error("--skills needs a GitHub repo as owner/name, like User17745/skill-issue");
+    } else if (flag === "--invite") {
       // From the admin's invite DM: pairs this machine with no code. Never written to disk.
       out.invite = value();
       if (!/^[\w-]{20,100}$/.test(out.invite)) throw new Error("--invite: that doesn't look like an invite token; copy the whole command from the invite");
@@ -310,7 +326,7 @@ function envValue(v) {
 
 /**
  * Contents of the worker's .env. Never contains a key or token.
- * @param {{ relayUrl: string, model: string, workspace: string, t3Bin: string, githubAccount?: string, githubApp?: { id: string, keyFile: string }, kept?: string[] }} prefs
+ * @param {{ relayUrl: string, model: string, workspace: string, t3Bin: string, skillsRepo?: string, githubAccount?: string, githubApp?: { id: string, keyFile: string }, kept?: string[] }} prefs
  *   `kept`: lines from the old file for settings the installer doesn't manage, carried over as they were.
  */
 export function envFileContent(prefs) {
@@ -320,6 +336,8 @@ export function envFileContent(prefs) {
     `AGENT_MODEL=${envValue(prefs.model)}`,
     `WORKER_WORKSPACE=${envValue(prefs.workspace)}`,
     `T3_BIN=${envValue(prefs.t3Bin)}`,
+    // Where the skills come from, when it isn't the default (so an update gets the same ones).
+    ...(prefs.skillsRepo && prefs.skillsRepo !== DEFAULT_SKILLS_REPO ? [`SKILLS_REPO=${prefs.skillsRepo}`] : []),
     // The gh login the worker uses on GitHub. Change it here, or re-run the installer.
     ...(prefs.githubAccount ? [`GITHUB_ACCOUNT=${prefs.githubAccount}`] : []),
     // Cookie's GitHub App, so its posts show as the App (docs/GITHUB.md, "Posting as Cookie").
@@ -330,7 +348,16 @@ export function envFileContent(prefs) {
 }
 
 /** Settings the installer writes itself; every other setting in an old file is kept. */
-export const MANAGED_SETTINGS = ["RELAY_URL", "AGENT_MODEL", "WORKER_WORKSPACE", "T3_BIN", "GITHUB_ACCOUNT", "GITHUB_APP_ID", "GITHUB_APP_KEY_FILE"];
+export const MANAGED_SETTINGS = [
+  "RELAY_URL",
+  "AGENT_MODEL",
+  "WORKER_WORKSPACE",
+  "T3_BIN",
+  "SKILLS_REPO",
+  "GITHUB_ACCOUNT",
+  "GITHUB_APP_ID",
+  "GITHUB_APP_KEY_FILE",
+];
 
 /**
  * The setting lines of an existing env file that the installer doesn't manage (JIRA_*,
@@ -826,6 +853,14 @@ export async function install(opts) {
   for (const r of rows) log(`  ${r.name.padEnd(width)}  ${r.status.padEnd(10)}  ${r.note}`);
   for (const w of warnings) log(`  warning: ${w}`);
   log(`  ${jiraLine}`);
+  // The relay this worker pairs with: from --relay (an invite carries it), else the one already set.
+  // There's no default: an invite or the admin gives it.
+  const knownRelay = args.relay ?? currentSetting(envFile, "RELAY_URL");
+  if (!knownRelay && !ask) {
+    problems.push(
+      `which relay to pair with. Run the command from your invite as it is, or add --relay <address> (your admin has it). Setting ${brand.name} up for yourself or a team? See ${GUIDE_URL}`,
+    );
+  }
   if (problems.length > 0) {
     for (const p of problems) log(`  missing: ${p}`);
     if (!dry) {
@@ -843,19 +878,37 @@ export async function install(opts) {
     return 1;
   }
 
-  // 3. Team skills ------------------------------------------------------------------------------
+  // 3. Skills -----------------------------------------------------------------------------------
+  const skillsRepo = args.skills ?? currentSetting(envFile, "SKILLS_REPO") ?? DEFAULT_SKILLS_REPO;
   if (args.noSkills) {
     log("\n3. Team skills: skipped (--no-skills)");
   } else {
-    log("\n3. Installing the team skills (latest skill-issue release)");
-    const ok = await installSkills({ dry, act, log, yes: args.yes, nodePath, fetch: /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch) });
+    log(`\n3. Installing the skills (latest ${skillsRepo} release)`);
+    const ok = await installSkills({
+      repo: skillsRepo,
+      dry,
+      act,
+      log,
+      yes: args.yes,
+      nodePath,
+      fetch: /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch),
+    });
     if (!ok) log("  warning: team skills were not installed. Re-run the installer later, or use --no-skills.");
   }
 
   // 4. Preferences ------------------------------------------------------------------------------
   log("\n4. Preferences");
   // Re-running (which is how people update) keeps the relay and model already set.
-  const relayUrl = args.relay ?? currentSetting(envFile, "RELAY_URL") ?? DEFAULT_RELAY_URL;
+  let relayUrl = knownRelay ?? "";
+  for (let tries = 0; !relayUrl && ask && tries < 3; tries++) {
+    const answer = (await ask("Your relay's address (from your admin, e.g. https://relay.example.com)", "")).trim();
+    if (RELAY_URL_RE.test(answer)) relayUrl = answer;
+    else log("  That isn't an address like https://relay.example.com; ask your admin for it.");
+  }
+  if (!relayUrl) {
+    log(`\nNo relay address, so there's nothing to pair with. Run the command from your invite, or add --relay <address>. See ${GUIDE_URL}`);
+    return 1;
+  }
   // The only question is the workspace folder, and only on a first install: the model and GitHub
   // account have good defaults (change them in the .env), and an update asks nothing.
   const model = currentSetting(envFile, "AGENT_MODEL") ?? DEFAULT_MODEL;
@@ -877,7 +930,7 @@ export async function install(opts) {
 
   // 5. Env file ---------------------------------------------------------------------------------
   log("\n5. Writing settings");
-  const content = envFileContent({ relayUrl, model, workspace, t3Bin, githubAccount, githubApp, kept: keptSettings(envFile) });
+  const content = envFileContent({ relayUrl, model, workspace, t3Bin, skillsRepo, githubAccount, githubApp, kept: keptSettings(envFile) });
   if (dry) {
     log(`  [dry-run] would create ${workerDir} (mode 700) and ${workspace}`);
     if (fs.existsSync(envFile)) log(`  [dry-run] would back up ${envFile} to ${path.join(workerDir, backupName(now()))}`);
@@ -1430,18 +1483,23 @@ export async function pairedOwner(relayUrl, keyFile, fetch) {
 }
 
 /**
- * Step 3: download, extract and run the latest skill-issue release. Returns false on failure.
- * The repo is public, so this needs no GitHub login: one API call finds the release's .tar.gz, or,
- * when the API turns this address away (its limit is shared by everyone behind the same IP, as on
- * an office network or a CI runner), the release page's redirect names the tag.
- * @param {{ dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
+ * Step 3: download, extract and run the latest release of the skills repo (skill-issue, or one
+ * built the same way). Returns false on failure. The repo is public, so this needs no GitHub login:
+ * one API call finds the release's .tar.gz, or, when the API turns this address away (its limit is
+ * shared by everyone behind the same IP, as on an office network or a CI runner), the release
+ * page's redirect names the tag.
+ *
+ * Its installer runs with --skills-only (the person's AGENTS.md and CLAUDE.md are left alone) and
+ * --keep-existing (a skill of theirs with the same name stays, and that one isn't installed).
+ * @param {{ repo: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
  */
-async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
+async function installSkills({ repo, dry, act, log, yes, nodePath, fetch }) {
+  const flags = [...SKILLS_FLAGS, ...(yes ? ["--yes"] : [])];
   if (dry) {
     const tmp = path.join(os.tmpdir(), `${SLUG}-skills-XXXXXX`);
-    log(`  [dry-run] would download the latest release from ${SKILLS_RELEASE_API} into ${tmp}`);
+    log(`  [dry-run] would download the latest release from ${skillsReleaseApi(repo)} into ${tmp}`);
     await act("tar", ["-xzf", path.join(tmp, "<release>.tar.gz"), "-C", tmp]);
-    await act(nodePath, [path.join(tmp, "skill-issue-*", "install.mjs"), ...(yes ? ["--yes"] : [])]);
+    await act(nodePath, [path.join(tmp, "<release>", "install.mjs"), ...flags]);
     return true;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `${SLUG}-skills-`));
@@ -1449,7 +1507,7 @@ async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
     /** @type {{ name: string, browser_download_url: string } | undefined} */
     let asset;
     try {
-      const found = await latestSkillsAsset(fetch);
+      const found = await latestSkillsAsset(repo, fetch);
       if (!found.asset) return warn(log, found.why);
       asset = found.asset;
       log(`  downloading ${asset.browser_download_url}`);
@@ -1461,9 +1519,9 @@ async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
     }
     const tar = await act("tar", ["-xzf", path.join(tmp, asset.name), "-C", tmp]);
     if (tar.code !== 0) return warn(log, `tar failed (exit ${tar.code}). ${tar.stderr}`);
-    const dir = fs.readdirSync(tmp).find((f) => f.startsWith("skill-issue-") && fs.statSync(path.join(tmp, f)).isDirectory());
-    if (!dir || !fs.existsSync(path.join(tmp, dir, "install.mjs"))) return warn(log, "the release has no skill-issue-*/install.mjs");
-    const res = await act(nodePath, [path.join(tmp, dir, "install.mjs"), ...(yes ? ["--yes"] : [])], { stdio: "inherit" });
+    const dir = fs.readdirSync(tmp).find((f) => fs.statSync(path.join(tmp, f)).isDirectory() && fs.existsSync(path.join(tmp, f, "install.mjs")));
+    if (!dir) return warn(log, "the release has no <folder>/install.mjs");
+    const res = await act(nodePath, [path.join(tmp, dir, "install.mjs"), ...flags], { stdio: "inherit" });
     if (res.code !== 0) return warn(log, `the skills installer failed (exit ${res.code})`);
     return true;
   } finally {
@@ -1472,15 +1530,18 @@ async function installSkills({ dry, act, log, yes, nodePath, fetch }) {
 }
 
 /**
- * The latest skill-issue release's .tar.gz: from the API, else from the release page's redirect
- * (releases/tag/vX.Y.Z, whose file is skill-issue-X.Y.Z.tar.gz).
+ * The latest release's .tar.gz in a skills repo: from the API, else from the release page's
+ * redirect (releases/tag/vX.Y.Z, whose file is <repo name>-X.Y.Z.tar.gz).
+ * @param {string} repo owner/name
  * @param {typeof globalThis.fetch} fetch
  * @returns {Promise<{ asset?: { name: string, browser_download_url: string }, why: string }>}
  */
-async function latestSkillsAsset(fetch) {
+async function latestSkillsAsset(repo, fetch) {
+  const api = skillsReleaseApi(repo);
+  const page = skillsReleasePage(repo);
   let why = "";
   try {
-    const res = await fetch(SKILLS_RELEASE_API, { headers: { accept: "application/vnd.github+json" } });
+    const res = await fetch(api, { headers: { accept: "application/vnd.github+json" } });
     if (res.ok) {
       const release = /** @type {{ assets?: Array<{ name: string, browser_download_url: string }> }} */ (await res.json());
       const asset = release.assets?.find((a) => a.name.endsWith(".tar.gz"));
@@ -1491,11 +1552,11 @@ async function latestSkillsAsset(fetch) {
     why = `the skills download failed: ${err instanceof Error ? err.message : err}`;
   }
   try {
-    const page = await fetch(SKILLS_RELEASE_PAGE, { redirect: "manual" });
-    const tag = /\/releases\/tag\/v(\d+\.\d+\.\d+)$/.exec(page.headers.get("location") ?? "")?.[1];
+    const res = await fetch(page, { redirect: "manual" });
+    const tag = /\/releases\/tag\/v(\d+\.\d+\.\d+)$/.exec(res.headers.get("location") ?? "")?.[1];
     if (tag) {
-      const name = `skill-issue-${tag}.tar.gz`;
-      return { asset: { name, browser_download_url: `${SKILLS_RELEASE_PAGE.replace(/latest$/, "")}download/v${tag}/${name}` }, why };
+      const name = `${repo.split("/")[1]}-${tag}.tar.gz`;
+      return { asset: { name, browser_download_url: `${page.replace(/latest$/, "")}download/v${tag}/${name}` }, why };
     }
   } catch {
     // Keep the API's reason.
