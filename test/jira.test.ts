@@ -1445,26 +1445,80 @@ describe("JiraBridge", () => {
     expect(store.recentDm("U0OWNER1", row.channel, 0)).toBeUndefined();
   });
 
-  it("tells the owner once when Jira is unreachable, and once when it's back", async () => {
+  /** Polls once a minute for `minutes` minutes. */
+  const pollFor = async (minutes: number) => {
+    for (let i = 0; i < minutes; i++) {
+      await bridge.poll();
+      now += 60_000;
+    }
+  };
+  const downPosts = () => slack.posts.filter((p) => p.text.includes("can't reach Jira"));
+  const backPosts = () => slack.posts.filter((p) => p.text.includes("Jira is reachable again"));
+
+  it("tells the owner once when Jira stays unreachable for 5 minutes, and once when it's back", async () => {
     jira.down = new Error("401 Unauthorized");
     make();
+    await pollFor(5); // minutes 0-4: not yet
+    expect(downPosts()).toHaveLength(0);
+    await pollFor(3); // minute 5 says it, then no more
+    expect(downPosts()).toHaveLength(1);
+    expect(downPosts()[0]!.text).toContain("401 Unauthorized");
+    jira.down = null;
     await bridge.poll();
+    expect(slack.last()).toContain("Jira is reachable again");
+    expect(backPosts()).toHaveLength(1);
+  });
+
+  it("a blip of a few failed polls says nothing, either way", async () => {
+    for (let round = 0; round < 3; round++) {
+      jira.down = new Error("Command failed: jira api /rest/api/3/search/jql");
+      await pollFor(4);
+      jira.down = null;
+      await pollFor(1);
+    }
+    expect(downPosts()).toHaveLength(0);
+    expect(backPosts()).toHaveLength(0);
+  });
+
+  it("a failure before sleep and one after waking aren't an outage", async () => {
+    jira.down = new Error("Command failed: jira api /rest/api/3/search/jql");
     await bridge.poll();
-    expect(slack.posts.filter((p) => p.text.includes("can't reach Jira"))).toHaveLength(1);
+    now += 3 * 3600_000; // asleep
+    await bridge.poll();
+    expect(downPosts()).toHaveLength(0);
+    jira.down = null;
+    await bridge.poll();
+    expect(backPosts()).toHaveLength(0);
+  });
+
+  it("a dropped connection on the ticket search isn't reported as a lost write", async () => {
+    jira.down = new Error(
+      'jira api /rest/api/3/search/jql -X failed: {"error":{"code":"uncertain_outcome","message":"Connection lost during a write. The outcome is unknown; inspect Jira before retrying."}}',
+    );
+    await pollFor(6);
+    expect(downPosts()).toHaveLength(1);
+    expect(downPosts()[0]!.text).toContain("the connection to Jira keeps dropping");
+    expect(downPosts()[0]!.text).not.toContain("inspect Jira before retrying");
+  });
+
+  it("a restart during a Jira outage doesn't say it again, and still says when it's back", async () => {
+    jira.down = new Error("401 Unauthorized");
+    await pollFor(6);
+    expect(downPosts()).toHaveLength(1);
+    make(); // a restart: a new bridge with the same database
+    await pollFor(6);
+    expect(downPosts()).toHaveLength(1);
     jira.down = null;
     await bridge.poll();
     expect(slack.last()).toContain("Jira is reachable again");
   });
 
-  it("a restart during a Jira outage doesn't say it again, and still says when it's back", async () => {
+  it("a restart part-way through an outage still counts the minutes before it", async () => {
     jira.down = new Error("401 Unauthorized");
-    await bridge.poll();
-    make(); // a restart: a new bridge with the same database
-    await bridge.poll();
-    expect(slack.posts.filter((p) => p.text.includes("can't reach Jira"))).toHaveLength(1);
-    jira.down = null;
-    await bridge.poll();
-    expect(slack.last()).toContain("Jira is reachable again");
+    await pollFor(3);
+    make();
+    await pollFor(3);
+    expect(downPosts()).toHaveLength(1);
   });
 
   it("masks personal details in Jira text, both ways, in relay mode", async () => {

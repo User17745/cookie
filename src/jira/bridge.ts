@@ -70,6 +70,12 @@ const CATCH_UP_MS = 24 * 3600_000;
 /** Look a little further back than the last poll: Jira's search index can lag behind a change. */
 const OVERLAP_MS = 10 * 60_000;
 const MAX_ATTEMPTS = 3;
+/**
+ * The owner is told Jira is unreachable only once polls have failed this many times in a row,
+ * for at least DOWN_AFTER_MS. A network blip or waking from sleep fails a poll or two; it isn't news.
+ */
+const DOWN_AFTER_FAILURES = 3;
+const DOWN_AFTER_MS = 5 * 60_000;
 /** `take BUG-123 …` / `test BUG-123 …`: the key in capitals, so "test utf-8 handling" isn't one. */
 const TAKE = /^(take|test)\s+([A-Z][A-Z0-9_]+-\d+)\b[\s:,.-]*([\s\S]*)$/;
 const TAKE_WORD = /^(?:take|test)\s/i;
@@ -253,15 +259,23 @@ export class JiraBridge {
       }
       if (!failed) this.#j.setJiraState("lastPoll", String(now));
       // Kept in the database, so a restart during an outage neither says it again nor forgets "back".
+      if (this.#j.jiraState("failures")) {
+        this.#j.setJiraState("failures", "");
+        this.#j.setJiraState("failingSince", "");
+      }
       if (this.#j.jiraState("down") === "1") {
         this.#j.setJiraState("down", "");
         await this.#dmOwner(jiraLines.jiraBack(this.#d.profile));
       }
     } catch (err) {
       this.#d.log("poll failed", err);
-      if (this.#j.jiraState("down") !== "1") {
+      const failures = (Number(this.#j.jiraState("failures")) || 0) + 1;
+      const since = Number(this.#j.jiraState("failingSince")) || now;
+      this.#j.setJiraState("failures", String(failures));
+      this.#j.setJiraState("failingSince", String(since));
+      if (this.#j.jiraState("down") !== "1" && failures >= DOWN_AFTER_FAILURES && now - since >= DOWN_AFTER_MS) {
         this.#j.setJiraState("down", "1");
-        await this.#dmOwner(jiraLines.jiraDown(this.#d.profile, errText(err))).catch(() => {});
+        await this.#dmOwner(jiraLines.jiraDown(this.#d.profile, downReason(err))).catch(() => {});
       }
     } finally {
       this.#polling = false;
@@ -1391,4 +1405,13 @@ function withResult(rows: RequestRow[]): RequestRow | undefined {
 
 function errText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, 300);
+}
+
+/**
+ * Why a poll failed, for the owner. The ticket search is a POST, so when the connection drops the
+ * jira CLI calls it a lost write ("uncertain_outcome", "inspect Jira before retrying"); it only reads.
+ */
+function downReason(err: unknown): string {
+  const text = errText(err);
+  return text.includes("uncertain_outcome") ? "the connection to Jira keeps dropping" : text;
 }

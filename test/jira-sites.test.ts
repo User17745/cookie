@@ -301,7 +301,11 @@ describe("several Jira sites", () => {
   it("one site failing doesn't stop the other, and the owner is told which site", async () => {
     fakes["site-a"]!.down = new Error("401 Unauthorized");
     fakes["site-b"]!.label("OPS-7", OWNER_B);
-    await pollAll();
+    // The owner hears of it once it has failed for 5 minutes.
+    for (let i = 0; i < 6; i++) {
+      await pollAll();
+      now += 60_000;
+    }
     expect(store.jira("site-b").findByJira("OPS-7")).toBeDefined();
     expect(slack.posts.filter((p) => p.text.includes("can't reach Jira"))).toHaveLength(1);
     expect(slack.posts.find((p) => p.text.includes("can't reach Jira"))!.text).toContain("`site-a`");
