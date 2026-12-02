@@ -1,24 +1,4 @@
-// The relay's command line.
-//
-//   pnpm relay start              run the relay (Slack Socket Mode + the worker endpoint)
-//   pnpm relay allow U0123ABCD    let someone pair a worker (their Slack member ID)
-//   pnpm relay invite U0123ABCD   allow them, and print an invite to DM them: the one-line install with
-//                                 a one-use token that pairs their machine without a code (the admin
-//                                 page's Allow sends it itself)
-//   pnpm relay revoke U0123ABCD   remove them and disconnect their worker
-//   pnpm relay list               who's allowed, paired and online (last seen, why it went, version)
-//   pnpm relay audit [n]          the latest admin changes (allow, revoke, pair, unpair, pause)
-//   pnpm relay pause <C…|all> [why]   hold back new requests in a channel (or everywhere)
-//   pnpm relay resume <C…|all>    let them through again
-//
-// Settings come from the repo's .env: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, RELAY_ADMIN_SLACK_ID,
-// and optionally RELAY_PORT (8787), RELAY_ADMIN_PORT (8788, the admin page on 127.0.0.1; 0 turns it
-// off; it also needs RELAY_ADMIN_PASSWORD, 12+ characters; RELAY_ADMIN_HOSTS adds proxy host names
-// such as tailscale serve's), RELAY_DB, RELAY_GUIDE_URL, RELAY_PUBLIC_URL (put in invites when workers reach this relay at another address than the installer's default), RELAY_SCRIPT_BASE (where invites fetch install.sh/.ps1), BOT_DISPLAY_NAME, BOT_ICON_URL, BOT_EMOJI, BURST_QUIET_MS. The follow-up ask and the private-value form are always on (see
-// relay.ts to change that); both need the Slack app's interactivity on, see slack-manifest.yaml.
-import { existsSync } from "node:fs";
 import { createServer } from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
@@ -27,20 +7,18 @@ import { relayLines } from "../copy/lines.ts";
 import { DEFAULT_SCRIPT_BASE, FOLLOW_UP_ACTIONS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
 import { WIDGET_ACTION_ID, WIDGET_VIEW } from "../slack/widgets.ts";
 import { logRateLimits } from "../slack/transport.ts";
-import { expandHome } from "../config.ts";
-import { OLD_SLUG, brand, relayHome } from "../brand.ts";
+import { expandHome, loadSettings } from "../config.ts";
+import { brand, relayHome } from "../brand.ts";
 import { adminServer } from "./admin.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
+// The relay's .env wins over the shell, so Slack tokens some other tool left there can't pick the app.
+loadSettings(path.join(root, ".env"), "");
 
 const env = process.env;
 const USER = /^[UW][A-Z0-9]{6,}$/;
 // Kept out of the worker's home (brand.ts) so uninstalling a worker on the same machine keeps every pairing.
-// Falls back to the home it had before the rename until the installer moves it.
-const oldDb = path.join(os.homedir(), `.${OLD_SLUG}-relay`, "relay.db");
-const newDb = path.join(relayHome(), "relay.db");
-const dbPath = path.resolve(expandHome(env.RELAY_DB?.trim() || (!existsSync(newDb) && existsSync(oldDb) ? oldDb : newDb)));
+const dbPath = path.resolve(expandHome(env.RELAY_DB?.trim() || path.join(relayHome(), "relay.db")));
 
 function need(key: string): string {
   const v = env[key]?.trim();
@@ -94,7 +72,7 @@ async function start(): Promise<void> {
     invite: { scriptBase: env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE, relayUrl: env.RELAY_PUBLIC_URL?.trim() || undefined },
     displayName: env.BOT_DISPLAY_NAME?.trim() || brand.name,
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
-    signatureEmoji: (env.BOT_EMOJI || env.SLACKO_EMOJI)?.trim().replace(/^:|:$/g, "") || "cookie",
+    signatureEmoji: env.BOT_EMOJI?.trim().replace(/^:|:$/g, "") || "cookie",
     slack: {
       call: (method, args) => app.client.apiCall(method, args),
       upload: async ({ thread_ts, ...rest }) => {
@@ -174,7 +152,18 @@ async function start(): Promise<void> {
   const port = Number(env.RELAY_PORT) || 8787;
   const server = createServer();
   relay.attach(server);
-  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => {
+    // A port some other program holds (8787 is also wrangler dev's default): say what to change, not a stack trace.
+    server.once("error", (err: NodeJS.ErrnoException) => {
+      console.error(
+        err.code === "EADDRINUSE"
+          ? `Port ${port} is already in use by another program. Set RELAY_PORT in .env to a free port (and point your tunnel at it), then start again.`
+          : `The relay couldn't listen on 127.0.0.1:${port}: ${err.message}`,
+      );
+      process.exit(1);
+    });
+    server.listen(port, "127.0.0.1", resolve);
+  });
   await app.start();
   if (!socket?.on) slackUp = true;
   log(`up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
@@ -202,7 +191,14 @@ async function start(): Promise<void> {
         })
       : null;
   if (admin) {
-    admin.on("error", (err) => log(`the admin page couldn't start on 127.0.0.1:${adminPort}`, err));
+    admin.on("error", (err: NodeJS.ErrnoException) =>
+      log(
+        err.code === "EADDRINUSE"
+          ? `the admin page couldn't start: port ${adminPort} is in use. Set RELAY_ADMIN_PORT in .env to a free port.`
+          : `the admin page couldn't start on 127.0.0.1:${adminPort}`,
+        err.code === "EADDRINUSE" ? undefined : err,
+      ),
+    );
     admin.listen(adminPort, "127.0.0.1", () => log(`admin page on http://127.0.0.1:${adminPort}${adminHosts.map((h) => ` and https://${h}`).join("")}`));
   }
 

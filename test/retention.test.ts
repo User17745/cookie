@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { applyCleanup, formatPlan, planCleanup } from "../src/worker/retention.ts";
 import { Store } from "../src/store/db.ts";
+import { workspaceData } from "../src/brand.ts";
 
 const DAY = 24 * 3600_000;
 
@@ -17,8 +18,9 @@ describe("cleanup", () => {
     const now = Date.now();
     const ws = mkdtempSync(path.join(os.tmpdir(), "retention-"));
     const store = new Store(":memory:");
-    const mk = (rel: string, daysOld: number, bytes = 10) => {
-      const dir = path.join(ws, rel);
+    // The worker's own folders sit in its data folder; the workspace's own inbox/ and runs/ are the user's.
+    const mk = (rel: string, daysOld: number, bytes = 10, base = workspaceData(ws)) => {
+      const dir = path.join(base, rel);
       mkdirSync(dir, { recursive: true });
       const f = path.join(dir, "f.bin");
       writeFileSync(f, Buffer.alloc(bytes));
@@ -56,8 +58,10 @@ describe("cleanup", () => {
     const touched = mk("runs/touched", 40);
     writeFileSync(path.join(touched, "new.txt"), "x");
 
+    const usersOwn = [mk("inbox/mine", 90, 10, ws), mk("runs/mine", 90, 10, ws)];
+
     const plan = planCleanup(ws, store, 14, now);
-    expect(plan.map((i) => path.relative(ws, i.path)).sort()).toEqual([path.join("inbox", "old"), path.join("runs", "done1")]);
+    expect(plan.map((i) => path.relative(workspaceData(ws), i.path)).sort()).toEqual([path.join("inbox", "old"), path.join("runs", "done1")]);
     expect(formatPlan(plan, 14)).toBe(
       [
         "Older than 14 days, would be removed:",
@@ -71,7 +75,7 @@ describe("cleanup", () => {
     expect(existsSync(oldInbox)).toBe(true);
     expect(applyCleanup(plan)).toBe(2);
     expect([oldInbox, doneRun].map(existsSync)).toEqual([false, false]);
-    expect([newInbox, runningRun, touched].map(existsSync)).toEqual([true, true, true]);
+    expect([newInbox, runningRun, touched, ...usersOwn].map(existsSync)).toEqual([true, true, true, true, true]);
     expect(formatPlan(planCleanup(ws, store, 14, now), 14)).toBe("Nothing older than 14 days in the inbox or outputs folders.");
   });
 

@@ -13,7 +13,7 @@ import { classifyFailure, failureMessage, type FailureKind } from "../copy/failu
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 import { chunkText, footerOf } from "../slack/blocks.ts";
-import { brand } from "../brand.ts";
+import { brand, workspaceData } from "../brand.ts";
 import type { Widget } from "../slack/widgets.ts";
 import { retryable, slackErrorCode } from "../slack/transport.ts";
 
@@ -279,7 +279,7 @@ export class Supervisor {
   }
 
   outputsDir(requestId: string): string {
-    return path.join(this.#d.config.workspace, "runs", requestId);
+    return path.join(workspaceData(this.#d.config.workspace), "runs", requestId);
   }
 
   #ctx(row: RequestRow, requester: Requester, messages: string[], extra: Partial<PromptContext> = {}): PromptContext {

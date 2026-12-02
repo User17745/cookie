@@ -2,10 +2,22 @@
 // .env. Two modes:
 // - relay mode (RELAY_URL set): the shared Slack app; no Slack tokens here, the relay holds them.
 // - standalone (no RELAY_URL): the worker runs its own Slack app, for its owner only.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { OLD_SLUG, SLUG, brand, workerHome } from "./brand.ts";
+import { parseEnv } from "node:util";
+import { SLUG, brand, workerHome } from "./brand.ts";
+
+/**
+ * Loads settings into `env` (the worker's, or the relay's). Its own file wins over what's already set for
+ * every key it holds: a RELAY_URL or SLACK_BOT_TOKEN some other tool left in the shell must not
+ * change where this worker connects or who it posts as. `fallback` (a developer checkout's .env)
+ * only fills in what's still unset.
+ */
+export function loadSettings(envFile: string, fallback: string, env: NodeJS.ProcessEnv = process.env): void {
+  if (existsSync(envFile)) Object.assign(env, parseEnv(readFileSync(envFile, "utf8")));
+  if (existsSync(fallback)) for (const [k, v] of Object.entries(parseEnv(readFileSync(fallback, "utf8")))) env[k] ??= v;
+}
 
 export interface AgentModel {
   /** T3 provider instance, e.g. "claudeAgent". */
@@ -155,12 +167,9 @@ function intEnv(env: NodeJS.ProcessEnv, key: string, fallback: number, { allowZe
   return n;
 }
 
-/**
- * A setting by its name, or by the name it had before the rename (SLACKO_*), so an install that
- * hasn't been migrated yet still starts.
- */
-function setting(env: NodeJS.ProcessEnv, key: string, oldKey: string): string | undefined {
-  return env[key]?.trim() || env[oldKey]?.trim() || undefined;
+/** A setting, trimmed, or undefined when it's unset or blank. */
+function setting(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  return env[key]?.trim() || undefined;
 }
 
 function required(env: NodeJS.ProcessEnv, key: string, why: string): string {
@@ -174,18 +183,10 @@ export function defaultT3Bin(platform: NodeJS.Platform = process.platform): stri
   return path.join(os.homedir(), ".t3", "bin", platform === "win32" ? "t3.cmd" : "t3");
 }
 
-/** `current`, or where the same file was before the rename if only that one exists. */
-function orOld(current: string, old: string): string {
-  return !existsSync(current) && existsSync(old) ? old : current;
-}
-const oldHome = () => path.join(os.homedir(), `.${OLD_SLUG}`);
-
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const relayUrl = env.RELAY_URL?.trim() || undefined;
   const standalone = !relayUrl;
-  const workspace = path.resolve(
-    expandHome(setting(env, "WORKER_WORKSPACE", "SLACKO_WORKSPACE") || orOld(path.join(workerHome(), "workspace"), path.join(oldHome(), "workspace"))),
-  );
+  const workspace = path.resolve(expandHome(setting(env, "WORKER_WORKSPACE") || path.join(workerHome(), "workspace")));
   const [provider, model] = (
     env.AGENT_MODEL?.includes("/") ? env.AGENT_MODEL : `${env.AGENT_PROVIDER?.trim() || "claudeAgent"}/${env.AGENT_MODEL?.trim() || "claude-opus-5-5"}`
   )
@@ -196,18 +197,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   return {
     botName: env.BOT_NAME?.trim() || brand.name,
     relayUrl,
-    keyFile: path.resolve(expandHome(setting(env, "WORKER_KEY", "SLACKO_KEY") || orOld(path.join(workerHome(), "key"), path.join(oldHome(), "key")))),
+    keyFile: path.resolve(expandHome(setting(env, "WORKER_KEY") || path.join(workerHome(), "key"))),
     slackBotToken: standalone ? required(env, "SLACK_BOT_TOKEN", "standalone mode needs its own Slack app") : undefined,
     slackAppToken: standalone ? required(env, "SLACK_APP_TOKEN", "standalone mode needs its own Slack app") : undefined,
     ownerSlackId: standalone ? required(env, "OWNER_SLACK_ID", "standalone mode serves one owner") : undefined,
     displayName: env.BOT_DISPLAY_NAME?.trim() || env.BOT_NAME?.trim() || brand.name,
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
-    signatureEmoji: setting(env, "BOT_EMOJI", "SLACKO_EMOJI")?.replace(/^:|:$/g, "") || "cookie",
+    signatureEmoji: setting(env, "BOT_EMOJI")?.replace(/^:|:$/g, "") || "cookie",
     workspace,
     t3Bin: expandHome(env.T3_BIN?.trim() || defaultT3Bin()),
     agent: { provider, model },
     maxConcurrentRuns: intEnv(env, "MAX_CONCURRENT_RUNS", 3),
-    dmSessionMs: intEnv(env, env.DM_SESSION_MIN?.trim() ? "DM_SESSION_MIN" : "SLACKO_DM_SESSION_MIN", 30, { allowZero: true }) * 60_000,
+    dmSessionMs: intEnv(env, "DM_SESSION_MIN", 30, { allowZero: true }) * 60_000,
     burstQuietMs: intEnv(env, "BURST_QUIET_MS", 15_000),
     pollIntervalMs: intEnv(env, "POLL_INTERVAL_MS", 10_000),
     heartbeatMs: intEnv(env, "HEARTBEAT_MS", 180_000),
@@ -224,9 +225,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       maxRounds: intEnv(env, "GITHUB_MAX_ROUNDS", 3),
       maxCiFixes: intEnv(env, "GITHUB_MAX_CI_FIXES", 3),
     },
-    dbPath: path.resolve(
-      expandHome(setting(env, "WORKER_DB", "SLACKO_DB") || orOld(path.join(workspace, `${SLUG}.db`), path.join(workspace, `${OLD_SLUG}.db`))),
-    ),
+    dbPath: path.resolve(expandHome(setting(env, "WORKER_DB") || path.join(workspace, `${SLUG}.db`))),
     jira: loadJira(env),
   };
 }

@@ -192,7 +192,7 @@ picked by what the relay offers (it says so in `hello`):
      key pair each time the worker starts, bound to the owner and request) and sends it at once.
      It is never stored, queued, logged or put in the form's metadata. If the worker isn't connected,
      the form shows an error and nothing is kept.
-  5. The worker opens it, saves it to `<workspace>/secrets/<id>.txt` (mode 600, deleted
+  5. The worker opens it, saves it to `<workspace>/.cookiebot/secrets/<id>.txt` (mode 600, deleted
      after a day) and confirms at once; the ask then shows "received privately". If the worker
      can't save it, the button comes back. After confirming, the worker tells the agent the file
      path, never the value; if that fails, it says so in the thread.
@@ -555,8 +555,7 @@ change).
 | Admin's worker | `com.cookiebot.worker` | `~/.cookiebot/app` (made by the installer) | `~/Library/Logs/cookiebot.log` |
 
 - The relay database is `~/.cookiebot-relay/relay.db`, outside `~/.cookiebot`, so uninstalling the worker
-  keeps every pairing. The relay still reads the old `~/.slacko-relay/relay.db` if that's the only
-  one (`RELAY_DB` overrides both).
+  keeps every pairing (`RELAY_DB` overrides it).
 - After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`.
 - Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok` (the process
   answers). `/ready` says whether it can do its job: `200` with

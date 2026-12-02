@@ -7,6 +7,7 @@
  *   node <app>/scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills]
  *                                  [--relay <url>] [--home <dir>]
  *                                  [--github-app-id <id>] [--github-app-key <file.pem>]
+ *   node <app>/scripts/install.mjs --uninstall [--dry-run]   undo all of it (see uninstall())
  *
  * <app> is the cloned repo (normally <worker home>/app, see brand.ts). This script finds it from its own
  * location, so it works wherever the repo was cloned.
@@ -17,8 +18,7 @@
  *      signed in, T3 Code CLI present (and `t3 thread list` works), optional CLIs (jira, ntn, aws).
  *      Missing required tools stop the install. With the jira CLI,
  *      it says which profiles and projects Jira will watch (it writes no JIRA_* setting: Jira is on
- *      for every profile and project unless a kept setting narrows it). An install under the old
- *      name (~/.slacko) is moved over first: see migrateOldInstall.
+ *      for every profile and project unless a kept setting narrows it).
  *   2. App dependencies: `npm install --omit=dev` in the app folder.
  *   3. Team skills (skip with --no-skills): download the latest skill-issue release (public, no login),
  *      extract it and run its install.mjs. A failure here only warns.
@@ -49,7 +49,7 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { createPrivateKey } from "node:crypto";
-import { OLD_SLUG, SLUG, brand } from "../src/brand.ts";
+import { SLUG, brand } from "../src/brand.ts";
 import { GithubApp } from "../src/github/app.ts";
 
 /** Folder of the repo this script belongs to (the parent of scripts/). */
@@ -63,7 +63,6 @@ export const SKILLS_RELEASE_API = "https://api.github.com/repos/User17745/skill-
 export const SKILLS_RELEASE_PAGE = "https://github.com/User17745/skill-issue/releases/latest";
 export const SERVICE_LABEL = `com.${SLUG}.worker`;
 /** The service label before the rename, stopped and removed when an old install is moved over. */
-export const OLD_SERVICE_LABEL = `com.${OLD_SLUG}.worker`;
 export const MIN_NODE_MAJOR = 24;
 /** The Windows scheduled task. */
 export const TASK_NAME = SLUG;
@@ -110,11 +109,11 @@ const AGENT_CHECK_TIMEOUT_MS = 180_000;
 /**
  * Parses command-line flags.
  * @param {string[]} argv Arguments after `node install.mjs`.
- * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
+ * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, relay?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
  */
 export function parseArgs(argv) {
-  /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, relay?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
-  const out = { yes: false, dryRun: false, noService: false, noSkills: false, help: false };
+  /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, relay?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
+  const out = { yes: false, dryRun: false, noService: false, noSkills: false, uninstall: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
@@ -128,6 +127,7 @@ export function parseArgs(argv) {
     else if (flag === "--dry-run") out.dryRun = true;
     else if (flag === "--no-service") out.noService = true;
     else if (flag === "--no-skills") out.noSkills = true;
+    else if (flag === "--uninstall") out.uninstall = true;
     else if (flag === "--relay") out.relay = value();
     else if (flag === "--invite") {
       // From the admin's invite DM: pairs this machine with no code. Never written to disk.
@@ -330,16 +330,7 @@ export function envFileContent(prefs) {
 }
 
 /** Settings the installer writes itself; every other setting in an old file is kept. */
-export const MANAGED_SETTINGS = [
-  "RELAY_URL",
-  "AGENT_MODEL",
-  "WORKER_WORKSPACE",
-  "SLACKO_WORKSPACE",
-  "T3_BIN",
-  "GITHUB_ACCOUNT",
-  "GITHUB_APP_ID",
-  "GITHUB_APP_KEY_FILE",
-];
+export const MANAGED_SETTINGS = ["RELAY_URL", "AGENT_MODEL", "WORKER_WORKSPACE", "T3_BIN", "GITHUB_ACCOUNT", "GITHUB_APP_ID", "GITHUB_APP_KEY_FILE"];
 
 /**
  * The setting lines of an existing env file that the installer doesn't manage (JIRA_*,
@@ -522,6 +513,12 @@ export function withT3TelemetryOff(content) {
 
 /**
  * The Windows scheduled task, as Task Scheduler XML. Written out instead of `schtasks /SC ONLOGON`
+
+/** In the worker's home when this installer set T3CODE_TELEMETRY_ENABLED for the user on Windows. */
+export const TELEMETRY_SET_MARK = "t3-telemetry-set";
+
+/**
+ * The Windows scheduled task, as Task Scheduler XML. Written out instead of `schtasks /SC ONLOGON`
  * because that one keeps Windows' defaults, which suit short jobs, not a worker: it won't start on
  * battery, stops when the laptop goes on battery, and is ended after 72 hours. Here it starts at
  * this user's logon, as this user, without admin rights; runs on battery with no time limit;
@@ -570,26 +567,6 @@ export function servicePaths(platform, home) {
   return { file: path.join(home, ".config", "systemd", "user", `${SLUG}.service`), log: `journalctl --user -u ${SLUG} -f` };
 }
 
-/**
- * Uninstall commands to print, per OS.
- * @param {string} platform
- * @param {string} home
- */
-export function uninstallCommands(platform, home) {
-  const { file } = servicePaths(platform, home);
-  const dir = path.join(home, `.${SLUG}`);
-  if (platform === "darwin") {
-    return [`launchctl bootout gui/$(id -u)/${SERVICE_LABEL}`, `rm "${file}"`, `rm -rf "${dir}"`];
-  }
-  if (platform === "win32") {
-    return [`schtasks /End /TN ${TASK_NAME}`, `schtasks /Delete /TN ${TASK_NAME} /F`, `Remove-Item -Recurse -Force "${dir}"`];
-  }
-  // The T3 server the installer set up (Linux, no desktop app) lives in the same folder: stop it too.
-  const t3Unit = path.join(home, ".config", "systemd", "user", T3_SERVICE);
-  const t3 = fs.existsSync(t3Unit) ? [`systemctl --user disable --now ${T3_SERVICE}`, `rm "${t3Unit}"`] : [];
-  return [`systemctl --user disable --now ${SLUG}.service`, `rm "${file}"`, ...t3, "systemctl --user daemon-reload", `rm -rf "${dir}"`];
-}
-
 // ---------------------------------------------------------------------------------------------
 // The installer
 // ---------------------------------------------------------------------------------------------
@@ -629,7 +606,7 @@ export async function install(opts) {
   if (typeof opts.run !== "function") throw new Error("install() needs a run function");
   const { platform, run, nodePath, nodeVersion } = opts;
   const log = opts.log ?? ((line) => console.log(line));
-  let appDir = opts.appDir ?? APP_DIR;
+  const appDir = opts.appDir ?? APP_DIR;
   const now = opts.now ?? (() => new Date());
   const args = parseArgs(opts.argv);
   const home = args.home ? path.resolve(args.home) : opts.home;
@@ -680,9 +657,12 @@ export async function install(opts) {
 
   if (args.help) {
     log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>] [--invite <token>]");
+    log("       node scripts/install.mjs --uninstall [--dry-run]");
     log("                                [--github-app-id <id>] [--github-app-key <file.pem>]");
     return 0;
   }
+
+  if (args.uninstall) return uninstall({ platform, home, uid: opts.uid, dry, exec, act, log, sleep });
 
   log(`${brand.name} installer${dry ? " (dry run: nothing will be written)" : ""}`);
   log(`  app:  ${appDir}`);
@@ -777,13 +757,15 @@ export async function install(opts) {
   const ownT3 = path.join(workerDir, "t3", "bin", "t3");
   let t3Bin = fs.existsSync(appT3) ? appT3 : fs.existsSync(ownT3) ? ownT3 : ((await whereIs("t3")) ?? appT3);
   let t3Missing = t3Bin === appT3 && !fs.existsSync(appT3);
+  /** T3 Code wasn't on this machine when the install started: it's being set up now, so telemetry goes off (macOS, Windows). */
+  const t3New = t3Missing;
   /** `t3 thread list` answers (a fresh T3 with no project for this folder says so, and that's fine). */
   const t3Up = async () => {
     const list = await exec(t3Bin, ["thread", "list", "--json"], { stdio: "pipe" });
     return list.code === 0 || /No T3 Code project matches/i.test(`${list.stdout}\n${list.stderr}`);
   };
-  // Linux has no desktop app to install: set up the T3 CLI and a background `t3 serve`, keeping
-  // whatever is already there.
+  // Linux has no desktop app to install: set up the T3 CLI and a background `t3 serve` of our own,
+  // with telemetry off in that service, keeping whatever is already there.
   // A T3 service written by an older installer gets rewritten, to turn its telemetry off.
   const ownT3Unit = path.join(home, ".config", "systemd", "user", T3_SERVICE);
   const t3UnitOld = platform === "linux" && fs.existsSync(ownT3Unit) && !fs.readFileSync(ownT3Unit, "utf8").includes("T3CODE_TELEMETRY_ENABLED");
@@ -853,11 +835,6 @@ export async function install(opts) {
     log("  [dry-run] a real run would stop here; showing the rest of the plan anyway.");
   }
 
-  // An install under the old name moves over before anything is written to the new home.
-  const moved = await migrateOldInstall({ home, platform, appDir, dry, act, exec, log, uid: opts.uid });
-  if (moved === null) return 1;
-  appDir = moved.appDir;
-
   // 2. App dependencies -------------------------------------------------------------------------
   log(`\n2. Installing ${brand.name}'s dependencies`);
   const deps = await act(npm, ["install", "--omit=dev"], { cwd: appDir, stdio: "inherit" });
@@ -884,7 +861,7 @@ export async function install(opts) {
   const model = currentSetting(envFile, "AGENT_MODEL") ?? DEFAULT_MODEL;
   // Re-running keeps the workspace already set; a new install defaults to one in the worker home.
   // (A dry run doesn't move an old install, so its settings are still in the old home.)
-  const setWorkspace = currentWorkspace(envFile) ?? currentWorkspace(path.join(home, `.${OLD_SLUG}`, ".env"));
+  const setWorkspace = currentWorkspace(envFile);
   const defaultWorkspace = setWorkspace ?? `~/.${SLUG}/workspace`;
   const workspaceRaw =
     (ask && !setWorkspace ? await ask("Workspace folder (where your repos are)", defaultWorkspace) : defaultWorkspace).trim() || defaultWorkspace;
@@ -946,8 +923,9 @@ export async function install(opts) {
     log("  the agent answered");
   }
 
-  // T3 Code's usage telemetry: off, unless the person already chose.
-  await turnOffT3Telemetry({ platform, home, shell: opts.shell ?? process.env.SHELL ?? "", dry, act, log });
+  // T3 Code's usage telemetry: off on a T3 Code this run set up; one the person already had is theirs.
+  // (On Linux the `t3 serve` service this installer writes turns it off itself.)
+  if (t3New && platform !== "linux") await turnOffT3Telemetry({ platform, home, workerDir, shell: opts.shell ?? process.env.SHELL ?? "", dry, act, log });
 
   // 6. Pairing ----------------------------------------------------------------------------------
   log("\n6. Pairing with Slack");
@@ -1029,7 +1007,7 @@ export async function install(opts) {
       const restart = await act("systemctl", ["--user", "restart", `${SLUG}.service`]);
       if (restart.code !== 0) return failService(log, `systemctl --user restart failed (exit ${restart.code}). ${restart.stderr}`.trim());
       // Keep it running while logged out. Most distros let a user turn this on for themselves.
-      const linger = await act("loginctl", ["enable-linger"], { stdio: "pipe" });
+      const linger = await enableLinger({ workerDir, dry, exec, act });
       if (linger.code !== 0) log(`  To keep ${brand.name} running when you're logged out, run once: sudo loginctl enable-linger $USER`);
     }
   }
@@ -1044,8 +1022,7 @@ export async function install(opts) {
     log(`  Start ${brand.name} yourself with: ${withEnvFile(platform, envFile, `node "${path.join(appDir, "src", "index.ts")}"`)}`);
   }
   log(`  Re-pair:  ${withEnvFile(platform, envFile, pairCmd)}`);
-  log("  Uninstall:");
-  for (const c of uninstallCommands(platform, home)) log(`    ${c}`);
+  log(`  Uninstall: "${nodePath}" "${path.join(appDir, "scripts", "install.mjs")}" --uninstall`);
   return 0;
 }
 
@@ -1132,7 +1109,7 @@ async function setUpGithubApp(o) {
  */
 export function currentWorkspace(envFile) {
   if (!fs.existsSync(envFile)) return undefined;
-  const m = fs.readFileSync(envFile, "utf8").match(/^(?:WORKER|SLACKO)_WORKSPACE=(.*)$/m);
+  const m = fs.readFileSync(envFile, "utf8").match(/^WORKER_WORKSPACE=(.*)$/m);
   return m?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2") || undefined;
 }
 
@@ -1181,85 +1158,6 @@ export function currentSetting(envFile, key) {
   return m?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2") || undefined;
 }
 
-/** Settings renamed with the product: old name → new name. */
-export const RENAMED_SETTINGS = {
-  SLACKO_ENV_FILE: "WORKER_ENV_FILE",
-  SLACKO_WORKSPACE: "WORKER_WORKSPACE",
-  SLACKO_KEY: "WORKER_KEY",
-  SLACKO_DB: "WORKER_DB",
-  SLACKO_DM_SESSION_MIN: "DM_SESSION_MIN",
-  SLACKO_EMOJI: "BOT_EMOJI",
-};
-
-/**
- * Moves an install made under the old name to the new one: stops and removes the old service,
- * renames the old home folder (env file, key, app, workspace) to the new one, renames settings
- * in its env file, and renames the workspace database. The key moves with the folder, so the
- * worker stays paired. Does nothing when there's no old install, or the new home already exists.
- * Returns the app folder to use from here on (it moves if it was inside the old home), or null
- * when the move failed.
- * @param {{ home: string, platform: string, appDir: string, dry: boolean, log: (line: string) => void,
- *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
- *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, uid?: number }} o
- * @returns {Promise<{ appDir: string } | null>}
- */
-export async function migrateOldInstall({ home, platform, appDir, dry, log, act, exec, uid }) {
-  const oldDir = path.join(home, `.${OLD_SLUG}`);
-  const newDir = path.join(home, `.${SLUG}`);
-  if (!fs.existsSync(oldDir) || fs.existsSync(newDir)) return { appDir };
-  log(`\nMoving the install from ${oldDir} to ${newDir}`);
-  const inside = (/** @type {string} */ p) => p === oldDir || p.startsWith(oldDir + path.sep);
-  const moved = (/** @type {string} */ p) => (inside(p) ? newDir + p.slice(oldDir.length) : p);
-
-  // Stop the old service first, so nothing is writing to the folder while it moves.
-  if (platform === "darwin") {
-    const id = uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
-    const target = `gui/${id}/${OLD_SERVICE_LABEL}`;
-    if (dry || (await exec("launchctl", ["print", target], { stdio: "pipe" })).code === 0) await act("launchctl", ["bootout", target]);
-    const plist = path.join(home, "Library", "LaunchAgents", `${OLD_SERVICE_LABEL}.plist`);
-    if (fs.existsSync(plist)) dry ? log(`  [dry-run] would remove ${plist}`) : fs.rmSync(plist);
-  } else if (platform === "win32") {
-    await act("schtasks", ["/Delete", "/TN", "Slacko", "/F"]);
-  } else {
-    await act("systemctl", ["--user", "disable", "--now", `${OLD_SLUG}.service`]);
-    const unit = path.join(home, ".config", "systemd", "user", `${OLD_SLUG}.service`);
-    if (fs.existsSync(unit)) dry ? log(`  [dry-run] would remove ${unit}`) : fs.rmSync(unit);
-  }
-
-  const oldEnv = path.join(oldDir, ".env");
-  const workspace = currentWorkspace(oldEnv);
-  if (dry) {
-    log(`  [dry-run] would rename ${oldDir} to ${newDir}, rename its settings, and the workspace database`);
-    return { appDir: moved(appDir) };
-  }
-  try {
-    fs.renameSync(oldDir, newDir);
-  } catch (err) {
-    log(`  couldn't move ${oldDir}: ${/** @type {Error} */ (err).message}. Close anything using it and run the installer again.`);
-    return null;
-  }
-  log(`  moved ${oldDir} to ${newDir}`);
-
-  const envFile = path.join(newDir, ".env");
-  if (fs.existsSync(envFile)) {
-    let env = fs.readFileSync(envFile, "utf8");
-    for (const [from, to] of Object.entries(RENAMED_SETTINGS)) env = env.replace(new RegExp(`^${from}=`, "gm"), `${to}=`);
-    env = env.split(oldDir).join(newDir);
-    fs.writeFileSync(envFile, env, { mode: 0o600 });
-    log(`  renamed the settings in ${envFile}`);
-  }
-  // The database keeps every request's history; only its name changes (WAL files go with it).
-  const ws = workspace && moved(expandHome(workspace, home));
-  if (ws && fs.existsSync(path.join(ws, `${OLD_SLUG}.db`)) && !fs.existsSync(path.join(ws, `${SLUG}.db`))) {
-    for (const ext of ["", "-wal", "-shm"]) {
-      const from = path.join(ws, `${OLD_SLUG}.db${ext}`);
-      if (fs.existsSync(from)) fs.renameSync(from, path.join(ws, `${SLUG}.db${ext}`));
-    }
-    log(`  renamed ${path.join(ws, `${OLD_SLUG}.db`)} to ${SLUG}.db`);
-  }
-  return { appDir: moved(appDir) };
-}
-
 /** Prints a service failure and returns the failure exit code. */
 function failService(/** @type {(line: string) => void} */ log, /** @type {string} */ message) {
   log(`  ${message}`);
@@ -1284,6 +1182,132 @@ function writeBackup(envFile, dir, date) {
 
 /** T3's own background service on Linux (the worker's is `${SLUG}.service`). */
 export const T3_SERVICE = `${SLUG}-t3.service`;
+
+/** Waits `ms` milliseconds. */
+const sleepMs = (/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms));
+
+/** In the worker's home when this installer turned lingering on, so `--uninstall` turns it off again. */
+export const LINGER_MARK = "linger-turned-on";
+
+/**
+ * Linux: keeps the user's services running while they're logged out (loginctl enable-linger). When
+ * it was already on, nothing changes; when this installer turns it on, it notes that, so an
+ * uninstall turns it back off and never touches a setting the person made.
+ * @param {{ workerDir: string, dry: boolean,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult> }} o
+ * @returns {Promise<RunResult>}
+ */
+async function enableLinger(o) {
+  const user = process.env.USER || os.userInfo().username;
+  const now = await o.exec("loginctl", ["show-user", user, "--property=Linger", "--value"], { stdio: "pipe" });
+  if (now.code === 0 && now.stdout.trim() === "yes") return now;
+  const r = await o.act("loginctl", ["enable-linger"], { stdio: "pipe" });
+  if (r.code === 0 && !o.dry) {
+    fs.mkdirSync(o.workerDir, { recursive: true });
+    fs.writeFileSync(path.join(o.workerDir, LINGER_MARK), "");
+  }
+  return r;
+}
+
+/** The block the installer adds to a shell's startup file to turn T3 Code's telemetry off. */
+const OLD_TELEMETRY_BLOCK = new RegExp(
+  `\\n?# Added by the ${brand.name} installer: T3 Code sends no usage telemetry\\. Delete this block to undo\\.\\nexport T3CODE_TELEMETRY_ENABLED=false\\n`,
+);
+
+/**
+ * Undoes the install: stops and removes the worker's service (and, on Linux, the T3 service this
+ * installer set up, and lingering if it turned that on), removes the telemetry block older
+ * installers put in shell startup files, then deletes the worker's home (settings, key, app, its
+ * own Node and T3). It leaves the person's own things alone: their workspace folder (with the
+ * worker's database and its `.<slug>` folder there, if the workspace is outside the home), the
+ * skills (other agents may use them), Claude Code, gh and the rest.
+ * @param {{ platform: string, home: string, uid?: number, dry: boolean, log: (line: string) => void,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, sleep?: (ms: number) => Promise<void> }} o
+ * @returns {Promise<number>}
+ */
+export async function uninstall(o) {
+  const { platform, home, dry, log, act } = o;
+  const workerDir = path.join(home, `.${SLUG}`);
+  const workspace = currentWorkspace(path.join(workerDir, ".env"));
+  const svc = servicePaths(platform, home);
+  let failed = false;
+  const remove = (/** @type {string} */ p) => {
+    if (!fs.existsSync(p)) return;
+    if (dry) return log(`  [dry-run] would remove ${p}`);
+    try {
+      fs.rmSync(p, { recursive: true, force: true, maxRetries: 5 });
+      log(`  removed ${p}`);
+    } catch (err) {
+      failed = true;
+      log(`  couldn't remove ${p}: ${/** @type {Error} */ (err).message}. Close anything using it, then delete it yourself.`);
+    }
+  };
+  log(`Uninstalling ${brand.name}${dry ? " (dry run: nothing will be changed)" : ""}`);
+
+  // Services first, so nothing is running from the folder when it goes. A service that isn't there is fine.
+  if (platform === "darwin") {
+    const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+    const target = `gui/${uid}/${SERVICE_LABEL}`;
+    await act("launchctl", ["bootout", target], { stdio: "pipe" });
+    // bootout returns before the worker has exited; wait (up to 30 s) so it isn't still writing to the folder.
+    for (let i = 0; i < 60 && !dry && (await o.exec("launchctl", ["print", target], { stdio: "pipe" })).code === 0; i++) await (o.sleep ?? sleepMs)(500);
+    remove(svc.file);
+  } else if (platform === "win32") {
+    await act("schtasks", ["/End", "/TN", TASK_NAME], { stdio: "pipe" });
+    await act("schtasks", ["/Delete", "/TN", TASK_NAME, "/F"], { stdio: "pipe" });
+    if (fs.existsSync(path.join(workerDir, TELEMETRY_SET_MARK)))
+      await act("reg", ["delete", "HKCU\\Environment", "/v", "T3CODE_TELEMETRY_ENABLED", "/f"], { stdio: "pipe" });
+    // Ending the task can leave the worker's node.exe running, holding its files open; stop it by name.
+    const worker = `*\\.${SLUG}\\app\\src\\index.ts*`;
+    await act(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '${worker}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`,
+      ],
+      { stdio: "pipe" },
+    );
+  } else {
+    const units = path.join(home, ".config", "systemd", "user");
+    for (const unit of [`${SLUG}.service`, T3_SERVICE]) {
+      if (!fs.existsSync(path.join(units, unit))) continue;
+      await act("systemctl", ["--user", "disable", "--now", unit], { stdio: "pipe" });
+      remove(path.join(units, unit));
+    }
+    await act("systemctl", ["--user", "daemon-reload"], { stdio: "pipe" });
+    // A service stopped on the way out can be left marked "failed"; clear that.
+    await act("systemctl", ["--user", "reset-failed"], { stdio: "pipe" });
+    if (fs.existsSync(path.join(workerDir, LINGER_MARK))) await act("loginctl", ["disable-linger"], { stdio: "pipe" });
+  }
+
+  // Shell startup files the installer added the telemetry block to.
+  for (const name of [".zshenv", ".bash_profile", ".bash_login", ".profile"]) {
+    const file = path.join(home, name);
+    if (!fs.existsSync(file)) continue;
+    const content = fs.readFileSync(file, "utf8");
+    if (!OLD_TELEMETRY_BLOCK.test(content)) continue;
+    if (dry) log(`  [dry-run] would remove the T3 Code telemetry block from ${file}`);
+    else {
+      fs.writeFileSync(file, content.replace(OLD_TELEMETRY_BLOCK, ""));
+      log(`  removed the T3 Code telemetry block from ${file}`);
+    }
+  }
+
+  remove(workerDir);
+  log(`\n${failed ? "Done, except what's listed above" : "Done"}${dry ? " (dry run, nothing was changed)" : ""}.`);
+  const ws = workspace && expandHome(workspace, home);
+  if (ws && !(ws === workerDir || ws.startsWith(workerDir + path.sep))) {
+    log(`  Left in place: your workspace ${ws}, with ${brand.name}'s database and its .${SLUG} folder (delete them if you like).`);
+  }
+  log(
+    `  Left in place: the skills (your agents may use them), Claude Code, gh and your other tools, and T3 Code unless it was the one the installer set up in ${workerDir}.`,
+  );
+  log(`  This machine's pairing stops working with its key gone; your admin can remove you: pnpm relay revoke <your Slack member ID>.`);
+  return failed ? 1 : 0;
+}
 
 /**
  * Linux without the T3 desktop app: installs what T3 needs and keeps `t3 serve` running.
@@ -1335,7 +1359,7 @@ async function setUpT3Linux(o) {
       return undefined;
     }
   }
-  await o.act("loginctl", ["enable-linger"], { stdio: "pipe" });
+  await enableLinger(o);
   if (o.dry) return t3Bin;
   // It takes a few seconds to come up.
   for (let i = 0; i < 30; i++) {
@@ -1351,11 +1375,12 @@ async function setUpT3Linux(o) {
 }
 
 /**
- * Turns T3 Code's usage telemetry off for this user, unless T3CODE_TELEMETRY_ENABLED is already set
- * (their choice stays). The desktop app reads it from the login shell's profile, so it goes there
+ * Turns T3 Code's usage telemetry off for this user, on macOS and Windows, when this run is the one
+ * that set T3 Code up (it wasn't there when the install started). A T3 Code the person already had
+ * keeps their setting, and so does one where T3CODE_TELEMETRY_ENABLED is already set. The desktop app reads it from the login shell's profile, so it goes there
  * (a marked block, easy to delete); on Windows it's a user environment variable (setx). The T3
  * service this installer runs on Linux, and the worker's own service, set it themselves.
- * @param {{ platform: string, home: string, shell: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void }} o
+ * @param {{ platform: string, home: string, workerDir: string, shell: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void }} o
  */
 async function turnOffT3Telemetry(o) {
   const set = process.env.T3CODE_TELEMETRY_ENABLED;
@@ -1363,6 +1388,8 @@ async function turnOffT3Telemetry(o) {
   if (o.platform === "win32") {
     const r = await o.act("setx", ["T3CODE_TELEMETRY_ENABLED", "false"], { stdio: "pipe" });
     if (r.code !== 0) return o.log(`  warning: couldn't turn T3 Code's telemetry off (setx exit ${r.code}). Set T3CODE_TELEMETRY_ENABLED=false yourself.`);
+    // So --uninstall removes the variable again (setx can't tell it was ours).
+    if (!o.dry) fs.writeFileSync(path.join(o.workerDir, TELEMETRY_SET_MARK), "");
     return o.log("  T3 Code telemetry: off (T3CODE_TELEMETRY_ENABLED=false for your user). Quit and reopen T3 Code to apply it.");
   }
   const file = shellProfile(o.shell, o.home);

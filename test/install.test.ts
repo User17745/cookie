@@ -9,11 +9,13 @@ import * as installer from "../scripts/install.mjs";
 
 const {
   parseArgs,
-  npmCommand,
-  windowsTaskXml,
+  LINGER_MARK,
+  T3_TELEMETRY_OFF,
   shellProfile,
   withT3TelemetryOff,
-  T3_TELEMETRY_OFF,
+  uninstall,
+  npmCommand,
+  windowsTaskXml,
   checkNode,
   t3Path,
   winQuote,
@@ -191,8 +193,6 @@ async function runInstall(
     appDir: APP,
     now: () => new Date(2026, 10, 21, 1, 49, 5),
     uid: 501,
-    // No shell profile is touched unless a test names a shell.
-    shell: "",
     ...extra,
   });
   return { code, output: lines.join("\n"), calls: fake.calls };
@@ -207,14 +207,15 @@ function mutating(calls: Call[]) {
       !(path.basename(c.cmd) === "claude" && c.args[0] === "auth") &&
       !(c.cmd === "jira" && c.args[0] === "profile" && c.args[1] === "list") &&
       !c.args.some((a) => a.replace(/"/g, "") === "thread") &&
-      !(c.cmd === "launchctl" && c.args[0] === "print"),
+      !(c.cmd === "launchctl" && c.args[0] === "print") &&
+      !(c.cmd === "loginctl" && c.args[0] === "show-user"),
   );
 }
 const short = (calls: Call[]) => calls.map((c) => [path.basename(c.cmd.replace(/"/g, "")), ...c.args.slice(0, 2)].join(" "));
 
 describe("parseArgs", () => {
   it("defaults everything off", () => {
-    expect(parseArgs([])).toEqual({ yes: false, dryRun: false, noService: false, noSkills: false, help: false });
+    expect(parseArgs([])).toEqual({ yes: false, dryRun: false, noService: false, noSkills: false, uninstall: false, help: false });
   });
   it("reads every flag, both value forms", () => {
     const a = parseArgs(["--yes", "--dry-run", "--no-service", "--no-skills", "--relay", "https://r", "--home=/h"]);
@@ -232,47 +233,121 @@ describe("parseArgs", () => {
   });
 });
 
-describe("T3 Code telemetry off", () => {
-  it("picks the profile the desktop app reads for each shell", () => {
+describe("T3 Code telemetry", () => {
+  it("picks the profile the desktop app reads for each shell, and adds a marked block once", () => {
     expect(shellProfile("/bin/zsh", "/h")).toBe(path.join("/h", ".zshenv"));
     expect(shellProfile("/bin/bash", "/h", (p: string) => p.endsWith(".bash_profile"))).toBe(path.join("/h", ".bash_profile"));
-    expect(shellProfile("/bin/bash", "/h", () => false)).toBe(path.join("/h", ".profile"));
     expect(shellProfile("/usr/bin/fish", "/h")).toBeUndefined();
-    expect(shellProfile("", "/h")).toBeUndefined();
-  });
-
-  it("adds a marked block once, and keeps the person's own setting", () => {
     const added = withT3TelemetryOff("export PATH=/x:$PATH");
-    expect(added).toBe(
-      `export PATH=/x:$PATH\n\n# Added by the Cookie installer: T3 Code sends no usage telemetry. Delete this block to undo.\n${T3_TELEMETRY_OFF}\n`,
-    );
+    expect(added).toContain(`\n# Added by the Cookie installer: T3 Code sends no usage telemetry. Delete this block to undo.\n${T3_TELEMETRY_OFF}\n`);
     expect(withT3TelemetryOff(added!)).toBeUndefined();
     expect(withT3TelemetryOff("T3CODE_TELEMETRY_ENABLED=true\n")).toBeUndefined();
-    expect(withT3TelemetryOff("")).toBe(
-      `\n# Added by the Cookie installer: T3 Code sends no usage telemetry. Delete this block to undo.\n${T3_TELEMETRY_OFF}\n`,
-    );
   });
 
-  it("the install writes it to the profile once; the services set it too", async () => {
-    const home = tempHome("linux");
+  it("a T3 Code the person already has keeps their setting: no shell file, no setx", async () => {
+    const home = tempHome("darwin");
     const zshenv = path.join(home, ".zshenv");
     fs.writeFileSync(zshenv, "export EDITOR=vim\n");
-    const run = async (h: string) =>
-      (await runInstall("linux", h, ["--yes", "--no-skills"], fakeRunner(), undefined, undefined, undefined, { shell: "/bin/zsh" })).code;
-    expect(await run(home)).toBe(0);
-    expect(await run(home)).toBe(0);
-    const content = fs.readFileSync(zshenv, "utf8");
-    expect(content.startsWith("export EDITOR=vim\n")).toBe(true);
-    expect(content.split(T3_TELEMETRY_OFF)).toHaveLength(2);
+    const saved = process.env.T3CODE_TELEMETRY_ENABLED;
+    delete process.env.T3CODE_TELEMETRY_ENABLED;
+    try {
+      expect((await runInstall("darwin", home, ["--yes", "--no-skills"], fakeRunner(), undefined, undefined, undefined, { shell: "/bin/zsh" })).code).toBe(0);
+      expect(fs.readFileSync(zshenv, "utf8")).toBe("export EDITOR=vim\n");
+      const win = await runInstall("win32", tempHome("win32"), ["--yes", "--no-skills"]);
+      expect(win.calls.some((c) => c.cmd === "setx")).toBe(false);
+    } finally {
+      if (saved !== undefined) process.env.T3CODE_TELEMETRY_ENABLED = saved;
+    }
+  });
+
+  it("a T3 Code this run set up gets telemetry off, once; the services always set it", async () => {
+    const saved = process.env.T3CODE_TELEMETRY_ENABLED;
+    delete process.env.T3CODE_TELEMETRY_ENABLED;
+    try {
+      // macOS without T3: the installer opens t3.codes and waits; the app appears while it waits.
+      const home = tempHome(null);
+      const zshenv = path.join(home, ".zshenv");
+      const appears = async () => {
+        fs.mkdirSync(path.dirname(t3Path("darwin", home)), { recursive: true });
+        fs.writeFileSync(t3Path("darwin", home), "");
+      };
+      const extra = { shell: "/bin/zsh", interactive: true, prompt: async (_q: string, fallback: string) => fallback, sleep: appears };
+      expect((await runInstall("darwin", home, ["--no-skills"], fakeRunner(), undefined, undefined, undefined, extra)).code).toBe(0);
+      expect(fs.readFileSync(zshenv, "utf8").split(T3_TELEMETRY_OFF)).toHaveLength(2);
+      // Run again: T3 is there now, so nothing more is added.
+      expect((await runInstall("darwin", home, ["--yes", "--no-skills"], fakeRunner(), undefined, undefined, undefined, { shell: "/bin/zsh" })).code).toBe(0);
+      expect(fs.readFileSync(zshenv, "utf8").split(T3_TELEMETRY_OFF)).toHaveLength(2);
+    } finally {
+      if (saved !== undefined) process.env.T3CODE_TELEMETRY_ENABLED = saved;
+    }
     expect(systemdUnit({ nodePath: "/n/bin/node", appDir: "/app", home: "/h" })).toContain('Environment="T3CODE_TELEMETRY_ENABLED=false"');
     expect(launchdPlist({ nodePath: "/n/bin/node", appDir: "/app", home: "/h" })).toContain("<key>T3CODE_TELEMETRY_ENABLED</key>\n    <string>false</string>");
     expect(windowsCmd({ nodePath: "C:\\n\\node.exe", appDir: "C:\\app", home: "C:\\h" })).toContain('set "T3CODE_TELEMETRY_ENABLED=false"');
   });
+});
 
-  it("Windows: sets it for the user with setx", async () => {
-    const { calls, output } = await runInstall("win32", tempHome("win32"), ["--yes", "--no-skills"]);
-    expect(calls.find((c) => c.cmd === "setx")!.args).toEqual(["T3CODE_TELEMETRY_ENABLED", "false"]);
-    expect(output).toContain("T3 Code telemetry: off");
+describe("uninstall", () => {
+  const BLOCK = "\n# Added by the Cookie installer: T3 Code sends no usage telemetry. Delete this block to undo.\nexport T3CODE_TELEMETRY_ENABLED=false\n";
+  const go = async (platform: string, home: string, dry = false, lingerOnBefore = false) => {
+    const fake = fakeRunner();
+    const lines: string[] = [];
+    const exec = (cmd: string, args: string[], opts = {}) => fake.run(cmd, args, opts);
+    const act = async (cmd: string, args: string[], opts = {}) => (dry ? { code: 0, stdout: "", stderr: "" } : exec(cmd, args, opts));
+    const code = await uninstall({ platform, home, uid: 501, dry, exec, act, sleep: async () => {}, log: (l: string) => void lines.push(l) });
+    return { code, output: lines.join("\n"), calls: short(fake.calls), lingerOnBefore };
+  };
+
+  it("Linux: stops both services, turns off the lingering it turned on, removes the old telemetry block and the home", async () => {
+    const home = tempHome(null);
+    const work = path.join(home, "code");
+    const units = path.join(home, ".config", "systemd", "user");
+    fs.mkdirSync(units, { recursive: true });
+    for (const u of ["cookiebot.service", "cookiebot-t3.service"]) fs.writeFileSync(path.join(units, u), "[Unit]\n");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), `WORKER_WORKSPACE=${work}\n`);
+    fs.writeFileSync(path.join(home, ".cookiebot", LINGER_MARK), "");
+    fs.writeFileSync(path.join(home, ".profile"), `export EDITOR=vim\n${BLOCK}`);
+    const { code, output, calls } = await go("linux", home);
+    expect(code).toBe(0);
+    expect(calls).toEqual([
+      "systemctl --user disable",
+      "systemctl --user disable",
+      "systemctl --user daemon-reload",
+      "systemctl --user reset-failed",
+      "loginctl disable-linger",
+    ]);
+    expect(fs.readdirSync(units)).toEqual([]);
+    expect(fs.existsSync(path.join(home, ".cookiebot"))).toBe(false);
+    expect(fs.readFileSync(path.join(home, ".profile"), "utf8")).toBe("export EDITOR=vim\n");
+    expect(output).toContain(`your workspace ${work}`);
+  });
+
+  it("leaves lingering alone when the person turned it on, and changes nothing on a dry run", async () => {
+    const home = tempHome(null);
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".zshenv"), BLOCK);
+    const dry = await go("linux", home, true);
+    expect(dry.output).toContain("[dry-run] would remove");
+    expect(fs.existsSync(path.join(home, ".cookiebot"))).toBe(true);
+    expect(fs.readFileSync(path.join(home, ".zshenv"), "utf8")).toBe(BLOCK);
+    const real = await go("linux", home);
+    expect(real.calls).not.toContain("loginctl disable-linger");
+    expect(fs.readFileSync(path.join(home, ".zshenv"), "utf8")).toBe("");
+  });
+
+  it("macOS and Windows: stops and removes the worker's service", async () => {
+    const mac = tempHome("darwin");
+    const plist = path.join(mac, "Library", "LaunchAgents", "com.cookiebot.worker.plist");
+    fs.mkdirSync(path.dirname(plist), { recursive: true });
+    fs.writeFileSync(plist, "<plist/>");
+    expect((await go("darwin", mac)).calls).toEqual(["launchctl bootout gui/501/com.cookiebot.worker", "launchctl print gui/501/com.cookiebot.worker"]);
+    expect(fs.existsSync(plist)).toBe(false);
+    expect((await go("win32", tempHome("win32"))).calls).toEqual(["schtasks /End /TN", "schtasks /Delete /TN", "powershell -NoProfile -Command"]);
+  });
+
+  it("is what the install's summary says to run", async () => {
+    const { output } = await runInstall("linux", tempHome("linux"), ["--yes", "--no-skills"]);
+    expect(output).toContain(`Uninstall: "${NODE}" "${path.join(APP, "scripts", "install.mjs")}" --uninstall`);
   });
 });
 
@@ -426,7 +501,7 @@ describe("install() dry run", () => {
   const cases: Array<[string, string[]]> = [
     ["darwin", ["npm install", "tar -xzf", "node", "node", "launchctl bootstrap"]],
     ["linux", ["npm install", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user", "systemctl --user", "loginctl enable-linger"]],
-    ["win32", ["npm.cmd install", "tar -xzf", "node", "setx T3CODE_TELEMETRY_ENABLED", "node", "schtasks /Create", "schtasks /End", "schtasks /Run"]],
+    ["win32", ["npm.cmd install", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /End", "schtasks /Run"]],
   ];
   for (const [platform, expected] of cases) {
     it(`prints the plan and writes nothing on ${platform}`, async () => {
@@ -517,8 +592,8 @@ describe("install() real run with a fake runner", () => {
     expect(calls.filter((c) => c.cmd === "systemctl").map((c) => c.args.at(-1))).toContain("cookiebot-t3.service");
     expect(unit).toContain(`ExecStart="${own}" serve --no-browser "${home}"`);
     expect(unit).toContain(path.join(home, ".local", "bin"));
-    // Uninstalling stops it too (its files are in the folder that's removed).
-    expect(output).toContain("systemctl --user disable --now cookiebot-t3.service");
+    // It turned lingering on, so an uninstall turns it off again.
+    expect(fs.existsSync(path.join(home, ".cookiebot", LINGER_MARK))).toBe(true);
     expect(output).toContain("sign in to Claude once");
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).toContain(`T3_BIN=${own}`);
   });

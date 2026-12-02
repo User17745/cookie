@@ -5,7 +5,7 @@ import { accessSync, constants, existsSync, readdirSync, statSync } from "node:f
 import os from "node:os";
 import path from "node:path";
 import type { Config } from "../config.ts";
-import { SLUG, brand } from "../brand.ts";
+import { SLUG, brand, workspaceData } from "../brand.ts";
 import { VERSION } from "../version.ts";
 import { relayAddresses } from "./relay-client.ts";
 import { jiraProfiles } from "../jira/cli.ts";
@@ -241,7 +241,7 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
   }
 
   // Downloaded files pile up in the inbox; `--cleanup` clears old ones.
-  const inbox = path.join(config.workspace, "inbox");
+  const inbox = path.join(workspaceData(config.workspace), "inbox");
   if (existsSync(inbox)) {
     const n = readdirSync(inbox).length;
     add(

@@ -50,7 +50,7 @@ codes. No message text.
 | `jira_profile_seen`, `jira_profile_state` | Per `jira` CLI profile (site): Jira event IDs handled; ticket statuses, sign-off state, question rounds and reports Cookie posted. (Before v0.30.0, `jira_seen` and `jira_state`, moved over on first start) | Relay mode: text Cookie copied from Jira is masked; reports are the agent's | Not cleaned up |
 | `gh_*` | PRs being watched, `/cook` comments waiting their turn (`gh_pending`, the comment's text), GitHub replies waiting to post (`gh_outbox`), what happened to each AI review finding, a `/cook` turn's open round of questions for the ✍️ Answer form (`gh_ask`, masked; the questions are cleared when the round closes) | Relay mode: `/cook` text is masked before the agent sees it, and replies before they're posted; `gh_pending` keeps it as GitHub sent it | Pending and outbox rows go once handled |
 
-**Files** in the workspace (`WORKER_WORKSPACE`):
+**Files** in the worker's own folder inside the workspace (`<WORKER_WORKSPACE>/.cookiebot/`); folders of yours in the workspace itself are never touched:
 
 | Folder | Holds | Masked? | Kept |
 | --- | --- | --- | --- |

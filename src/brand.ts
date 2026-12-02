@@ -16,9 +16,6 @@ const NAME = "Cookie";
  */
 export const SLUG = "cookiebot";
 
-/** The previous slug. Read only to move an existing install over (see scripts/install.mjs). */
-export const OLD_SLUG = "slacko";
-
 export const brand = {
   /** Shown in Slack messages, T3 thread titles and transcripts. */
   get name(): string {
@@ -38,3 +35,8 @@ export const brand = {
 export const workerHome = (): string => path.join(os.homedir(), `.${SLUG}`);
 /** The relay's own state (relay.db). */
 export const relayHome = (): string => path.join(os.homedir(), `.${SLUG}-relay`);
+/**
+ * The worker's own folder inside the workspace: `inbox/`, `runs/` and `secrets/` live here, so
+ * what the worker clears out is only ever its own, even when the workspace is a folder of repos.
+ */
+export const workspaceData = (workspace: string): string => path.join(workspace, `.${SLUG}`);

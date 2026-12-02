@@ -6,21 +6,6 @@ macOS, Linux or Windows.
 
 In Slack you tag the bot by the app's bot name, written `@<bot>` below.
 
-## Renamed from Slacko
-
-If you installed it under its old name (`~/.slacko`), update in place:
-
-```sh
-git -C ~/.slacko/app pull
-node ~/.slacko/app/scripts/install.mjs
-```
-
-The installer stops the old service, moves `~/.slacko` to `~/.cookiebot`, renames the settings in
-`.env` (`SLACKO_WORKSPACE` becomes `WORKER_WORKSPACE`, and so on) and the database
-(`slacko.db` becomes `cookiebot.db`), and sets up the new service. Your key moves with the folder,
-so you stay paired. Don't clone into `~/.cookiebot` first: the move is skipped when that folder
-already exists.
-
 ## Before you start
 
 1. **Get an invite.** Ask the admin: they allow you on the admin page (or run
@@ -32,7 +17,9 @@ already exists.
    Without an invite, the admin can still allow you with `pnpm relay allow <your member ID>`
    (Slack: your profile, then "⋮", then "Copy member ID"), and you pair with a code (see Pairing).
 
-2. **What you need.** The installer installs what's missing and leaves what's there:
+2. **What you need.** At least 2 GB of memory: T3 Code and the agent together don't fit in 1 GB
+   (T3 Code gets killed and the agent never answers). The installer installs what's missing and
+   leaves what's there:
    - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
      `~/.cookiebot/node`, just for this app. Missing git comes from apt or dnf on Linux (with
      sudo), and from winget on Windows (`Git.Git`, with Node as `OpenJS.NodeJS.LTS`). On macOS,
@@ -80,7 +67,8 @@ The installer checks your tools (installing what's missing, leaving the rest alo
 dependencies and the team skills, asks one question (your workspace folder, first install only),
 writes `~/.cookiebot/.env`, pairs you with Slack and starts the worker as a background service.
 The model and GitHub account have defaults; change `AGENT_MODEL` or `GITHUB_ACCOUNT` in the `.env`
-and run the install again.
+and run the install again. What that file sets wins over the same names in your shell, so a
+`RELAY_URL` or `SLACK_BOT_TOKEN` another tool left there can't change where the worker connects.
 
 Options: `--invite <token>` (from the invite; pairs with no code), `--yes` (no questions: use the default workspace folder), `--dry-run` (show what it would do, change nothing),
 `--no-skills`, `--no-service`, `--relay <url>`. With no terminal (a script, CI, or an agent's
@@ -146,18 +134,19 @@ agent uses it straight away, but if you'd rather not, leave it out and pair with
    person what it reports, including any ⚠️ (for example, GitHub off because `gh` isn't signed
    in), and that the bot DMs them "Paired" with a first thing to try.
 
-## T3 Code's telemetry is turned off
+## T3 Code's telemetry
 
-T3 Code sends usage data unless `T3CODE_TELEMETRY_ENABLED` is `false`, so the installer sets it:
+T3 Code sends usage data unless `T3CODE_TELEMETRY_ENABLED` is `false`. The installer turns it off
+only on a T3 Code it set up, and leaves one you already had as you set it:
 
-- **macOS / Linux:** a marked block in your shell's startup file (`~/.zshenv` for zsh;
-  `~/.bash_profile` or `~/.profile` for bash), which the T3 Code app reads. Quit and reopen
-  T3 Code once for it to apply.
-- **Windows:** a user environment variable (`setx`). Quit and reopen T3 Code.
-- The worker's own service, and the `t3 serve` service the installer runs on Linux, set it too.
+- **The services it writes:** the worker's own, and on Linux the `t3 serve` service it sets up
+  when there's no T3 Code yet.
+- **macOS / Windows, when T3 Code wasn't installed before this run:** a marked block in your
+  shell's startup file (`~/.zshenv` for zsh; `~/.bash_profile` or `~/.profile` for bash), which
+  the desktop app reads, or on Windows a user environment variable (`setx`). Quit and reopen T3 Code
+  once for it to apply. `--uninstall` removes either again.
 
-If you've already set `T3CODE_TELEMETRY_ENABLED` yourself, it's left as it is. To turn telemetry
-back on, delete the block (or run `setx T3CODE_TELEMETRY_ENABLED true` on Windows).
+If `T3CODE_TELEMETRY_ENABLED` is already set, it's left as it is.
 
 ## Your workspace folder
 
@@ -270,8 +259,9 @@ node ~/.cookiebot/app/src/index.ts --cleanup --yes      # remove
 node ~/.cookiebot/app/src/index.ts --cleanup --days 30  # keep a month
 ```
 
-Two folders in your workspace grow with every request: `inbox/` (files downloaded from Slack for
-the agent, **not masked**) and `runs/<request>/` (each request's outputs folder). `cleanup` lists
+Two folders grow with every request, both in `.cookiebot/` inside your workspace: `inbox/` (files
+downloaded from Slack for the agent, **not masked**) and `runs/<request>/` (each request's outputs
+folder). Folders of yours in the workspace itself are never touched. `cleanup` lists
 what hasn't changed in 14 days (or `--days`), with sizes, and removes it only with `--yes`. A
 request that's still queued or running keeps its folder, and nothing in Slack, Jira, GitHub or T3 is
 touched. `doctor` suggests it once the inbox holds more than 500 batches.
@@ -285,39 +275,27 @@ touched. `doctor` suggests it once the inbox holds more than 500 batches.
 | Windows | `%USERPROFILE%\.cookiebot\worker.log` |
 
 On Linux, the installer turns on `loginctl enable-linger` so the worker keeps running while you're
-logged out. If your system doesn't allow that, it says to run `sudo loginctl enable-linger $USER`.
+logged out (uninstalling turns it off again, unless it was already on). If your system doesn't allow
+that, it says to run `sudo loginctl enable-linger $USER`.
 
 ## Uninstall
 
-The last command in each block removes your settings, your key, the app folder and the default
-workspace (`~/.cookiebot/workspace`). Copy out anything you want to keep first.
-
-macOS:
+The installer's summary prints the command. With the installer's own Node (`~/.cookiebot/node`) or
+your own:
 
 ```sh
-launchctl bootout gui/$(id -u)/com.cookiebot.worker
-rm ~/Library/LaunchAgents/com.cookiebot.worker.plist
-rm -rf ~/.cookiebot
+node ~/.cookiebot/app/scripts/install.mjs --uninstall             # add --dry-run to see what it would do
 ```
 
-Linux:
+On Windows: `node "$env:USERPROFILE\.cookiebot\app\scripts\install.mjs" --uninstall`.
 
-```sh
-systemctl --user disable --now cookiebot.service
-rm ~/.config/systemd/user/cookiebot.service
-# Only if the installer set up T3 for you:
-systemctl --user disable --now cookiebot-t3.service
-rm ~/.config/systemd/user/cookiebot-t3.service
-systemctl --user daemon-reload
-rm -rf ~/.cookiebot
-```
+It undoes what the installer did: stops and removes the worker's service (and, on Linux, the T3 Code
+service it set up, and `enable-linger` if it was the installer that turned it on), removes the
+telemetry setting it added, and deletes
+`~/.cookiebot`: your settings, your key, the app, and the default workspace. Copy out anything you
+want to keep first.
 
-Windows (PowerShell):
-
-```powershell
-schtasks /End /TN cookiebot
-schtasks /Delete /TN cookiebot /F
-Remove-Item -Recurse -Force "$env:USERPROFILE\.cookiebot"
-```
-
-Ask the admin to run `pnpm relay revoke <your member ID>` too, or DM `@<bot>` `unpair`.
+It leaves alone what's yours: a workspace folder outside `~/.cookiebot` (with the worker's
+`cookiebot.db` and its `.cookiebot` folder there; delete them if you like), the skills (your agents
+may use them), Claude Code, T3 Code and your other tools. The pairing stops working once the key is
+gone; your admin removes it with `pnpm relay revoke <your Slack member ID>`.

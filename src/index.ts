@@ -6,15 +6,16 @@
 //   node src/index.ts --doctor check this machine's worker (read only) and say what to fix
 //   node src/index.ts --cleanup [--days N] [--yes]   preview (then remove) old inbox and outputs files
 //
-// Settings come from WORKER_ENV_FILE (default .env in the worker's home, see brand.ts), then the repo's .env.
+// Settings come from WORKER_ENV_FILE (default .env in the worker's home, see brand.ts), which wins over
+// the shell, then the repo's .env for anything still unset.
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
-import { loadConfig, type Config } from "./config.ts";
-import { OLD_SLUG, brand, workerHome } from "./brand.ts";
+import { loadConfig, loadSettings, type Config } from "./config.ts";
+import { brand, workerHome } from "./brand.ts";
 import { T3Cli, winQuote } from "./agent/t3.ts";
 import { T3Activity } from "./agent/t3-activity.ts";
 import { Store } from "./store/db.ts";
@@ -40,16 +41,7 @@ import { otherWork, plainHome } from "./worker/home.ts";
 import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-// The old home (before the rename) is read last, so an install the installer hasn't moved yet still starts.
-const envFiles = [
-  process.env.WORKER_ENV_FILE || process.env.SLACKO_ENV_FILE || path.join(workerHome(), ".env"),
-  path.join(os.homedir(), `.${OLD_SLUG}`, ".env"),
-  path.join(root, ".env"),
-];
-for (const file of envFiles) {
-  // Earlier files win: loadEnvFile never overwrites a variable that's already set.
-  if (existsSync(file)) process.loadEnvFile(file);
-}
+loadSettings(process.env.WORKER_ENV_FILE || path.join(workerHome(), ".env"), path.join(root, ".env"));
 
 const pairOnly = process.argv.includes("--pair");
 if (pairOnly && !process.env.RELAY_URL?.trim()) {

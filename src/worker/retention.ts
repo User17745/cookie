@@ -1,9 +1,10 @@
 // `node src/index.ts --cleanup`: old files this worker made on disk, previewed first, removed on
-// `--yes`. Only the worker's own folders in the workspace: `inbox/` (Slack files downloaded for the
+// `--yes`. Only the worker's own folders, in its data folder inside the workspace (`workspaceData`): `inbox/` (Slack files downloaded for the
 // agent, unmasked) and `runs/<request>/` (each request's outputs folder). Nothing in Slack, Jira,
 // GitHub or T3 is touched, and a request that's still queued or running keeps its folder.
 import { readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
+import { workspaceData } from "../brand.ts";
 import type { Store } from "../store/db.ts";
 
 export const DEFAULT_RETENTION_DAYS = 14;
@@ -59,8 +60,8 @@ export function planCleanup(workspace: string, store: Pick<Store, "get">, days: 
       if (at < cutoff) items.push({ path: p, kind, bytes: sizeOf(p), at });
     }
   };
-  scan(path.join(workspace, "inbox"), "inbox");
-  scan(path.join(workspace, "runs"), "outputs");
+  scan(path.join(workspaceData(workspace), "inbox"), "inbox");
+  scan(path.join(workspaceData(workspace), "runs"), "outputs");
   return items.sort((a, b) => a.at - b.at);
 }
 
