@@ -134,7 +134,7 @@ code { font-family: var(--mono); font-size: .86em; }
 .hero-more { grid-area: more; }
 .get { grid-area: get; }
 @media (min-width: 960px) {
-  .hero { grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); grid-template-areas: "text get" "more get"; align-items: start; }
+  .hero { grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); grid-template-areas: "text get" "more get"; grid-template-rows: auto 1fr; align-items: start; }
   .get { margin-top: 12px; }
 }
 .hero-title {
@@ -217,8 +217,15 @@ code { font-family: var(--mono); font-size: .86em; }
 .tab {
   position: relative; z-index: 1;
   font: 600 13px/1 var(--ui); color: var(--desk-soft);
-  background: none; border: 0; border-radius: 999px; padding: 8px 13px; cursor: pointer;
+  background: none; border: 0; border-radius: 999px; padding: 8px 13px; cursor: pointer; white-space: nowrap;
   transition: color .25s;
+}
+.tab-short { display: none; }
+/* Phones: three full labels are wider than the card. */
+@media (max-width: 399px) {
+  .tab { padding: 8px 11px; }
+  .tab-long { display: none; }
+  .tab-short { display: inline; }
 }
 .tab:hover { color: var(--desk-ink); }
 .tab[aria-selected="true"] { color: var(--desk); }
@@ -243,6 +250,9 @@ code { font-family: var(--mono); font-size: .86em; }
 .term pre::before { content: "$ "; color: var(--desk-soft); }
 .caret { display: inline-block; width: .55em; height: 1.15em; margin-left: 3px; vertical-align: -.2em; background: var(--desk-ink); animation: blink 1.1s step-end infinite; }
 @keyframes blink { 50% { opacity: 0; } }
+/* The agent prompt is text to paste, not a shell command: no "$", a smaller size, and words wrap whole. */
+.term.prompt pre { font-size: 12.5px; line-height: 1.55; word-break: normal; overflow-wrap: anywhere; }
+.term.prompt pre::before { content: none; }
 .os-note { margin-top: 10px !important; color: var(--desk-soft); font-size: 13.5px; }
 .get-invite { margin-top: 16px !important; padding-top: 14px; border-top: 1px solid var(--desk-rule); }
 .get-invite b { font-weight: 650; }
@@ -720,8 +730,9 @@ code.copied { animation: copied-flash 1.4s ease-out; border-radius: 3px; }
       <h2 id="get-title" class="get-title">Install your worker</h2>
       <div class="tabs" aria-label="Your system" hidden>
         <span class="tab-pill" aria-hidden="true"></span>
-        <button class="tab" type="button" role="tab" id="tab-unix" aria-controls="os-unix">macOS and Linux</button>
+        <button class="tab" type="button" role="tab" id="tab-unix" aria-controls="os-unix"><span class="tab-long">macOS and Linux</span><span class="tab-short">Mac, Linux</span></button>
         <button class="tab" type="button" role="tab" id="tab-win" aria-controls="os-win">Windows</button>
+        <button class="tab" type="button" role="tab" id="tab-agent" aria-controls="os-agent"><span class="tab-long">Your agent</span><span class="tab-short">Agent</span></button>
       </div>
     </div>
     <div class="os" id="os-unix">
@@ -733,6 +744,22 @@ code.copied { animation: copied-flash 1.4s ease-out; border-radius: 3px; }
       <p class="os-name">Windows (PowerShell)</p>
       <div class="term" data-copy><pre><code>irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code><span class="caret" aria-hidden="true"></span></pre><button class="copy" type="button" hidden>Copy</button></div>
       <p class="os-note">In PowerShell. Missing git and Node come from winget.</p>
+    </div>
+    <div class="os" id="os-agent">
+      <p class="os-name">Or ask your coding agent</p>
+      <div class="term prompt" data-copy><pre><code>Please set up Cookie on this machine for me, so I can ask my coding agent from Slack, Jira and GitHub.
+
+Follow the "Installing with a coding agent" section of this guide:
+https://raw.githubusercontent.com/User17745/cookie/main/docs/INSTALL.md
+
+My invite command (from Cookie's DM; leave empty if I don't have one):
+&lt;paste here&gt;
+
+My workspace folder (where my repos are; leave empty for the default):
+&lt;e.g. ~/code&gt;
+
+Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack.</code></pre><button class="copy" type="button" hidden>Copy</button></div>
+      <p class="os-note">Paste it into Claude Code, Codex or another agent on the machine, with your invite and folder filled in. The invite's token goes to your agent's provider; leave it out to pair with a code.</p>
     </div>
     <p class="get-invite"><b>Got an invite from the bot?</b> Run the command in that DM instead. It pairs you by itself.</p>
     <p class="get-more">No invite? Ask your admin to allow you, then DM the bot the code the installer shows. <a href="#install">All the steps</a></p>
@@ -1054,6 +1081,7 @@ Personal details in Slack text (email addresses, phone numbers, card, Aadhaar an
               <pre><code>irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code></pre>
             </div>
             <p>It installs what's missing, such as git, Node and Claude Code, and leaves the rest alone. On macOS and Windows it opens <a href="https://t3.codes">t3.codes</a> so you can install T3 Code, and waits. On Linux it sets T3 up for you. When it asks, sign in to Claude with your own seat by running <code>claude</code> once.</p>
+            <p>Or let your coding agent run it: paste it the prompt from the <a href="#get-title" data-show-tab="tab-agent">agent tab</a> in the install card (more in the <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#installing-with-a-coding-agent">install guide</a>).</p>
           </div>
         </li>
         <li class="rv" style="--d: 2">
@@ -1174,8 +1202,8 @@ Personal details in Slack text (email addresses, phone numbers, card, Aadhaar an
 })();
 
 /**
- * The hero's install card: one tab per system, starting on the visitor's own. Without JS both
- * commands show, each with its own label. Arrow keys, Home and End move between tabs.
+ * The hero's install card: one tab per system, starting on the visitor's own, and one with a
+ * prompt for a coding agent. Without JS all three show, each with its own label. Arrow keys, Home and End move between tabs.
  */
 (() => {
   const card = document.querySelector(".get");
@@ -1214,6 +1242,12 @@ Personal details in Slack text (email addresses, phone numbers, card, Aadhaar an
       event.preventDefault();
       select(to, true);
     });
+  });
+
+  // Links elsewhere on the page (data-show-tab="tab-…") open their tab as they scroll up to the card.
+  document.querySelectorAll("[data-show-tab]").forEach((link) => {
+    const i = tabs.findIndex((tab) => tab.id === link.dataset.showTab);
+    if (i >= 0) link.addEventListener("click", () => select(i));
   });
 
   tablist.hidden = false;
