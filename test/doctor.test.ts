@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { formatDoctor, requiredSkills, runDoctor, type DoctorDeps, type DoctorExec } from "../src/worker/doctor.ts";
 import type { Config } from "../src/config.ts";
+import { workspaceData } from "../src/brand.ts";
 
 /** What `jira profile list --json` prints, with two generic profiles on two sites. */
 const PROFILES = JSON.stringify({
@@ -25,7 +26,7 @@ function setup(
 ) {
   const home = mkdtempSync(path.join(os.tmpdir(), "doctor-"));
   const workspace = path.join(home, "ws");
-  mkdirSync(path.join(workspace, "inbox"), { recursive: true });
+  mkdirSync(path.join(workspaceData(workspace), "inbox"), { recursive: true });
   const keyFile = path.join(home, "key");
   writeFileSync(keyFile, "k".repeat(43));
   chmodSync(keyFile, over.keyMode ?? 0o600);

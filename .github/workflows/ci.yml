@@ -66,7 +66,7 @@ jobs:
   # The real one-line install, from this branch, on a machine with no Node 24 set up for it (so the
   # installer's own Node, git and service steps run). What needs a person (signing in to Claude,
   # T3 Code, pairing with Slack) is stood in for by test/ci: stub `claude` and `t3`, and a relay
-  # that says this key is paired. Then an update (the same one-liner again) and `doctor`.
+  # that says this key is paired. Then an update (the same one-liner again), `doctor`, and `--uninstall`.
   install:
     name: Install (${{ matrix.os }})
     strategy:
@@ -104,10 +104,22 @@ jobs:
           sh -s -- --yes < install.sh | tee "$RUNNER_TEMP/update.log"
           grep -q "already paired" "$RUNNER_TEMP/update.log"
           grep -q "^RELAY_URL=$RELAY$" "$HOME/.cookiebot/.env"
-          # T3 Code's telemetry is off for this user, once.
-          [ "$(cat "$HOME/.zshenv" "$HOME/.bash_profile" "$HOME/.profile" 2>/dev/null | grep -c '^export T3CODE_TELEMETRY_ENABLED=false$')" = 1 ]
+          # Shell startup files are left alone (T3 telemetry is off only in the services it writes).
+          [ "$(cat "$HOME/.zshenv" "$HOME/.bash_profile" "$HOME/.profile" 2>/dev/null | grep -c 'T3CODE_TELEMETRY_ENABLED')" = 0 ]
           NODE="$HOME/.cookiebot/node/bin/node"; [ -x "$NODE" ] || NODE=node
           "$NODE" "$HOME/.cookiebot/app/src/index.ts" --doctor
+          # Uninstall, run as the summary prints it (the installer's own Node may be inside the folder it removes).
+          "$NODE" "$HOME/.cookiebot/app/scripts/install.mjs" --uninstall
+          if [ -e "$HOME/.cookiebot" ]; then echo "the worker's home is still there"; exit 1; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            if systemctl --user is-active --quiet cookiebot.service; then echo "the service is still running"; exit 1; fi
+            if [ -e "$HOME/.config/systemd/user/cookiebot.service" ]; then echo "the unit file is still there"; exit 1; fi
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            if launchctl print "gui/$(id -u)/com.cookiebot.worker" >/dev/null 2>&1; then echo "the service is still loaded"; exit 1; fi
+            if [ -e "$HOME/Library/LaunchAgents/com.cookiebot.worker.plist" ]; then echo "the plist is still there"; exit 1; fi
+          fi
+          if pgrep -f "cookiebot/app/src/index.ts" >/dev/null; then echo "the worker is still running"; exit 1; fi
 
       - name: Fake machine and relay (Windows)
         if: runner.os == 'Windows'
@@ -140,9 +152,18 @@ jobs:
           if (-not (Select-String -Quiet -Pattern "^RELAY_URL=$([regex]::Escape($env:RELAY))$" "$env:USERPROFILE\.cookiebot\.env")) { throw "the relay wasn't kept" }
           node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --doctor
           if ($LASTEXITCODE) { throw "doctor found a problem" }
-          if ([Environment]::GetEnvironmentVariable("T3CODE_TELEMETRY_ENABLED", "User") -ne "false") { throw "T3 Code's telemetry wasn't turned off" }
+          # The user's own environment is left alone (T3 telemetry is off only in the worker's task).
+          if ($null -ne [Environment]::GetEnvironmentVariable("T3CODE_TELEMETRY_ENABLED", "User")) { throw "the install changed the user's environment" }
           # The task keeps the worker running (battery, no time limit), and the worker is running.
           $task = schtasks /Query /TN cookiebot /XML | Out-String
           if ($task -notmatch "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" -or $task -notmatch "<StopIfGoingOnBatteries>false") { throw "the task has Windows' default limits:`n$task" }
           $worker = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'cookiebot\\app\\src\\index\.ts' }
           if (-not $worker) { Get-Content "$env:USERPROFILE\.cookiebot\worker.log" -ErrorAction SilentlyContinue; throw "the worker isn't running" }
+          # Uninstall: the task, the running worker and the worker's home are gone.
+          node "$env:USERPROFILE\.cookiebot\app\scripts\install.mjs" --uninstall
+          if ($LASTEXITCODE) { throw "uninstall failed" }
+          schtasks /Query /TN cookiebot 2>$null
+          if (-not $LASTEXITCODE) { throw "the task is still there" }
+          $global:LASTEXITCODE = 0
+          if (Test-Path "$env:USERPROFILE\.cookiebot") { throw "the worker's home is still there" }
+          if (Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'cookiebot\\app\\src\\index\.ts' }) { throw "the worker is still running" }

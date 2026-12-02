@@ -16,7 +16,7 @@ import { stripMention } from "../shared/router.ts";
 import { channelKindOf } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
 import { lines, missedList, usageReport } from "../copy/lines.ts";
-import { brand } from "../brand.ts";
+import { brand, workspaceData } from "../brand.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 /** Private values are deleted from disk after a day. */
@@ -215,7 +215,8 @@ export class Worker {
     // the request is their message right before it, which the transcript below includes.
     if (!texts.length && !expanded.some((e) => e.files.length)) texts.push(BARE_TAG);
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
-    const inbox = (suffix = "") => path.join(this.#d.workspace, "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
+    const inbox = (suffix = "") =>
+      path.join(workspaceData(this.#d.workspace), "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
     // The owner's own files: any that don't come through are named to them and to the agent, so an
     // answer without them isn't mistaken for one that looked at them. (Context files from the
     // conversation are capped on purpose and aren't reported.)
@@ -405,7 +406,7 @@ export class Worker {
       this.#d.log(`a private value for ${msg.requestId} couldn't be opened`);
       return false;
     }
-    const dir = path.join(this.#d.workspace, "secrets");
+    const dir = path.join(workspaceData(this.#d.workspace), "secrets");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.sweepSecrets();
     const file = path.join(dir, `${msg.id}.txt`);
@@ -435,7 +436,7 @@ export class Worker {
    * (src/index.ts), so the last value an owner sends is deleted too.
    */
   sweepSecrets(): void {
-    const dir = path.join(this.#d.workspace, "secrets");
+    const dir = path.join(workspaceData(this.#d.workspace), "secrets");
     if (!existsSync(dir)) return;
     for (const f of readdirSync(dir)) {
       const p = path.join(dir, f);

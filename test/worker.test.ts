@@ -7,6 +7,7 @@ import { SlackAdapter } from "../src/slack/adapter.ts";
 import { logRateLimits, retryable, slackErrorCode, type SlackTransport } from "../src/slack/transport.ts";
 import { EventEmitter } from "node:events";
 import { Store } from "../src/store/db.ts";
+import { workspaceData } from "../src/brand.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
 import type { JiraBridge } from "../src/jira/bridge.ts";
 import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
@@ -457,7 +458,12 @@ describe("Worker", () => {
     });
     // No value saved yet: nothing to do.
     worker.sweepSecrets();
-    const dir = path.join(workspace, "secrets");
+    // A secrets/ folder of the user's own, in the workspace itself, is never touched.
+    const users = path.join(workspace, "secrets", "theirs.txt");
+    mkdirSync(path.dirname(users), { recursive: true });
+    writeFileSync(users, "keep");
+    utimesSync(users, new Date(now - 30 * 24 * 3600_000), new Date(now - 30 * 24 * 3600_000));
+    const dir = path.join(workspaceData(workspace), "secrets");
     mkdirSync(dir, { recursive: true });
     const old = path.join(dir, "s1.txt");
     writeFileSync(old, "sk_old");
@@ -468,6 +474,7 @@ describe("Worker", () => {
     worker.sweepSecrets();
     expect(existsSync(old)).toBe(false);
     expect(existsSync(fresh)).toBe(true);
+    expect(existsSync(users)).toBe(true);
   });
 
   it("confirms a private value once it's saved, without waiting for the agent's turn", async () => {
@@ -897,9 +904,7 @@ describe("config", () => {
     expect(c.relayUrl).toBe("https://relay");
     expect(c.slackBotToken).toBeUndefined();
     expect(c.agent).toEqual({ provider: "claudeAgent", model: "claude-opus-5-5" });
-    // The old ~/.slacko workspace is used only while it exists and the new one doesn't (before migrating).
-    const [now, old] = [path.join(os.homedir(), ".cookiebot", "workspace"), path.join(os.homedir(), ".slacko", "workspace")];
-    expect(c.workspace).toBe(!existsSync(now) && existsSync(old) ? old : now);
+    expect(c.workspace).toBe(path.join(os.homedir(), ".cookiebot", "workspace"));
   });
 
   it("standalone needs its own Slack app and owner", () => {
@@ -910,8 +915,8 @@ describe("config", () => {
 
   it("continues DM conversations for 30 minutes by default; 0 turns it off", () => {
     expect(loadConfig({ RELAY_URL: "r" }).dmSessionMs).toBe(30 * 60_000);
-    expect(loadConfig({ RELAY_URL: "r", SLACKO_DM_SESSION_MIN: "0" }).dmSessionMs).toBe(0);
-    expect(() => loadConfig({ RELAY_URL: "r", SLACKO_DM_SESSION_MIN: "-5" })).toThrow(/SLACKO_DM_SESSION_MIN/);
+    expect(loadConfig({ RELAY_URL: "r", DM_SESSION_MIN: "0" }).dmSessionMs).toBe(0);
+    expect(() => loadConfig({ RELAY_URL: "r", DM_SESSION_MIN: "-5" })).toThrow(/DM_SESSION_MIN/);
     expect(() => loadConfig({ RELAY_URL: "r", MAX_CONCURRENT_RUNS: "0" })).toThrow(/positive integer/);
   });
 
