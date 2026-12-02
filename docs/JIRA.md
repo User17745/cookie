@@ -62,8 +62,8 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 | You do | It does |
 | --- | --- |
 | Add the `cookie` label (Jira) | Starts a job on the ticket |
-| Comment `@cookie …`, `/cookie …`, `/cook …` (as on GitHub) or `cookie: …` (Jira) | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
-| `@cookie take BUG-123 …` / `@cookie test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked. Only for a key in a watched project, written in capitals; anything else ("test utf-8 handling") is an ordinary request. If the project is on more than one of your sites, it asks you to hand the ticket over on the ticket instead |
+| Comment `@cook …`, `/cook …` (as on GitHub) or `cook: …`; `@cookie`, `/cookie` and `cookie:` work too | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
+| `@cook take BUG-123 …` / `@cook test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked. Only for a key in a watched project, written in capitals; anything else ("test utf-8 handling") is an ordinary request. If the project is on more than one of your sites, it asks you to hand the ticket over on the ticket instead |
 | `test` in a job's thread (Slack) | In a build thread: starts the test job, or has it test again against the current PR. In an idle test thread: tests again |
 | Remove the `cookie` label | Stops every job on the ticket and stops following it. Putting the label back follows it again (no new turn unless you add a note) |
 
@@ -140,7 +140,7 @@ move that isn't available is reported in Slack with the moves that are:
 | `JIRA_QA_FAIL` | You `send back` a test result | `To Do-Bugs and Development` |
 
 Unset means "don't move". A QA verdict decides whether work ships, so it waits for a person:
-`approve` / `send back` in the test job's Slack thread, or `@cookie approve` / `@cookie send back` on
+`approve` / `send back` in the test job's Slack thread, or `@cook approve` / `@cook send back` on
 the ticket (exactly those words). **The QA loop:** `send back` (optionally `send back: <reason>`) passes the test report and your reason,
 word for word, to the ticket's build job as its next message (no AI in between); the reason also goes
 on the ticket. If the build's PR is already merged or closed (QA usually runs on staging after a merge), the
@@ -151,9 +151,9 @@ ticket wasn't moved and why.
 
 A `take BUG-123 <note>` to a ticket that already has a job is commented on the ticket ("From <you>
 (in Slack): …") before it goes to the agent. Everything that can start a job on a ticket (`take` /
-`test` in any thread, `test` in a job's thread or on its card, the label or an `@cookie` on the
+`test` in any thread, `test` in a job's thread or on its card, the label or an `@cook` on the
 ticket) runs one at a time for that ticket, so two at once start one job: the second finds the
-first's job and its note goes there (a second `test` is told a test is running). On Jira, your own `@cookie <note>` to a job waiting on
+first's job and its note goes there (a second `test` is told a test is running). On Jira, your own `@cook <note>` to a job waiting on
 its questions is a new instruction, not an answer; a plain comment from you or the reporter is the
 answer. When the fix is in, `test` in the
 build thread has the same test job test again, against the PR's latest commits. Each new result can
@@ -187,7 +187,7 @@ agent's questions aren't copied to Jira.
 agent (and stays in Slack), even "approve". Otherwise `approve` / `send back` sign off only in the thread of the job holding the
 result (elsewhere they point there), and `test` works as above. `test` in a thread, `test BUG-123` and
 the Test button wait while a test is running or the build job is still making its fix, and say so. On
-Jira, `@cookie …` is never parsed for "test": it's the next message to the ticket's latest job, and
+Jira, `@cook …` is never parsed for "test": it's the next message to the ticket's latest job, and
 that job's agent decides whether to test. ✅ is added only when a command worked; when it
 can't run, the reason is posted in the thread you typed in.
 
@@ -322,7 +322,7 @@ message, with a short note of what happened.
 - **Only the owner's clicks count.** The relay checks who clicked; anyone else is told privately the
   button isn't theirs. Clicks on one ticket run one at a time, so a double click signs off once. A
   sign-off is claimed before anything is written, so a button, a typed `approve` / `send back` and an
-  `@cookie approve` arriving together still give one verdict (if its comment can't be posted, the
+  `@cook approve` arriving together still give one verdict (if its comment can't be posted, the
   claim is given back and you can try again). It counts as signed off once Jira has confirmed its
   comment, so if the worker stops before then, the result can still be signed off. If it stops
   after that, signing off again (or the relay resending your `approve`) makes the move and the
