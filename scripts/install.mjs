@@ -992,8 +992,18 @@ export async function install(opts) {
       if (!dry) fs.mkdirSync(path.dirname(svc.log), { recursive: true });
       const loaded = dry ? { code: 1 } : await exec("launchctl", ["print", target], { stdio: "pipe" });
       if (dry) log(`  [dry-run] would stop the old service first if loaded: launchctl bootout ${target}`);
-      else if (loaded.code === 0) await act("launchctl", ["bootout", target]);
-      const res = await act("launchctl", ["bootstrap", `gui/${uid}`, svc.file]);
+      else if (loaded.code === 0) {
+        await act("launchctl", ["bootout", target]);
+        // bootout returns before launchd has let go of the old worker (it finishes what it's doing
+        // first), and bootstrap fails with "5: Input/output error" until it has. Wait up to 30 s.
+        for (let i = 0; i < 60 && (await exec("launchctl", ["print", target], { stdio: "pipe" })).code === 0; i++) await sleep(500);
+      }
+      let res = await act("launchctl", ["bootstrap", `gui/${uid}`, svc.file]);
+      // Still "5" now and then right after the old one goes: a few more tries, a second apart.
+      for (let i = 0; i < 3 && !dry && res.code === 5; i++) {
+        await sleep(1000);
+        res = await act("launchctl", ["bootstrap", `gui/${uid}`, svc.file]);
+      }
       if (res.code !== 0) return failService(log, `launchctl bootstrap failed (exit ${res.code}). ${res.stderr}`.trim());
     } else if (platform === "win32") {
       write(svc.file, windowsCmd(svcOpts));

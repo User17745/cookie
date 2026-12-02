@@ -47,6 +47,10 @@ interface FakeOptions {
   skillsCode?: number;
   /** launchctl print exit code (0 = already loaded). */
   loadedCode?: number;
+  /** After bootout, how many more `launchctl print` calls still find the old service (default 0). */
+  unloadAfter?: number;
+  /** Exit codes for successive `launchctl bootstrap` calls (default: all 0). */
+  bootstrapCodes?: number[];
   /** The login `gh auth status --active` reports. */
   ghActive?: string;
   /** What `jira profile list --json` prints (default: two generic profiles). */
@@ -69,6 +73,8 @@ const JIRA_PROFILES = JSON.stringify({
 function fakeRunner(o: FakeOptions = {}) {
   const onPath = new Set(o.onPath ?? ["gh", "claude", "jira", "ntn", "aws"]);
   const calls: Call[] = [];
+  let bootedOut = false;
+  let lingering = o.unloadAfter ?? 0;
   const run = async (cmd: string, args: string[], opts: Call["opts"] = {}) => {
     calls.push({ cmd, args, opts });
     const ok = { code: 0, stdout: "", stderr: "" };
@@ -102,7 +108,15 @@ function fakeRunner(o: FakeOptions = {}) {
     if (args.some((a) => a.replace(/"/g, "") === "thread")) return o.t3Code ? fail(o.t3Code) : ok;
     if (args.includes("--pair")) return o.pairCode ? fail(o.pairCode) : ok;
     if (args.some((a) => a.endsWith(path.join("skill-issue-1.0.0", "install.mjs")))) return o.skillsCode ? fail(o.skillsCode) : ok;
-    if (cmd === "launchctl" && args[0] === "print") return o.loadedCode === 0 ? ok : fail(113);
+    if (cmd === "launchctl" && args[0] === "bootout") bootedOut = true;
+    if (cmd === "launchctl" && args[0] === "print") {
+      const still = o.loadedCode === 0 && (!bootedOut || lingering-- > 0);
+      return still ? ok : fail(113);
+    }
+    if (cmd === "launchctl" && args[0] === "bootstrap") {
+      const c = o.bootstrapCodes?.shift() ?? 0;
+      return c ? { code: c, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" } : ok;
+    }
     if (cmd === "jira" && args[0] === "profile") return { ...ok, stdout: o.jiraProfiles ?? JIRA_PROFILES };
     return ok;
   };
@@ -595,6 +609,60 @@ describe("install() real run with a fake runner", () => {
     expect(calls.find((c) => c.args.includes("--pair"))!.opts.env).toEqual({ WORKER_ENV_FILE: path.join(home, ".cookiebot", ".env"), WORKER_INVITE: token });
     expect(fs.readFileSync(path.join(home, ".cookiebot", ".env"), "utf8")).not.toContain(token);
     expect(output).not.toContain(token);
+  });
+
+  it("macOS: waits for the old service to unload before starting the new one", async () => {
+    const home = tempHome("darwin");
+    const waits: number[] = [];
+    const fake = fakeRunner({ loadedCode: 0, unloadAfter: 3 });
+    const { code, calls } = await runInstall("darwin", home, ["--yes", "--no-skills"], fake, undefined, undefined, undefined, {
+      sleep: async (ms: number) => void waits.push(ms),
+    });
+    expect(code).toBe(0);
+    const launchctl = calls.filter((c) => c.cmd === "launchctl").map((c) => c.args[0]);
+    // print (loaded) · bootout · print ×3 still there · print gone · bootstrap
+    expect(launchctl).toEqual(["print", "bootout", "print", "print", "print", "print", "bootstrap"]);
+    expect(waits).toEqual([500, 500, 500]);
+  });
+
+  it("macOS: tries bootstrap again when launchd still says 5 (Input/output error)", async () => {
+    const home = tempHome("darwin");
+    const fake = fakeRunner({ loadedCode: 0, bootstrapCodes: [5, 5] });
+    const { code, calls } = await runInstall("darwin", home, ["--yes", "--no-skills"], fake, undefined, undefined, undefined, { sleep: async () => {} });
+    expect(code).toBe(0);
+    expect(calls.filter((c) => c.args[0] === "bootstrap")).toHaveLength(3);
+  });
+
+  it("macOS: gives up with the error when bootstrap keeps failing, and on any other error at once", async () => {
+    const keepsFailing = await runInstall(
+      "darwin",
+      tempHome("darwin"),
+      ["--yes", "--no-skills"],
+      fakeRunner({ bootstrapCodes: [5, 5, 5, 5, 5] }),
+      undefined,
+      undefined,
+      undefined,
+      {
+        sleep: async () => {},
+      },
+    );
+    expect(keepsFailing.code).not.toBe(0);
+    expect(keepsFailing.calls.filter((c) => c.args[0] === "bootstrap")).toHaveLength(4);
+    expect(keepsFailing.output).toContain("launchctl bootstrap failed (exit 5)");
+    const other = await runInstall(
+      "darwin",
+      tempHome("darwin"),
+      ["--yes", "--no-skills"],
+      fakeRunner({ bootstrapCodes: [37] }),
+      undefined,
+      undefined,
+      undefined,
+      {
+        sleep: async () => {},
+      },
+    );
+    expect(other.code).not.toBe(0);
+    expect(other.calls.filter((c) => c.args[0] === "bootstrap")).toHaveLength(1);
   });
 
   it("macOS: skips bootout when the service isn't loaded", async () => {
