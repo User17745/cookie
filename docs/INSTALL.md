@@ -88,9 +88,10 @@ shell), it runs as if given `--yes`.
 
 ## Installing with a coding agent
 
-You can ask your coding agent (Claude Code, Codex, …) to do the install. **This path hasn't been
-tried end to end yet**; the steps below follow what the installer does. The install goes on the
-machine where the agent runs its commands, which for a remote session isn't your laptop.
+You can ask your coding agent (Claude Code, Codex, …) to do the install. It's been tried end to
+end once, with Claude Code and an invite on a fresh Linux machine; on macOS and Windows the agent
+needs you to install T3 Code first. The install goes on the machine where the agent runs its
+commands, which for a remote session isn't your laptop.
 
 Paste this to your agent, with your invite command and folder filled in:
 
@@ -139,7 +140,9 @@ agent uses it straight away, but if you'd rather not, leave it out and pair with
    the person when only they can (signing in, sudo's password, installing the T3 app), then run
    the install again. Running it again is always safe.
 6. **Check it worked:** `node ~/.cookiebot/app/src/index.ts --doctor` (Windows:
-   `node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --doctor`) should show no ❌. Tell the
+   `node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --doctor`) should show no ❌. If `node`
+   isn't found, the installer put its own in `~/.cookiebot/node/bin`: put that first on `PATH`
+   and run it again (see [doctor](#somethings-not-working-doctor)). Tell the
    person what it reports, including any ⚠️ (for example, GitHub off because `gh` isn't signed
    in), and that the bot DMs them "Paired" with a first thing to try.
 
@@ -231,6 +234,13 @@ too. The App's install on your org belongs to the App, so nothing else needs red
 
 ```sh
 node ~/.cookiebot/app/src/index.ts --doctor
+```
+
+If you have no `node` of your own, the installer put one in `~/.cookiebot/node/bin`. Put it first on
+`PATH`, not just in the command, since T3 Code's check runs `node` too:
+
+```sh
+PATH="$HOME/.cookiebot/node/bin:$PATH" node ~/.cookiebot/app/src/index.ts --doctor
 ```
 
 It checks this machine's worker and changes nothing: the version, the workspace folder, the key
