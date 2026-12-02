@@ -90,7 +90,8 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 
 ## Running the relay (admin)
 
-On the machine that hosts it (this Mac for now, behind the Cloudflare tunnel; later a VPS):
+On the machine that hosts it (this Mac for now, behind the Cloudflare tunnel; later a VPS). It needs
+Node 24 and pnpm (`corepack enable pnpm`):
 
 ```bash
 pnpm install

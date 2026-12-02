@@ -17,7 +17,9 @@ In Slack you tag the bot by the app's bot name, written `@<bot>` below.
    Without an invite, the admin can still allow you with `pnpm relay allow <your member ID>`
    (Slack: your profile, then "⋮", then "Copy member ID"), and you pair with a code (see Pairing).
 
-2. **What you need.** The installer installs what's missing and leaves what's there:
+2. **What you need.** At least 2 GB of memory: T3 Code and the agent together don't fit in 1 GB
+   (T3 Code gets killed and the agent never answers). The installer installs what's missing and
+   leaves what's there:
    - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
      `~/.cookiebot/node`, just for this app. Missing git comes from apt or dnf on Linux (with
      sudo), and from winget on Windows (`Git.Git`, with Node as `OpenJS.NodeJS.LTS`). On macOS,
