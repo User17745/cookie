@@ -34,20 +34,24 @@ already exists.
 
 2. **What you need.** The installer installs what's missing and leaves what's there:
    - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
-     `~/.cookiebot/node`, just for this app. On Windows they come from winget (`Git.Git`,
-     `OpenJS.NodeJS.LTS`).
+     `~/.cookiebot/node`, just for this app. Missing git comes from apt or dnf on Linux (with
+     sudo), and from winget on Windows (`Git.Git`, with Node as `OpenJS.NodeJS.LTS`). On macOS,
+     missing git opens Apple's Command Line Tools window and the install stops: click Install,
+     then run the install again.
    - **Claude Code**, signed in with your own seat. A missing one is installed with Anthropic's
      installer (`claude.ai/install.sh`, or `install.ps1` on Windows). Signing in is up to you: run
-     `claude` once. The install stops until it's signed in.
-   - **T3 Code.** On macOS and Windows, install the app from https://t3.codes and open it once
-     (the installer opens the page and waits for it). On Linux, the installer sets up the `t3` CLI
-     and a background `t3 serve`. Before pairing, the installer asks the agent for a one-word
-     reply through T3, with your model, and stops if none comes. This leaves a "Setup check"
-     thread in T3 each time it runs.
+     `claude` once. The install stops if `claude auth status` says it's signed out.
+   - **T3 Code.** On macOS and Windows, install the app from https://t3.codes and open it once.
+     Run in a terminal without `--yes`, the installer opens that page and waits for the app; with
+     `--yes`, or with no terminal, it stops instead and says to install it. On Linux, the installer
+     sets up the `t3` CLI and a background `t3 serve`. Before pairing, the installer asks the agent
+     for a one-word reply through T3, with your model, and stops if none comes. This leaves a
+     "Setup check" thread in T3 each time it runs.
    - Optional: the **GitHub CLI**, signed in (`gh auth login`), for GitHub issues and PRs. A
      missing one is installed with brew (macOS, when brew is there), winget (Windows) or your
-     distro's package (Linux, with sudo). Without a sign-in GitHub stays off; sign in later and
-     run the install again to turn it on.
+     distro's package (Linux, with sudo). On Linux with `--yes` or no terminal, it only tries sudo
+     without a password (`sudo -n`), so it may be skipped with a warning. Without gh, or without
+     a sign-in, GitHub stays off; sign in later and run the install again to turn it on.
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
      With the `jira` CLI signed in, Jira works with no settings: the installer reports what it
      will watch, e.g. "Jira: on for profiles <name>, <name> (all projects)" (see
@@ -79,7 +83,68 @@ The model and GitHub account have defaults; change `AGENT_MODEL` or `GITHUB_ACCO
 and run the install again.
 
 Options: `--invite <token>` (from the invite; pairs with no code), `--yes` (no questions: use the default workspace folder), `--dry-run` (show what it would do, change nothing),
-`--no-skills`, `--no-service`, `--relay <url>`.
+`--no-skills`, `--no-service`, `--relay <url>`. With no terminal (a script, CI, or an agent's
+shell), it runs as if given `--yes`.
+
+## Installing with a coding agent
+
+You can ask your coding agent (Claude Code, Codex, …) to do the install. It's been tried end to
+end once, with Claude Code and an invite on a fresh Linux machine; on macOS and Windows the agent
+needs you to install T3 Code first. The install goes on the machine where the agent runs its
+commands, which for a remote session isn't your laptop.
+
+Paste this to your agent, with your invite command and folder filled in:
+
+```
+Please set up Cookie on this machine for me, so I can ask my coding agent from Slack, Jira and GitHub.
+
+Follow the "Installing with a coding agent" section of this guide:
+https://raw.githubusercontent.com/User17745/cookie/main/docs/INSTALL.md
+
+My invite command (from Cookie's DM; leave empty if I don't have one):
+<paste here>
+
+My workspace folder (where my repos are; leave empty for the default):
+<e.g. ~/code>
+
+Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack.
+```
+
+The invite's token goes to your agent's model provider with the prompt. It works once and the
+agent uses it straight away, but if you'd rather not, leave it out and pair with a code.
+
+**For the agent:**
+
+1. **Check what only the person can do, first, and ask them for what's missing:**
+   - An invite command from the bot's DM, or confirmation that the admin has allowed them (then
+     they pair with a code in step 4). Don't print or share the invite's token.
+   - On macOS and Windows, the T3 Code app: `~/.t3/bin/t3` (`t3.cmd` on Windows) exists once
+     it's installed and opened. If it's missing, ask them to install it from https://t3.codes and
+     open it; the installer can't do this for them without a terminal.
+   - Claude Code signed in: `claude auth status`. If it's signed out, ask them to run `claude`
+     once and sign in.
+2. **The workspace folder**, if they named one: put `WORKER_WORKSPACE=<folder>` in
+   `~/.cookiebot/.env` before installing (create the file if needed). The installer keeps it and
+   asks nothing. Otherwise it uses `~/.cookiebot/workspace`.
+3. **Run the install with `--yes`**, so it never waits on a question even if your shell has a
+   terminal. With an invite, run the invite's command as it is and add `--yes`: on macOS / Linux
+   append it after the token (`… | sh -s -- --invite <token> --yes`); on Windows add it to
+   `INSTALL_ARGS` (`$env:INSTALL_ARGS="--invite <token> --yes"`). Without an invite:
+   `curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --yes`, or on Windows
+   `$env:INSTALL_ARGS="--yes"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex`.
+   It can take several minutes, so run it where you can read its output as it comes.
+4. **Pairing without an invite:** the install prints `DM @<bot>: pair XXXX-XXXX` and waits. Show
+   the person that line exactly, and ask them to send it as a DM to the bot in Slack. The code
+   expires after 10 minutes; if it does, run the install again for a new one.
+5. **If it stops**, it prints what's wrong and the one thing to do next. Do it if you can, or ask
+   the person when only they can (signing in, sudo's password, installing the T3 app), then run
+   the install again. Running it again is always safe.
+6. **Check it worked:** `node ~/.cookiebot/app/src/index.ts --doctor` (Windows:
+   `node "$env:USERPROFILE\.cookiebot\app\src\index.ts" --doctor`) should show no ❌. If `node`
+   isn't found, the installer put its own in `~/.cookiebot/node/bin`: put that first on `PATH`
+   and run it again (see [doctor](#somethings-not-working-doctor)). Tell the
+   person what it reports, including any ⚠️ (for example, GitHub off because `gh` isn't signed
+   in), and that the bot DMs them "Paired" with a first thing to try.
 
 ## T3 Code's telemetry is turned off
 
@@ -169,6 +234,13 @@ too. The App's install on your org belongs to the App, so nothing else needs red
 
 ```sh
 node ~/.cookiebot/app/src/index.ts --doctor
+```
+
+If you have no `node` of your own, the installer put one in `~/.cookiebot/node/bin`. Put it first on
+`PATH`, not just in the command, since T3 Code's check runs `node` too:
+
+```sh
+PATH="$HOME/.cookiebot/node/bin:$PATH" node ~/.cookiebot/app/src/index.ts --doctor
 ```
 
 It checks this machine's worker and changes nothing: the version, the workspace folder, the key

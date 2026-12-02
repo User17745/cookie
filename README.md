@@ -4,7 +4,7 @@ Website: https://getcookie.abhishekaggarwal.com
 
 A drop-in replacement for copying a Slack conversation into T3 Code, running the agent, and pasting
 its answer back, on a loop, with a few conveniences. Slack is the first source. GitHub is the second
-([docs/GITHUB.md](docs/GITHUB.md)). Jira works too: label a ticket or comment `@cookie` on it, and your
+([docs/GITHUB.md](docs/GITHUB.md)). Jira works too: label a ticket or comment `@cook` on it, and your
 agent builds or tests it and reports on the ticket and in Slack ([docs/JIRA.md](docs/JIRA.md)). The agent gets no identity or persona: it's your own coding agent, reached from
 Slack.
 
