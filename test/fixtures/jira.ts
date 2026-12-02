@@ -114,6 +114,16 @@ export class FakeJira implements JiraPort {
     this.commentsBy.get(key)!.push({ id, author: this.owner, created: iso(this.now()), body });
     return id;
   }
+  deleted: Array<{ key: string; id: string }> = [];
+  failDelete = false;
+  async deleteComment(key: string, id: string) {
+    if (this.failDelete) throw new Error("delete refused");
+    this.deleted.push({ key, id });
+    this.commentsBy.set(
+      key,
+      (this.commentsBy.get(key) ?? []).filter((c) => c.id !== id),
+    );
+  }
   async upload(key: string, files: string[]) {
     this.uploads.push({ key, files });
   }

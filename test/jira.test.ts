@@ -184,6 +184,13 @@ describe("JiraCli", () => {
     );
     expect(calls[1]!.body.nextPageToken).toBe("p2");
   });
+
+  it("deletes a comment with a DELETE on its path, and takes Jira's empty reply", async () => {
+    const calls: string[][] = [];
+    const cli = new JiraCli({ bin: "jira", profile: "site-a", run: async (args) => (calls.push(args), "") });
+    await cli.deleteComment("BUG-1", "10042");
+    expect(calls).toEqual([["api", "/rest/api/3/issue/BUG-1/comment/10042", "-X", "DELETE"]]);
+  });
 });
 
 describe("jira config", () => {
@@ -390,6 +397,65 @@ describe("JiraBridge", () => {
     await bridge.poll();
     expect(t3.started).toHaveLength(1);
     expect(slack.posts.some((p) => p.text.includes("was moved to"))).toBe(false);
+  });
+
+  describe("the Picked up receipt", () => {
+    const receiptIds = () => jira.posted.filter((p) => adfToText(p.body).includes("Picked up.")).map((p) => p.id);
+    const onTicket = () => jira.commentsBy.get("BUG-1")!.map((c) => adfToText(c.body));
+
+    it("is deleted once the result is on the ticket", async () => {
+      await handOver();
+      const [receipt] = receiptIds();
+      expect(onTicket().some((t) => t.includes("Picked up."))).toBe(true);
+      await agentSays("t1", "run:1", `Fixed it.${result({ status: "done", job: "build" })}`);
+      expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
+      expect(onTicket().some((t) => t.includes("Picked up."))).toBe(false);
+      expect(onTicket().some((t) => t.includes("Fixed it."))).toBe(true);
+    });
+
+    it("is deleted once the agent's questions are posted, and only once", async () => {
+      await handOver();
+      await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
+      expect(jira.deleted).toHaveLength(1);
+      now += 60_000;
+      jira.say("BUG-1", REPORTER, "4.2");
+      await bridge.poll();
+      await agentSays("t1", "run:2", `Done.${result({ status: "done", job: "build" })}`);
+      expect(jira.deleted).toHaveLength(1);
+    });
+
+    it("stays when the reply couldn't be posted, and goes with the next one", async () => {
+      await handOver();
+      const comment = jira.comment.bind(jira);
+      jira.comment = async () => {
+        throw new Error("Jira is down");
+      };
+      await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
+      expect(jira.deleted).toEqual([]);
+      jira.comment = comment;
+      now += 60_000;
+      jira.say("BUG-1", REPORTER, "4.2");
+      await bridge.poll();
+      await agentSays("t1", "run:2", `Done.${result({ status: "done", job: "build" })}`);
+      expect(jira.deleted).toHaveLength(1);
+    });
+
+    it("a receipt that can't be deleted stays, and the job carries on", async () => {
+      const row = await handOver();
+      jira.failDelete = true;
+      await agentSays("t1", "run:1", `Fixed it.${result({ status: "done", job: "build" })}`);
+      expect(onTicket().some((t) => t.includes("Picked up."))).toBe(true);
+      expect(onTicket().some((t) => t.includes("Fixed it."))).toBe(true);
+      expect(store.get(row.id)!.status).not.toBe("failed");
+      expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }]);
+    });
+
+    it("ordinary Slack chat that stays off the ticket leaves it alone", async () => {
+      const row = await handOver();
+      store.update(row.id, { jiraPost: 0 });
+      await agentSays("t1", "run:1", `Sure.${result({ status: "answered" })}`);
+      expect(jira.deleted).toEqual([]);
+    });
   });
 
   it("a label and a move in one changelog entry: a failed trigger is retried though the move was handled", async () => {

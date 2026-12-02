@@ -77,6 +77,8 @@ export interface JiraPort {
   transition(key: string, transitionId: string): Promise<void>;
   /** Posts a comment and returns its id. */
   comment(key: string, body: AdfDoc): Promise<string>;
+  /** Deletes one of the owner's comments. */
+  deleteComment(key: string, id: string): Promise<void>;
   upload(key: string, files: string[]): Promise<void>;
 }
 
@@ -200,6 +202,10 @@ export class JiraCli implements JiraPort {
     const res = await this.#send(`/rest/api/3/issue/${encodeURIComponent(key)}/comment`, "POST", { body });
     if (!res?.id) throw new JiraCliError("Jira didn't return the new comment's id");
     return String(res.id);
+  }
+
+  async deleteComment(key: string, id: string): Promise<void> {
+    await this.#json(["api", `/rest/api/3/issue/${encodeURIComponent(key)}/comment/${encodeURIComponent(id)}`, "-X", "DELETE"]);
   }
 
   async upload(key: string, files: string[]): Promise<void> {
