@@ -1620,7 +1620,8 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     expect(env).toContain(`RELAY_ADMIN_SLACK_ID=${ADMIN}`);
     expect(env).toContain("RELAY_PUBLIC_URL=ws://127.0.0.1:8787");
     expect(env).toContain(`RELAY_DB=${path.join(relayHome(home), "relay.db")}`);
-    expect(fs.statSync(relayEnv(home)).mode & 0o777).toBe(0o600);
+    // Windows has no Unix file modes.
+    if (process.platform !== "win32") expect(fs.statSync(relayEnv(home)).mode & 0o777).toBe(0o600);
     expect(fs.existsSync(path.join(relayHome(home), RELAY_MARK))).toBe(true);
     // The worker pairs with the relay on this machine.
     expect(readIf(path.join(home, ".cookiebot", ".env"))).toContain("RELAY_URL=ws://127.0.0.1:8787");
@@ -1653,7 +1654,8 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     expect(output).toContain(slackAppLink(fs.readFileSync(path.join(repo, "slack-manifest.yaml"), "utf8")));
     expect(output).toContain(`Put those values in ${relayEnv(home)}`);
     expect(fs.readFileSync(relayEnv(home), "utf8")).toMatch(/^SLACK_BOT_TOKEN=$/m);
-    expect(fs.statSync(relayEnv(home)).mode & 0o777).toBe(0o600);
+    // Windows has no Unix file modes.
+    if (process.platform !== "win32") expect(fs.statSync(relayEnv(home)).mode & 0o777).toBe(0o600);
     expect(mutating(calls)).toEqual([]); // no npm install, skills, pairing or services
     expect(readIf(path.join(home, ".cookiebot", ".env"))).toBe("RELAY_URL=https://team.example.com\n");
 
@@ -1759,7 +1761,7 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     });
     expect(code, output).toBe(0);
     const unit = fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot-relay.service"), "utf8");
-    expect(unit).toContain(`ExecStart="${NODE}" "${APP}/src/relay/main.ts" "start"`);
+    expect(unit).toContain(`ExecStart="${NODE}" "${path.join(APP, "src", "relay", "main.ts")}" "start"`);
     expect(unit).toContain(`RELAY_ENV_FILE=${relayEnv(home)}`);
     const order = short(mutating(calls));
     expect(order.indexOf("systemctl --user restart")).toBeLessThan(order.findIndex((c) => c.includes("--pair")));
