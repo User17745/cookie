@@ -1751,7 +1751,8 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     expect(output).toContain("this machine runs its own relay");
   });
 
-  it("Linux: the relay's user unit, enabled and restarted before pairing", async () => {
+  // systemd escapes the backslashes of Windows paths, so the unit is checked off Windows only (as "systemd unit" is).
+  it.skipIf(process.platform === "win32")("Linux: the relay's user unit, enabled and restarted before pairing", async () => {
     const home = tempHome(null);
     fill(home);
     const fake = fakeRunner({ onPath: ["gh", "claude", "t3", "loginctl"], paths: { t3: "/usr/bin/t3" } });
@@ -1761,8 +1762,7 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     });
     expect(code, output).toBe(0);
     const unit = fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot-relay.service"), "utf8");
-    // Any separator: on Windows the path has backslashes, which systemdUnit escapes.
-    expect(unit).toMatch(/^ExecStart="\/usr\/local\/bin\/node" ".*src[\\/]+relay[\\/]+main\.ts" "start"$/m);
+    expect(unit).toContain(`ExecStart="${NODE}" "${APP}/src/relay/main.ts" "start"`);
     expect(unit).toContain(`RELAY_ENV_FILE=${relayEnv(home)}`);
     const order = short(mutating(calls));
     expect(order.indexOf("systemctl --user restart")).toBeLessThan(order.findIndex((c) => c.includes("--pair")));
