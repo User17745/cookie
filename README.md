@@ -90,7 +90,9 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 
 ## Running the relay (admin)
 
-On the machine that hosts it (this Mac for now, behind the Cloudflare tunnel; later a VPS). It needs
+The simplest way: the installer's `--own-relay` runs a relay and your worker together on one
+machine, with a Slack app you make from a one-click link ([docs/INSTALL.md](docs/INSTALL.md#your-own-relay)).
+By hand, on the machine that hosts it (this Mac for now, behind the Cloudflare tunnel; later a VPS). It needs
 Node 24 and pnpm (`corepack enable pnpm`):
 
 ```bash

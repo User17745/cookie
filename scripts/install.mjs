@@ -5,7 +5,7 @@
  *
  * Usage:
  *   node <app>/scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills]
- *                                  [--relay <url>] [--home <dir>]
+ *                                  [--relay <url> | --own-relay] [--home <dir>]
  *                                  [--github-app-id <id>] [--github-app-key <file.pem>]
  *   node <app>/scripts/install.mjs --uninstall [--dry-run]   undo all of it (see uninstall())
  *
@@ -30,11 +30,13 @@
  *      itself, and the App's key stays in its own file. Then one short agent turn through T3 (the
  *      model the worker will use) must answer, or the install stops: it catches a Claude Code that's
  *      installed but signed out, or that T3 can't see.
- *   6. Pairing: run `node <app>/src/index.ts --pair`, which prints "DM @<bot>: pair XXXX-XXXX"
+ *   6. Relay, with --own-relay (or when this installer set one up before): the relay on this
+ *      machine, with the person's own Slack app, started before pairing (see setUpOwnRelay).
+ *   7. Pairing: run `node <app>/src/index.ts --pair`, which prints "DM @<bot>: pair XXXX-XXXX"
  *      and exits 0 once paired. A failure stops the install.
- *   7. Service (skip with --no-service): launchd on macOS, a systemd user unit on Linux, a
+ *   8. Service (skip with --no-service): launchd on macOS, a systemd user unit on Linux, a
  *      Task Scheduler logon task on Windows.
- *   8. Summary: logs, how to re-pair, how to uninstall.
+ *   9. Summary: logs, how to re-pair, how to uninstall (and the relay's admin command).
  *
  * --dry-run prints every action and command and writes nothing. Running twice is safe.
  *
@@ -46,7 +48,10 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import net from "node:net";
 import readline from "node:readline/promises";
+import { Writable } from "node:stream";
+import { parseEnv } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createPrivateKey } from "node:crypto";
 import { SLUG, brand } from "../src/brand.ts";
@@ -73,10 +78,23 @@ export const GUIDE_URL = "https://github.com/User17745/cookie/blob/main/docs/INS
 /** A relay address the installer accepts. */
 export const RELAY_URL_RE = /^(https?|wss?):\/\/[^\s/]+/;
 export const SERVICE_LABEL = `com.${SLUG}.worker`;
-/** The service label before the rename, stopped and removed when an old install is moved over. */
 export const MIN_NODE_MAJOR = 24;
 /** The Windows scheduled task. */
 export const TASK_NAME = SLUG;
+/** The relay's services, for a machine set up with --own-relay (its own relay and worker, together). */
+export const RELAY_SERVICE_LABEL = `com.${SLUG}.relay`;
+export const RELAY_UNIT = `${SLUG}-relay.service`;
+export const RELAY_TASK_NAME = `${SLUG}-relay`;
+/** The relay's port on this machine, unless RELAY_PORT in its settings says otherwise. */
+export const DEFAULT_RELAY_PORT = 8787;
+/**
+ * In the relay's home when this installer set that relay up. Without it, the installer leaves a
+ * relay alone (one run by hand, say) and --uninstall doesn't touch it. A re-run with it updates the
+ * relay too.
+ */
+export const RELAY_MARK = "set-up-by-installer";
+/** The relay's home folder: its settings, database and mark (the same folder src/brand.ts uses). */
+export const relayDir = (/** @type {string} */ home) => path.join(home, `.${SLUG}-relay`);
 
 /** Optional CLIs the agents can use. We only detect them; we never install them. */
 export const OPTIONAL_CLIS = [
@@ -120,11 +138,11 @@ const AGENT_CHECK_TIMEOUT_MS = 180_000;
 /**
  * Parses command-line flags.
  * @param {string[]} argv Arguments after `node install.mjs`.
- * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, relay?: string, skills?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
+ * @returns {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, ownRelay: boolean, relay?: string, skills?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }}
  */
 export function parseArgs(argv) {
-  /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, relay?: string, skills?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
-  const out = { yes: false, dryRun: false, noService: false, noSkills: false, uninstall: false, help: false };
+  /** @type {{ yes: boolean, dryRun: boolean, noService: boolean, noSkills: boolean, uninstall: boolean, ownRelay: boolean, relay?: string, skills?: string, invite?: string, home?: string, githubAppId?: string, githubAppKey?: string, help: boolean }} */
+  const out = { yes: false, dryRun: false, noService: false, noSkills: false, uninstall: false, ownRelay: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
@@ -139,6 +157,7 @@ export function parseArgs(argv) {
     else if (flag === "--no-service") out.noService = true;
     else if (flag === "--no-skills") out.noSkills = true;
     else if (flag === "--uninstall") out.uninstall = true;
+    else if (flag === "--own-relay") out.ownRelay = true;
     else if (flag === "--relay") {
       out.relay = value().trim();
       if (!RELAY_URL_RE.test(out.relay)) throw new Error("--relay needs the relay's address, like https://relay.example.com");
@@ -155,6 +174,8 @@ export function parseArgs(argv) {
     else if (flag === "--help" || flag === "-h") out.help = true;
     else throw new Error(`Unknown option: ${arg}`);
   }
+  // Your own relay is the one this worker pairs with, so there's no other relay or invite to take.
+  if (out.ownRelay && (out.relay || out.invite)) throw new Error("--own-relay sets up a relay on this machine to pair with; leave out --relay and --invite");
   return out;
 }
 
@@ -413,28 +434,58 @@ export function servicePath(nodePath, home) {
 }
 
 /**
- * launchd plist for macOS.
- * @param {{ nodePath: string, appDir: string, home: string }} opts
+ * What runs as each service: the worker, or the relay of a machine set up with --own-relay. Each
+ * reads its own settings file, named by its env variable.
+ * @param {"worker" | "relay"} role
+ * @param {string} appDir
+ * @param {string} home
  */
-export function launchdPlist({ nodePath, appDir, home }) {
-  const log = path.join(home, "Library", "Logs", `${SLUG}.log`);
+export function serviceRole(role, appDir, home) {
+  return role === "relay"
+    ? {
+        label: RELAY_SERVICE_LABEL,
+        script: path.join(appDir, "src", "relay", "main.ts"),
+        args: ["start"],
+        envVar: "RELAY_ENV_FILE",
+        envFile: path.join(relayDir(home), ".env"),
+        logName: `${SLUG}-relay`,
+        what: `${brand.name} relay`,
+      }
+    : {
+        label: SERVICE_LABEL,
+        script: path.join(appDir, "src", "index.ts"),
+        args: [],
+        envVar: "WORKER_ENV_FILE",
+        envFile: path.join(home, `.${SLUG}`, ".env"),
+        logName: SLUG,
+        what: `${brand.name} worker`,
+      };
+}
+
+/**
+ * launchd plist for macOS.
+ * @param {{ nodePath: string, appDir: string, home: string, role?: "worker" | "relay" }} opts
+ */
+export function launchdPlist({ nodePath, appDir, home, role = "worker" }) {
+  const r = serviceRole(role, appDir, home);
+  const log = path.join(home, "Library", "Logs", `${r.logName}.log`);
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${SERVICE_LABEL}</string>
+  <string>${r.label}</string>
   <key>ProgramArguments</key>
   <array>
     <string>${xml(nodePath)}</string>
-    <string>${xml(path.join(appDir, "src", "index.ts"))}</string>
-  </array>
+    <string>${xml(r.script)}</string>
+${r.args.map((a) => `    <string>${xml(a)}</string>\n`).join("")}  </array>
   <key>WorkingDirectory</key>
   <string>${xml(appDir)}</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>WORKER_ENV_FILE</key>
-    <string>${xml(path.join(home, `.${SLUG}`, ".env"))}</string>
+    <key>${r.envVar}</key>
+    <string>${xml(r.envFile)}</string>
     <key>PATH</key>
     <string>${xml(servicePath(nodePath, home))}</string>
     <key>T3CODE_TELEMETRY_ENABLED</key>
@@ -465,20 +516,21 @@ export function launchdPlist({ nodePath, appDir, home }) {
 
 /**
  * systemd user unit for Linux.
- * @param {{ nodePath: string, appDir: string, home: string }} opts
+ * @param {{ nodePath: string, appDir: string, home: string, role?: "worker" | "relay" }} opts
  */
-export function systemdUnit({ nodePath, appDir, home }) {
+export function systemdUnit({ nodePath, appDir, home, role = "worker" }) {
+  const r = serviceRole(role, appDir, home);
   // WorkingDirectory is not unquoted by systemd, so only ExecStart and Environment are quoted.
   const q = (/** @type {string} */ s) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
   return `[Unit]
-Description=${brand.name} worker
+Description=${r.what}
 After=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=${appDir}
-ExecStart=${q(nodePath)} ${q(path.join(appDir, "src", "index.ts"))}
-Environment=${q(`WORKER_ENV_FILE=${path.join(home, `.${SLUG}`, ".env")}`)}
+ExecStart=${[nodePath, r.script, ...r.args].map(q).join(" ")}
+Environment=${q(`${r.envVar}=${r.envFile}`)}
 Environment=${q(`PATH=${servicePath(nodePath, home)}`)}
 Environment="T3CODE_TELEMETRY_ENABLED=false"
 Restart=on-failure
@@ -490,18 +542,20 @@ WantedBy=default.target
 }
 
 /**
- * Windows launcher script that Task Scheduler runs at logon. Logs go to <worker home>/worker.log.
- * @param {{ nodePath: string, appDir: string, home: string }} opts
+ * Windows launcher script that Task Scheduler runs at logon. The worker logs to <worker home>/worker.log,
+ * the relay to <relay home>/relay.log.
+ * @param {{ nodePath: string, appDir: string, home: string, role?: "worker" | "relay" }} opts
  */
-export function windowsCmd({ nodePath, appDir, home }) {
-  const dir = path.join(home, `.${SLUG}`);
+export function windowsCmd({ nodePath, appDir, home, role = "worker" }) {
+  const r = serviceRole(role, appDir, home);
+  const logFile = role === "relay" ? path.join(relayDir(home), "relay.log") : path.join(home, `.${SLUG}`, "worker.log");
   return [
     "@echo off",
-    `rem Written by scripts/install.mjs. Started by the "${TASK_NAME}" scheduled task.`,
-    `set "WORKER_ENV_FILE=${path.join(dir, ".env")}"`,
+    `rem Written by scripts/install.mjs. Started by the "${role === "relay" ? RELAY_TASK_NAME : TASK_NAME}" scheduled task.`,
+    `set "${r.envVar}=${r.envFile}"`,
     'set "T3CODE_TELEMETRY_ENABLED=false"',
     `cd /d "${appDir}"`,
-    `"${nodePath}" "${path.join(appDir, "src", "index.ts")}" >> "${path.join(dir, "worker.log")}" 2>&1`,
+    `${[nodePath, r.script, ...r.args].map((a) => `"${a}"`).join(" ")} >> "${logFile}" 2>&1`,
     "",
   ].join("\r\n");
 }
@@ -550,15 +604,16 @@ export const TELEMETRY_SET_MARK = "t3-telemetry-set";
  * battery, stops when the laptop goes on battery, and is ended after 72 hours. Here it starts at
  * this user's logon, as this user, without admin rights; runs on battery with no time limit;
  * restarts after a failure; and never runs twice.
- * @param {{ launcher: string, user?: string }} o `user`: DOMAIN\name (left out, any user's logon)
+ * @param {{ launcher: string, user?: string, what?: string }} o `user`: DOMAIN\name (left out, any user's logon);
+ *   `what`: the description (default: the worker)
  */
-export function windowsTaskXml({ launcher, user }) {
+export function windowsTaskXml({ launcher, user, what = `${brand.name} worker` }) {
   const esc = (/** @type {string} */ s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const userId = user ? `<UserId>${esc(user)}</UserId>` : "";
   return [
     '<?xml version="1.0" encoding="UTF-16"?>',
     '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
-    `  <RegistrationInfo><Description>${esc(brand.name)} worker (written by scripts/install.mjs)</Description></RegistrationInfo>`,
+    `  <RegistrationInfo><Description>${esc(what)} (written by scripts/install.mjs)</Description></RegistrationInfo>`,
     `  <Triggers><LogonTrigger><Enabled>true</Enabled>${userId}</LogonTrigger></Triggers>`,
     `  <Principals><Principal id="Author">${userId}<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>`,
     "  <Settings>",
@@ -577,11 +632,21 @@ export function windowsTaskXml({ launcher, user }) {
 }
 
 /**
- * Where the service file lives and where the worker logs, per OS.
+ * Where the service file lives and where it logs, per OS.
  * @param {string} platform
  * @param {string} home
+ * @param {"worker" | "relay"} role
  */
-export function servicePaths(platform, home) {
+export function servicePaths(platform, home, role = "worker") {
+  if (role === "relay") {
+    if (platform === "darwin")
+      return {
+        file: path.join(home, "Library", "LaunchAgents", `${RELAY_SERVICE_LABEL}.plist`),
+        log: path.join(home, "Library", "Logs", `${SLUG}-relay.log`),
+      };
+    if (platform === "win32") return { file: path.join(relayDir(home), `${SLUG}-relay.cmd`), log: path.join(relayDir(home), "relay.log") };
+    return { file: path.join(home, ".config", "systemd", "user", RELAY_UNIT), log: `journalctl --user -u ${SLUG}-relay -f` };
+  }
   if (platform === "darwin") {
     return {
       file: path.join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`),
@@ -626,7 +691,10 @@ export function servicePaths(platform, home) {
  *   interactive?: boolean,
  *   fetch?: ConstructorParameters<typeof GithubApp>[2],
  *   sleep?: (ms: number) => Promise<void>,
+ *   secret?: (question: string) => Promise<string>,
+ *   portFree?: (port: number) => Promise<boolean>,
  * }} opts
+ *   `secret`: asks a question without showing what's typed (the relay's tokens, --own-relay).
  * @returns {Promise<number>}
  */
 export async function install(opts) {
@@ -684,6 +752,7 @@ export async function install(opts) {
 
   if (args.help) {
     log("Usage: node scripts/install.mjs [--yes] [--dry-run] [--no-service] [--no-skills] [--relay <url>] [--home <dir>] [--invite <token>]");
+    log("       node scripts/install.mjs --own-relay [...]   your own relay and worker on this machine (needs your Slack app)");
     log("       node scripts/install.mjs --uninstall [--dry-run]");
     log("                                [--github-app-id <id>] [--github-app-key <file.pem>]");
     return 0;
@@ -853,12 +922,31 @@ export async function install(opts) {
   for (const r of rows) log(`  ${r.name.padEnd(width)}  ${r.status.padEnd(10)}  ${r.note}`);
   for (const w of warnings) log(`  warning: ${w}`);
   log(`  ${jiraLine}`);
-  // The relay this worker pairs with: from --relay (an invite carries it), else the one already set.
-  // There's no default: an invite or the admin gives it.
-  const knownRelay = args.relay ?? currentSetting(envFile, "RELAY_URL");
+  // Your own relay (--own-relay): set up by this installer, so a re-run (an update) keeps it, and
+  // the worker pairs with it on this machine. A relay this installer didn't set up is left alone.
+  const relayHome = relayDir(home);
+  const relayMarked = fs.existsSync(path.join(relayHome, RELAY_MARK));
+  const ownRelay = args.ownRelay || relayMarked;
+  if (relayMarked && args.relay)
+    problems.push(
+      `this machine runs its own relay (set up by this installer), so it can't pair with ${args.relay} too. Uninstall first to join another relay.`,
+    );
+  if (args.ownRelay && !relayMarked) {
+    const relaySvc = servicePaths(platform, home, "relay").file;
+    // A relay that has run keeps its database here; a .env alone may be one filled in for this run.
+    const theirs = [relaySvc, path.join(relayHome, "relay.db")].filter((p) => fs.existsSync(p));
+    if (theirs.length)
+      problems.push(
+        `a relay this installer didn't set up is already here (${theirs.join(", ")}). To pair with it, leave out --own-relay and add --relay <its address>; to replace it, move those away first.`,
+      );
+  }
+  const ownRelayUrl = `ws://127.0.0.1:${Number(currentSetting(path.join(relayHome, ".env"), "RELAY_PORT")) || DEFAULT_RELAY_PORT}`;
+  // The relay this worker pairs with: your own, else from --relay (an invite carries it), else the
+  // one already set. There's no default: an invite or the admin gives it.
+  const knownRelay = ownRelay ? ownRelayUrl : (args.relay ?? currentSetting(envFile, "RELAY_URL"));
   if (!knownRelay && !ask) {
     problems.push(
-      `which relay to pair with. Run the command from your invite as it is, or add --relay <address> (your admin has it). Setting ${brand.name} up for yourself or a team? See ${GUIDE_URL}`,
+      `which relay to pair with. Run the command from your invite as it is, or add --relay <address> (your admin has it). Setting ${brand.name} up for yourself? Add --own-relay. See ${GUIDE_URL}`,
     );
   }
   if (problems.length > 0) {
@@ -980,8 +1068,31 @@ export async function install(opts) {
   // (On Linux the `t3 serve` service this installer writes turns it off itself.)
   if (t3New && platform !== "linux") await turnOffT3Telemetry({ platform, home, workerDir, shell: opts.shell ?? process.env.SHELL ?? "", dry, act, log });
 
-  // 6. Pairing ----------------------------------------------------------------------------------
-  log("\n6. Pairing with Slack");
+  // 6. Relay ------------------------------------------------------------------------------------
+  // Your own relay starts before pairing: the worker pairs through it.
+  if (ownRelay) {
+    log("\n6. Setting up your relay");
+    const up = await setUpOwnRelay({
+      home,
+      platform,
+      appDir,
+      nodePath,
+      dry,
+      uid: opts.uid,
+      act,
+      exec,
+      log,
+      write,
+      secret: !args.yes && (opts.interactive ?? false) && opts.secret,
+      fetch: /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch),
+      sleep,
+      portFree: opts.portFree ?? portFree,
+    });
+    if (!up) return 1;
+  } else log(`\n6. Relay: ${relayUrl}`);
+
+  // 7. Pairing ----------------------------------------------------------------------------------
+  log("\n7. Pairing with Slack");
   // The Node running this, which may be one the bootstrap installed just for this app.
   const pairCmd = `"${nodePath}" "${path.join(appDir, "src", "index.ts")}" --pair`;
   // A re-run (an update) is usually already paired. Pairing again would open a second connection
@@ -1009,32 +1120,22 @@ export async function install(opts) {
     return 1;
   }
 
-  // 7. Service ----------------------------------------------------------------------------------
+  // 8. Service ----------------------------------------------------------------------------------
   const svc = servicePaths(platform, home);
   if (args.noService) {
-    log("\n7. Background service: skipped (--no-service)");
+    log(`\n8. Background service: skipped (--no-service)${ownRelay ? "; your relay's service is set up all the same, as pairing needs it" : ""}`);
   } else {
-    log("\n7. Setting up the background service");
+    log("\n8. Setting up the background service");
     const svcOpts = { nodePath, appDir, home };
     if (platform === "darwin") {
       const uid = opts.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
       const target = `gui/${uid}/${SERVICE_LABEL}`;
       write(svc.file, launchdPlist(svcOpts));
       if (!dry) fs.mkdirSync(path.dirname(svc.log), { recursive: true });
-      const loaded = dry ? { code: 1 } : await exec("launchctl", ["print", target], { stdio: "pipe" });
       if (dry) log(`  [dry-run] would stop the old service first if loaded: launchctl bootout ${target}`);
-      else if (loaded.code === 0) {
-        await act("launchctl", ["bootout", target]);
-        // bootout returns before launchd has let go of the old worker (it finishes what it's doing
-        // first), and bootstrap fails with "5: Input/output error" until it has. Wait up to 30 s.
-        for (let i = 0; i < 60 && (await exec("launchctl", ["print", target], { stdio: "pipe" })).code === 0; i++) await sleep(500);
-      }
-      let res = await act("launchctl", ["bootstrap", `gui/${uid}`, svc.file]);
-      // Still "5" now and then right after the old one goes: a few more tries, a second apart.
-      for (let i = 0; i < 3 && !dry && res.code === 5; i++) {
-        await sleep(1000);
-        res = await act("launchctl", ["bootstrap", `gui/${uid}`, svc.file]);
-      }
+      // The old worker finishes what it's doing first; launchdStop waits for it.
+      await launchdStop({ target, dry, exec, act, sleep });
+      const res = await launchdStart({ uid, file: svc.file, dry, act, sleep });
       if (res.code !== 0) return failService(log, `launchctl bootstrap failed (exit ${res.code}). ${res.stderr}`.trim());
     } else if (platform === "win32") {
       write(svc.file, windowsCmd(svcOpts));
@@ -1065,7 +1166,7 @@ export async function install(opts) {
     }
   }
 
-  // 8. Summary ----------------------------------------------------------------------------------
+  // 9. Summary ----------------------------------------------------------------------------------
   log(`\nDone${dry ? " (dry run, nothing was changed)" : ""}.`);
   log(`  Settings: ${envFile}`);
   if (!args.noService) {
@@ -1076,6 +1177,14 @@ export async function install(opts) {
   }
   log(`  Re-pair:  ${withEnvFile(platform, envFile, pairCmd)}`);
   log(`  Uninstall: "${nodePath}" "${path.join(appDir, "scripts", "install.mjs")}" --uninstall`);
+  if (ownRelay) {
+    const relayLog = servicePaths(platform, home, "relay").log;
+    log(`\nYour relay runs on this machine.`);
+    log(`  Settings: ${path.join(relayHome, ".env")}`);
+    log(`  Logs:     ${relayLog}`);
+    log(`  Admin:    ${relayAdminCommand(platform, nodePath, appDir, home)} list   (or allow / invite / revoke <member ID>)`);
+    log(`  It listens on this machine only, so it's yours alone. To add teammates, see "Adding teammates" in ${GUIDE_URL}`);
+  }
   return 0;
 }
 
@@ -1272,7 +1381,9 @@ const OLD_TELEMETRY_BLOCK = new RegExp(
  * Undoes the install: stops and removes the worker's service (and, on Linux, the T3 service this
  * installer set up, and lingering if it turned that on), removes the telemetry block older
  * installers put in shell startup files, then deletes the worker's home (settings, key, app, its
- * own Node and T3). It leaves the person's own things alone: their workspace folder (with the
+ * own Node and T3). A relay this installer set up (--own-relay) goes too: its service and its home
+ * (the Slack app's tokens and who's paired). It leaves the person's own things alone: a relay it
+ * didn't set up, the Slack app, their workspace folder (with the
  * worker's database and its `.<slug>` folder there, if the workspace is outside the home), the
  * skills (other agents may use them), Claude Code, gh and the rest.
  * @param {{ platform: string, home: string, uid?: number, dry: boolean, log: (line: string) => void,
@@ -1285,6 +1396,9 @@ export async function uninstall(o) {
   const workerDir = path.join(home, `.${SLUG}`);
   const workspace = currentWorkspace(path.join(workerDir, ".env"));
   const svc = servicePaths(platform, home);
+  // The relay goes too, but only one this installer set up (--own-relay); one run by hand stays.
+  const relayHome = relayDir(home);
+  const ownRelay = fs.existsSync(path.join(relayHome, RELAY_MARK));
   let failed = false;
   const remove = (/** @type {string} */ p) => {
     if (!fs.existsSync(p)) return;
@@ -1303,29 +1417,37 @@ export async function uninstall(o) {
   if (platform === "darwin") {
     const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
     const target = `gui/${uid}/${SERVICE_LABEL}`;
-    await act("launchctl", ["bootout", target], { stdio: "pipe" });
-    // bootout returns before the worker has exited; wait (up to 30 s) so it isn't still writing to the folder.
-    for (let i = 0; i < 60 && !dry && (await o.exec("launchctl", ["print", target], { stdio: "pipe" })).code === 0; i++) await (o.sleep ?? sleepMs)(500);
+    const targets = [target, ...(ownRelay ? [`gui/${uid}/${RELAY_SERVICE_LABEL}`] : [])];
+    for (const t of targets) {
+      await act("launchctl", ["bootout", t], { stdio: "pipe" });
+      // bootout returns before the process has exited; wait (up to 30 s) so it isn't still writing to the folder.
+      for (let i = 0; i < 60 && !dry && (await o.exec("launchctl", ["print", t], { stdio: "pipe" })).code === 0; i++) await (o.sleep ?? sleepMs)(500);
+    }
     remove(svc.file);
+    if (ownRelay) remove(servicePaths(platform, home, "relay").file);
   } else if (platform === "win32") {
-    await act("schtasks", ["/End", "/TN", TASK_NAME], { stdio: "pipe" });
-    await act("schtasks", ["/Delete", "/TN", TASK_NAME, "/F"], { stdio: "pipe" });
+    for (const task of [TASK_NAME, ...(ownRelay ? [RELAY_TASK_NAME] : [])]) {
+      await act("schtasks", ["/End", "/TN", task], { stdio: "pipe" });
+      await act("schtasks", ["/Delete", "/TN", task, "/F"], { stdio: "pipe" });
+    }
     if (fs.existsSync(path.join(workerDir, TELEMETRY_SET_MARK)))
       await act("reg", ["delete", "HKCU\\Environment", "/v", "T3CODE_TELEMETRY_ENABLED", "/f"], { stdio: "pipe" });
-    // Ending the task can leave the worker's node.exe running, holding its files open; stop it by name.
+    // Ending a task can leave its node.exe running, holding files open; stop the worker's (and the
+    // relay's, which runs from the same app folder) by what they run.
     const worker = `*\\.${SLUG}\\app\\src\\index.ts*`;
+    const relay = `*\\.${SLUG}\\app\\src\\relay\\main.ts*`;
     await act(
       "powershell",
       [
         "-NoProfile",
         "-Command",
-        `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '${worker}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`,
+        `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '${worker}' -or $_.CommandLine -like '${relay}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`,
       ],
       { stdio: "pipe" },
     );
   } else {
     const units = path.join(home, ".config", "systemd", "user");
-    for (const unit of [`${SLUG}.service`, T3_SERVICE]) {
+    for (const unit of [`${SLUG}.service`, T3_SERVICE, ...(ownRelay ? [RELAY_UNIT] : [])]) {
       if (!fs.existsSync(path.join(units, unit))) continue;
       await act("systemctl", ["--user", "disable", "--now", unit], { stdio: "pipe" });
       remove(path.join(units, unit));
@@ -1350,6 +1472,8 @@ export async function uninstall(o) {
   }
 
   remove(workerDir);
+  // Its settings (the Slack app's tokens) and database (who's paired) go with it.
+  if (ownRelay) remove(relayHome);
   log(`\n${failed ? "Done, except what's listed above" : "Done"}${dry ? " (dry run, nothing was changed)" : ""}.`);
   const ws = workspace && expandHome(workspace, home);
   if (ws && !(ws === workerDir || ws.startsWith(workerDir + path.sep))) {
@@ -1358,7 +1482,9 @@ export async function uninstall(o) {
   log(
     `  Left in place: the skills (your agents may use them), Claude Code, gh and your other tools, and T3 Code unless it was the one the installer set up in ${workerDir}.`,
   );
-  log(`  This machine's pairing stops working with its key gone; your admin can remove you: pnpm relay revoke <your Slack member ID>.`);
+  if (ownRelay) log("  Left in place: your Slack app (delete it at https://api.slack.com/apps if you like).");
+  else log(`  This machine's pairing stops working with its key gone; your admin can remove you: pnpm relay revoke <your Slack member ID>.`);
+  if (!ownRelay && fs.existsSync(relayHome)) log(`  Left in place: the relay in ${relayHome} (this installer didn't set it up).`);
   return failed ? 1 : 0;
 }
 
@@ -1571,6 +1697,330 @@ function warn(/** @type {(line: string) => void} */ log, /** @type {string} */ m
 }
 
 // ---------------------------------------------------------------------------------------------
+// Your own relay (--own-relay): the relay and this worker on one machine
+// ---------------------------------------------------------------------------------------------
+
+/** The relay settings the installer writes; any other line in the relay's .env is kept. */
+export const RELAY_MANAGED = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "RELAY_ADMIN_SLACK_ID", "RELAY_PORT", "RELAY_PUBLIC_URL"];
+/** What each value the relay needs looks like, and where to find it. */
+export const RELAY_VALUES = [
+  { key: "SLACK_BOT_TOKEN", re: /^xoxb-[\w-]+$/, ask: "Bot User OAuth Token (xoxb-…, OAuth & Permissions)" },
+  { key: "SLACK_APP_TOKEN", re: /^xapp-[\w-]+$/, ask: "App-Level Token (xapp-…, Basic Information → App-Level Tokens)" },
+  { key: "RELAY_ADMIN_SLACK_ID", re: /^[UW][A-Z0-9]{6,}$/, ask: "Your Slack member ID (U…, your profile → ⋮ → Copy member ID)" },
+];
+
+/**
+ * The link that opens Slack's "Create an app" page with the app's manifest already filled in
+ * (Slack's documented `?new_app=1&manifest_yaml=` link). Comments and blank lines are dropped:
+ * they'd only make the link longer.
+ * @param {string} manifestYaml slack-manifest.yaml
+ */
+export function slackAppLink(manifestYaml) {
+  const yaml = manifestYaml
+    .split(/\r?\n/)
+    .filter((l) => l.trim() && !/^\s*#/.test(l))
+    .map((l) => l.replace(/\s+#.*$/, ""))
+    .join("\n");
+  return `https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(`${yaml}\n`)}`;
+}
+
+/**
+ * The steps for making the Slack app, printed when the relay's tokens are missing.
+ * @param {string} link from slackAppLink
+ * @returns {string[]}
+ */
+export function slackAppSteps(link) {
+  return [
+    "  Your relay needs a Slack app. Making one takes about two minutes:",
+    `  1. Open this link, pick your workspace and click Create (the settings are filled in):`,
+    `     ${link}`,
+    "  2. Install App → Install to Workspace → Allow. Copy the Bot User OAuth Token (xoxb-…).",
+    "  3. Basic Information → App-Level Tokens → Generate Token and Scopes: any name, add the",
+    "     connections:write scope, Generate. Copy the token (xapp-…).",
+    "  4. In Slack, open your profile → ⋮ → Copy member ID (U…).",
+    "  (Optional: Basic Information → Display Information, to give the bot an icon.)",
+    "  If your workspace needs an admin to approve new apps, Slack asks them first.",
+  ];
+}
+
+/**
+ * Contents of the relay's .env. It holds the Slack app's tokens, so it's written owner-only.
+ * RELAY_PUBLIC_URL (the address invites carry) keeps a value set by hand, e.g. a tunnel's.
+ * @param {{ values: Record<string, string>, port: number, publicUrl?: string, kept?: string[] }} o
+ */
+export function relayEnvContent({ values, port, publicUrl, kept = [] }) {
+  return [
+    "# Written by scripts/install.mjs for the relay on this machine (--own-relay). Holds the Slack",
+    "# app's tokens: keep it private. Re-run the installer after changing them.",
+    `SLACK_BOT_TOKEN=${values.SLACK_BOT_TOKEN ?? ""}`,
+    `SLACK_APP_TOKEN=${values.SLACK_APP_TOKEN ?? ""}`,
+    `RELAY_ADMIN_SLACK_ID=${values.RELAY_ADMIN_SLACK_ID ?? ""}`,
+    `RELAY_PORT=${port}`,
+    "# The address invites give teammates. This machine's own address works only for this machine:",
+    "# to add teammates, put the relay behind a tunnel and set its public address here (docs/INSTALL.md).",
+    `RELAY_PUBLIC_URL=${publicUrl || `ws://127.0.0.1:${port}`}`,
+    ...(kept.length ? ["", "# Kept from the previous file:", ...kept] : []),
+    "",
+  ].join("\n");
+}
+
+/**
+ * Asks Slack whether the relay's values work: the bot token (auth.test), the app token (it opens a
+ * Socket Mode connection the way the relay will) and the admin's member ID (a person in the same
+ * workspace). Network failures are reported, not thrown.
+ * @param {{ values: Record<string, string>, fetch: typeof globalThis.fetch }} o
+ * @returns {Promise<{ ok: boolean, problems: Array<{ key: string, why: string }>, bot?: string, team?: string }>}
+ */
+export async function checkSlackApp({ values, fetch }) {
+  /** @type {Array<{ key: string, why: string }>} */
+  const problems = [];
+  const call = async (/** @type {string} */ method, /** @type {string} */ token, /** @type {Record<string, string>} */ params = {}) => {
+    try {
+      const res = await fetch(`https://slack.com/api/${method}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(params).toString(),
+        signal: AbortSignal.timeout(15_000),
+      });
+      return /** @type {Record<string, any>} */ (await res.json());
+    } catch (err) {
+      return { ok: false, error: `couldn't reach Slack (${/** @type {Error} */ (err).message})` };
+    }
+  };
+  for (const v of RELAY_VALUES) if (!v.re.test(values[v.key] ?? "")) problems.push({ key: v.key, why: `that doesn't look like a ${v.ask}` });
+  if (problems.length) return { ok: false, problems };
+  const auth = await call("auth.test", values.SLACK_BOT_TOKEN);
+  if (!auth.ok) problems.push({ key: "SLACK_BOT_TOKEN", why: `Slack turned the bot token down: ${auth.error}` });
+  const socket = await call("apps.connections.open", values.SLACK_APP_TOKEN);
+  if (!socket.ok)
+    problems.push({
+      key: "SLACK_APP_TOKEN",
+      why: `Slack turned the app token down: ${socket.error}${socket.error === "missing_scope" ? " (it needs the connections:write scope)" : ""}`,
+    });
+  if (auth.ok) {
+    const who = await call("users.info", values.SLACK_BOT_TOKEN, { user: values.RELAY_ADMIN_SLACK_ID });
+    if (!who.ok) problems.push({ key: "RELAY_ADMIN_SLACK_ID", why: `no one with that member ID in ${auth.team ?? "this app's workspace"} (${who.error})` });
+    else if (who.user?.is_bot || who.user?.deleted)
+      problems.push({ key: "RELAY_ADMIN_SLACK_ID", why: "that member ID isn't a person's (it's a bot or a deactivated account)" });
+  }
+  return { ok: problems.length === 0, problems, bot: auth.user, team: auth.team };
+}
+
+/**
+ * Whether a TCP port on 127.0.0.1 is free to listen on.
+ * @param {number} port
+ * @returns {Promise<boolean>}
+ */
+export function portFree(port) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once("error", () => resolve(false));
+    server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+  });
+}
+
+/**
+ * Sets up the relay on this machine (--own-relay), before the worker pairs with it:
+ * 1. Its values: kept from <relay home>/.env, else asked at a terminal, hidden, after the steps for
+ *    making the Slack app. Without a terminal (an agent, --yes) it writes the file with the missing
+ *    values blank and stops: the person fills them in and runs the installer again. Tokens are
+ *    never taken from flags or the shell, which would leave them in shell history or an agent's chat.
+ * 2. Slack checks them (checkSlackApp); a terminal gets up to three tries.
+ * 3. <relay home>/.env (owner-only, no backup copies of the tokens) and the mark that says this
+ *    installer set the relay up.
+ * 4. Its service (launchd, systemd user unit, or a logon task), restarted on the current code, once
+ *    its port is free; then it waits for the relay's /ready.
+ * @param {{ home: string, platform: string, appDir: string, nodePath: string, dry: boolean, uid?: number,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   log: (line: string) => void, write: (file: string, content: string, mode?: number) => void,
+ *   secret?: false | ((question: string) => Promise<string>), fetch: typeof globalThis.fetch,
+ *   sleep: (ms: number) => Promise<void>, portFree: (port: number) => Promise<boolean> }} o
+ * @returns {Promise<boolean>} whether the relay is up
+ */
+async function setUpOwnRelay(o) {
+  const { home, platform, dry, log } = o;
+  const dir = relayDir(home);
+  const envFile = path.join(dir, ".env");
+  const old = fs.existsSync(envFile) ? parseEnv(fs.readFileSync(envFile, "utf8")) : {};
+  /** @type {Record<string, string>} */
+  const values = Object.fromEntries(RELAY_VALUES.map((v) => [v.key, String(old[v.key] ?? "").trim()]));
+  const port = Number(old.RELAY_PORT) || DEFAULT_RELAY_PORT;
+  const kept = fs.existsSync(envFile)
+    ? fs
+        .readFileSync(envFile, "utf8")
+        .split(/\r?\n/)
+        .filter((line) => {
+          const key = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line)?.[1];
+          return !!key && !RELAY_MANAGED.includes(key);
+        })
+    : [];
+  const save = () => {
+    const content = relayEnvContent({ values, port, publicUrl: String(old.RELAY_PUBLIC_URL ?? "").trim() || undefined, kept });
+    if (dry) return log(`  [dry-run] would write ${envFile} (owner-only)`);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (platform !== "win32") fs.chmodSync(dir, 0o700);
+    fs.writeFileSync(path.join(dir, RELAY_MARK), "");
+    if (fs.existsSync(envFile) && fs.readFileSync(envFile, "utf8") === content) return;
+    fs.writeFileSync(envFile, content, { mode: 0o600 });
+    if (platform !== "win32") fs.chmodSync(envFile, 0o600);
+    log(`  wrote ${envFile}`);
+  };
+  /** Asks for one value, hidden, until it looks right (three tries). */
+  const askFor = async (/** @type {typeof RELAY_VALUES[number]} */ v) => {
+    if (!o.secret) return "";
+    for (let tries = 0; tries < 3; tries++) {
+      const answer = (await o.secret(v.ask)).trim();
+      if (v.re.test(answer)) return answer;
+      log(`  That doesn't look like a ${v.ask}.`);
+    }
+    return "";
+  };
+
+  const missing = RELAY_VALUES.filter((v) => !values[v.key]);
+  if (missing.length) {
+    const manifest = path.join(o.appDir, "slack-manifest.yaml");
+    for (const line of slackAppSteps(fs.existsSync(manifest) ? slackAppLink(fs.readFileSync(manifest, "utf8")) : "https://api.slack.com/apps")) log(line);
+    if (dry) log(`  [dry-run] would ask for: ${missing.map((v) => v.key).join(", ")}`);
+    else if (!o.secret) {
+      save();
+      log(`\nPut those values in ${envFile} (${missing.map((v) => v.key).join(", ")}),`);
+      log("then run the installer again. (They're asked for only at a terminal, so they never end up in a chat or your shell history.)");
+      return false;
+    } else for (const v of missing) values[v.key] = await askFor(v);
+  }
+  if (dry) {
+    log("  [dry-run] would check the Slack app's tokens with Slack");
+    save();
+  } else {
+    for (let round = 0; ; round++) {
+      const checked = await checkSlackApp({ values, fetch: o.fetch });
+      if (checked.ok) {
+        log(`  Slack app checked: @${checked.bot} in ${checked.team}`);
+        break;
+      }
+      for (const p of checked.problems) log(`  ${p.key}: ${p.why}`);
+      if (!o.secret || round >= 2) {
+        save();
+        log(`\nFix ${[...new Set(checked.problems.map((p) => p.key))].join(", ")} in ${envFile}, then run the installer again.`);
+        return false;
+      }
+      for (const key of new Set(checked.problems.map((p) => p.key))) {
+        const v = /** @type {typeof RELAY_VALUES[number]} */ (RELAY_VALUES.find((x) => x.key === key));
+        values[key] = await askFor(v);
+      }
+    }
+    save();
+  }
+
+  // The service. Our own relay is stopped first, so a re-run doesn't find its port taken by itself.
+  const svc = servicePaths(platform, home, "relay");
+  const svcOpts = { nodePath: o.nodePath, appDir: o.appDir, home, role: /** @type {const} */ ("relay") };
+  const portCheck = async () => {
+    if (dry || (await o.portFree(port))) return true;
+    log(`\nPort ${port} is already in use by another program. Set RELAY_PORT in ${envFile} to a free port, then run the installer again.`);
+    return false;
+  };
+  if (platform === "darwin") {
+    const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+    await launchdStop({ target: `gui/${uid}/${RELAY_SERVICE_LABEL}`, dry, exec: o.exec, act: o.act, sleep: o.sleep });
+    if (!(await portCheck())) return false;
+    o.write(svc.file, launchdPlist(svcOpts));
+    if (!dry) fs.mkdirSync(path.dirname(svc.log), { recursive: true });
+    const res = await launchdStart({ uid, file: svc.file, dry, act: o.act, sleep: o.sleep });
+    if (res.code !== 0) return relayFailed(log, `launchctl bootstrap failed (exit ${res.code}). ${res.stderr}`.trim(), svc.log);
+  } else if (platform === "win32") {
+    await o.act("schtasks", ["/End", "/TN", RELAY_TASK_NAME], { stdio: "pipe" });
+    if (!(await portCheck())) return false;
+    o.write(svc.file, windowsCmd(svcOpts));
+    const xmlFile = path.join(dir, `${SLUG}-relay-task.xml`);
+    const user = process.env.USERNAME ? `${process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\` : ""}${process.env.USERNAME}` : undefined;
+    if (dry) log(`  [dry-run] would write ${xmlFile}`);
+    else fs.writeFileSync(xmlFile, Buffer.from(`﻿${windowsTaskXml({ launcher: svc.file, user, what: `${brand.name} relay` })}`, "utf16le"));
+    const created = await o.act("schtasks", ["/Create", "/TN", RELAY_TASK_NAME, "/XML", xmlFile, "/F"]);
+    if (created.code !== 0) return relayFailed(log, `schtasks /Create failed (exit ${created.code}). ${created.stderr}`.trim(), svc.log);
+    const started = await o.act("schtasks", ["/Run", "/TN", RELAY_TASK_NAME]);
+    if (started.code !== 0) return relayFailed(log, `schtasks /Run failed (exit ${started.code}). ${started.stderr}`.trim(), svc.log);
+  } else {
+    o.write(svc.file, systemdUnit(svcOpts));
+    await o.act("systemctl", ["--user", "daemon-reload"]);
+    await o.act("systemctl", ["--user", "stop", RELAY_UNIT], { stdio: "pipe" });
+    if (!(await portCheck())) return false;
+    for (const step of [
+      ["enable", RELAY_UNIT],
+      ["restart", RELAY_UNIT],
+    ]) {
+      const r = await o.act("systemctl", ["--user", ...step]);
+      if (r.code !== 0) return relayFailed(log, `systemctl --user ${step.join(" ")} failed (exit ${r.code}). ${r.stderr}`.trim(), svc.log);
+    }
+    // Keep it running while logged out (as the worker's step does, which --no-service skips).
+    const linger = await enableLinger({ workerDir: path.join(home, `.${SLUG}`), dry, exec: o.exec, act: o.act });
+    if (linger.code !== 0) log("  To keep the relay running when you're logged out, run once: sudo loginctl enable-linger $USER");
+  }
+  if (dry) return true;
+
+  // Up once it's connected to Slack: /ready says so (the worker pairs through it next).
+  log("  waiting for the relay to connect to Slack");
+  for (let i = 0; i < 90; i++) {
+    try {
+      const res = await o.fetch(`http://127.0.0.1:${port}/ready`, { signal: AbortSignal.timeout(2_000) });
+      if (res.ok && (await res.json())?.ready) {
+        log(`  your relay is up on 127.0.0.1:${port}`);
+        return true;
+      }
+    } catch {
+      // Not listening yet.
+    }
+    await o.sleep(1000);
+  }
+  return relayFailed(log, "The relay didn't connect to Slack within 90 seconds.", svc.log);
+}
+
+/** Prints why the relay didn't start, and where its log is; returns false. */
+function relayFailed(/** @type {(line: string) => void} */ log, /** @type {string} */ message, /** @type {string} */ logWhere) {
+  log(`\n${message}`);
+  log(`See the relay's log: ${logWhere}. Fix the cause, then run the installer again.`);
+  return false;
+}
+
+/**
+ * macOS: stops a launchd service if it's loaded, and waits (up to 30 s) until launchd has let go of
+ * it: bootout returns first, and bootstrap fails with "5: Input/output error" until then.
+ * @param {{ target: string, dry: boolean,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, sleep: (ms: number) => Promise<void> }} o
+ */
+async function launchdStop(o) {
+  if (o.dry) return;
+  if ((await o.exec("launchctl", ["print", o.target], { stdio: "pipe" })).code !== 0) return;
+  await o.act("launchctl", ["bootout", o.target]);
+  for (let i = 0; i < 60 && (await o.exec("launchctl", ["print", o.target], { stdio: "pipe" })).code === 0; i++) await o.sleep(500);
+}
+
+/**
+ * macOS: loads a launchd service from its plist, trying again a few times while launchd still
+ * says 5 (it can, right after the old one goes).
+ * @param {{ uid: number, file: string, dry: boolean,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, sleep: (ms: number) => Promise<void> }} o
+ * @returns {Promise<RunResult>}
+ */
+async function launchdStart(o) {
+  let res = await o.act("launchctl", ["bootstrap", `gui/${o.uid}`, o.file]);
+  for (let i = 0; i < 3 && !o.dry && res.code === 5; i++) {
+    await o.sleep(1000);
+    res = await o.act("launchctl", ["bootstrap", `gui/${o.uid}`, o.file]);
+  }
+  return res;
+}
+
+/** The relay's admin command line (allow, invite, list…), with its settings file. */
+export function relayAdminCommand(/** @type {string} */ platform, /** @type {string} */ nodePath, /** @type {string} */ appDir, /** @type {string} */ home) {
+  const envFile = path.join(relayDir(home), ".env");
+  const cmd = `"${nodePath}" "${path.join(appDir, "src", "relay", "main.ts")}"`;
+  return platform === "win32" ? `$env:RELAY_ENV_FILE="${envFile}"; & ${cmd}` : `RELAY_ENV_FILE="${envFile}" ${cmd}`;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Real side effects (used only when the script is run directly)
 // ---------------------------------------------------------------------------------------------
 
@@ -1621,6 +2071,31 @@ async function realPrompt(question, fallback) {
   }
 }
 
+/**
+ * Asks a question without showing the answer (a token being pasted). Echo is dropped while the
+ * answer is typed, then the line ends.
+ * @param {string} question
+ */
+async function realSecret(question) {
+  let muted = false;
+  const output = new Writable({
+    write(chunk, _enc, done) {
+      if (!muted) process.stdout.write(chunk);
+      done();
+    },
+  });
+  const rl = readline.createInterface({ input: process.stdin, output, terminal: true });
+  try {
+    process.stdout.write(`  ${question} (hidden): `);
+    muted = true;
+    return (await rl.question("")).trim();
+  } finally {
+    muted = false;
+    process.stdout.write("\n");
+    rl.close();
+  }
+}
+
 /** True when this file is the script node was asked to run (symlinks resolved, e.g. macOS /tmp). */
 function isMain() {
   try {
@@ -1637,6 +2112,7 @@ if (isMain()) {
     argv: process.argv.slice(2),
     run: realRun,
     prompt: realPrompt,
+    secret: realSecret,
     interactive: Boolean(process.stdin.isTTY),
     nodePath: process.execPath,
     nodeVersion: process.versions.node,
