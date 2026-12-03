@@ -1,0 +1,3 @@
+# Fake Slack app tokens in test fixtures (feat/own-relay), not real secrets.
+806ab4362d28dd3047441019f606a44c736eeb80:test/install.test.ts:slack-app-token:1816
+d08a3244767788e8dc08ef3c28bba4005b30900f:test/install.test.ts:slack-app-token:1479
