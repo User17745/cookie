@@ -118,8 +118,17 @@ const TRIGGER_MAX_AGE_MS = 6 * 3600_000;
 /** gh_cursor row: review requests are read from here (notifications updated since). */
 const REVIEW_CURSOR = "review-requests";
 const reviewKey = (repo: string, number: number) => `review-request:${repo.toLowerCase()}#${number}`;
+/** gh_cursor row: when review requests were first searched for (requests already there then are old). */
+const REVIEW_SEARCH_CURSOR = "review-search";
 /** gh_cursor row: when the owner's activity feed was first read. */
 const FEED_CURSOR = "feed";
+/**
+ * /cook is also read from the comment lists of the repos the owner is active in: the activity feed
+ * can lag by minutes. At most this many repos, re-listed this often, read this far back.
+ */
+const COMMENT_REPOS_MAX = 10;
+const COMMENT_REPOS_EVERY_MS = 10 * 60_000;
+const COMMENT_LOOKBACK_MS = 10 * 60_000;
 const COMMANDS = /^(pause|resume|rerun|ready)[.!]?$/i;
 /** Widget actions for GitHub buttons are "gh_" plus the command (see WIDGET_ACTIONS). */
 const ACTION_PREFIX = "gh_";
@@ -138,6 +147,9 @@ export class GithubWatcher implements SupervisorHooks {
   readonly #pings = new Map<string, string>();
   /** When each closed PR was last read for a reopen, by conversation (in memory: a restart reads each once). */
   readonly #reopenChecks = new Map<string, number>();
+  /** Repos the owner was recently active in (see #repoComments), and when they were listed. */
+  #activeRepos: string[] = [];
+  #activeReposAt = 0;
   /** "Working on it" comments that show the agent's steps already (the first step is shown at once). */
   readonly #stepsShown = new Set<number>();
 
@@ -1192,6 +1204,10 @@ export class GithubWatcher implements SupervisorHooks {
       const pr = parsePrUrl(w.prUrl);
       if (pr && (!w.state || w.state === "OPEN")) watched.set(`${pr.repo}#${pr.number}`.toLowerCase(), w.requestId);
     }
+    // The feed can lag by minutes: the comment lists of the repos the owner works in don't.
+    const since = new Date(Math.max(Date.parse(start), now - COMMENT_LOOKBACK_MS)).toISOString();
+    fresh.push(...(await this.#repoComments(viewer, since, now)));
+    fresh.sort((a, b) => a.createdAt - b.createdAt);
     // Waiting ones first (oldest first), then new ones; each comment once.
     const todo = new Map<string, GhComment>();
     for (const c of [...gstore.pending(), ...fresh]) {
@@ -1203,6 +1219,43 @@ export class GithubWatcher implements SupervisorHooks {
       if (wait && !gstore.seen(key)) gstore.pend(key, c);
       else gstore.unpend(key);
     }
+  }
+
+  /**
+   * The owner's comments updated since `since` in the repos they're active in (from their feed,
+   * re-listed every 10 minutes) and the repos of the PRs being watched. A repo that can't be read is
+   * skipped this time; the feed still covers it.
+   */
+  async #repoComments(viewer: string, since: string, now: number): Promise<GhComment[]> {
+    const { gh, gstore } = this.#d;
+    if (!gh.repoComments) return [];
+    if (gh.activeRepos && now - this.#activeReposAt >= COMMENT_REPOS_EVERY_MS) {
+      try {
+        this.#activeRepos = await gh.activeRepos(viewer);
+        this.#activeReposAt = now;
+      } catch (err) {
+        this.#d.log("listing the owner's GitHub repos failed", err);
+      }
+    }
+    const repos: string[] = [];
+    const add = (r: string) => {
+      if (repos.length < COMMENT_REPOS_MAX && !repos.some((x) => x.toLowerCase() === r.toLowerCase())) repos.push(r);
+    };
+    for (const w of gstore.watches()) {
+      const pr = parsePrUrl(w.prUrl);
+      if (pr && (!w.state || w.state === "OPEN")) add(pr.repo);
+    }
+    for (const r of this.#activeRepos) add(r);
+    const out: GhComment[] = [];
+    for (const repo of repos) {
+      try {
+        const list = await gh.repoComments(repo, since);
+        out.push(...list.filter((c) => c.author.toLowerCase() === viewer.toLowerCase()));
+      } catch (err) {
+        this.#d.log(`reading comments in ${repo} failed`, err);
+      }
+    }
+    return out;
   }
 
   /** Handles one comment of the owner's. True: not done yet, try it again next time. */
@@ -1256,23 +1309,27 @@ export class GithubWatcher implements SupervisorHooks {
     const { gh, gstore } = this.#d;
     const now = this.#d.now();
     const since = gstore.cursor(REVIEW_CURSOR);
-    let list;
+    let list: GhReviewRequest[] | null = null;
     try {
       // The first time, every request there is (read or not) counts as old.
       list = await gh.reviewRequests(since ?? null);
     } catch (err) {
       this.#d.log("reading review requests failed", err);
-      return;
     }
-    if (!since) {
+    if (list && !since) {
       gstore.markSeen(...list.map((r) => reviewKey(r.repo, r.number)));
       gstore.setCursor(REVIEW_CURSOR, new Date(now - 60_000).toISOString());
-      return;
+      list = [];
     }
-    let failed = false;
-    for (const r of list) {
+    // Requests the owner made themselves send them no notification: search finds those too.
+    const all = [...(list ?? []), ...(await this.#searchedReviewRequests(now))];
+    // Read again next time: notifications that couldn't be read (the cursor stays put).
+    let failed = list === null;
+    const tried = new Set<string>();
+    for (const r of all) {
       const key = reviewKey(r.repo, r.number);
-      if (gstore.seen(key)) continue;
+      if (tried.has(key) || gstore.seen(key)) continue;
+      tried.add(key);
       const done = await this.#autoReview(r, viewer).catch((err) => {
         this.#d.log(`starting a review of ${r.repo}#${r.number} failed`, err);
         return false;
@@ -1282,6 +1339,28 @@ export class GithubWatcher implements SupervisorHooks {
     }
     // A request that couldn't start yet is read again next time (notifications are read from here).
     if (!failed) gstore.setCursor(REVIEW_CURSOR, new Date(now - 60_000).toISOString());
+  }
+
+  /**
+   * Open PRs waiting for the owner's review, from GitHub search. The first time, they're all old (no
+   * backlog). Empty when search isn't there or fails (the notifications still count).
+   */
+  async #searchedReviewRequests(now: number): Promise<GhReviewRequest[]> {
+    const { gh, gstore } = this.#d;
+    if (!gh.requestedReviews) return [];
+    let found: GhReviewRequest[];
+    try {
+      found = await gh.requestedReviews();
+    } catch (err) {
+      this.#d.log("searching for review requests failed", err);
+      return [];
+    }
+    if (!gstore.cursor(REVIEW_SEARCH_CURSOR)) {
+      gstore.markSeen(...found.map((r) => reviewKey(r.repo, r.number)));
+      gstore.setCursor(REVIEW_SEARCH_CURSOR, new Date(now).toISOString());
+      return [];
+    }
+    return found;
   }
 
   /** Starts the review of one requested PR. False: try again later. True: handled (or skipped). */

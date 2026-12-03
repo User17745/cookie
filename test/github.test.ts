@@ -409,6 +409,57 @@ describe("GhCli", () => {
     await expect(gh.myComments("me; rm -rf", 0)).rejects.toThrow(/bad login/);
   });
 
+  it("searches open PRs waiting for the owner's review", async () => {
+    const calls: string[][] = [];
+    const gh = new GhCli("gh", async (_b, args) => {
+      calls.push(args);
+      const items = [
+        { number: 508, title: "Dev wm api", repository_url: "https://api.github.com/repos/Org/Repo" },
+        { number: 9, title: "no repo" },
+      ];
+      return { stdout: JSON.stringify({ total_count: 2, items }), stderr: "", code: 0 };
+    });
+    expect(await gh.requestedReviews()).toEqual([{ repo: "Org/Repo", number: 508, title: "Dev wm api" }]);
+    expect(calls[0]).toEqual(["api", "-X", "GET", "search/issues", "-f", "q=is:pr is:open review-requested:@me archived:false", "-f", "per_page=100"]);
+  });
+
+  it("lists the repos in the owner's feed, newest first, once each", async () => {
+    const events = [{ repo: { name: "Org/Repo" } }, { repo: { name: "org/other" } }, { repo: { name: "org/repo" } }, { repo: { name: "bad name" } }];
+    const gh = new GhCli("gh", async () => ({ stdout: JSON.stringify(events), stderr: "", code: 0 }));
+    expect(await gh.activeRepos("me")).toEqual(["Org/Repo", "org/other"]);
+    await expect(gh.activeRepos("me; rm -rf")).rejects.toThrow(/bad login/);
+  });
+
+  it("reads a repo's issue and inline comments updated since a time", async () => {
+    const calls: string[][] = [];
+    const c = (id: number, url: string, extra: Record<string, string>, m: number) => ({
+      id,
+      body: "/cook hi",
+      html_url: url,
+      user: { login: "me", type: "User" },
+      created_at: new Date(Date.UTC(2026, 11, 3, 10, m)).toISOString(),
+      node_id: `N${id}`,
+      ...extra,
+    });
+    const gh = new GhCli("gh", async (_b, args) => {
+      calls.push(args);
+      const page = args.at(-1)!.includes("issues/comments")
+        ? [c(2, "https://github.com/Org/Repo/pull/5#issuecomment-2", { issue_url: "https://api.github.com/repos/Org/Repo/issues/5" }, 2)]
+        : [c(1, "https://github.com/Org/Repo/pull/5#discussion_r1", { pull_request_url: "https://api.github.com/repos/Org/Repo/pulls/5" }, 1)];
+      return { stdout: JSON.stringify([page]), stderr: "", code: 0 };
+    });
+    const list = await gh.repoComments("Org/Repo", "2026-12-03T10:00:00.000Z");
+    expect(calls.map((a) => a.at(-1))).toEqual([
+      "repos/Org/Repo/issues/comments?since=2026-12-03T10%3A00%3A00.000Z&per_page=100&sort=updated&direction=asc",
+      "repos/Org/Repo/pulls/comments?since=2026-12-03T10%3A00%3A00.000Z&per_page=100&sort=updated&direction=asc",
+    ]);
+    expect(list.map((x) => [x.id, x.kind, x.repo, x.number, x.onPr])).toEqual([
+      [1, "review", "Org/Repo", 5, true],
+      [2, "issue", "Org/Repo", 5, true],
+    ]);
+    await expect(gh.repoComments("org/repo; rm -rf", "t")).rejects.toThrow(/bad repo/);
+  });
+
   it("resolves a review thread through GraphQL", async () => {
     const calls: string[][] = [];
     const gh = new GhCli("gh", async (_b, args) => {
@@ -469,6 +520,10 @@ function snapOf(over: Partial<PrSnapshot> = {}): PrSnapshot {
 class FakeGh implements GhPort {
   snap = snapOf();
   comments_: GhComment[] = [];
+  // Off unless a test sets them (as for a GhPort without them).
+  requestedReviews?: () => Promise<GhReviewRequest[]>;
+  activeRepos?: (login: string) => Promise<string[]>;
+  repoComments?: (repo: string, since: string) => Promise<GhComment[]>;
   posted: Array<{ repo: string; number: number; body: string }> = [];
   replies: Array<{ commentId: number; body: string }> = [];
   reactions: number[] = [];
@@ -2150,6 +2205,200 @@ describe("GithubWatcher", () => {
       runs.submitNew = submit;
       await auto().poll();
       expect(runs.news).toHaveLength(2);
+    });
+  });
+
+  describe("review requests found by search (the owner's own requests send no notification)", () => {
+    const auto = () =>
+      new GithubWatcher({
+        gh,
+        gstore,
+        store,
+        runs,
+        slack,
+        settings: { bots: BOTS, autoReview: true, maxRounds: 2, maxCiFixes: 2 },
+        ownerId: () => "U1",
+        now: () => now,
+        log: () => {},
+      });
+    const req = (number: number, repo = "acme/api"): GhReviewRequest => ({ repo, number, title: `PR ${number}` });
+    const prOf = (number: number, repo = "acme/api") => ({
+      isPr: true,
+      url: `https://github.com/${repo}/pull/${number}`,
+      author: "teammate",
+      title: `PR ${number}`,
+    });
+    let searched: GhReviewRequest[];
+    let searches: number;
+
+    beforeEach(() => {
+      searched = [];
+      searches = 0;
+      gh.requestedReviews = async () => {
+        searches++;
+        return searched;
+      };
+    });
+
+    it("leaves what's waiting the first time alone, then reviews a request found only by search, once", async () => {
+      w = auto();
+      searched = [req(1)]; // backlog
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+      // The owner requests their own review: no notification, but search has it.
+      gh.issueOver = prOf(2);
+      searched = [req(1), req(2)];
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+      expect(slack.posts.at(-1)!.text).toContain("acme/api#2");
+      // Then a notification for the same PR as well, and search still has it: no second review.
+      gh.reviewRequests_ = [req(2)];
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+      expect(searches).toBe(3);
+    });
+
+    it("a request in both the notifications and the search is reviewed once", async () => {
+      w = auto();
+      await w.poll();
+      gh.issueOver = prOf(3);
+      gh.reviewRequests_ = [req(3)];
+      searched = [req(3)];
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+    });
+
+    it("search failing leaves the notifications working", async () => {
+      w = auto();
+      await w.poll();
+      gh.requestedReviews = async () => {
+        throw new Error("HTTP 403 secondary rate limit");
+      };
+      gh.issueOver = prOf(4);
+      gh.reviewRequests_ = [req(4)];
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+    });
+
+    it("notifications failing leaves search working, and they're read from the same time next time", async () => {
+      w = auto();
+      await w.poll();
+      minutes(1);
+      await w.poll();
+      const cursor = gh.reviewSince.at(-1);
+      const reviewRequests = gh.reviewRequests.bind(gh);
+      gh.reviewRequests = async () => {
+        throw new Error("HTTP 502");
+      };
+      gh.issueOver = prOf(5);
+      searched = [req(5)];
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+      gh.reviewRequests = reviewRequests;
+      minutes(1);
+      await w.poll();
+      expect(gh.reviewSince.at(-1)).toBe(new Date(Date.parse(cursor!) + 60_000).toISOString());
+    });
+
+    it("the owner's own PR isn't reviewed", async () => {
+      w = auto();
+      await w.poll();
+      gh.issueOver = { ...prOf(6), author: "owner-gh" };
+      searched = [req(6)];
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+    });
+  });
+
+  describe("/cook from the repos' comment lists (the feed can lag)", () => {
+    const comment = (over: Partial<GhComment> = {}): GhComment => ({
+      id: 701,
+      kind: "issue",
+      author: "owner-gh",
+      authorType: "User",
+      body: "/cook please review this PR",
+      url: "https://github.com/acme/app/pull/8#issuecomment-701",
+      repo: "acme/app",
+      number: 8,
+      onPr: true,
+      createdAt: now,
+      updatedAt: now,
+      nodeId: "IC_701",
+      ...over,
+    });
+    let inRepo: Map<string, GhComment[]>;
+    let read: Array<{ repo: string; since: string }>;
+    let listed: number;
+
+    beforeEach(() => {
+      inRepo = new Map();
+      read = [];
+      listed = 0;
+      gh.activeRepos = async () => {
+        listed++;
+        return ["acme/app", "acme/other"];
+      };
+      gh.repoComments = async (repo, since) => {
+        read.push({ repo, since });
+        return inRepo.get(repo) ?? [];
+      };
+    });
+
+    it("picks up a /cook that isn't in the feed yet, and once the feed has it, doesn't start it again", async () => {
+      w = make();
+      await w.poll();
+      minutes(1);
+      inRepo.set("acme/app", [comment()]);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+      expect(runs.news[0]!.messages[0]).toContain("please review this PR");
+      // The feed catches up.
+      gh.comments_ = [comment()];
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+    });
+
+    it("reads only the last 10 minutes, ignores other people's comments, and lists repos every 10 minutes", async () => {
+      w = make();
+      await w.poll();
+      expect(read.map((r) => r.repo)).toEqual(["acme/app", "acme/other"]);
+      expect(read[0]!.since).toBe(new Date(Math.max(now - 60_000, now - 10 * 60_000)).toISOString());
+      minutes(30);
+      inRepo.set("acme/app", [comment({ author: "teammate", id: 702, nodeId: "IC_702" })]);
+      await w.poll();
+      expect(read.at(-1)!.since).toBe(new Date(now - 10 * 60_000).toISOString());
+      expect(runs.news).toHaveLength(0);
+      expect(listed).toBe(2);
+      minutes(1);
+      await w.poll();
+      expect(listed).toBe(2);
+    });
+
+    it("one repo failing doesn't stop the others", async () => {
+      w = make();
+      await w.poll();
+      gh.repoComments = async (repo) => {
+        if (repo === "acme/app") throw new Error("HTTP 404");
+        return [comment({ repo: "acme/other", url: "https://github.com/acme/other/pull/2#issuecomment-703", number: 2, id: 703, nodeId: "IC_703" })];
+      };
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+    });
+
+    it("also reads the repos of the PRs being watched", async () => {
+      // The fixture watches acme/app#7.
+      gh.activeRepos = async () => [];
+      w = make();
+      await w.poll();
+      expect(read.map((r) => r.repo)).toEqual(["acme/app"]);
     });
   });
 
