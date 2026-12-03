@@ -158,6 +158,7 @@ describe("relay", () => {
   function connect(key: string, onSecret?: ConstructorParameters<typeof RelayClient>[0]["onSecret"], invite?: string) {
     const got = {
       codes: [] as string[],
+      pairHandles: [] as Array<string | undefined>,
       hello: null as null | { owner: { id: string; name: string }; features?: { secretForm?: boolean; widgets?: boolean } },
       requests: [] as WorkerRequest[],
       fatal: null as string | null,
@@ -167,7 +168,7 @@ describe("relay", () => {
     const client = new RelayClient({
       url,
       key,
-      onPairCode: (code) => got.codes.push(code),
+      onPairCode: (code, _expires, handle) => (got.codes.push(code), got.pairHandles.push(handle)),
       onHello: (h) => (got.hello = h),
       onRequest: (r) => got.requests.push(r),
       onFatal: (why) => (got.fatal = why),
@@ -192,6 +193,19 @@ describe("relay", () => {
     await waitFor(() => w.got.hello);
     return w;
   }
+
+  it("the pairing code names the bot by the app's handle, so the worker's line says who to DM", async () => {
+    const saved = process.env.BOT_HANDLE;
+    process.env.BOT_HANDLE = "cook";
+    try {
+      db.allow(PRIYA);
+      const w = connect(KEY_A);
+      await waitFor(() => w.got.codes.length);
+      expect(w.got.pairHandles[0]).toBe("cook");
+    } finally {
+      saved === undefined ? delete process.env.BOT_HANDLE : (process.env.BOT_HANDLE = saved);
+    }
+  });
 
   describe("health and readiness", () => {
     it("is live and ready with no workers connected; a sleeping laptop doesn't make it unready", async () => {

@@ -438,7 +438,7 @@ export class Relay {
     this.#pairing.set(keyHash, ws);
     this.#pairingPeer.set(ws, peer);
     if (old && old !== ws) old.close(CLOSE.replaced, "a newer pairing attempt took over");
-    this.#send(ws, { type: "pairCode", code, expiresAt });
+    this.#send(ws, { type: "pairCode", code, expiresAt, botHandle: brand.handle });
     const expiry = setTimeout(() => {
       if (this.#pairing.get(keyHash) === ws) {
         this.#pairing.delete(keyHash);

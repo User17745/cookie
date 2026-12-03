@@ -31,6 +31,11 @@ const {
   DEFAULT_SKILLS_REPO,
   skillsReleaseApi,
   skillsReleasePage,
+  slackAppLink,
+  relayEnvContent,
+  checkSlackApp,
+  relayAdminCommand,
+  RELAY_MARK,
 } = installer;
 
 interface Call {
@@ -64,6 +69,8 @@ interface FakeOptions {
   claudeSignedIn?: boolean;
   /** What the setup check's `t3 thread start --wait` returns (default: a "pong" reply). */
   agentCheck?: { code: number; stdout: string; stderr?: string };
+  /** The service manager already knows a relay service by the installer's name (default: no). */
+  relayKnown?: boolean;
 }
 
 const JIRA_PROFILES = JSON.stringify({
@@ -114,6 +121,13 @@ function fakeRunner(o: FakeOptions = {}) {
     if (args.some((a) => a.replace(/"/g, "") === "thread")) return o.t3Code ? fail(o.t3Code) : ok;
     if (args.includes("--pair")) return o.pairCode ? fail(o.pairCode) : ok;
     if (args.some((a) => a.endsWith(path.join(o.skillsDir ?? "skill-issue-1.0.0", "install.mjs")))) return o.skillsCode ? fail(o.skillsCode) : ok;
+    // Whether the service manager knows a relay by the installer's name (--own-relay's check).
+    if (
+      (cmd === "launchctl" && args[0] === "print" && args[1]?.endsWith(".relay")) ||
+      (cmd === "systemctl" && args[1] === "cat") ||
+      (cmd === "schtasks" && args[0] === "/Query")
+    )
+      return o.relayKnown ? ok : fail(1);
     if (cmd === "launchctl" && args[0] === "bootout") bootedOut = true;
     if (cmd === "launchctl" && args[0] === "print") {
       const still = o.loadedCode === 0 && (!bootedOut || lingering-- > 0);
@@ -199,7 +213,11 @@ async function runInstall(
     // Every install names its relay, as an invite does, unless the test gives one or the settings
     // already have one (an update), or it's about the relay being missing.
     argv:
-      noRelay || argv.some((a) => a.startsWith("--relay")) || argv.includes("--uninstall") || /^RELAY_URL=/m.test(readIf(path.join(home, ".cookiebot", ".env")))
+      noRelay ||
+      argv.some((a) => a.startsWith("--relay") || a === "--own-relay") ||
+      argv.includes("--uninstall") ||
+      fs.existsSync(path.join(home, ".cookiebot-relay", "set-up-by-installer")) ||
+      /^RELAY_URL=/m.test(readIf(path.join(home, ".cookiebot", ".env")))
         ? argv
         : [...argv, "--relay", RELAY],
     run: fake.run,
@@ -224,6 +242,8 @@ function mutating(calls: Call[]) {
       !(c.cmd === "jira" && c.args[0] === "profile" && c.args[1] === "list") &&
       !c.args.some((a) => a.replace(/"/g, "") === "thread") &&
       !(c.cmd === "launchctl" && c.args[0] === "print") &&
+      !(c.cmd === "systemctl" && c.args[1] === "cat") &&
+      !(c.cmd === "schtasks" && c.args[0] === "/Query") &&
       !(c.cmd === "loginctl" && c.args[0] === "show-user"),
   );
 }
@@ -231,7 +251,7 @@ const short = (calls: Call[]) => calls.map((c) => [path.basename(c.cmd.replace(/
 
 describe("parseArgs", () => {
   it("defaults everything off", () => {
-    expect(parseArgs([])).toEqual({ yes: false, dryRun: false, noService: false, noSkills: false, uninstall: false, help: false });
+    expect(parseArgs([])).toEqual({ yes: false, dryRun: false, noService: false, noSkills: false, uninstall: false, ownRelay: false, help: false });
   });
   it("reads every flag, both value forms", () => {
     const a = parseArgs(["--yes", "--dry-run", "--no-service", "--no-skills", "--relay", "https://r", "--home=/h"]);
@@ -836,6 +856,36 @@ describe("install() real run with a fake runner", () => {
     expect(a.calls.some((c) => c.args.includes("--pair"))).toBe(true);
     const b = await runInstall("linux", tempHome("linux"), ["--yes", "--no-skills", "--relay", "https://relay.example"], fakeRunner(), f);
     expect(b.calls.some((c) => c.args.includes("--pair"))).toBe(true);
+  });
+
+  it("stops a worker service left from an earlier install before pairing, so the two don't keep closing each other's connection", async () => {
+    const f = (async () => Response.json({ paired: false })) as Parameters<typeof install>[0]["fetch"];
+    const cases: Array<[string, string, (c: Call) => boolean]> = [
+      ["linux", ".config/systemd/user/cookiebot.service", (c) => c.cmd === "systemctl" && c.args.join(" ") === "--user stop cookiebot.service"],
+      [
+        "darwin",
+        "Library/LaunchAgents/com.cookiebot.worker.plist",
+        (c) => c.cmd === "launchctl" && c.args.join(" ") === "bootout gui/501/com.cookiebot.worker",
+      ],
+      ["win32", ".cookiebot/cookiebot-worker.cmd", (c) => c.cmd === "schtasks" && c.args.join(" ") === "/End /TN cookiebot"],
+    ];
+    for (const [platform, file, isStop] of cases) {
+      const home = tempHome(platform);
+      fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
+      fs.writeFileSync(path.join(home, file), "old service\n");
+      fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".cookiebot", "key"), "k-123\n");
+      const { code, output, calls } = await runInstall(platform, home, ["--yes", "--no-skills"], fakeRunner({ loadedCode: 0 }), f);
+      expect(code, platform).toBe(0);
+      expect(output, platform).toContain("stopped the background service while pairing");
+      const stop = calls.findIndex(isStop);
+      const pair = calls.findIndex((c) => c.args.includes("--pair"));
+      expect(stop, platform).toBeGreaterThan(-1);
+      expect(stop, platform).toBeLessThan(pair);
+    }
+    // A fresh install has no service to stop.
+    const fresh = await runInstall("linux", tempHome("linux"), ["--yes", "--no-skills"], fakeRunner(), f);
+    expect(fresh.output).not.toContain("stopped the background service");
   });
 
   it("stops instead of pairing when the relay can't say whether the key is paired (pairing could knock the running worker off)", async () => {
@@ -1462,5 +1512,362 @@ describe("GitHub App", () => {
     );
     expect(output).toContain("[dry-run] would copy");
     expect(fs.existsSync(path.join(home, ".cookiebot", "github-app.pem"))).toBe(false);
+  });
+});
+
+describe("--own-relay: your own relay and worker on one machine", () => {
+  const BOT = "xoxb-1111-2222-abcd";
+  const APPTOKEN = "xapp-1-A111-2222-abcd";
+  const ADMIN = "U0ADMIN123";
+  const relayHome = (home: string) => path.join(home, ".cookiebot-relay");
+  const relayEnv = (home: string) => path.join(relayHome(home), ".env");
+
+  /** Slack's API and the relay's /ready, as the installer calls them. */
+  function slackFetch(o: { bot?: string; app?: string; admin?: string; ready?: boolean; down?: boolean } = {}) {
+    const seen: Array<{ url: string; token: string; body: string }> = [];
+    const f = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const token = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "").replace(/^Bearer /, "");
+      seen.push({ url, token, body: String(init?.body ?? "") });
+      if (o.down && url.startsWith("https://slack.com")) throw new Error("getaddrinfo ENOTFOUND slack.com");
+      if (url.endsWith("/auth.test"))
+        return Response.json(token === (o.bot ?? BOT) ? { ok: true, user: "cook", team: "Acme" } : { ok: false, error: "invalid_auth" });
+      if (url.endsWith("/apps.connections.open"))
+        return Response.json(token === (o.app ?? APPTOKEN) ? { ok: true, url: "wss://x" } : { ok: false, error: "invalid_auth" });
+      if (url.endsWith("/users.info"))
+        return Response.json(
+          String(init?.body).includes(o.admin ?? ADMIN) ? { ok: true, user: { id: ADMIN, is_bot: false } } : { ok: false, error: "user_not_found" },
+        );
+      if (url.endsWith("/ready")) return Response.json({ ready: o.ready ?? true });
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof globalThis.fetch;
+    return { f, seen };
+  }
+  /** A person at a terminal who types these answers, hidden, in order. */
+  const atTerminal = (answers: string[], asked: string[] = []) => ({
+    interactive: true,
+    prompt: async (_q: string, fallback: string) => fallback,
+    secret: async (q: string) => (asked.push(q), answers.shift() ?? ""),
+    portFree: async () => true,
+    sleep: async () => {},
+  });
+  const fill = (home: string, extra = "") => {
+    fs.mkdirSync(relayHome(home), { recursive: true });
+    fs.writeFileSync(relayEnv(home), `SLACK_BOT_TOKEN=${BOT}\nSLACK_APP_TOKEN=${APPTOKEN}\nRELAY_ADMIN_SLACK_ID=${ADMIN}\n${extra}`);
+  };
+
+  it("parses --own-relay, and refuses it with another relay or an invite", () => {
+    expect(parseArgs(["--own-relay"]).ownRelay).toBe(true);
+    expect(() => parseArgs(["--own-relay", "--relay", "https://r.example.com"])).toThrow(/leave out --relay/);
+    expect(() => parseArgs(["--own-relay", "--invite", "a".repeat(30)])).toThrow(/leave out --relay and --invite/);
+  });
+
+  it("the Slack link opens app creation with the manifest, comments dropped, and INSTALL.md has the current one", () => {
+    const manifest = fs.readFileSync(path.join(import.meta.dirname, "..", "slack-manifest.yaml"), "utf8");
+    const link = slackAppLink(manifest);
+    expect(link.startsWith("https://api.slack.com/apps?new_app=1&manifest_yaml=")).toBe(true);
+    const yaml = new URL(link).searchParams.get("manifest_yaml") ?? "";
+    expect(yaml).not.toMatch(/^\s*#/m);
+    expect(yaml).toContain("socket_mode_enabled: true");
+    expect(yaml).toContain('background_color: "#8b5a2b"'); // a # inside a value isn't a comment
+    for (const scope of ["chat:write", "im:history", "files:write"]) expect(yaml).toContain(`- ${scope}`);
+    const guide = fs.readFileSync(path.join(import.meta.dirname, "..", "docs", "INSTALL.md"), "utf8");
+    expect(guide).toContain(link);
+  });
+
+  it("the relay's settings keep a public address set by hand, else use this machine's", () => {
+    const values = { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APPTOKEN, RELAY_ADMIN_SLACK_ID: ADMIN };
+    const local = relayEnvContent({ values, port: 8787, db: "/h/.cookiebot-relay/relay.db" });
+    expect(local).toContain("RELAY_PUBLIC_URL=ws://127.0.0.1:8787");
+    expect(local).toContain("RELAY_DB=/h/.cookiebot-relay/relay.db"); // never another relay's database
+    const tunnel = relayEnvContent({ values, port: 9000, db: "/h/r.db", publicUrl: "https://relay.example.com", kept: ["RELAY_SKILLS=me/skills"] });
+    expect(tunnel).toContain("RELAY_PUBLIC_URL=https://relay.example.com");
+    expect(tunnel).toContain("RELAY_PORT=9000");
+    expect(tunnel).toContain("RELAY_SKILLS=me/skills");
+  });
+
+  it("checks the Slack app with Slack: each wrong value is named, and a network failure doesn't throw", async () => {
+    const values = { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APPTOKEN, RELAY_ADMIN_SLACK_ID: ADMIN };
+    expect(await checkSlackApp({ values, fetch: slackFetch().f })).toEqual({ ok: true, problems: [], bot: "cook", team: "Acme" });
+    const wrongApp = await checkSlackApp({ values: { ...values, SLACK_APP_TOKEN: "xapp-1-other" }, fetch: slackFetch().f });
+    expect(wrongApp.problems.map((p: { key: string }) => p.key)).toEqual(["SLACK_APP_TOKEN"]);
+    const stranger = await checkSlackApp({ values: { ...values, RELAY_ADMIN_SLACK_ID: "U0STRANGER" }, fetch: slackFetch().f });
+    expect(stranger.problems[0]).toMatchObject({ key: "RELAY_ADMIN_SLACK_ID", why: expect.stringContaining("Acme") });
+    const swapped = await checkSlackApp({ values: { ...values, SLACK_BOT_TOKEN: APPTOKEN }, fetch: slackFetch().f });
+    expect(swapped.problems).toEqual([{ key: "SLACK_BOT_TOKEN", why: expect.stringContaining("xoxb") }]);
+    const offline = await checkSlackApp({ values, fetch: slackFetch({ down: true }).f });
+    expect(offline.ok).toBe(false);
+    expect(offline.problems[0].why).toMatch(/couldn't reach Slack/);
+  });
+
+  it("macOS, at a terminal: asks for the app's values hidden, checks them, starts the relay, then pairs the worker with it", async () => {
+    const home = tempHome();
+    const { f, seen } = slackFetch();
+    const asked: string[] = [];
+    const fake = fakeRunner();
+    const { code, output, calls } = await runInstall("darwin", home, ["--own-relay"], fake, f, undefined, undefined, atTerminal([BOT, APPTOKEN, ADMIN], asked));
+    expect(code, output).toBe(0);
+    expect(asked).toHaveLength(3);
+    expect(output).toContain("Install to Workspace");
+    expect(output).toContain("Slack app checked: @cook in Acme");
+    // The tokens go to Slack and into the owner-only file, never to the screen or a command line.
+    for (const t of [BOT, APPTOKEN]) {
+      expect(output).not.toContain(t);
+      expect(JSON.stringify(calls)).not.toContain(t);
+    }
+    const env = fs.readFileSync(relayEnv(home), "utf8");
+    expect(env).toContain(`SLACK_BOT_TOKEN=${BOT}`);
+    expect(env).toContain(`RELAY_ADMIN_SLACK_ID=${ADMIN}`);
+    expect(env).toContain("RELAY_PUBLIC_URL=ws://127.0.0.1:8787");
+    expect(env).toContain(`RELAY_DB=${path.join(relayHome(home), "relay.db")}`);
+    // Windows has no Unix file modes.
+    if (process.platform !== "win32") expect(fs.statSync(relayEnv(home)).mode & 0o777).toBe(0o600);
+    expect(fs.existsSync(path.join(relayHome(home), RELAY_MARK))).toBe(true);
+    // The worker pairs with the relay on this machine.
+    expect(readIf(path.join(home, ".cookiebot", ".env"))).toContain("RELAY_URL=ws://127.0.0.1:8787");
+    const plist = fs.readFileSync(path.join(home, "Library", "LaunchAgents", "com.cookiebot.relay.plist"), "utf8");
+    expect(plist).toContain(path.join(APP, "src", "relay", "main.ts"));
+    expect(plist).toContain("<string>start</string>");
+    expect(plist).toContain("<key>RELAY_ENV_FILE</key>");
+    // Relay first (and up, per /ready), then pairing, then the worker's service.
+    const order = short(mutating(calls));
+    const relayUp = order.findIndex((c) => c.startsWith("launchctl bootstrap") && calls.some((x) => x.args.at(-1)?.endsWith("com.cookiebot.relay.plist")));
+    expect(relayUp).toBeGreaterThan(-1);
+    expect(order.findIndex((c) => c.includes("--pair"))).toBeGreaterThan(relayUp);
+    expect(seen.some((s) => s.url === "http://127.0.0.1:8787/ready")).toBe(true);
+    expect(output).toContain(relayAdminCommand("darwin", NODE, APP, home));
+  });
+
+  it("without a terminal (an agent, --yes): writes the file with the values left blank, says what to fill in, and stops before installing anything", async () => {
+    const home = tempHome();
+    // Already paired with a team's relay: that stays until the own relay is ready.
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), "RELAY_URL=https://team.example.com\n");
+    // The real app folder, so the link is made from the real manifest.
+    const repo = path.join(import.meta.dirname, "..");
+    const { code, output, calls } = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, {
+      portFree: async () => true,
+      sleep: async () => {},
+      appDir: repo,
+    });
+    expect(code).toBe(1);
+    expect(output).toContain(slackAppLink(fs.readFileSync(path.join(repo, "slack-manifest.yaml"), "utf8")));
+    expect(output).toContain(`Put those values in ${relayEnv(home)}`);
+    expect(fs.readFileSync(relayEnv(home), "utf8")).toMatch(/^SLACK_BOT_TOKEN=$/m);
+    // Windows has no Unix file modes.
+    if (process.platform !== "win32") expect(fs.statSync(relayEnv(home)).mode & 0o777).toBe(0o600);
+    expect(mutating(calls)).toEqual([]); // no npm install, skills, pairing or services
+    expect(readIf(path.join(home, ".cookiebot", ".env"))).toBe("RELAY_URL=https://team.example.com\n");
+
+    // Filled in by hand, a plain re-run (no --own-relay) remembers the relay and finishes.
+    fill(home);
+    const again = await runInstall("darwin", home, ["--yes"], fakeRunner(), slackFetch().f, undefined, undefined, {
+      portFree: async () => true,
+      sleep: async () => {},
+    });
+    expect(again.code, again.output).toBe(0);
+    expect(again.output).toContain("6. Starting your relay");
+    expect(again.output).not.toContain(BOT);
+  });
+
+  it("wrong values without a terminal: names them and where to fix them; at a terminal, asks again", async () => {
+    const home = tempHome();
+    fill(home);
+    const wrong = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch({ app: "xapp-1-real" }).f, undefined, undefined, {
+      portFree: async () => true,
+      sleep: async () => {},
+    });
+    expect(wrong.code).toBe(1);
+    expect(wrong.output).toContain(`Fix SLACK_APP_TOKEN in ${relayEnv(home)}`);
+
+    const asked: string[] = [];
+    const fixed = await runInstall(
+      "darwin",
+      home,
+      [],
+      fakeRunner(),
+      slackFetch({ app: "xapp-1-real" }).f,
+      undefined,
+      undefined,
+      atTerminal(["xapp-1-real"], asked),
+    );
+    expect(fixed.code, fixed.output).toBe(0);
+    expect(asked).toEqual([expect.stringContaining("App-Level Token")]);
+    expect(fs.readFileSync(relayEnv(home), "utf8")).toContain("SLACK_APP_TOKEN=xapp-1-real");
+  });
+
+  it("leaves a relay it didn't set up alone (one run by hand), and stops before installing anything", async () => {
+    const home = tempHome();
+    fs.mkdirSync(relayHome(home), { recursive: true });
+    fs.writeFileSync(path.join(relayHome(home), "relay.db"), "pairings");
+    const { code, output, calls } = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f);
+    expect(code).toBe(1);
+    expect(output).toMatch(/a relay this installer didn't set up is already here/);
+    expect(mutating(calls)).toEqual([]);
+    expect(fs.readdirSync(relayHome(home))).toEqual(["relay.db"]);
+  });
+
+  it("a port another program holds: says which setting to change, and doesn't start the relay", async () => {
+    const home = tempHome();
+    fill(home, "RELAY_PORT=9100\n");
+    const { code, output, calls } = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, {
+      portFree: async () => false,
+      sleep: async () => {},
+    });
+    expect(code).toBe(1);
+    expect(output).toContain(`Port 9100 is already in use by another program. Set RELAY_PORT in ${relayEnv(home)}`);
+    expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "bootstrap")).toBe(false);
+  });
+
+  it("a relay that never connects to Slack: stops before pairing and points at its log", async () => {
+    const home = tempHome();
+    fill(home);
+    const { code, output, calls } = await runInstall(
+      "darwin",
+      home,
+      ["--own-relay", "--yes"],
+      fakeRunner(),
+      slackFetch({ ready: false }).f,
+      undefined,
+      undefined,
+      {
+        portFree: async () => true,
+        sleep: async () => {},
+      },
+    );
+    expect(code).toBe(1);
+    expect(output).toContain("didn't connect to Slack");
+    expect(output).toContain(path.join(home, "Library", "Logs", "cookiebot-relay.log"));
+    expect(calls.some((c) => c.args.includes("--pair"))).toBe(false);
+  });
+
+  it("a machine whose own relay has run can't also pair with another one", async () => {
+    const home = tempHome();
+    fill(home);
+    fs.writeFileSync(path.join(relayHome(home), RELAY_MARK), "");
+    fs.writeFileSync(path.join(relayHome(home), "relay.db"), "");
+    const { code, output } = await runInstall("darwin", home, ["--yes", "--relay", "https://team.example.com"], fakeRunner(), slackFetch().f);
+    expect(code).toBe(1);
+    expect(output).toContain("this machine runs its own relay");
+  });
+
+  // systemd escapes the backslashes of Windows paths, so the unit is checked off Windows only (as "systemd unit" is).
+  it.skipIf(process.platform === "win32")("Linux: the relay's user unit, enabled and restarted before pairing", async () => {
+    const home = tempHome(null);
+    fill(home);
+    const fake = fakeRunner({ onPath: ["gh", "claude", "t3", "loginctl"], paths: { t3: "/usr/bin/t3" } });
+    const { code, output, calls } = await runInstall("linux", home, ["--own-relay", "--yes"], fake, slackFetch().f, undefined, undefined, {
+      portFree: async () => true,
+      sleep: async () => {},
+    });
+    expect(code, output).toBe(0);
+    const unit = fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot-relay.service"), "utf8");
+    expect(unit).toContain(`ExecStart="${NODE}" "${APP}/src/relay/main.ts" "start"`);
+    expect(unit).toContain(`RELAY_ENV_FILE=${relayEnv(home)}`);
+    const order = short(mutating(calls));
+    expect(order.indexOf("systemctl --user restart")).toBeLessThan(order.findIndex((c) => c.includes("--pair")));
+    expect(calls.some((c) => c.cmd === "systemctl" && c.args.includes("cookiebot-relay.service") && c.args.includes("restart"))).toBe(true);
+  });
+
+  it("Windows: a logon task of its own for the relay", async () => {
+    const home = tempHome("win32");
+    fill(home);
+    const { code, output, calls } = await runInstall("win32", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, {
+      portFree: async () => true,
+      sleep: async () => {},
+    });
+    expect(code, output).toBe(0);
+    expect(calls.some((c) => c.cmd === "schtasks" && c.args.includes("cookiebot-relay") && c.args[0] === "/Run")).toBe(true);
+    expect(fs.readFileSync(path.join(relayHome(home), "cookiebot-relay.cmd"), "utf8")).toContain('set "RELAY_ENV_FILE=');
+  });
+
+  it("uninstall removes the relay it set up (service, tokens, pairings), and leaves one it didn't", async () => {
+    const home = tempHome();
+    fill(home);
+    fs.writeFileSync(path.join(relayHome(home), RELAY_MARK), "");
+    const plist = path.join(home, "Library", "LaunchAgents", "com.cookiebot.relay.plist");
+    fs.mkdirSync(path.dirname(plist), { recursive: true });
+    fs.writeFileSync(plist, "");
+    const ours = await runInstall("darwin", home, ["--uninstall"]);
+    expect(ours.code).toBe(0);
+    expect(fs.existsSync(relayHome(home))).toBe(false);
+    expect(fs.existsSync(plist)).toBe(false);
+    expect(ours.calls.some((c) => c.cmd === "launchctl" && c.args.at(-1) === "gui/501/com.cookiebot.relay")).toBe(true);
+
+    const handRun = tempHome();
+    fill(handRun);
+    const theirs = await runInstall("linux", handRun, ["--uninstall"]);
+    expect(theirs.code).toBe(0);
+    expect(fs.existsSync(relayEnv(handRun))).toBe(true);
+    expect(theirs.output).toContain("Left in place: the relay in");
+    expect(theirs.calls.some((c) => c.args.includes("cookiebot-relay.service"))).toBe(false);
+  });
+
+  it("Windows uninstall also stops the relay's node, which runs from the same app folder", async () => {
+    const home = tempHome("win32");
+    fill(home);
+    fs.writeFileSync(path.join(relayHome(home), RELAY_MARK), "");
+    const { calls } = await runInstall("win32", home, ["--uninstall"]);
+    expect(calls.some((c) => c.cmd === "schtasks" && c.args[0] === "/Delete" && c.args.includes("cookiebot-relay"))).toBe(true);
+    const kill = calls.find((c) => c.cmd === "powershell")!;
+    expect(kill.args.at(-1)).toContain("relay\\main.ts");
+  });
+});
+
+describe("--own-relay: guards", () => {
+  const relayHome = (home: string) => path.join(home, ".cookiebot-relay");
+  it("a relay by the installer's name that the service manager knows (files elsewhere, e.g. --home) is left alone", async () => {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      const home = tempHome(platform === "linux" ? null : platform);
+      const fake = fakeRunner({ relayKnown: true, onPath: ["gh", "claude", "t3"], paths: { t3: "/usr/bin/t3" } });
+      const { code, output, calls } = await runInstall(platform, home, ["--own-relay", "--yes"], fake);
+      expect(code).toBe(1);
+      expect(output).toMatch(
+        /a relay this installer didn't set up is already here \((com\.cookiebot\.relay|cookiebot-relay\.service|the "cookiebot-relay" scheduled task)\)/,
+      );
+      expect(mutating(calls)).toEqual([]);
+      expect(fs.existsSync(relayHome(home))).toBe(false);
+    }
+  });
+
+  it("an own relay that never started gives way to --relay (the person chose a team's relay)", async () => {
+    const home = tempHome();
+    fs.mkdirSync(relayHome(home), { recursive: true });
+    fs.writeFileSync(path.join(relayHome(home), RELAY_MARK), "");
+    fs.writeFileSync(path.join(relayHome(home), ".env"), "SLACK_BOT_TOKEN=\n");
+    const { code, output } = await runInstall("darwin", home, ["--yes", "--relay", "https://team.example.com"]);
+    expect(code, output).toBe(0);
+    expect(readIf(path.join(home, ".cookiebot", ".env"))).toContain("RELAY_URL=https://team.example.com");
+    expect(output).not.toContain("Starting your relay");
+  });
+
+  it("Windows: stops the old relay's node (which /End can leave holding the port) before checking the port", async () => {
+    const home = tempHome("win32");
+    fs.mkdirSync(relayHome(home), { recursive: true });
+    fs.writeFileSync(
+      path.join(relayHome(home), ".env"),
+      "SLACK_BOT_TOKEN=xoxb-1111-2222-abcd\nSLACK_APP_TOKEN=xapp-1-A111-2222-abcd\nRELAY_ADMIN_SLACK_ID=U0ADMIN123\n",
+    );
+    const order: string[] = [];
+    const fake = fakeRunner();
+    const run = fake.run;
+    fake.run = async (cmd: string, args: string[], o?: Call["opts"]) => (
+      order.push(cmd === "powershell" ? `powershell ${args.at(-1)}` : cmd), run(cmd, args, o)
+    );
+    const slack = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/users.info")) return Response.json({ ok: true, user: { is_bot: false } });
+      if (url.startsWith("https://slack.com")) return Response.json({ ok: true, user: "cook", team: "Acme" });
+      if (url.endsWith("/ready")) return Response.json({ ready: true });
+      throw new Error(`unexpected ${url} ${init}`);
+    }) as typeof globalThis.fetch;
+    const { code, output } = await runInstall("win32", home, ["--own-relay", "--yes"], fake, slack, undefined, undefined, {
+      portFree: async () => (order.push("portFree"), true),
+      sleep: async () => {},
+    });
+    expect(code, output).toBe(0);
+    const stop = order.findIndex((c) => c.startsWith("powershell") && c.includes(path.join(APP, "src", "relay", "main.ts")));
+    expect(stop).toBeGreaterThan(-1);
+    expect(stop).toBeLessThan(order.indexOf("portFree"));
   });
 });

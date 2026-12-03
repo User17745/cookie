@@ -8,6 +8,9 @@ In Slack you tag the bot by the app's bot name, written `@<bot>` below.
 
 ## Before you start
 
+Setting Cookie up for yourself, with no team relay to join? See
+[Your own relay](#your-own-relay): the same install with `--own-relay`, plus a Slack app of your own.
+
 1. **Get an invite.** Ask the admin: they allow you on the admin page (or run
    `pnpm relay invite <your member ID>`), and the bot DMs you an invite. It holds the install
    command for your OS with a one-use token, so the install pairs you by itself: there's no code
@@ -74,7 +77,7 @@ and run the install again. What that file sets wins over the same names in your 
 `RELAY_URL` or `SLACK_BOT_TOKEN` another tool left there can't change where the worker connects.
 
 Options: `--invite <token>` (from the invite; pairs with no code), `--relay <url>` (your relay; an
-invite carries it), `--yes` (no questions: use the default workspace folder), `--dry-run` (show what
+invite carries it), `--own-relay` (a relay of your own on this machine, see below), `--yes` (no questions: use the default workspace folder), `--dry-run` (show what
 it would do, change nothing), `--skills <owner/repo>`, `--no-skills`, `--no-service`. With no terminal
 (a script, CI, or an agent's shell), it runs as if given `--yes`, and stops if it doesn't know the
 relay.
@@ -86,6 +89,62 @@ and a skill you already have with the same name is kept (that one isn't installe
 says so). `--skills <owner/repo>` installs another repo's latest release instead, built the same
 way (e.g. your team's fork of skill-issue); invites carry it when the relay sets `RELAY_SKILLS`.
 `--no-skills` skips the step.
+
+## Your own relay
+
+The relay is what holds the Slack app's tokens and passes each person's messages to their own
+worker. With `--own-relay`, the installer runs one on this machine, next to your worker, with a
+Slack app you make. It's yours alone until you add teammates (below).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --own-relay
+```
+
+```powershell
+$env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex
+```
+
+**The Slack app.** The installer shows these steps when the relay has no tokens yet:
+
+1. [Create the app](https://api.slack.com/apps?new_app=1&manifest_yaml=display_information%3A%0A%20%20name%3A%20Cookie%0A%20%20description%3A%20Passes%20each%20teammate's%20requests%20to%20their%20own%20coding%20agent%20and%20posts%20back%20its%20answer%2C%20PRs%2C%20screenshots%20and%20walkthroughs.%0A%20%20background_color%3A%20%22%238b5a2b%22%0Afeatures%3A%0A%20%20app_home%3A%0A%20%20%20%20home_tab_enabled%3A%20true%0A%20%20%20%20messages_tab_enabled%3A%20true%0A%20%20%20%20messages_tab_read_only_enabled%3A%20false%0A%20%20bot_user%3A%0A%20%20%20%20display_name%3A%20cook%0A%20%20%20%20always_online%3A%20true%0Aoauth_config%3A%0A%20%20scopes%3A%0A%20%20%20%20bot%3A%0A%20%20%20%20%20%20-%20chat%3Awrite%0A%20%20%20%20%20%20-%20chat%3Awrite.customize%0A%20%20%20%20%20%20-%20reactions%3Awrite%0A%20%20%20%20%20%20-%20files%3Awrite%0A%20%20%20%20%20%20-%20files%3Aread%0A%20%20%20%20%20%20-%20users%3Aread%0A%20%20%20%20%20%20-%20channels%3Aread%0A%20%20%20%20%20%20-%20groups%3Aread%0A%20%20%20%20%20%20-%20im%3Aread%0A%20%20%20%20%20%20-%20mpim%3Aread%0A%20%20%20%20%20%20-%20channels%3Ahistory%0A%20%20%20%20%20%20-%20groups%3Ahistory%0A%20%20%20%20%20%20-%20im%3Ahistory%0A%20%20%20%20%20%20-%20im%3Awrite%0A%20%20%20%20%20%20-%20mpim%3Ahistory%0Asettings%3A%0A%20%20event_subscriptions%3A%0A%20%20%20%20bot_events%3A%0A%20%20%20%20%20%20-%20message.channels%0A%20%20%20%20%20%20-%20message.groups%0A%20%20%20%20%20%20-%20message.im%0A%20%20%20%20%20%20-%20message.mpim%0A%20%20%20%20%20%20-%20app_home_opened%0A%20%20interactivity%3A%0A%20%20%20%20is_enabled%3A%20true%0A%20%20org_deploy_enabled%3A%20false%0A%20%20socket_mode_enabled%3A%20true%0A%20%20token_rotation_enabled%3A%20false%0A)
+   (pick your workspace, then Create: this link fills in the settings from `slack-manifest.yaml`).
+2. **Install App → Install to Workspace → Allow**, and copy the **Bot User OAuth Token** (`xoxb-…`).
+3. **Basic Information → App-Level Tokens → Generate Token and Scopes**: any name, the
+   `connections:write` scope, Generate. Copy the token (`xapp-…`).
+4. In Slack, your profile → ⋮ → **Copy member ID** (`U…`): you're the relay's admin.
+
+If your workspace needs an admin to approve new apps, Slack asks them first. One app is enough
+for any number of relays over time, but only one relay can use it at once: Slack hands each
+message to just one of the app's connections.
+
+**What the installer does with them.** At a terminal it asks for the three values, without
+showing them, and checks them with Slack. Without a terminal (`--yes`, or an agent's shell), it
+writes `~/.cookiebot-relay/.env` with them blank and stops: fill them in there and run the
+install again. They're never taken from options or your shell, so they don't end up in your shell
+history or a chat. Then it starts the relay as a service, waits until it's connected to Slack, and
+pairs your worker with it (`DM @<bot>: pair …`, as above).
+
+- **Settings and data:** `~/.cookiebot-relay/` (`.env`, readable only by you, and `relay.db`).
+  The port is 8787; if something else uses it, set `RELAY_PORT` there and run the install again.
+- **Logs:** `~/Library/Logs/cookiebot-relay.log` (macOS), `journalctl --user -u cookiebot-relay -f`
+  (Linux), `%USERPROFILE%\.cookiebot-relay\relay.log` (Windows).
+- **Updating:** the same one-line install, without `--own-relay`: it remembers, and restarts the
+  relay on the new version too.
+- **Admin commands:** the summary prints the command, e.g.
+  `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`
+  (also `allow`, `invite`, `revoke` with a member ID).
+- A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
+  and says so, and `--uninstall` doesn't touch it.
+
+### Adding teammates
+
+Your relay listens on this machine only (`ws://127.0.0.1:8787`). For teammates to reach it, give
+it a public HTTPS address with a tunnel to `localhost:8787` (for example Cloudflare Tunnel or
+`tailscale funnel`), set `RELAY_PUBLIC_URL` in `~/.cookiebot-relay/.env` to that address, and
+run the install again (until then, invites carry this machine's own address, which teammates
+can't use). Then invite each teammate with the admin command's `invite <member ID>`:
+it prints a message with their install command to send them. Your own worker keeps using the
+relay on this machine. See [RELAY.md](RELAY.md) for how the relay works.
 
 ## Installing with a coding agent
 
@@ -118,7 +177,8 @@ agent uses it straight away, but if you'd rather not, leave it out and pair with
 
 1. **Check what only the person can do, first, and ask them for what's missing:**
    - An invite command from the bot's DM, or confirmation that the admin has allowed them (then
-     they pair with a code in step 4). Don't print or share the invite's token.
+     they pair with a code in step 4). Don't print or share the invite's token. If they have no
+     team relay and are setting it up for themselves, use `--own-relay` in step 3 instead.
    - On macOS and Windows, the T3 Code app: `~/.t3/bin/t3` (`t3.cmd` on Windows) exists once
      it's installed and opened. If it's missing, ask them to install it from https://t3.codes and
      open it; the installer can't do this for them without a terminal.
@@ -134,6 +194,10 @@ agent uses it straight away, but if you'd rather not, leave it out and pair with
    person for their relay's address and add it:
    `curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --relay <address> --yes`, or on Windows
    `$env:INSTALL_ARGS="--relay <address> --yes"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex`.
+   For their own relay, use `… | sh -s -- --own-relay --yes` (Windows:
+   `$env:INSTALL_ARGS="--own-relay --yes"`). The first run stops with the steps for making a
+   Slack app and the file for its values: show them the steps, and ask them to put the values in
+   that file themselves (never paste tokens into the chat), then run it again.
    It can take several minutes, so run it where you can read its output as it comes.
 4. **Pairing without an invite:** the install prints `DM @<bot>: pair XXXX-XXXX` and waits. Show
    the person that line exactly, and ask them to send it as a DM to the bot in Slack. The code
@@ -303,10 +367,11 @@ node ~/.cookiebot/app/scripts/install.mjs --uninstall             # add --dry-ru
 
 On Windows: `node "$env:USERPROFILE\.cookiebot\app\scripts\install.mjs" --uninstall`.
 
-It undoes what the installer did: stops and removes the worker's service (and, on Linux, the T3 Code
-service it set up, and `enable-linger` if it was the installer that turned it on), removes the
-telemetry setting it added, and deletes
-`~/.cookiebot`: your settings, your key, the app, and the default workspace. Copy out anything you
+It undoes what the installer did: stops and removes the worker's service, and your own relay if
+the installer set one up (its service and `~/.cookiebot-relay`, with the tokens and pairings; the
+Slack app stays). On Linux it also removes the T3 Code service it set up, and turns off
+`enable-linger` if it was the installer that turned it on. It removes the telemetry setting it
+added, and deletes `~/.cookiebot`: your settings, your key, the app, and the default workspace. Copy out anything you
 want to keep first.
 
 It leaves alone what's yours: a workspace folder outside `~/.cookiebot` (with the worker's

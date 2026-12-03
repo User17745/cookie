@@ -13,7 +13,8 @@ import { adminServer } from "./admin.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 // The relay's .env wins over the shell, so Slack tokens some other tool left there can't pick the app.
-loadSettings(path.join(root, ".env"), "");
+// RELAY_ENV_FILE names another one: the installer's (--own-relay) is <relay home>/.env.
+loadSettings(process.env.RELAY_ENV_FILE || path.join(root, ".env"), "");
 
 const env = process.env;
 const USER = /^[UW][A-Z0-9]{6,}$/;

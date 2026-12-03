@@ -39,7 +39,8 @@ export interface WorkerRequest {
 }
 
 export type RelayToWorker =
-  | { type: "pairCode"; code: string; expiresAt: number }
+  /** botHandle: as in hello, so the pairing line names the bot right before the worker is paired. */
+  | { type: "pairCode"; code: string; expiresAt: number; botHandle?: string }
   /** botHandle: the Slack app's bot username (what people type after @), so the worker's messages name it right. */
   /** protocol: the relay's `speaks` revision (absent from relays before revisions). */
   | { type: "hello"; botUserId: string; botHandle?: string; owner: { id: string; name: string }; features?: RelayFeatures; protocol?: number }

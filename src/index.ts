@@ -271,8 +271,10 @@ async function runRelayMode(cfg: Config): Promise<void> {
     key,
     // The installer passes the token from an invite DM (--invite) for `--pair` only; it isn't saved.
     invite: pairOnly ? process.env.WORKER_INVITE?.trim() || undefined : undefined,
-    onPairCode: (code, expiresAt) => {
+    onPairCode: (code, expiresAt, botHandle) => {
       const mins = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
+      // The relay knows the app's real handle; BOT_HANDLE here still wins.
+      if (botHandle && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = botHandle;
       console.log(`\nDM @${brand.handle}: pair ${code}\n(the code works once and expires in ${mins} min)\n`);
     },
     onHello: async (hello) => {

@@ -77,7 +77,8 @@ export interface RelayClientOptions {
   onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures; protocol: number }) => void;
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
   onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
-  onPairCode: (code: string, expiresAt: number) => void;
+  /** botHandle: the Slack app's bot username, from relays that send it. */
+  onPairCode: (code: string, expiresAt: number, botHandle?: string) => void;
   /**
    * A request from the owner. It's acknowledged (the relay stops holding it) when the returned
    * promise settles, or earlier when `saved` is called; if nothing is returned, at once.
@@ -224,7 +225,7 @@ export class RelayClient implements SlackTransport {
     }
     switch (msg.type) {
       case "pairCode":
-        this.#o.onPairCode(msg.code, msg.expiresAt);
+        this.#o.onPairCode(msg.code, msg.expiresAt, msg.botHandle);
         return;
       case "hello": {
         // A relay too old for this worker: stop rather than half-work against messages it doesn't know.
