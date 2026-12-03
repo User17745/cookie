@@ -145,6 +145,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
 7. **Reviews when your review is requested** (`GITHUB_AUTO_REVIEW=on`, off by default). When someone
    asks you, or a team you're in, to review a PR, your agent reviews it on its own.
    - Found in your GitHub notifications, once a minute. They're only read, never marked as read.
+     A search for open PRs waiting for your review runs too, because GitHub sends no notification
+     when you request your own review.
    - A new conversation starts in your DM ("Your review was requested on …"). The prompt is the same
      as a `/cook` that says "share a triage of this PR and review it".
    - The review is posted on the PR. It opens with a fixed notice, added by the worker and not the
@@ -152,8 +154,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      validating before anyone acts on them.
    - Like a `/cook`, it starts with a "working on it" comment on the PR (with the notice), which
      shows progress and then becomes the review.
-   - Only new requests: the ones already in your notifications when it's first turned on are left
-     alone. Each PR is reviewed once; after that, ask again with `/cook` (the same conversation
+   - Only new requests: the ones already in your notifications (or the search) when it's first
+     turned on are left alone. Each PR is reviewed once; after that, ask again with `/cook` (the same conversation
      continues, and its answers have no notice).
    - If the worker stops after posting the DM heading but before the conversation is saved, the
      request is picked up again on the next start, so its DM heading (and "Working on it") can show
@@ -264,9 +266,16 @@ relay, and there's no public endpoint.
     the start point). It lists everything you do, in private repos too, including each comment's
     text, so `/cook` works in any repo with one call. A review you submit is read for its inline
     comments (one more call per review).
-  - The feed only lists new comments, so a `/cook` added by editing a comment isn't seen.
-  - GitHub says the feed can lag by 30 seconds to 6 hours. In practice it showed comments within
-    seconds. A `/cook` older than 6 hours is skipped anyway.
+  - The feed only lists new comments, so a `/cook` added by editing a comment isn't seen there.
+  - GitHub says the feed can lag by 30 seconds to 6 hours. In practice it often takes a few
+    minutes. A `/cook` older than 6 hours is skipped anyway.
+  - So the comment lists of the repos you work in are read too: two REST calls per repo
+    (`issues/comments` and `pulls/comments`, updated in the last 10 minutes), for up to 10 repos.
+    These are the repos of the PRs being watched, then the repos in your feed, listed again every
+    10 minutes. They're up to date within seconds, so a `/cook` there starts within a minute. A
+    `/cook` in a repo you haven't been active in waits for the feed.
+  - With `GITHUB_AUTO_REVIEW=on`: one notifications call and one search call
+    (`is:pr is:open review-requested:@me`).
 - **State lives in its own tables** (`gh_watch`, `gh_seen`, `gh_origin`, `gh_link`, `gh_cursor`,
   `gh_pending`, `gh_outbox`, `gh_findings`) in the worker's database. That way GitHub polling never touches a conversation's
   `updatedAt`, which DM continuation and the queue rely on.
