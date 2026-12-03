@@ -141,7 +141,8 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 Your relay listens on this machine only (`ws://127.0.0.1:8787`). For teammates to reach it, give
 it a public HTTPS address with a tunnel to `localhost:8787` (for example Cloudflare Tunnel or
 `tailscale funnel`), set `RELAY_PUBLIC_URL` in `~/.cookiebot-relay/.env` to that address, and
-run the install again. Then invite each teammate with the admin command's `invite <member ID>`:
+run the install again (until then, invites carry this machine's own address, which teammates
+can't use). Then invite each teammate with the admin command's `invite <member ID>`:
 it prints a message with their install command to send them. Your own worker keeps using the
 relay on this machine. See [RELAY.md](RELAY.md) for how the relay works.
 

@@ -926,18 +926,29 @@ export async function install(opts) {
   // the worker pairs with it on this machine. A relay this installer didn't set up is left alone.
   const relayHome = relayDir(home);
   const relayMarked = fs.existsSync(path.join(relayHome, RELAY_MARK));
-  const ownRelay = args.ownRelay || relayMarked;
-  if (relayMarked && args.relay)
+  // A relay that has run has a database. One set up but never started (its values never filled
+  // in) gives way to --relay: the person chose a team's relay instead.
+  const relayRan = fs.existsSync(path.join(relayHome, "relay.db"));
+  const ownRelay = args.ownRelay || (relayMarked && !args.relay);
+  if (relayMarked && relayRan && args.relay)
     problems.push(
-      `this machine runs its own relay (set up by this installer), so it can't pair with ${args.relay} too. Uninstall first to join another relay.`,
+      `this machine runs its own relay (set up by this installer), so it can't pair with ${args.relay} too. To switch, uninstall first (that removes this machine's relay and worker), then install with --relay.`,
     );
   if (args.ownRelay && !relayMarked) {
-    const relaySvc = servicePaths(platform, home, "relay").file;
-    // A relay that has run keeps its database here; a .env alone may be one filled in for this run.
-    const theirs = [relaySvc, path.join(relayHome, "relay.db")].filter((p) => fs.existsSync(p));
+    // A relay this installer didn't set up: its database or service file here, or a service by the
+    // relay's name that the service manager already knows (per user, wherever its files are).
+    const theirs = [servicePaths(platform, home, "relay").file, path.join(relayHome, "relay.db")].filter((p) => fs.existsSync(p));
+    const uid = opts.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+    const [known, name] =
+      platform === "darwin"
+        ? [await exec("launchctl", ["print", `gui/${uid}/${RELAY_SERVICE_LABEL}`], { stdio: "pipe" }), RELAY_SERVICE_LABEL]
+        : platform === "win32"
+          ? [await exec("schtasks", ["/Query", "/TN", RELAY_TASK_NAME], { stdio: "pipe" }), `the "${RELAY_TASK_NAME}" scheduled task`]
+          : [await exec("systemctl", ["--user", "cat", RELAY_UNIT], { stdio: "pipe" }), RELAY_UNIT];
+    if (known.code === 0) theirs.push(name);
     if (theirs.length)
       problems.push(
-        `a relay this installer didn't set up is already here (${theirs.join(", ")}). To pair with it, leave out --own-relay and add --relay <its address>; to replace it, move those away first.`,
+        `a relay this installer didn't set up is already here (${theirs.join(", ")}). To pair with it, leave out --own-relay and add --relay <its address>; to replace it, stop it and move it away first.`,
       );
   }
   const ownRelayUrl = `ws://127.0.0.1:${Number(currentSetting(path.join(relayHome, ".env"), "RELAY_PORT")) || DEFAULT_RELAY_PORT}`;
@@ -956,6 +967,24 @@ export async function install(opts) {
       return 1;
     }
     log("  [dry-run] a real run would stop here; showing the rest of the plan anyway.");
+  }
+
+  // Your own relay's values come first: a missing or wrong one stops here, before anything is
+  // installed or the worker's settings change.
+  /** @type {{ port: number } | undefined} */
+  let ownRelayPrep;
+  if (ownRelay) {
+    log("\nYour relay's Slack app (--own-relay)");
+    ownRelayPrep = await prepareOwnRelay({
+      home,
+      platform,
+      appDir,
+      dry,
+      log,
+      secret: !args.yes && (opts.interactive ?? false) && opts.secret,
+      fetch: /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch),
+    });
+    if (!ownRelayPrep) return 1;
   }
 
   // 2. App dependencies -------------------------------------------------------------------------
@@ -1070,20 +1099,20 @@ export async function install(opts) {
 
   // 6. Relay ------------------------------------------------------------------------------------
   // Your own relay starts before pairing: the worker pairs through it.
-  if (ownRelay) {
-    log("\n6. Setting up your relay");
-    const up = await setUpOwnRelay({
+  if (ownRelayPrep) {
+    log("\n6. Starting your relay");
+    const up = await startOwnRelay({
       home,
       platform,
       appDir,
       nodePath,
       dry,
       uid: opts.uid,
+      port: ownRelayPrep.port,
       act,
       exec,
       log,
       write,
-      secret: !args.yes && (opts.interactive ?? false) && opts.secret,
       fetch: /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch),
       sleep,
       portFree: opts.portFree ?? portFree,
@@ -1701,7 +1730,7 @@ function warn(/** @type {(line: string) => void} */ log, /** @type {string} */ m
 // ---------------------------------------------------------------------------------------------
 
 /** The relay settings the installer writes; any other line in the relay's .env is kept. */
-export const RELAY_MANAGED = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "RELAY_ADMIN_SLACK_ID", "RELAY_PORT", "RELAY_PUBLIC_URL"];
+export const RELAY_MANAGED = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "RELAY_ADMIN_SLACK_ID", "RELAY_PORT", "RELAY_PUBLIC_URL", "RELAY_DB"];
 /** What each value the relay needs looks like, and where to find it. */
 export const RELAY_VALUES = [
   { key: "SLACK_BOT_TOKEN", re: /^xoxb-[\w-]+$/, ask: "Bot User OAuth Token (xoxb-…, OAuth & Permissions)" },
@@ -1746,9 +1775,10 @@ export function slackAppSteps(link) {
 /**
  * Contents of the relay's .env. It holds the Slack app's tokens, so it's written owner-only.
  * RELAY_PUBLIC_URL (the address invites carry) keeps a value set by hand, e.g. a tunnel's.
- * @param {{ values: Record<string, string>, port: number, publicUrl?: string, kept?: string[] }} o
+ * RELAY_DB is pinned to the relay's own home, so it never opens another relay's database.
+ * @param {{ values: Record<string, string>, port: number, db: string, publicUrl?: string, kept?: string[] }} o
  */
-export function relayEnvContent({ values, port, publicUrl, kept = [] }) {
+export function relayEnvContent({ values, port, db, publicUrl, kept = [] }) {
   return [
     "# Written by scripts/install.mjs for the relay on this machine (--own-relay). Holds the Slack",
     "# app's tokens: keep it private. Re-run the installer after changing them.",
@@ -1756,6 +1786,7 @@ export function relayEnvContent({ values, port, publicUrl, kept = [] }) {
     `SLACK_APP_TOKEN=${values.SLACK_APP_TOKEN ?? ""}`,
     `RELAY_ADMIN_SLACK_ID=${values.RELAY_ADMIN_SLACK_ID ?? ""}`,
     `RELAY_PORT=${port}`,
+    `RELAY_DB=${envValue(db)}`,
     "# The address invites give teammates. This machine's own address works only for this machine:",
     "# to add teammates, put the relay behind a tunnel and set its public address here (docs/INSTALL.md).",
     `RELAY_PUBLIC_URL=${publicUrl || `ws://127.0.0.1:${port}`}`,
@@ -1820,25 +1851,20 @@ export function portFree(port) {
 }
 
 /**
- * Sets up the relay on this machine (--own-relay), before the worker pairs with it:
- * 1. Its values: kept from <relay home>/.env, else asked at a terminal, hidden, after the steps for
- *    making the Slack app. Without a terminal (an agent, --yes) it writes the file with the missing
- *    values blank and stops: the person fills them in and runs the installer again. Tokens are
- *    never taken from flags or the shell, which would leave them in shell history or an agent's chat.
+ * The relay's values, before anything is installed (--own-relay), so a missing or wrong one stops
+ * the install before it changes anything else:
+ * 1. Kept from <relay home>/.env, else asked at a terminal, hidden, after the steps for making the
+ *    Slack app. Without a terminal (an agent, --yes) it writes the file with the missing values
+ *    blank and stops: the person fills them in and runs the installer again. Tokens are never
+ *    taken from flags or the shell, which would leave them in shell history or an agent's chat.
  * 2. Slack checks them (checkSlackApp); a terminal gets up to three tries.
- * 3. <relay home>/.env (owner-only, no backup copies of the tokens) and the mark that says this
- *    installer set the relay up.
- * 4. Its service (launchd, systemd user unit, or a logon task), restarted on the current code, once
- *    its port is free; then it waits for the relay's /ready.
- * @param {{ home: string, platform: string, appDir: string, nodePath: string, dry: boolean, uid?: number,
- *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
- *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
- *   log: (line: string) => void, write: (file: string, content: string, mode?: number) => void,
- *   secret?: false | ((question: string) => Promise<string>), fetch: typeof globalThis.fetch,
- *   sleep: (ms: number) => Promise<void>, portFree: (port: number) => Promise<boolean> }} o
- * @returns {Promise<boolean>} whether the relay is up
+ * 3. <relay home>/.env (owner-only, no backup copies of the tokens; RELAY_DB pinned to the relay
+ *    home) and the mark that says this installer set the relay up.
+ * @param {{ home: string, platform: string, appDir: string, dry: boolean, log: (line: string) => void,
+ *   secret?: false | ((question: string) => Promise<string>), fetch: typeof globalThis.fetch }} o
+ * @returns {Promise<{ port: number } | undefined>} undefined: stop (it said why)
  */
-async function setUpOwnRelay(o) {
+async function prepareOwnRelay(o) {
   const { home, platform, dry, log } = o;
   const dir = relayDir(home);
   const envFile = path.join(dir, ".env");
@@ -1856,7 +1882,7 @@ async function setUpOwnRelay(o) {
         })
     : [];
   const save = () => {
-    const content = relayEnvContent({ values, port, publicUrl: String(old.RELAY_PUBLIC_URL ?? "").trim() || undefined, kept });
+    const content = relayEnvContent({ values, port, db: path.join(dir, "relay.db"), publicUrl: String(old.RELAY_PUBLIC_URL ?? "").trim() || undefined, kept });
     if (dry) return log(`  [dry-run] would write ${envFile} (owner-only)`);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (platform !== "win32") fs.chmodSync(dir, 0o700);
@@ -1886,7 +1912,7 @@ async function setUpOwnRelay(o) {
       save();
       log(`\nPut those values in ${envFile} (${missing.map((v) => v.key).join(", ")}),`);
       log("then run the installer again. (They're asked for only at a terminal, so they never end up in a chat or your shell history.)");
-      return false;
+      return undefined;
     } else for (const v of missing) values[v.key] = await askFor(v);
   }
   if (dry) {
@@ -1903,7 +1929,7 @@ async function setUpOwnRelay(o) {
       if (!o.secret || round >= 2) {
         save();
         log(`\nFix ${[...new Set(checked.problems.map((p) => p.key))].join(", ")} in ${envFile}, then run the installer again.`);
-        return false;
+        return undefined;
       }
       for (const key of new Set(checked.problems.map((p) => p.key))) {
         const v = /** @type {typeof RELAY_VALUES[number]} */ (RELAY_VALUES.find((x) => x.key === key));
@@ -1912,8 +1938,25 @@ async function setUpOwnRelay(o) {
     }
     save();
   }
+  return { port };
+}
 
-  // The service. Our own relay is stopped first, so a re-run doesn't find its port taken by itself.
+/**
+ * Starts the relay of --own-relay as a service (launchd, systemd user unit, or a logon task) on the
+ * current code, once its port is free, and waits for its /ready (connected to Slack), so the worker
+ * can pair through it next. Our own relay is stopped first, so a re-run doesn't find its port taken
+ * by itself.
+ * @param {{ home: string, platform: string, appDir: string, nodePath: string, dry: boolean, uid?: number, port: number,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   log: (line: string) => void, write: (file: string, content: string, mode?: number) => void,
+ *   fetch: typeof globalThis.fetch, sleep: (ms: number) => Promise<void>, portFree: (port: number) => Promise<boolean> }} o
+ * @returns {Promise<boolean>} whether the relay is up
+ */
+async function startOwnRelay(o) {
+  const { home, platform, dry, log, port } = o;
+  const dir = relayDir(home);
+  const envFile = path.join(dir, ".env");
   const svc = servicePaths(platform, home, "relay");
   const svcOpts = { nodePath: o.nodePath, appDir: o.appDir, home, role: /** @type {const} */ ("relay") };
   const portCheck = async () => {
@@ -1931,12 +1974,14 @@ async function setUpOwnRelay(o) {
     if (res.code !== 0) return relayFailed(log, `launchctl bootstrap failed (exit ${res.code}). ${res.stderr}`.trim(), svc.log);
   } else if (platform === "win32") {
     await o.act("schtasks", ["/End", "/TN", RELAY_TASK_NAME], { stdio: "pipe" });
+    // Ending the task can leave its node.exe running, still holding the port: stop it too.
+    await o.act("powershell", ["-NoProfile", "-Command", stopNodeCommand([path.join(o.appDir, "src", "relay", "main.ts")])], { stdio: "pipe" });
     if (!(await portCheck())) return false;
     o.write(svc.file, windowsCmd(svcOpts));
     const xmlFile = path.join(dir, `${SLUG}-relay-task.xml`);
     const user = process.env.USERNAME ? `${process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\` : ""}${process.env.USERNAME}` : undefined;
     if (dry) log(`  [dry-run] would write ${xmlFile}`);
-    else fs.writeFileSync(xmlFile, Buffer.from(`﻿${windowsTaskXml({ launcher: svc.file, user, what: `${brand.name} relay` })}`, "utf16le"));
+    else fs.writeFileSync(xmlFile, Buffer.from(`\ufeff${windowsTaskXml({ launcher: svc.file, user, what: `${brand.name} relay` })}`, "utf16le"));
     const created = await o.act("schtasks", ["/Create", "/TN", RELAY_TASK_NAME, "/XML", xmlFile, "/F"]);
     if (created.code !== 0) return relayFailed(log, `schtasks /Create failed (exit ${created.code}). ${created.stderr}`.trim(), svc.log);
     const started = await o.act("schtasks", ["/Run", "/TN", RELAY_TASK_NAME]);
@@ -1974,6 +2019,16 @@ async function setUpOwnRelay(o) {
     await o.sleep(1000);
   }
   return relayFailed(log, "The relay didn't connect to Slack within 90 seconds.", svc.log);
+}
+
+/**
+ * PowerShell that stops node.exe processes running one of these scripts (matched on the command
+ * line), for what `schtasks /End` can leave running.
+ * @param {string[]} scripts
+ */
+export function stopNodeCommand(scripts) {
+  const match = scripts.map((s) => `$_.CommandLine -like '*${s.replace(/'/g, "''")}*'`).join(" -or ");
+  return `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { ${match} } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
 }
 
 /** Prints why the relay didn't start, and where its log is; returns false. */
@@ -2076,7 +2131,7 @@ async function realPrompt(question, fallback) {
  * answer is typed, then the line ends.
  * @param {string} question
  */
-async function realSecret(question) {
+export async function realSecret(question) {
   let muted = false;
   const output = new Writable({
     write(chunk, _enc, done) {
