@@ -1626,7 +1626,7 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     // The worker pairs with the relay on this machine.
     expect(readIf(path.join(home, ".cookiebot", ".env"))).toContain("RELAY_URL=ws://127.0.0.1:8787");
     const plist = fs.readFileSync(path.join(home, "Library", "LaunchAgents", "com.cookiebot.relay.plist"), "utf8");
-    expect(plist).toContain(`${APP}/src/relay/main.ts`);
+    expect(plist).toContain(path.join(APP, "src", "relay", "main.ts"));
     expect(plist).toContain("<string>start</string>");
     expect(plist).toContain("<key>RELAY_ENV_FILE</key>");
     // Relay first (and up, per /ready), then pairing, then the worker's service.
@@ -1761,7 +1761,8 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     });
     expect(code, output).toBe(0);
     const unit = fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot-relay.service"), "utf8");
-    expect(unit).toContain(`ExecStart="${NODE}" "${path.join(APP, "src", "relay", "main.ts")}" "start"`);
+    // Any separator: on Windows the path has backslashes, which systemdUnit escapes.
+    expect(unit).toMatch(/^ExecStart="\/usr\/local\/bin\/node" ".*src[\\/]+relay[\\/]+main\.ts" "start"$/m);
     expect(unit).toContain(`RELAY_ENV_FILE=${relayEnv(home)}`);
     const order = short(mutating(calls));
     expect(order.indexOf("systemctl --user restart")).toBeLessThan(order.findIndex((c) => c.includes("--pair")));
