@@ -63,6 +63,18 @@ export interface GhPort {
    * at or after `since` (ISO time), or all of them when it's null.
    */
   reviewRequests(since: string | null): Promise<GhReviewRequest[]>;
+  /**
+   * Open PRs where the owner's review is requested (to them or a team they're in), from GitHub
+   * search. Unlike notifications, this includes a request the owner made themselves.
+   */
+  requestedReviews?(): Promise<GhReviewRequest[]>;
+  /** Repos the owner was recently active in, newest first, from their activity feed. */
+  activeRepos?(login: string): Promise<string[]>;
+  /**
+   * One repo's issue/PR comments and inline review comments updated at or after `since` (ISO time).
+   * Unlike the activity feed, these lists are up to date within seconds.
+   */
+  repoComments?(repo: string, since: string): Promise<GhComment[]>;
   /** A new conversation comment on an issue or PR. Returns its id. */
   comment(repo: string, number: number, body: string): Promise<number>;
   /** A reply in an inline review comment's thread. Returns its id. */
@@ -261,6 +273,52 @@ export class GhCli implements GhPort {
       if (m) out.push({ repo: m[1]!, number: Number(m[2]), title: String(n.subject?.title ?? "") });
     }
     return out;
+  }
+
+  async requestedReviews(): Promise<GhReviewRequest[]> {
+    const res = (await this.#json([
+      "api",
+      "-X",
+      "GET",
+      "search/issues",
+      "-f",
+      "q=is:pr is:open review-requested:@me archived:false",
+      "-f",
+      "per_page=100",
+    ])) as Record<string, any> | null;
+    const out: GhReviewRequest[] = [];
+    for (const i of (res?.items ?? []) as Array<Record<string, any>>) {
+      const repo = /\/repos\/([\w.-]+\/[\w.-]+)$/.exec(String(i.repository_url ?? ""))?.[1];
+      if (repo && i.number) out.push({ repo, number: Number(i.number), title: String(i.title ?? "") });
+    }
+    return out;
+  }
+
+  async activeRepos(login: string): Promise<string[]> {
+    if (!/^[A-Za-z0-9-]+$/.test(login)) throw new Error(`bad login: ${login}`);
+    const events = (await this.#json(["api", `users/${login}/events?per_page=100`])) as Array<Record<string, any>>;
+    const repos: string[] = [];
+    for (const e of events ?? []) {
+      const name = String(e.repo?.name ?? "");
+      if (REPO.test(name) && !repos.some((r) => r.toLowerCase() === name.toLowerCase())) repos.push(name);
+    }
+    return repos;
+  }
+
+  async repoComments(repo: string, since: string): Promise<GhComment[]> {
+    if (!REPO.test(repo)) throw new Error(`bad repo: ${repo}`);
+    const q = `since=${encodeURIComponent(since)}&per_page=100&sort=updated&direction=asc`;
+    const out: GhComment[] = [];
+    for (const kind of ["issue", "review"] as const) {
+      const path = kind === "issue" ? "issues/comments" : "pulls/comments";
+      const pages = (await this.#json(["api", "--paginate", "--slurp", `repos/${repo}/${path}?${q}`])) as Array<Array<Record<string, any>>>;
+      for (const c of (pages ?? []).flat()) {
+        const n = kind === "issue" ? /\/issues\/(\d+)$/.exec(String(c.issue_url ?? "")) : /\/pulls\/(\d+)$/.exec(String(c.pull_request_url ?? ""));
+        if (!n) continue;
+        out.push(toComment(c, kind, Number(n[1]), kind === "review" || /\/pull\/\d+/.test(String(c.html_url ?? ""))));
+      }
+    }
+    return out.sort((a, b) => a.createdAt - b.createdAt);
   }
 
   async comment(repo: string, number: number, body: string): Promise<number> {
