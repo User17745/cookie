@@ -1133,6 +1133,17 @@ export async function install(opts) {
     log("Check your internet connection, then run the install again. Nothing else was changed after the settings.");
     return 1;
   }
+  // Not paired, but a worker service from an earlier install may still be running with the same
+  // key (say, after switching relays). It and the pairing run would keep closing each other's
+  // connection, so stop it while pairing; step 8 starts it again.
+  if (paired.state !== "paired" && !dry && fs.existsSync(servicePaths(platform, home).file)) {
+    await stopWorkerService({ platform, appDir, uid: opts.uid, dry, act, exec, sleep });
+    log(
+      args.noService
+        ? "  stopped the background service while pairing (--no-service: start it again yourself)"
+        : "  stopped the background service while pairing",
+    );
+  }
   const pair =
     paired.state === "paired"
       ? (log(`  already paired as ${"owner" in paired ? paired.owner : "you"}`), { code: 0, stdout: "", stderr: "" })
@@ -2029,6 +2040,25 @@ async function startOwnRelay(o) {
 export function stopNodeCommand(scripts) {
   const match = scripts.map((s) => `$_.CommandLine -like '*${s.replace(/'/g, "''")}*'`).join(" -or ");
   return `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { ${match} } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
+}
+
+/**
+ * Stops the worker's background service, if there is one (nothing to stop is fine).
+ * @param {{ platform: string, appDir: string, uid?: number, dry: boolean,
+ *   act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>,
+ *   exec: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, sleep: (ms: number) => Promise<void> }} o
+ */
+async function stopWorkerService(o) {
+  if (o.platform === "darwin") {
+    const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+    await launchdStop({ target: `gui/${uid}/${SERVICE_LABEL}`, dry: o.dry, exec: o.exec, act: o.act, sleep: o.sleep });
+  } else if (o.platform === "win32") {
+    await o.act("schtasks", ["/End", "/TN", TASK_NAME], { stdio: "pipe" });
+    // Ending the task can leave its node.exe running: stop it too.
+    await o.act("powershell", ["-NoProfile", "-Command", stopNodeCommand([path.join(o.appDir, "src", "index.ts")])], { stdio: "pipe" });
+  } else {
+    await o.act("systemctl", ["--user", "stop", `${SLUG}.service`], { stdio: "pipe" });
+  }
 }
 
 /** Prints why the relay didn't start, and where its log is; returns false. */

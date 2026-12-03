@@ -858,6 +858,36 @@ describe("install() real run with a fake runner", () => {
     expect(b.calls.some((c) => c.args.includes("--pair"))).toBe(true);
   });
 
+  it("stops a worker service left from an earlier install before pairing, so the two don't keep closing each other's connection", async () => {
+    const f = (async () => Response.json({ paired: false })) as Parameters<typeof install>[0]["fetch"];
+    const cases: Array<[string, string, (c: Call) => boolean]> = [
+      ["linux", ".config/systemd/user/cookiebot.service", (c) => c.cmd === "systemctl" && c.args.join(" ") === "--user stop cookiebot.service"],
+      [
+        "darwin",
+        "Library/LaunchAgents/com.cookiebot.worker.plist",
+        (c) => c.cmd === "launchctl" && c.args.join(" ") === "bootout gui/501/com.cookiebot.worker",
+      ],
+      ["win32", ".cookiebot/cookiebot-worker.cmd", (c) => c.cmd === "schtasks" && c.args.join(" ") === "/End /TN cookiebot"],
+    ];
+    for (const [platform, file, isStop] of cases) {
+      const home = tempHome(platform);
+      fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
+      fs.writeFileSync(path.join(home, file), "old service\n");
+      fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".cookiebot", "key"), "k-123\n");
+      const { code, output, calls } = await runInstall(platform, home, ["--yes", "--no-skills"], fakeRunner({ loadedCode: 0 }), f);
+      expect(code, platform).toBe(0);
+      expect(output, platform).toContain("stopped the background service while pairing");
+      const stop = calls.findIndex(isStop);
+      const pair = calls.findIndex((c) => c.args.includes("--pair"));
+      expect(stop, platform).toBeGreaterThan(-1);
+      expect(stop, platform).toBeLessThan(pair);
+    }
+    // A fresh install has no service to stop.
+    const fresh = await runInstall("linux", tempHome("linux"), ["--yes", "--no-skills"], fakeRunner(), f);
+    expect(fresh.output).not.toContain("stopped the background service");
+  });
+
   it("stops instead of pairing when the relay can't say whether the key is paired (pairing could knock the running worker off)", async () => {
     for (const [answer, says] of [
       [() => new Response("bad gateway", { status: 502 }), "HTTP 502"],
