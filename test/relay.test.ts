@@ -22,6 +22,7 @@ import {
   FOLLOW_UP_WINDOW_MS,
   READ_GRANT_MAX_MS,
   READ_GRANT_MS,
+  MAX_SENDS,
   type RelaySlack,
 } from "../src/relay/relay.ts";
 import { sharedOutside } from "../src/relay/policy.ts";
@@ -2146,7 +2147,7 @@ describe("relay", () => {
         now: () => now,
         log: () => {},
         reactionDelayMs: () => 0,
-        budgets: { ...DEFAULT_BUDGETS, post: { capacity: 1000, perSecond: 1 } },
+        budgets: { ...DEFAULT_BUDGETS, post: { capacity: 1000, perSecond: 1 }, edit: { capacity: 1000, perSecond: 1 } },
       });
       const line = await statusLine();
       await update(line, "⏳ one");
@@ -2252,6 +2253,58 @@ describe("relay", () => {
       expect((await get("F0000002")).status).toBe(403);
       expect((await get("F0000003")).status).toBe(502);
       expect((await get("F0000001", KEY_B)).status).toBe(401);
+    });
+
+    it("uploads and downloads spend the owner's call budget: past it, 429 and Slack isn't asked", async () => {
+      await pairPriya();
+      const up = () => fetch(`${url}/upload?channel=${CHAN}&filename=a.png`, { method: "POST", body: "png", headers: { Authorization: `Bearer ${KEY_A}` } });
+      const { capacity } = DEFAULT_BUDGETS.post;
+      for (let i = 0; i < capacity; i++) expect((await up()).status).toBe(200);
+      // Before: every upload went on to Slack, uncharged.
+      const over = await up();
+      expect(over.status).toBe(429);
+      expect(over.headers.get("retry-after")).toBe("1");
+      expect(await over.text()).toBe("ratelimited");
+      expect(slack.uploads).toHaveLength(capacity);
+      // Counted for the admin page's top callers, refusals included.
+      expect(relay.quotaView().topOwners[0]).toMatchObject({ owner: PRIYA, calls: capacity + 1, refused: 1 });
+      // Downloads are charged too, as lookups.
+      slack.files.F0000001 = { id: "F0000001", channels: [CHAN], url_private_download: "https://files.slack.com/f1", size: 10 };
+      const get = () => fetch(`${url}/files/F0000001`, { headers: { Authorization: `Bearer ${KEY_A}` } });
+      for (let i = 0; i < DEFAULT_BUDGETS.other.capacity; i++) await get();
+      const lookups = slack.of("files.info").length;
+      expect((await get()).status).toBe(429);
+      expect(slack.of("files.info")).toHaveLength(lookups);
+    });
+
+    it("a worker's upload refused for its budget is tried again, as a rate limit", async () => {
+      let tries = 0;
+      const fake = createServer((req, res) => {
+        req.resume();
+        req.on("end", () => (++tries < 3 ? res.writeHead(429, { "Retry-After": "0" }).end("ratelimited") : res.writeHead(200).end("ok")));
+      });
+      await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+      const dir = mkdtempSync(path.join(os.tmpdir(), "upload-"));
+      writeFileSync(path.join(dir, "a.png"), "png");
+      const client = new RelayClient({
+        url: `http://127.0.0.1:${(fake.address() as AddressInfo).port}`,
+        key: KEY_A,
+        onHello: () => {},
+        onPairCode: () => {},
+        onRequest: () => {},
+        log: () => {},
+      });
+      try {
+        await client.upload(CHAN, "1700000000.000001", [{ path: path.join(dir, "a.png"), title: "a" }]);
+        expect(tries).toBe(3);
+        // Always refused: given up as a rate limit, which the caller can tell from a refusal.
+        tries = -100;
+        const err = await client.upload(CHAN, "1700000000.000001", [{ path: path.join(dir, "a.png"), title: "a" }]).catch((e) => e);
+        expect(slackErrorCode(err)).toBe("ratelimited");
+        expect(retryable(err)).toBe(true);
+      } finally {
+        await new Promise((r) => fake.close(r));
+      }
     });
 
     it("uploads into a conversation the owner is in, attributed to them", async () => {
@@ -2810,6 +2863,95 @@ describe("relay", () => {
       expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, cursor }))).toBe("ok");
     });
 
+    it("a worker that never acknowledges its request can't reopen the read cap or windows by reconnecting", async () => {
+      db.allow(PRIYA);
+      db.redeem(db.createCode(hashKeyOf(KEY_A)).code, PRIYA, hashKeyOf(KEY_A));
+      // A raw socket never sends `ack`, so each drop puts the request back in the queue.
+      const open = async () => {
+        const w = rawWorker(KEY_A);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        return w;
+      };
+      let w = await open();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts(), thread_ts: THREAD });
+      await waitFor(() => w.got.messages.some((m) => m.type === "request"));
+      pagedThread(200, 100_000);
+      const readAll = async () => {
+        let pages = 0;
+        for (;;) {
+          const r = await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD }));
+          if (r !== "ok") return { pages, r };
+          pages++;
+        }
+      };
+      expect(await readAll()).toEqual({ pages: 12, r: "read_limit" });
+      // Reconnecting gets the request again, but the cap it spent stays spent.
+      w.ws.close();
+      await waitFor(() => w.got.closed);
+      w = await open();
+      await waitFor(() => w.got.messages.some((m) => m.type === "request"));
+      // Before: 12 more pages, every time.
+      expect(await readAll()).toEqual({ pages: 0, r: "read_limit" });
+      // And the windows still close a day after the request was first sent.
+      now += READ_GRANT_MAX_MS + 1000;
+      w.ws.close();
+      await waitFor(() => w.got.closed);
+      w = await open();
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD }))).toBe("no_open_request");
+      w.ws.close();
+    });
+
+    it("stops resending a request its worker never acknowledges, and says it wasn't delivered", async () => {
+      db.allow(PRIYA);
+      db.redeem(db.createCode(hashKeyOf(KEY_A)).code, PRIYA, hashKeyOf(KEY_A));
+      const msg = { channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts(), thread_ts: THREAD };
+      let requests = 0;
+      for (let i = 0; i < MAX_SENDS + 2; i++) {
+        const w = rawWorker(KEY_A);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        if (i === 0) await relay.onSlackMessage(msg);
+        await new Promise((r) => setTimeout(r, 50));
+        requests += w.got.messages.filter((m) => m.type === "request").length;
+        w.ws.close();
+        await waitFor(() => w.got.closed);
+      }
+      expect(requests).toBe(MAX_SENDS);
+      await waitFor(() => slack.texts("chat.postEphemeral").includes(relayLines.dropped));
+    });
+
+    it("counts what Slack returned against a thread's cap, not the page asked for", async () => {
+      await asked({ thread: THREAD });
+      // Short pages of 100: the 2,400 cap allows 24 of them, not 12.
+      pagedThread(100, 100_000);
+      let pages = 0;
+      let cursor: string | undefined;
+      for (;;) {
+        try {
+          const page = (await relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, cursor })) as any;
+          cursor = page.response_metadata?.next_cursor;
+          pages++;
+        } catch (err) {
+          expect((err as Error).message).toBe("read_limit");
+          break;
+        }
+      }
+      expect(pages).toBe(24);
+    });
+
+    it("counts what Slack returned against a channel window: a short read leaves room for more", async () => {
+      const { msg } = await asked();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.history"
+          ? { ok: true, messages: Array.from({ length: 10 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) }
+          : realCall(method, args);
+      // 10 messages a read: 15 of them fit under the 150 cap.
+      const results: string[] = [];
+      for (let i = 0; i < 20; i++) results.push(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts })));
+      expect(results.filter((r) => r === "ok")).toHaveLength(15);
+      expect(results.at(-1)).toBe("read_limit");
+    });
+
     it("reads sent all at once can't overrun a grant's cap", async () => {
       const { msg } = await asked();
       const realCall = slack.call.bind(slack);
@@ -3141,6 +3283,65 @@ describe("relay", () => {
       expect(slack.of("chat.delete").at(-1)!.args).toEqual({ channel: CHAN, ts: line });
       // Only the owner's own posts: anything else is still refused.
       expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: "1700000000.000009" }))).toBe("not_your_message");
+    });
+
+    it("a post is deleted for free once: a repeat, even sent all at once, never reaches Slack", async () => {
+      const code = (p: Promise<unknown>) =>
+        p.then(
+          () => "ok",
+          (err) => slackErrorCode(err) ?? (err as Error).message,
+        );
+      db.allow(PRIYA);
+      const { ts: one } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "a" })) as { ts: string };
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: one }))).toBe("ok");
+      // Before: every repeat went to Slack, uncharged.
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: one }))).toBe("not_your_message");
+      const { ts: two } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "b" })) as { ts: string };
+      const results = await Promise.all(Array.from({ length: 20 }, () => code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: two }))));
+      expect(results.filter((r) => r === "ok")).toHaveLength(1);
+      expect(slack.of("chat.delete")).toHaveLength(2);
+    });
+
+    it("a delete Slack didn't make can be tried again; one of a message already gone can't", async () => {
+      const code = (p: Promise<unknown>) =>
+        p.then(
+          () => "ok",
+          (err) => slackErrorCode(err) ?? (err as Error).message,
+        );
+      db.allow(PRIYA);
+      const { ts: line } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳" })) as { ts: string };
+      const realCall = slack.call.bind(slack);
+      let fail = "ratelimited";
+      slack.call = async (method, args) => {
+        if (method !== "chat.delete" || !fail) return realCall(method, args);
+        slack.calls.push({ method, args });
+        throw Object.assign(new Error(fail), { data: { error: fail } });
+      };
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: line }))).toBe("ratelimited");
+      fail = "message_not_found";
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: line }))).toBe("message_not_found");
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: line }))).toBe("not_your_message");
+      expect(slack.of("chat.delete")).toHaveLength(2);
+    });
+
+    it("keeps one person's Tier 3 calls (edits, reactions, DM lookups) under Slack's 50 a minute", async () => {
+      db.allow(PRIYA);
+      const opened: string[] = [];
+      for (let i = 0; i < 60; i++)
+        opened.push(
+          await relay.callFor(PRIYA, "conversations.open", { users: PRIYA }).then(
+            () => "ok",
+            (e) => (e as Error).message,
+          ),
+        );
+      const ok = opened.filter((r) => r === "ok").length;
+      // Before: all 60 went to Slack (the "other" kind allows 120 at once).
+      expect(ok).toBeLessThan(50);
+      expect(opened.at(-1)).toBe("ratelimited");
+      // Its sustained rate is under the tier too.
+      expect(DEFAULT_BUDGETS.edit.perSecond * 60).toBeLessThan(50);
+      // Posts have a budget of their own.
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still fine" })).resolves.toBeTruthy();
     });
 
     it("shows each person's refused calls on the admin page's Slack quota, by person across kinds of call", async () => {

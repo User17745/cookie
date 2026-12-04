@@ -1,16 +1,22 @@
 // The per-owner budget for worker calls (src/relay/budget.ts): token buckets per kind of call.
 import { describe, expect, it } from "vitest";
 import { CallBudget, DEFAULT_BUDGETS, familyOf } from "../src/relay/budget.ts";
+import { METHOD_TIER, TIER_PER_MINUTE } from "../src/relay/quota.ts";
 
-const SPECS = { post: { capacity: 3, perSecond: 1 }, read: { capacity: 2, perSecond: 0.5 }, other: { capacity: 5, perSecond: 5 } };
+const SPECS = {
+  post: { capacity: 3, perSecond: 1 },
+  edit: { capacity: 3, perSecond: 1 },
+  read: { capacity: 2, perSecond: 0.5 },
+  other: { capacity: 5, perSecond: 5 },
+};
 
 describe("call budget", () => {
-  it("sorts calls into posts, reads and the rest", () => {
-    for (const m of ["chat.postMessage", "chat.update", "chat.delete", "reactions.add", "relay.askSecret", "relay.publishHome"])
-      expect(familyOf(m)).toBe("post");
+  it("sorts calls into posts, Tier 3 edits and lookups, reads and the rest", () => {
+    for (const m of ["chat.postMessage", "relay.askSecret", "relay.publishHome", "files.uploadV2"]) expect(familyOf(m)).toBe("post");
+    for (const m of ["chat.update", "chat.delete", "reactions.add", "conversations.open", "conversations.info"]) expect(familyOf(m)).toBe("edit");
     expect(familyOf("conversations.history")).toBe("read");
     expect(familyOf("conversations.replies")).toBe("read");
-    for (const m of ["users.info", "conversations.info", "conversations.open", "relay.watchLinks", "no.such.method"]) expect(familyOf(m)).toBe("other");
+    for (const m of ["users.info", "files.info", "relay.watchLinks", "no.such.method"]) expect(familyOf(m)).toBe("other");
   });
 
   it("allows a burst up to the bucket's size, then one call per refill", () => {
@@ -75,5 +81,12 @@ describe("call budget", () => {
     expect(DEFAULT_BUDGETS.read.capacity).toBeGreaterThanOrEqual(5 + 10 * 3);
     expect(DEFAULT_BUDGETS.post.perSecond).toBe(1);
     expect(DEFAULT_BUDGETS.read.perSecond).toBeLessThan(DEFAULT_BUDGETS.post.perSecond);
+  });
+
+  it("refills one person's Tier 3 calls slower than Slack's limit for the whole app", () => {
+    for (const m of ["chat.update", "chat.delete", "reactions.add", "conversations.open", "conversations.info"]) expect(METHOD_TIER[m]).toBe(3);
+    expect(DEFAULT_BUDGETS.edit.perSecond * 60).toBeLessThan(TIER_PER_MINUTE[3]);
+    // A run's status line is edited at most once a poll: a few runs at once still fit.
+    expect(DEFAULT_BUDGETS.edit.perSecond * 60).toBeGreaterThanOrEqual(4 * 6);
   });
 });

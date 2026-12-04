@@ -421,6 +421,11 @@ export class RelayDb {
     this.#db.prepare(`INSERT OR REPLACE INTO posts (channel, ts, user) VALUES (?, ?, ?)`).run(channel, ts, user);
   }
 
+  /** Forgets a post of `user`'s (it's being deleted). False when there was none to forget. */
+  forgetPost(channel: string, ts: string, user: string): boolean {
+    return Number(this.#db.prepare(`DELETE FROM posts WHERE channel = ? AND ts = ? AND user = ?`).run(channel, ts, user).changes) > 0;
+  }
+
   postOwner(channel: string, ts: string): string | undefined {
     return (this.#db.prepare(`SELECT user FROM posts WHERE channel = ? AND ts = ?`).get(channel, ts) as { user: string } | undefined)?.user;
   }

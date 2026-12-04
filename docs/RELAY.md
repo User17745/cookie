@@ -348,7 +348,8 @@ worker, it opens (in memory, per owner):
   one message) and up to 51 replies under it; a link to a reply in a thread: that thread, one page
   of up to 200.
 
-Each grant lasts 30 minutes from when the request was sent (workers read as they pick a request up),
+Each grant lasts 30 minutes from when the request was first sent (workers read as they pick a
+request up; a resend after a dropped connection opens nothing again, so a spent cap stays spent),
 and caps how many messages it reads: 150 for a channel window, 2,400 for a thread (two full reads),
 400 for a linked thread and 120 for a linked message. Each read reserves its limit before it's made
 (and is corrected to what Slack returned), so reads sent all at once can't overrun the cap; a
@@ -706,7 +707,8 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 Workers reconnect with backoff (1 s doubling to 30 s, with jitter); a connect that hasn't completed
 after 30 s is given up and retried the same way. Pings run every 30 s. The relay
 keeps a 2-minute queue per worker, and requests sent but not acknowledged go back in it when a
-connection drops (their 2 minutes start then), so a reconnect doesn't lose messages.
+connection drops (their 2 minutes start then), so a reconnect doesn't lose messages. A request
+sent 5 times without being acknowledged is dropped, with the same "wasn't delivered" notice.
 
 - **When a worker acknowledges:** a new request once it's saved (before its agent turn starts),
   anything else once it's handled. So a worker that crashes while picking a request up gets it
@@ -767,16 +769,23 @@ steady rate:
 
 | Kind | Calls | Burst | Refill |
 | --- | --- | --- | --- |
-| post | `chat.postMessage` / `update`, `reactions.add`, `relay.askSecret`, `relay.publishHome` | 30 | 1 a second |
+| post | `chat.postMessage`, `relay.askSecret`, `relay.publishHome`, file uploads (`POST /upload`) | 30 | 1 a second |
+| edit | `chat.update` / `delete`, `reactions.add`, `conversations.open` / `info` (Slack's Tier 3) | 30 | 42 a minute |
 | read | `conversations.history` / `replies` | 40 | 12 a minute |
-| other | everything else (`users.info`, `conversations.info`, …) | 120 | 2 a second |
+| other | everything else (`users.info`, file downloads (`GET /files`), …) | 120 | 2 a second |
 
 The read burst covers a busy pickup (a thread of five pages plus ten pasted links at three reads
-each). A call over budget is refused with `ratelimited`, which workers already treat as "try again
-later" (a final reply is posted on a later poll). Refused calls still spend a token. A
+each). The edit refill keeps one person under Slack's Tier 3 limit (about 50 a minute) while a few
+runs edit their status lines (at most once a poll each). A call over budget is refused with
+`ratelimited`, which workers already treat as "try again
+later" (a final reply is posted on a later poll); an upload or download over budget gets HTTP 429
+with `Retry-After: 1`, and workers try an upload again up to three times (older workers report it
+as not uploaded). Refused calls still spend a token. A
 `chat.delete` isn't charged: it can only remove a message the owner's worker posted, which was
 charged then, and a finished run's status line has to go even when the reply's parts used up the
-burst. The running
+burst. The relay forgets the post as it deletes it (and remembers it again if Slack didn't delete
+it and the message is still there), so a second delete of it is refused as `not_your_message`
+without reaching Slack. The running
 relay's `rateStats()` gives, per owner and kind, the tokens left and the calls refused in the last
 hour. The admin page's "Slack quota" shows each person's refused calls (all kinds together) beside
 their calls, and lists anyone refused in the last hour even when they aren't a top caller. Buckets

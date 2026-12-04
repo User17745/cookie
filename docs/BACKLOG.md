@@ -73,7 +73,8 @@ From the rollout hardening (v0.44.0), left out on purpose or not checked live:
   and `user-review-requested:@me` behind automatic reviews, and how Windows' Task Scheduler treats
   exit code 3.
 - **Not run:** the runbooks for moving the relay and for the release layout.
-- **Not budgeted:** `/upload` and `/files` don't go through a worker's call budget.
+- **Budgets are per person:** each person's Tier 3 refill is under Slack's limit, but several busy
+  workers together can still go over it for the whole app.
 - **Admin page:** the session cookie isn't scoped to the port, assets are read per request, and the
   recent log isn't masked.
 - **Standalone mode** has no tests for the solo re-check and member events.

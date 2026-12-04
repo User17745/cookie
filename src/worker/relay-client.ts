@@ -36,6 +36,10 @@ const DEAD_AFTER_MS = 75_000;
 /** A connect that hasn't completed by then (e.g. a proxy that accepts and never answers) is
  * given up: the socket errors and closes, and the usual backoff retries it. */
 const HANDSHAKE_TIMEOUT_MS = 30_000;
+/** How many times an upload refused for the owner's call budget (429) is tried in all. */
+const UPLOAD_TRIES = 3;
+/** The longest wait between those tries, whatever the relay asks for. */
+const MAX_UPLOAD_WAIT_MS = 30_000;
 /** Request ids remembered, so one resent after a reconnect isn't handled twice. */
 const SEEN_IDS = 500;
 
@@ -430,16 +434,29 @@ export class RelayClient implements SlackTransport {
     return true;
   }
 
+  /**
+   * Uploads files one by one. One the relay refuses for this owner's call budget (429) is tried
+   * again after the wait it asks for, a few times; then it fails as Slack's rate limit does.
+   */
   async upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void> {
     for (const f of files) {
       const q = new URLSearchParams({ channel, thread_ts: threadTs, filename: path.basename(f.path), title: f.title });
-      const res = await fetch(`${this.#addr.http}/upload?${q}`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${this.#o.key}`, "Content-Type": "application/octet-stream" },
-        body: await readFile(f.path),
-        signal: AbortSignal.timeout(120_000),
-      });
-      if (!res.ok) throw new Error(`upload refused: ${res.status} ${await res.text().catch(() => "")}`.trim());
+      const body = await readFile(f.path);
+      for (let attempt = 1; ; attempt++) {
+        const res = await fetch(`${this.#addr.http}/upload?${q}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${this.#o.key}`, "Content-Type": "application/octet-stream" },
+          body,
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (res.ok) break;
+        const text = await res.text().catch(() => "");
+        if (res.status !== 429) throw new Error(`upload refused: ${res.status} ${text}`.trim());
+        if (attempt >= UPLOAD_TRIES) throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+        const asked = Number(res.headers.get("retry-after") ?? Number.NaN);
+        const wait = Math.min(MAX_UPLOAD_WAIT_MS, (Number.isFinite(asked) && asked >= 0 ? asked : 1) * 1000);
+        await new Promise((r) => setTimeout(r, wait));
+      }
     }
   }
 }

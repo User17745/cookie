@@ -6,7 +6,7 @@
 // See docs/RELAY.md, "Rate limits".
 
 /** The kinds of worker call with a budget of their own. */
-export type CallFamily = "post" | "read" | "other";
+export type CallFamily = "post" | "edit" | "read" | "other";
 
 /** A bucket's size (the burst allowed at once) and how many tokens come back each second. */
 export interface BucketSpec {
@@ -16,9 +16,13 @@ export interface BucketSpec {
 
 /**
  * The default budgets, sized from what a worker really does:
- * - post: messages, edits, reactions, private-value asks and the Home tab. About one a second,
- *   with room for a reply split into several parts plus its status edits. Deletes count here but
- *   the relay doesn't charge them (Relay.callFor): each removes a post that was already charged.
+ * - post: messages, private-value asks, the Home tab and file uploads. About one a second, with
+ *   room for a reply split into several parts and its files.
+ * - edit: edits, deletes, reactions and opening or looking up a conversation: the methods Slack
+ *   puts in Tier 3 (about 50 a minute for the whole app; see METHOD_TIER in quota.ts), so one
+ *   person's refill stays under it. A run's status line is edited at most once a poll (10 s).
+ *   Deletes count here, but the relay doesn't charge them: each removes a post that was already
+ *   charged, and only once (Relay.callFor).
  * - read: channel history and thread replies. A pickup reads one conversation (a thread is up to
  *   five pages) and up to three calls per pasted message link, so the burst covers a busy pickup;
  *   refilled at 12 a minute, well under Slack's own limit for the whole app.
@@ -27,6 +31,7 @@ export interface BucketSpec {
  */
 export const DEFAULT_BUDGETS: Record<CallFamily, BucketSpec> = {
   post: { capacity: 30, perSecond: 1 },
+  edit: { capacity: 30, perSecond: 0.7 },
   read: { capacity: 40, perSecond: 0.2 },
   other: { capacity: 120, perSecond: 2 },
 };
@@ -39,7 +44,8 @@ const MAX_REFUSALS_KEPT = 10_000;
 /** Which family a worker call belongs to. */
 export function familyOf(method: string): CallFamily {
   if (method === "conversations.history" || method === "conversations.replies") return "read";
-  if (["chat.postMessage", "chat.update", "chat.delete", "reactions.add", "relay.askSecret", "relay.publishHome"].includes(method)) return "post";
+  if (["chat.postMessage", "relay.askSecret", "relay.publishHome", "files.uploadV2"].includes(method)) return "post";
+  if (["chat.update", "chat.delete", "reactions.add", "conversations.open", "conversations.info"].includes(method)) return "edit";
   return "other";
 }
 

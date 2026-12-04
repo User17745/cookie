@@ -119,6 +119,11 @@ export interface Readiness {
 
 /** A queued request waits this long for its worker to (re)connect. */
 export const QUEUE_TTL_MS = 2 * 60_000;
+/**
+ * Most times one request is sent to its worker without being acknowledged (each dropped connection
+ * sends it again). Past it, it's dropped, as if its worker never came back.
+ */
+export const MAX_SENDS = 5;
 /** An untagged reply this soon after the sender's worker last posted in the thread gets the follow-up ask. */
 export const FOLLOW_UP_WINDOW_MS = 5 * 60_000;
 /** An unanswered follow-up ask lapses after this long; no answer means no action. */
@@ -305,6 +310,8 @@ interface SecretAsk {
 interface Held {
   req: WorkerRequest;
   at: number;
+  /** Times it was sent to a worker; its reads are opened on the first only (see #sendRequest). */
+  sends?: number;
 }
 
 /** A `pair NNNN-NNNN` DM waiting for its Confirm or Cancel. Nothing is paired until Confirm. */
@@ -841,8 +848,9 @@ export class Relay {
   async callFor(owner: string, method: string, args: unknown): Promise<unknown> {
     this.#quota.calledFor(owner);
     // Over budget: refused as Slack would, so the worker tries again later (see budget.ts). A delete
-    // isn't charged: it can only remove a message the owner's worker posted (vetCall checks), so it
-    // was paid for then, and a finished run's status line must go even after a reply spent the budget.
+    // isn't charged: it can only remove a message the owner's worker posted (vetCall checks), once
+    // (below), so it was paid for then, and a finished run's status line must go even after a reply
+    // spent the budget.
     if (method !== "chat.delete" && !this.#budget.take(owner, method)) throw new PolicyError("ratelimited");
     if (method === "relay.askSecret") return this.#askSecret(owner, args);
     if (method === "relay.publishHome") return this.#publishHome(owner, args);
@@ -869,9 +877,17 @@ export class Relay {
       return res ?? { ok: true, channel: vetted.args.channel, ts: vetted.args.ts };
     }
     if (vetted.method === "chat.postMessage") return this.#postFor(owner, vetted);
+    // A free delete is for one post, once: it's forgotten now, before anything is awaited, so a
+    // repeat (even one sent at the same time) is refused here and never reaches Slack.
+    const del = vetted.method === "chat.delete" ? { channel: String(vetted.args.channel), ts: String(vetted.args.ts) } : null;
+    if (del && !this.#o.db.forgetPost(del.channel, del.ts, owner)) throw new PolicyError("not_your_message");
     let res;
     try {
       res = await this.#o.slack.call(vetted.method, vetted.args);
+    } catch (err) {
+      // Not deleted, and the message is still there: it can be tried again.
+      if (del && slackErrorCode(err) !== "message_not_found") this.#o.db.recordPost(del.channel, del.ts, owner);
+      throw err;
     } finally {
       // A read was charged its limit up front (vetCall): now it counts what Slack returned (none on an error).
       if (vetted.grant) vetted.grant.served += (Array.isArray(res?.messages) ? res.messages.length : 0) - (vetted.reserved ?? 0);
@@ -1675,8 +1691,9 @@ export class Relay {
 
   #sendRequest(conn: Conn, held: Held): boolean {
     // Opened first: the worker reads the conversation as soon as the request arrives.
-    this.#grantReads(conn.owner, held.req.messages);
+    if (!held.sends) this.#grantReads(conn.owner, held.req.messages);
     if (!this.#send(conn.ws, { type: "request", ...held.req })) return false;
+    held.sends = (held.sends ?? 0) + 1;
     conn.unacked.set(held.req.id, held);
     return true;
   }
@@ -1688,7 +1705,8 @@ export class Relay {
     this.#queue.delete(owner);
     const now = this.#o.now();
     for (const held of items) {
-      if (now - held.at > QUEUE_TTL_MS) void this.#notice(owner, held.req.messages.at(-1)!, relayLines.dropped);
+      // Waited too long, or sent too often without being acknowledged.
+      if (now - held.at > QUEUE_TTL_MS || (held.sends ?? 0) >= MAX_SENDS) void this.#notice(owner, held.req.messages.at(-1)!, relayLines.dropped);
       else if (!this.#sendRequest(conn, held)) this.#queue.set(owner, [...(this.#queue.get(owner) ?? []), held]);
     }
   }
@@ -1997,9 +2015,21 @@ export class Relay {
     }
   }
 
+  /**
+   * Counts a file call for the owner and charges it to their budget, as callFor does for the rest.
+   * Over budget: answers 429 `ratelimited` (try again in a second) and returns false.
+   */
+  #charge(owner: string, method: string, res: ServerResponse): boolean {
+    this.#quota.calledFor(owner);
+    if (this.#budget.take(owner, method)) return true;
+    res.writeHead(429, { "Retry-After": "1" }).end("ratelimited");
+    return false;
+  }
+
   /** GET /files/:id — a file shared in a conversation the owner is a member of. */
   async #download(owner: string, id: string, res: ServerResponse): Promise<void> {
     if (!/^F[A-Z0-9]{6,}$/.test(id)) return void res.writeHead(400).end("bad file id");
+    if (!this.#charge(owner, "files.info", res)) return;
     const info = await this.#o.slack.call("files.info", { file: id }).catch(() => null);
     const f = info?.file as Record<string, any> | undefined;
     if (!f) return void res.writeHead(404).end("not found");
@@ -2041,6 +2071,7 @@ export class Relay {
     const channel = url.searchParams.get("channel") ?? "";
     const threadTs = url.searchParams.get("thread_ts") || undefined;
     if (!CONVERSATION.test(channel) || (threadTs && !TS.test(threadTs))) return void res.writeHead(400).end("bad channel or thread");
+    if (!this.#charge(owner, "files.uploadV2", res)) return;
     if (!(await this.isMember(owner, channel))) return void res.writeHead(403).end("not_in_channel");
     const chunks: Buffer[] = [];
     let size = 0;
