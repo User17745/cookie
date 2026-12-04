@@ -185,7 +185,7 @@ end once, with Claude Code and an invite on a fresh Linux machine; on macOS and 
 needs you to install T3 Code first. The install goes on the machine where the agent runs its
 commands, which for a remote session isn't your laptop.
 
-Paste this to your agent, with your invite command and folder filled in:
+Paste this to your agent, with your invite command (if you have one) and folder filled in:
 
 ```
 Please set up Cookie on this machine for me, so I can ask my coding agent from Slack, Jira and GitHub.
@@ -193,24 +193,25 @@ Please set up Cookie on this machine for me, so I can ask my coding agent from S
 Follow the "Installing with a coding agent" section of this guide:
 https://raw.githubusercontent.com/User17745/cookie/main/docs/INSTALL.md
 
-My invite command (from Cookie's DM; leave empty if I don't have one):
+My invite command (from Cookie's DM, if my team already runs Cookie; leave empty to set up my own relay):
 <paste here>
 
 My workspace folder (where my repos are; leave empty for the default):
 <e.g. ~/code>
 
-Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack and confirming it.
+Ask me before anything only I can do: installing T3 Code, signing in, making the Slack app and filling in its tokens, or sending the pairing code in Slack and confirming it.
 ```
 
 The invite's token goes to your agent's model provider with the prompt. It works once and the
-agent uses it straight away, but if you'd rather not, leave it out and pair with a code.
+agent uses it straight away, but if you'd rather not, leave it out and pair with a code. With your
+own relay, you put the Slack app's tokens in a file yourself, so you don't paste them to the agent.
 
 **For the agent:**
 
 1. **Check what only the person can do, first, and ask them for what's missing:**
    - An invite command from the bot's DM, or confirmation that the admin has allowed them (then
-     they pair with a code in step 4). Don't print or share the invite's token. If they have no
-     team relay and are setting it up for themselves, use `--own-relay` in step 3 instead.
+     they pair with a code in step 4). Don't print or share the invite's token. If they left the
+     invite empty to set up their own relay, use `--own-relay` in step 3 instead.
    - On macOS and Windows, the T3 Code app: `~/.t3/bin/t3` (`t3.cmd` on Windows) exists once
      it's installed and opened. If it's missing, ask them to install it from https://t3.codes and
      open it; the installer can't do this for them without a terminal.
