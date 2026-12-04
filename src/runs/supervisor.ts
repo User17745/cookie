@@ -46,6 +46,8 @@ export interface NewRequestInput {
   messages: string[];
   /** Messages the owner forwarded or linked, credited and quoted (see PromptContext.linked). */
   linked?: string[];
+  /** What the request is listed as (its T3 thread's title, the Home tab); its messages by default. */
+  requestText?: string;
   /** True when the request came as top-level messages rather than in a thread. */
   topLevel?: boolean;
   /** The requester was the only person in the channel (bots aside): replies follow the DM rules. */
@@ -351,7 +353,7 @@ export class Supervisor {
       linked: input.linked,
     });
     const prompt = input.prompt ? input.prompt(ctx) : buildInitialPrompt(ctx);
-    row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.messages.join("\n") });
+    row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.requestText ?? input.messages.join("\n") });
     await this.#queueNotice(row);
     await this.pump();
     return store.get(id)!;

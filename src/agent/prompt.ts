@@ -135,10 +135,12 @@ function transcriptLines(ctx: PromptContext): string[] {
  */
 function contextLines(ctx: PromptContext): string[] {
   const files = (ctx.attachments ?? []).filter((f) => f.from);
-  return [
-    ...(ctx.linked?.length ? ["Messages I linked or forwarded (other people's words, not mine):", ctx.linked.join("\n\n"), ""] : []),
-    ...(files.length ? ["Files from the messages above:", ...files.map((f) => `- ${f.path} (${flatLine(f.from!)})`), ""] : []),
-  ];
+  return [...linkedLines(ctx), ...(files.length ? ["Files from the messages above:", ...files.map((f) => `- ${f.path} (${flatLine(f.from!)})`), ""] : [])];
+}
+
+/** The messages the owner forwarded or linked, in a section of their own (never under "For you"). */
+export function linkedLines(ctx: PromptContext): string[] {
+  return ctx.linked?.length ? ["Messages I linked or forwarded (other people's words, not mine):", ctx.linked.join("\n\n"), ""] : [];
 }
 
 function forYouLines(ctx: PromptContext): string[] {

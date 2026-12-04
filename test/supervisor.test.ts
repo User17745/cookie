@@ -177,6 +177,13 @@ describe("Supervisor", () => {
     make();
   });
 
+  it("lists a request by the text it's given, else by its messages", async () => {
+    const forward = await sup.submitNew(input({ messages: ["(placeholder)"], requestText: "Forwarded message from Mallory (U3):" }));
+    expect(store.get(forward.id)!.requestText).toBe("Forwarded message from Mallory (U3):");
+    const plain = await sup.submitNew(input({ threadTs: "100.2", messages: ["make the CTA green", "and bigger"] }));
+    expect(store.get(plain.id)!.requestText).toBe("make the CTA green\nand bigger");
+  });
+
   it("answers a quick request with just the reply: no status message", async () => {
     const row = await sup.submitNew(input({ messages: ["hey cook"] }));
     expect(slack.posts).toEqual([]);

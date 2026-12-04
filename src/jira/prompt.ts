@@ -3,7 +3,7 @@
 // ticket itself with the `jira` CLI, and the `jira-build-support` / `jira-test-support` skills say
 // how to work and reply. It never names the bot, the owner, or gives the agent an identity. See
 // AGENTS.md and docs/JIRA.md, "The agent's job".
-import { footerLines, oneLine, quote, type PromptContext } from "../agent/prompt.ts";
+import { footerLines, linkedLines, oneLine, quote, type PromptContext } from "../agent/prompt.ts";
 import type { JobMode } from "./events.ts";
 
 export interface TicketContext {
@@ -53,6 +53,7 @@ export function buildTicketPrompt(t: TicketContext, ctx: PromptContext): string 
     ...(t.prUrl ? [`PR: ${t.prUrl}`] : []),
     ...forYou(t.instruction),
     "",
+    ...linkedLines(ctx),
     ...footerLines(ctx),
   ].join("\n");
 }
@@ -74,7 +75,7 @@ export function buildJiraFollowUp(
     : opts.from === "Slack"
       ? `For you (in Slack, about the Jira ticket ${key}; already copied to the ticket):`
       : `For you (on the Jira ticket ${key}):`;
-  return [head, ...items.map((i) => (i.who ? othersWords(i.who, i.text) : i.text.trim())), "", ...footerLines(ctx)].join("\n");
+  return [head, ...items.map((i) => (i.who ? othersWords(i.who, i.text) : i.text.trim())), "", ...linkedLines(ctx), ...footerLines(ctx)].join("\n");
 }
 
 /**

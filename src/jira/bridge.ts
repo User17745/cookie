@@ -510,6 +510,7 @@ export class JiraBridge {
       jiraKey: issue.key,
       jiraMode: m,
       jiraProfile: this.#d.profile,
+      linked: opts.linked,
       prompt: (ctx) =>
         buildTicketPrompt(
           {
@@ -587,6 +588,7 @@ export class JiraBridge {
       seq,
       via: opts.via,
       instruction: this.#clean(opts.instruction),
+      ...(opts.linked?.length ? { linked: opts.linked } : {}),
       ...(opts.mode ? { mode: opts.mode } : {}),
       ...(opts.origin ? { origin: opts.origin } : {}),
     };
@@ -621,7 +623,7 @@ export class JiraBridge {
       try {
         this.#j.setJiraState(`unwatched:${key}`, "");
         const issue = await this.#d.jira.issue(key);
-        await this.startJob({ issue, mode: pending.mode, instruction: pending.instruction, via: pending.via, origin: pending.origin });
+        await this.startJob({ issue, mode: pending.mode, instruction: pending.instruction, linked: pending.linked, via: pending.via, origin: pending.origin });
       } catch (err) {
         this.#d.log(`couldn't start ${key} anyway`, err);
         await tell(jiraLines.anywayFailed(key, errText(err)));
@@ -634,9 +636,11 @@ export class JiraBridge {
 
   /**
    * `take BUG-123` / `test BUG-123` typed to the bot in Slack. True when it was one (handled,
-   * including when it couldn't start); false for anything else.
+   * including when it couldn't start); false for anything else. `text` is the owner's own words;
+   * `linked` the messages they linked or forwarded with it (other people's words, credited and
+   * quoted), which go to the agent in a section of their own and never on the ticket.
    */
-  async startFromSlack(text: string, origin: { channel: string; threadTs: string }): Promise<boolean> {
+  async startFromSlack(text: string, origin: { channel: string; threadTs: string }, linked: string[] = []): Promise<boolean> {
     const m = takeCommand(text);
     if (!m) return false;
     const key = m[2]!;
@@ -649,7 +653,7 @@ export class JiraBridge {
     return this.#oneStart(key, async () => {
       // Not a watched project: an ordinary request ("take SHA-256 out of the hasher"), for the agent.
       if (!(await this.watches(key.split("-")[0]!))) return false;
-      return this.#startFromSlack(key, want, note, origin, !!anyway);
+      return this.#startFromSlack(key, want, note, origin, linked, !!anyway);
     });
   }
 
@@ -669,7 +673,14 @@ export class JiraBridge {
     }
   }
 
-  async #startFromSlack(key: string, want: JobMode, note: string, origin: { channel: string; threadTs: string }, force = false): Promise<boolean> {
+  async #startFromSlack(
+    key: string,
+    want: JobMode,
+    note: string,
+    origin: { channel: string; threadTs: string },
+    linked: string[],
+    force = false,
+  ): Promise<boolean> {
     const { store } = this.#d;
     this.#j.setJiraState(`unwatched:${key}`, "");
     const existing = this.#job(key, want);
@@ -694,8 +705,17 @@ export class JiraBridge {
           await say(jiraLines.postFailed(key, errText(err)));
         }
         store.update(existing.id, { jiraPost: 1 });
-        await this.#d.supervisor.submitFollowUp(existing, await this.#requester(), [note], undefined, undefined, "jira", (ctx) =>
-          buildJiraFollowUp(key, [{ text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
+        // What they linked goes to the agent with the note, but stays off the ticket.
+        await this.#d.supervisor.submitFollowUp(
+          existing,
+          await this.#requester(),
+          [note],
+          undefined,
+          undefined,
+          "jira",
+          (ctx) => buildJiraFollowUp(key, [{ text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
+          undefined,
+          linked.length ? linked : undefined,
         );
       }
       return true;
@@ -713,7 +733,7 @@ export class JiraBridge {
       await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.notFound(key, errText(err)));
       return true;
     }
-    await this.#startUnlessTaken({ issue, mode: want, instruction: note, via: "Slack", origin, force });
+    await this.#startUnlessTaken({ issue, mode: want, instruction: note, linked, via: "Slack", origin, force });
     return true;
   }
 
@@ -729,12 +749,14 @@ export class JiraBridge {
    * - Sign-off (`approve`, `send back`) only in a test job's thread; in a build thread it points there.
    * - `test` in a build thread starts the test job, or re-tests in it; in an idle test thread it re-tests.
    */
-  async slackCommand(row: RequestRow, text: string): Promise<"done" | "refused" | false> {
+  async slackCommand(row: RequestRow, text: string, linked: readonly string[] = []): Promise<"done" | "refused" | false> {
     if (!row.jiraKey || row.status === "needs_input") return false;
     const key = row.jiraKey;
     const t = text.trim();
-    const signOff = APPROVE.test(t) || SEND_BACK.test(t);
-    const test = TEST.test(t);
+    // With a link or forward, only `send back` is still one (its reason is the owner's own words;
+    // what they linked stays in Slack). `approve` or `test` with one goes to the agent, as before.
+    const signOff = (APPROVE.test(t) && !linked.length) || SEND_BACK.test(t);
+    const test = TEST.test(t) && !linked.length;
     if (!signOff && !test) return false;
     const say = (line: string) => this.#d.slack.post(row.channel, row.threadTs, line);
     if (this.#unwatched(key)) {
@@ -1523,6 +1545,8 @@ type StartOpts = {
   issue: JiraIssue;
   mode?: JobMode;
   instruction: string;
+  /** Messages the owner linked or forwarded with `take` / `test` (for the agent, never the ticket). */
+  linked?: string[];
   via: "Jira" | "Slack";
   origin?: { channel: string; threadTs: string };
 };

@@ -229,10 +229,10 @@ export class Worker {
     // `usage`, a Jira or GitHub word). Words in a linked message never are.
     const word = texts.length === 1 && !linked.length ? texts[0]! : null;
     // A Jira command that takes words after it (`take BUG-1 …`, `send back: …`) is still one with a
-    // link or forward: it's read from the owner's own words, and what they linked is added after
-    // them, as the note or the reason. A one-word command (`approve`, `test`) with something linked
-    // isn't one, as before.
-    const jiraWord = texts.length === 1 ? [texts[0]!, ...linked].join("\n\n") : null;
+    // link or forward: it's read from the owner's own words only. What they linked is passed apart
+    // (other people's words: never the note or the reason, never on the ticket). A one-word command
+    // (`approve`, `test`) with something linked isn't one, as before (the bridge decides).
+    const jiraWord = texts.length === 1 ? texts[0]! : null;
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
     const inbox = (suffix = "") =>
       path.join(workspaceData(this.#d.workspace), "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
@@ -275,7 +275,7 @@ export class Worker {
 
     // `approve`, `send back` or `test` in a Jira job's thread.
     if (existing?.jiraKey && this.#d.jira && jiraWord !== null) {
-      const done = await this.#d.jira.slackCommand(existing, jiraWord);
+      const done = await this.#d.jira.slackCommand(existing, jiraWord, linked);
       if (done === "done") await slack.react(last.channel, last.ts, "white_check_mark");
       if (done) return;
     }
@@ -312,7 +312,7 @@ export class Worker {
     const threadTs = inThread ? anchor : last.ts;
 
     // `take BUG-123` / `test BUG-123`: a Jira job, worked on in the owner's DM.
-    if (this.#d.jira && jiraWord !== null && (await this.#d.jira.startFromSlack(jiraWord, { channel: first.channel, threadTs }))) return;
+    if (this.#d.jira && jiraWord !== null && (await this.#d.jira.startFromSlack(jiraWord, { channel: first.channel, threadTs }, linked))) return;
 
     // "Are you on it?" at the top level while their work is running: answer with progress
     // instead of starting a new request.
@@ -377,6 +377,9 @@ export class Worker {
       permalink: await slack.permalink(first.channel, threadTs),
       messages: texts,
       linked,
+      // Only forwarded or linked messages: listed by whose they are (T3's title, the Home tab), not
+      // by the placeholder every such request shares.
+      ...(texts.length === 1 && texts[0] === LINKED_ONLY && linked[0] ? { requestText: linked[0].split("\n")[0] } : {}),
       topLevel: !inThread,
       solo: !!req.solo,
       transcript: convo.chat,
