@@ -33,7 +33,7 @@ Cookie sends nothing to any service of its own: no telemetry, no analytics. It t
 | Untagged follow-ups waiting on "were those for me?" | Not masked; never sent unless they say Yes | 10 minutes |
 | A value typed into the private-value form | Plain text for a moment, then sealed to the worker | Not kept |
 | Button tokens: owner, action, ref, form fields | Form values masked when submitted | 14 days, at most 20,000 |
-| Display names, channel membership, bot flags | Names only | Minutes |
+| Real names, channel membership, bot flags | Names only | Names an hour, membership minutes |
 | Slack event IDs (to drop repeats) | No content | 1 hour |
 
 **Logs** (`~/Library/Logs/cookiebot-relay.log`): Slack member IDs, request and event IDs, error

@@ -222,6 +222,11 @@ export function missedList(missed: ReadonlyArray<{ name: string; reason: keyof t
 
 /** What the relay says. These come from the shared Slack app, not from anyone's worker. */
 export const relayLines = {
+  /**
+   * Whose worker posted a message: the person's real name and their Slack member ID, as plain text
+   * (an ID can't be copied by renaming yourself, and plain text notifies nobody).
+   */
+  forOwner: (name: string, id: string) => (name && name !== id ? `for ${name} (${id})` : `for ${id}`),
   paused: (reason?: string) =>
     `New requests are paused here for now${reason ? ` (${reason})` : ""}, so I haven't passed this on. Work already running carries on, and \`stop\` still works. Try again later.`,
   homeOffline: `Your agent's machine is offline, so there's nothing to show yet. This tab fills in once it's back.`,

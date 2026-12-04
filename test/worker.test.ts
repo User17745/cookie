@@ -1431,6 +1431,8 @@ describe("botAuthor", () => {
     const ctx = (text: string) => ({ blocks: [{ type: "section" }, { type: "context", elements: [{ text }] }] });
     expect(botAuthor(ctx("claude-opus-5-5 · <t3://x|T3 thread> · for Priya"), "Slacko")).toBe("Slacko (for Priya)");
     expect(botAuthor(ctx("for Bhanu"), "Slacko")).toBe("Slacko (for Bhanu)");
+    // Newer relays add the member ID after the real name.
+    expect(botAuthor(ctx("claude-opus-5-5 · for Priya Rao (U0000001)"), "Slacko")).toBe("Slacko (for Priya Rao (U0000001))");
     expect(botAuthor(ctx("claude-opus-5-5"), "Slacko")).toBe("Slacko");
     expect(botAuthor({}, "Slacko")).toBe("Slacko");
   });

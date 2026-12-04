@@ -113,6 +113,12 @@ export const OFFLINE_HOLD_MS = 15 * 60_000;
 const SOLO_TTL_MS = 10 * 60_000;
 /** How long a channel's "solo" is trusted before the members are read again. */
 const SOLO_RECHECK_MS = 60_000;
+/** How long a person's name is used before it's read from Slack again (they can change it). */
+const NAME_TTL_MS = 60 * 60_000;
+/** The most of a worker's own footer text shown before the relay's label. */
+const FOOTER_MAX = 200;
+/** A footer part that says "for …", which could pass for the relay's label: dropped. */
+const LOOKS_LIKE_LABEL = /(?:^|[^\p{L}\p{N}])for(?![\p{L}\p{N}])/iu;
 /** Message subtypes Slack posts when someone joins or leaves a conversation. */
 const MEMBERSHIP_SUBTYPES = new Set(["channel_join", "channel_leave", "group_join", "group_leave"]);
 const PING_MS = 30_000;
@@ -163,6 +169,45 @@ function closeReason(code: number): string {
   return `closed (code ${code})`;
 }
 
+/**
+ * A Slack name made safe for the label: no formatting, links, separators or line breaks, and no
+ * @here-style broadcast. Empty when nothing is left.
+ */
+function plainName(name: string): string {
+  return defuseBroadcasts(
+    name
+      .replace(/[<>&*_~`|·()\p{Cc}]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80),
+  );
+}
+
+/**
+ * A worker's own footer text (model, T3 thread link), made safe to show before the relay's label.
+ * Each " · " part is masked like message text, on one line, with mentions removed. A part that
+ * says "for …" is dropped, so it can't pass for a second owner label, and parts past FOOTER_MAX
+ * characters are left off whole (cutting one could break a link).
+ */
+function cleanFooter(footer: string): string {
+  let out = "";
+  for (const raw of footer.split("·")) {
+    const part = defuseBroadcasts(
+      redactText(
+        raw
+          .replace(/<@[UW][A-Z0-9]+(?:\|[^>]*)?>/g, "")
+          .replace(/\s+/g, " ")
+          .trim(),
+      ),
+    );
+    if (!part || LOOKS_LIKE_LABEL.test(part)) continue;
+    const next = out ? `${out} · ${part}` : part;
+    if (next.length > FOOTER_MAX) break;
+    out = next;
+  }
+  return out;
+}
+
 /** A private value a worker asked its owner for. Holds no value: only where the ask is. */
 interface SecretAsk {
   owner: string;
@@ -207,7 +252,8 @@ export class Relay {
   readonly #members = new Map<string, { ids: Set<string>; at: number }>();
   readonly #solo = new Map<string, { value: boolean; at: number }>();
   readonly #isBot = new Map<string, boolean>();
-  readonly #names = new Map<string, string>();
+  /** People's real names from users.info, and when each was read (see #name). */
+  readonly #names = new Map<string, { name: string; at: number }>();
   /** The last labelled message per thread (`${channel}:${thread_ts}`): whose it was, and when. */
   readonly #lastLabel = new Map<string, { owner: string; at: number }>();
   /** "Not set up" / "offline" notices already sent today: `${user}:${kind}:${day}`. */
@@ -336,7 +382,7 @@ export class Relay {
     };
   }
 
-  /** A person's display name (cached), for the admin page. */
+  /** A person's real name from Slack (cached for an hour), for the admin page. */
   nameOf(user: string): Promise<string> {
     return this.#name(user);
   }
@@ -595,8 +641,9 @@ export class Relay {
       rest.text = defuseBroadcasts(redactText(String(rest.text)));
       // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
       // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
-      const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
-      const foot = footerOf(typeof footer === "string" ? defuseBroadcasts(footer) : undefined, label);
+      // The worker's own footer comes first, cleaned so it can't hold personal details or a fake label.
+      const label = ownDm(String(rest.channel)) ? undefined : await this.#label(owner);
+      const foot = footerOf(typeof footer === "string" ? cleanFooter(footer) : undefined, label);
       let res;
       let shown = controls;
       try {
@@ -708,18 +755,27 @@ export class Relay {
     return value;
   }
 
+  /**
+   * A person's real name from Slack, not their display name (which anyone can set to a colleague's).
+   * Read again after an hour; if Slack can't be reached, the last name known, then their member ID.
+   */
   async #name(user: string): Promise<string> {
     const hit = this.#names.get(user);
-    if (hit) return hit;
+    if (hit && this.#o.now() - hit.at < NAME_TTL_MS) return hit.name;
     try {
       const res = await this.#o.slack.call("users.info", { user });
-      const p = res?.user?.profile;
-      const name = p?.display_name || p?.real_name || res?.user?.name || user;
-      this.#names.set(user, name);
+      const u = res?.user;
+      const name = plainName(u?.profile?.real_name || u?.real_name || u?.name || "") || user;
+      this.#names.set(user, { name, at: this.#o.now() });
       return name;
     } catch {
-      return user;
+      return hit?.name ?? user;
     }
+  }
+
+  /** "for <real name> (<member ID>)": the label on everything a worker posts outside its owner's DM. */
+  async #label(user: string): Promise<string> {
+    return relayLines.forOwner(await this.#name(user), user);
   }
 
   // ---- Slack events -----------------------------------------------------------------------------
@@ -1264,7 +1320,7 @@ export class Relay {
       this.#o.db.markHeld(r.owner, r.id);
       if (this.#conns.has(r.owner) || this.#o.db.postOwner(r.channel, r.statusTs) !== r.owner) continue;
       try {
-        const label = ownDm(r.channel) ? "" : `for ${await this.#name(r.owner)}`;
+        const label = ownDm(r.channel) ? "" : await this.#label(r.owner);
         await this.#o.slack.call("chat.update", { channel: r.channel, ts: r.statusTs, text: relayLines.onHold, blocks: withFooter(relayLines.onHold, label) });
         // Its Stop and Open in T3 buttons went with the edit.
         this.#kit.shown(`${r.channel}:${r.statusTs}`, []);
@@ -1473,7 +1529,7 @@ export class Relay {
       file: Buffer.concat(chunks),
       filename,
       title,
-      ...(covered ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }),
+      ...(covered ? {} : { initial_comment: `_${await this.#label(owner)}_` }),
     });
     res.writeHead(200).end("ok");
   }

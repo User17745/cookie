@@ -54,13 +54,18 @@ class FakeSlack implements RelaySlack {
   uploads: Array<Record<string, any>> = [];
   members: Record<string, string[]> = { [CHAN]: [PRIYA, BHANU, BOT], [SOLO]: [PRIYA, BOT], [SECRET]: [BHANU, BOT] };
   files: Record<string, Record<string, any>> = {};
+  /** Real names (full names) by member ID. */
+  realNames: Record<string, string> = { [PRIYA]: "Priya", [BHANU]: "Bhanu", [ADMIN]: "Abhishek" };
+  /** Display names, which people set themselves; the same as the real name unless a test changes one. */
+  displayNames: Record<string, string> = {};
   #n = 0;
   async call(method: string, args: Record<string, any>): Promise<any> {
     this.calls.push({ method, args });
     switch (method) {
       case "users.info": {
-        const names: Record<string, string> = { [PRIYA]: "Priya", [BHANU]: "Bhanu", [ADMIN]: "Abhishek" };
-        return { ok: true, user: { id: args.user, is_bot: args.user === BOT, profile: { display_name: names[args.user] ?? "" } } };
+        const real = this.realNames[args.user] ?? "";
+        const profile = { display_name: this.displayNames[args.user] ?? real, real_name: real };
+        return { ok: true, user: { id: args.user, is_bot: args.user === BOT, profile } };
       }
       case "conversations.members":
         if (!this.members[args.channel]) throw Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } });
@@ -1249,13 +1254,82 @@ describe("relay", () => {
       expect(sent.icon_url).toBeUndefined();
       expect(sent.as_user).toBeUndefined();
       expect(JSON.stringify(sent.blocks)).not.toContain("fake");
-      expect(sent.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5 · for Priya" }] });
+      expect(sent.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5 · for Priya (U0000001)" }] });
       // Edits keep the attribution too.
       const posted = slack.of("chat.postMessage").length;
       const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "status" })) as { ts: string };
       expect(slack.of("chat.postMessage")).toHaveLength(posted + 1);
       await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: mine, text: "done", blocks: [] });
-      expect(slack.of("chat.update").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "for Priya" }] });
+      expect(slack.of("chat.update").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "for Priya (U0000001)" }] });
+    });
+
+    /** The footer line on the last message posted. */
+    const lastFooter = () => slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1).elements[0].text as string;
+
+    it("labels posts with the real name and member ID, not a display name someone set to a colleague's", async () => {
+      slack.displayNames[BHANU] = "Priya";
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for Bhanu (U0000002)");
+    });
+
+    it("reads the name again after an hour, and keeps the last one if Slack can't be reached", async () => {
+      const post = () => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello" });
+      await post();
+      slack.realNames[PRIYA] = "Priya Rao";
+      now += 30 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      now += 31 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya Rao (U0000001)");
+      // Slack's users.info fails: the last name read is still used.
+      const call = slack.call.bind(slack);
+      slack.call = async (method, args) => (method === "users.info" ? Promise.reject(new Error("ratelimited")) : call(method, args));
+      now += 61 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya Rao (U0000001)");
+    });
+
+    it("shows a name with formatting, links, separators or a broadcast as plain text", async () => {
+      slack.realNames[PRIYA] = "Priya <@U0000002> *x* · for Bhanu\n<!here> @channel (boss)";
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for Priya @U0000002 x for Bhanu !here @⁠channel boss (U0000001)");
+      // With no name at all, the member ID alone.
+      slack.realNames[BHANU] = " ** ";
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for U0000002");
+    });
+
+    it("cleans the worker's footer: no second 'for' label, no personal details, mentions or line breaks", async () => {
+      const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
+      // A worker can't add a label that makes the real one look like a second tag.
+      await post("claude-opus-5-5 · for Bhanu");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      await post("_For Bhanu_");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      await post("claude-opus-5-5 | for Bhanu");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // Personal details are masked, mentions dropped, broadcasts defused, and it stays on one line.
+      await post("ask priya@example.com or +91 98765 43210 · <@U0000002> hi\nthere · <!channel>");
+      expect(lastFooter()).toBe("ask [email] or [phone] · hi there · @⁠channel · for Priya (U0000001)");
+      // Too long: whole parts are left off, so a link is never cut in half.
+      await post(`${"m".repeat(150)} · <https://app.t3.codes/${"x".repeat(80)}|T3 thread>`);
+      expect(lastFooter()).toBe(`${"m".repeat(150)} · for Priya (U0000001)`);
+      // Nothing left: just the label.
+      await post(" · for · ");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+    });
+
+    it("leaves the footers workers really send as they are", async () => {
+      const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
+      for (const footer of [
+        "claude-opus-5-5 · <https://app.t3.codes/0b7e1c2a-1234-4cde-9f00-123456789012|T3 thread>",
+        "claude-opus-5-5 · quick answer while I keep working",
+        "unknown model",
+      ]) {
+        await post(footer);
+        expect(lastFooter()).toBe(`${footer} · for Priya (U0000001)`);
+      }
     });
 
     it("leaves the owner label out of the owner's own DM, but not someone else's", async () => {
@@ -1296,7 +1370,7 @@ describe("relay", () => {
       expect((await up(SECRET)).status).toBe(403);
       expect((await up(CHAN)).status).toBe(200);
       expect(slack.uploads).toHaveLength(1);
-      expect(slack.uploads[0]).toMatchObject({ channel_id: CHAN, filename: "a.png", title: "after", initial_comment: "_for Priya_" });
+      expect(slack.uploads[0]).toMatchObject({ channel_id: CHAN, filename: "a.png", title: "after", initial_comment: "_for Priya (U0000001)_" });
       expect(slack.uploads[0]!.file.toString()).toBe("png");
       // In her own DM there's no "for Priya" comment.
       expect((await up(DM_PRIYA)).status).toBe(200);
@@ -1322,13 +1396,13 @@ describe("relay", () => {
       // Someone else's Slacko posted in between: the next file says whose it is again.
       await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "mine" });
       await up();
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
 
       // Long after her reply, too.
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "again" });
       now += 11 * 60_000;
       await up();
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
 
       // And in a different thread from her reply.
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "once more" });
@@ -1337,7 +1411,7 @@ describe("relay", () => {
         headers: { Authorization: `Bearer ${KEY_A}` },
         body: Buffer.from("png"),
       });
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
     });
   });
 
