@@ -271,8 +271,9 @@ Workers can only make these calls, each checked against the key's owner (`O`):
   builds the message blocks itself, with the label at the end of the footer; the worker can't change
   it. The worker's own footer text comes before it, masked like message text, on one line, at most
   200 characters, and with any part that says "for …" dropped, so it can't pass for a second label.
-  Uploads carry the label as their comment, unless the owner's labelled reply
-  was posted just before them in the same thread (within 10 minutes, nobody else's in between). The one
+  Uploads carry the label as their comment, unless the owner's labelled reply or file was posted
+  just before them in the same thread (within 10 minutes). Any person's message there in between, the
+  owner's included, or another worker's post or file, means the next file is labelled again. The one
   exception is the owner's own 1:1 DM with the bot, where only they can see the message, so the
   name is left out (otherwise every short inline bubble would carry it).
 - **No broadcasts.** Slack turns a typed `@here`, `@channel` or `@everyone` in a block's text into a

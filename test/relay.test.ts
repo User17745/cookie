@@ -1413,6 +1413,89 @@ describe("relay", () => {
       });
       expect(lastComment()).toBe("_for Priya (U0000001)_");
     });
+
+    describe("when someone posts between the owner's reply and the file", () => {
+      const T = "1700000000.000001";
+      const upload = (key = KEY_A, thread = T) =>
+        fetch(`${url}/upload?channel=${CHAN}${thread ? `&thread_ts=${thread}` : ""}&filename=a.png`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${key}` },
+          body: Buffer.from("png"),
+        });
+      const comments = () => slack.uploads.map((u) => u.initial_comment);
+      const LABEL = "_for Priya (U0000001)_";
+      const said = (user: string, extra: Record<string, unknown> = {}) =>
+        relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user, text: "looks good", ts: ts(), thread_ts: T, ...extra });
+
+      it("labels the file when a person wrote in that thread in between, the owner included", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await said(BHANU);
+        await upload();
+        // That labelled file now sits right above the next one.
+        await upload();
+        await said(PRIYA);
+        await upload();
+        expect(comments()).toEqual([LABEL, undefined, LABEL]);
+      });
+
+      it("labels a top-level file after a top-level message, and after a reply also sent to the channel", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "top-level report" });
+        await upload(KEY_A, "");
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: BHANU, text: "nice", ts: ts() });
+        await upload(KEY_A, "");
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "again" });
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "in the thread" });
+        await said(BHANU, { subtype: "thread_broadcast" });
+        await upload(KEY_A, "");
+        await upload();
+        expect(comments()).toEqual([undefined, LABEL, LABEL, LABEL]);
+      });
+
+      it("isn't fooled by the bot's own posts and files, edits, or messages elsewhere", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        // Slack echoes the bot's own post and file back as events.
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          user: BOT,
+          bot_id: "B0BOT001",
+          text: "here's the report",
+          ts: ts(),
+          thread_ts: T,
+        });
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: BOT, subtype: "file_share", ts: ts(), thread_ts: T });
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", subtype: "bot_message", bot_id: "B0BOT001", text: "x", ts: ts(), thread_ts: T });
+        // An edit isn't a new message, and a message in another thread is somewhere else.
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "message_changed",
+          message: { user: BHANU, text: "edited", ts: "1700000000.000009", thread_ts: T },
+          previous_message: { user: BHANU, text: "before", ts: "1700000000.000009", thread_ts: T },
+          ts: ts(),
+        });
+        await said(BHANU, { thread_ts: "1700000000.000002" });
+        await upload();
+        await upload();
+        expect(comments()).toEqual([undefined, undefined]);
+      });
+
+      it("labels the file when another person's worker posted a file in between", async () => {
+        await pairPriya();
+        db.allow(BHANU);
+        const b = connect(KEY_B);
+        await waitFor(() => b.got.codes.length);
+        await dm(BHANU, DM_BHANU, `pair ${b.got.codes[0]}`);
+        await waitFor(() => b.got.hello);
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await upload(KEY_B);
+        await upload();
+        expect(comments()).toEqual(["_for Bhanu (U0000002)_", LABEL]);
+      });
+    });
   });
 
   describe("follow-ups without a tag", () => {

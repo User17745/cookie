@@ -791,6 +791,19 @@ export class Relay {
   }
 
   /**
+   * A person posted (not an edit, and not the bot's own post): the last labelled post in that place
+   * is no longer right above the next upload, so the upload needs its own label. A reply also sent
+   * to the channel lands in both the thread and the channel. Other workers' posts and uploads
+   * update #lastLabel themselves.
+   */
+  #forgetLabelAbove(m: SlackMessage): void {
+    if (!isFromPerson(m, this.#o.botUserId)) return;
+    const inThread = !!m.thread_ts && m.thread_ts !== m.ts;
+    this.#lastLabel.delete(`${m.channel}:${inThread ? m.thread_ts : ""}`);
+    if (m.subtype === "thread_broadcast") this.#lastLabel.delete(`${m.channel}:`);
+  }
+
+  /**
    * Every message event from Slack comes through here. `eventId` is Slack's `event_id` from the
    * envelope; a repeat of one already handled is dropped.
    */
@@ -798,6 +811,7 @@ export class Relay {
     if (!this.#events.first(eventId)) return this.#o.log("duplicate Slack event dropped", eventId);
     // Slack apps made before the member_joined_channel subscription still get these.
     if (MEMBERSHIP_SUBTYPES.has(String(event.subtype)) && typeof event.channel === "string") this.onMembershipChange(event.channel);
+    this.#forgetLabelAbove(pickMessage(event));
     // A tag added by editing counts as sent now, except where every message already reached
     // the bot when first sent (DMs and channels where the sender is the only human).
     const edited = mentionAddedByEdit(event, this.#o.botUserId);
@@ -1520,8 +1534,10 @@ export class Relay {
     const filename = (url.searchParams.get("filename") ?? "file").replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "file";
     const title = (url.searchParams.get("title") ?? filename).slice(0, 200);
     // Files carry the owner's name too, unless the message right above them already does: the
-    // owner's own labelled reply, posted moments ago in this thread with nobody else's in between.
-    const last = this.#lastLabel.get(`${channel}:${threadTs ?? ""}`);
+    // owner's own labelled reply or file, posted moments ago in this thread with nobody's message
+    // in between (a person's message clears it: see #forgetLabelAbove).
+    const place = `${channel}:${threadTs ?? ""}`;
+    const last = this.#lastLabel.get(place);
     const covered = ownDm(channel) || (last?.owner === owner && this.#o.now() - last.at < LABEL_COVERS_MS);
     await this.#o.slack.upload({
       channel_id: channel,
@@ -1531,6 +1547,8 @@ export class Relay {
       title,
       ...(covered ? {} : { initial_comment: `_${await this.#label(owner)}_` }),
     });
+    // A labelled file is now the labelled post right above the next one.
+    if (!covered) this.#lastLabel.set(place, { owner, at: this.#o.now() });
     res.writeHead(200).end("ok");
   }
 }
