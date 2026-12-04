@@ -17,6 +17,7 @@ import { channelKindOf } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
 import { lines, missedList, usageReport } from "../copy/lines.ts";
 import { brand, workspaceData } from "../brand.ts";
+import { SECRET_ID, fileInside, logSafe } from "../shared/safe-path.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 /** Private values are deleted from disk after a day. */
@@ -397,6 +398,12 @@ export class Worker {
    */
   async receiveSecret(msg: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys): Promise<boolean> {
     const { ownerId } = this.#d.identity();
+    // The id names the file below: only the relay's own format (a UUID) is taken, so `../` can't
+    // put the value anywhere else on this machine.
+    if (typeof msg.id !== "string" || !SECRET_ID.test(msg.id)) {
+      this.#d.log(`refused a private value with an unexpected id ${logSafe(msg.id)}`);
+      return false;
+    }
     const row = this.#d.store.get(msg.requestId);
     if (!row || row.requesterId !== ownerId) return false;
     let value: string;
@@ -409,7 +416,8 @@ export class Worker {
     const dir = path.join(workspaceData(this.#d.workspace), "secrets");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.sweepSecrets();
-    const file = path.join(dir, `${msg.id}.txt`);
+    const file = fileInside(dir, `${msg.id}.txt`);
+    if (!file) return false;
     writeFileSync(file, value, { mode: 0o600 });
     try {
       chmodSync(file, 0o600);
