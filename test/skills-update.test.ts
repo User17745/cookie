@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { assetVersion, checkSkillsUpdate, installedSkillsVersion, skillsAutoUpdateOn } from "../src/worker/skills-update.ts";
+import type { Widget } from "../src/slack/widgets.ts";
+import { SkillsUpdater, assetVersion, installedSkillsVersion, releaseAsset, skillsAutoUpdateOn, type SkillsThread } from "../src/worker/skills-update.ts";
 
 let home: string;
 beforeEach(() => {
@@ -16,7 +17,10 @@ function installed(version: string) {
   writeFileSync(path.join(home, ".agents", "skill-issue.json"), JSON.stringify({ version, skills: ["slack-reply"] }));
 }
 
-/** GitHub: the latest release's API answer and its .tar.gz download. `api: false` turns the API away (rate limit). */
+/**
+ * GitHub: the latest release's API answer, and any release's .tar.gz download. `api: false` turns the
+ * API away (rate limit).
+ */
 function fakeFetch(latest: string, o: { repo?: string; api?: boolean; download?: number; throws?: boolean } = {}) {
   const repo = o.repo ?? "User17745/skill-issue";
   const name = `${repo.split("/")[1]}-${latest}.tar.gz`;
@@ -30,7 +34,7 @@ function fakeFetch(latest: string, o: { repo?: string; api?: boolean; download?:
         : Response.json({ tag_name: `v${latest}`, assets: [{ name, browser_download_url: `https://example.test/${name}` }] });
     if (url === `https://github.com/${repo}/releases/latest`)
       return new Response(null, { status: 302, headers: { location: `https://github.com/${repo}/releases/tag/v${latest}` } });
-    if (url.endsWith(name)) return new Response("tarball", { status: o.download ?? 200 });
+    if (url.endsWith(".tar.gz")) return new Response("tarball", { status: o.download ?? 200 });
     return new Response("not found", { status: 404 });
   }) as typeof globalThis.fetch;
   return { fetch, calls };
@@ -56,74 +60,119 @@ function fakeRun(writes: string | null, installExit = 0) {
   return { run, calls };
 }
 
-function deps(o: { fetch: typeof globalThis.fetch; run: ReturnType<typeof fakeRun>["run"]; repo?: string; notifyFails?: boolean }) {
-  const dms: string[] = [];
+type Post = { text: string; widget?: Widget; thread?: SkillsThread };
+
+/**
+ * A SkillsUpdater wired to fakes. Its state file is always in the test's temp folder, so no test
+ * touches the real worker home. `restart` makes a new one on the same files (a worker restart).
+ */
+function updater(o: { fetch: typeof globalThis.fetch; run: ReturnType<typeof fakeRun>["run"]; repo?: string; button?: boolean; postFails?: boolean }) {
+  const posts: Post[] = [];
   const logs: string[] = [];
-  return {
-    dms,
-    logs,
-    d: {
+  let failPosts = !!o.postFails;
+  const make = () =>
+    new SkillsUpdater({
       home,
       repo: o.repo,
+      stateFile: path.join(home, "worker", "skills-update.json"),
       nodePath: "/usr/bin/node",
       fetch: o.fetch,
       run: o.run,
-      notify: async (text: string) => {
-        if (o.notifyFails) throw new Error("channel_not_found");
-        dms.push(text);
+      canOfferButton: () => o.button ?? true,
+      installCommand: "node /app/scripts/install.mjs",
+      post: async (text, p = {}) => {
+        if (failPosts) throw new Error("channel_not_found");
+        posts.push({ text, ...p });
       },
       log: (m: string) => logs.push(m),
+    });
+  return {
+    u: make(),
+    restart: make,
+    posts,
+    logs,
+    postsWork: () => {
+      failPosts = false;
     },
   };
 }
 
+const thread = { channel: "D0OWNER01", ts: "1700000000.000100" };
+const nodeCalls = (r: ReturnType<typeof fakeRun>) => r.calls.filter((c) => c.cmd === "/usr/bin/node");
+
 describe("the daily skills check", () => {
-  test("a newer release is installed unattended, with the installer's flags, and the owner is told once", async () => {
+  test("a newer release: nothing is downloaded or run, and the owner gets one DM with the version, notes and button", async () => {
     installed("2.1.0");
     const gh = fakeFetch("2.2.0");
     const runner = fakeRun("2.2.0");
-    const { d, dms } = deps({ fetch: gh.fetch, run: runner.run });
+    const { u, posts } = updater({ fetch: gh.fetch, run: runner.run });
 
-    expect(await checkSkillsUpdate(d)).toBe("updated");
-    const node = runner.calls.find((c) => c.cmd === "/usr/bin/node")!;
-    expect(node.args.slice(1)).toEqual(["--skills-only", "--keep-existing", "--yes"]);
-    expect(node.args[0]).toMatch(/skill-issue[\\/]install\.mjs$/);
-    expect(dms).toEqual([expect.stringContaining("to 2.2.0 (was 2.1.0)")]);
-    expect(dms[0]).toContain("User17745/skill-issue");
-
-    // The next day: nothing new, nothing run, no DM.
-    expect(await checkSkillsUpdate(d)).toBe("current");
-    expect(runner.calls.filter((c) => c.cmd === "/usr/bin/node")).toHaveLength(1);
-    expect(dms).toHaveLength(1);
+    expect(await u.check()).toBe("notified");
+    // The audit's finding: a release published upstream must not run here unattended.
+    expect(runner.calls).toEqual([]);
+    expect(gh.calls.some((c) => c.endsWith(".tar.gz"))).toBe(false);
+    expect(installedSkillsVersion(home)).toBe("2.1.0");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.text).toContain("Team skills 2.2.0 is out (you have 2.1.0), from User17745/skill-issue");
+    expect(posts[0]!.text).toContain("<https://github.com/User17745/skill-issue/releases/tag/v2.2.0|release notes>");
+    expect(posts[0]!.widget).toEqual({ buttons: [{ action: "skills_install", label: "Install update", ref: "skills:2.2.0", style: "primary" }] });
+    expect(posts[0]!.thread).toBeUndefined();
   });
 
-  test("the same version: nothing is downloaded or run", async () => {
-    installed("2.2.0");
-    const gh = fakeFetch("2.2.0");
+  test("told once per version: no second DM the next day, nor after a restart; a newer release gets its own", async () => {
+    installed("2.1.0");
     const runner = fakeRun("2.2.0");
-    const { d, dms } = deps({ fetch: gh.fetch, run: runner.run });
-    expect(await checkSkillsUpdate(d)).toBe("current");
+    const first = updater({ fetch: fakeFetch("2.2.0").fetch, run: runner.run });
+    expect(await first.u.check()).toBe("notified");
+    expect(await first.u.check()).toBe("already-notified");
+    expect(await first.restart().check()).toBe("already-notified");
+    expect(first.posts).toHaveLength(1);
+
+    const later = updater({ fetch: fakeFetch("2.3.0").fetch, run: runner.run });
+    expect(await later.u.check()).toBe("notified");
+    expect(later.posts[0]!.widget?.buttons?.[0]?.ref).toBe("skills:2.3.0");
     expect(runner.calls).toEqual([]);
-    expect(gh.calls.some((u) => u.endsWith(".tar.gz"))).toBe(false);
-    expect(dms).toEqual([]);
   });
 
-  test("an older 'latest' (a stale cache) never downgrades", async () => {
+  test("a relay too old for the button (or no widgets, or standalone): the DM says which command installs it", async () => {
+    installed("2.1.0");
+    const { u, posts } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run, button: false });
+    expect(await u.check()).toBe("notified");
+    expect(posts[0]!.widget).toBeUndefined();
+    expect(posts[0]!.text).toContain("run `node /app/scripts/install.mjs`");
+    expect(posts[0]!.text).toContain("|release notes>");
+  });
+
+  test("the DM fails: not remembered, so the next check tells them again", async () => {
+    installed("2.1.0");
+    const t = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run, postFails: true });
+    expect(await t.u.check()).toBe("failed");
+    expect(t.logs.join("\n")).toContain("couldn't tell the owner");
+    t.postsWork();
+    expect(await t.u.check()).toBe("notified");
+    expect(t.posts).toHaveLength(1);
+  });
+
+  test("the same version: no DM", async () => {
     installed("2.2.0");
-    const gh = fakeFetch("2.1.1");
-    const runner = fakeRun("2.1.1");
-    const { d } = deps({ fetch: gh.fetch, run: runner.run });
-    expect(await checkSkillsUpdate(d)).toBe("current");
-    expect(runner.calls).toEqual([]);
+    const { u, posts } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run });
+    expect(await u.check()).toBe("current");
+    expect(posts).toEqual([]);
+  });
+
+  test("an older 'latest' (a stale cache) is never offered", async () => {
+    installed("2.2.0");
+    const { u, posts } = updater({ fetch: fakeFetch("2.1.1").fetch, run: fakeRun("2.1.1").run });
+    expect(await u.check()).toBe("current");
+    expect(posts).toEqual([]);
   });
 
   test("skills the installer never installed here (--no-skills) are left alone: no lookup at all", async () => {
     const gh = fakeFetch("2.2.0");
-    const runner = fakeRun("2.2.0");
-    const { d } = deps({ fetch: gh.fetch, run: runner.run });
-    expect(await checkSkillsUpdate(d)).toBe("not-installed");
+    const { u, posts } = updater({ fetch: gh.fetch, run: fakeRun("2.2.0").run });
+    expect(await u.check()).toBe("not-installed");
     expect(gh.calls).toEqual([]);
-    expect(runner.calls).toEqual([]);
+    expect(posts).toEqual([]);
   });
 
   test("an unreadable state file counts as not installed", async () => {
@@ -132,65 +181,141 @@ describe("the daily skills check", () => {
     expect(installedSkillsVersion(home)).toBeNull();
   });
 
-  test("SKILLS_REPO's releases are used instead of skill-issue's", async () => {
+  test("an unreadable 'told about' file counts as not told", async () => {
+    installed("2.1.0");
+    mkdirSync(path.join(home, "worker"), { recursive: true });
+    writeFileSync(path.join(home, "worker", "skills-update.json"), "garbage");
+    const { u } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run });
+    expect(await u.check()).toBe("notified");
+  });
+
+  test("SKILLS_REPO's releases are used instead of skill-issue's, and the DM names that repo", async () => {
     installed("1.0.0");
     const gh = fakeFetch("1.1.0", { repo: "acme/team-skills" });
-    const runner = fakeRun("1.1.0");
-    const { d, dms } = deps({ fetch: gh.fetch, run: runner.run, repo: "acme/team-skills" });
-    expect(await checkSkillsUpdate(d)).toBe("updated");
+    const { u, posts } = updater({ fetch: gh.fetch, run: fakeRun("1.1.0").run, repo: "acme/team-skills" });
+    expect(await u.check()).toBe("notified");
     expect(gh.calls[0]).toBe("https://api.github.com/repos/acme/team-skills/releases/latest");
-    expect(dms[0]).toContain("acme/team-skills");
+    expect(posts[0]!.text).toContain("from acme/team-skills");
+    expect(posts[0]!.text).toContain("https://github.com/acme/team-skills/releases/tag/v1.1.0");
   });
 
   test("the API turned away (shared office IP): the release page's redirect still finds the version", async () => {
     installed("2.1.0");
-    const gh = fakeFetch("2.2.0", { api: false });
-    const runner = fakeRun("2.2.0");
-    const { d } = deps({ fetch: gh.fetch, run: runner.run });
-    expect(await checkSkillsUpdate(d)).toBe("updated");
+    const { u } = updater({ fetch: fakeFetch("2.2.0", { api: false }).fetch, run: fakeRun("2.2.0").run });
+    expect(await u.check()).toBe("notified");
   });
 
-  test("no network: logged, nothing run, no DM, and no throw", async () => {
+  test("no network: logged, no DM, and no throw", async () => {
     installed("2.1.0");
-    const gh = fakeFetch("2.2.0", { throws: true });
-    const runner = fakeRun("2.2.0");
-    const { d, dms, logs } = deps({ fetch: gh.fetch, run: runner.run });
-    expect(await checkSkillsUpdate(d)).toBe("failed");
-    expect(runner.calls).toEqual([]);
-    expect(dms).toEqual([]);
+    const { u, posts, logs } = updater({ fetch: fakeFetch("2.2.0", { throws: true }).fetch, run: fakeRun("2.2.0").run });
+    expect(await u.check()).toBe("failed");
+    expect(posts).toEqual([]);
     expect(logs.join("\n")).toContain("ENOTFOUND");
   });
+});
 
-  test("the download fails: no DM, and the next check tries again", async () => {
+describe("the Install update button", () => {
+  test("installs the version on the button, with the installer's flags, and reports in the DM's thread", async () => {
     installed("2.1.0");
-    const { d, dms } = deps({ fetch: fakeFetch("2.2.0", { download: 502 }).fetch, run: fakeRun("2.2.0").run });
-    expect(await checkSkillsUpdate(d)).toBe("failed");
-    expect(dms).toEqual([]);
-    const retry = deps({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run });
-    expect(await checkSkillsUpdate(retry.d)).toBe("updated");
+    const gh = fakeFetch("2.2.0");
+    const runner = fakeRun("2.2.0");
+    const { u, posts } = updater({ fetch: gh.fetch, run: runner.run });
+
+    expect(await u.install("skills:2.2.0", thread)).toBe("updated");
+    const node = nodeCalls(runner)[0]!;
+    expect(node.args.slice(1)).toEqual(["--skills-only", "--keep-existing", "--yes"]);
+    expect(node.args[0]).toMatch(/skill-issue[\\/]install\.mjs$/);
+    // Exactly that release's file, with no "latest" lookup at click time.
+    expect(gh.calls).toEqual(["https://github.com/User17745/skill-issue/releases/download/v2.2.0/skill-issue-2.2.0.tar.gz"]);
+    expect(posts.map((p) => p.thread)).toEqual([thread, thread]);
+    expect(posts[0]!.text).toContain("Installing team skills 2.2.0");
+    expect(posts[1]!.text).toContain("to 2.2.0 (was 2.1.0)");
   });
 
-  test("the skills installer exits non-zero: no DM, the installed version is unchanged", async () => {
+  test("a newer release out since the DM: the approved version is what goes in, never the newer one", async () => {
     installed("2.1.0");
-    const { d, dms, logs } = deps({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0", 1).run });
-    expect(await checkSkillsUpdate(d)).toBe("failed");
-    expect(dms).toEqual([]);
+    const gh = fakeFetch("2.3.0");
+    const { u } = updater({ fetch: gh.fetch, run: fakeRun("2.2.0").run });
+    expect(await u.install("skills:2.2.0", thread)).toBe("updated");
+    expect(gh.calls.some((c) => c.includes("2.3.0") || c.includes("/latest"))).toBe(false);
+    expect(installedSkillsVersion(home)).toBe("2.2.0");
+  });
+
+  test("pressed again after it went in: nothing is run, and it says so", async () => {
+    installed("2.1.0");
+    const runner = fakeRun("2.2.0");
+    const { u, posts } = updater({ fetch: fakeFetch("2.2.0").fetch, run: runner.run });
+    expect(await u.install("skills:2.2.0", thread)).toBe("updated");
+    expect(await u.install("skills:2.2.0", thread)).toBe("current");
+    expect(nodeCalls(runner)).toHaveLength(1);
+    expect(posts.at(-1)!.text).toContain("You already have team skills 2.2.0");
+  });
+
+  test("an older version's button never downgrades", async () => {
+    installed("2.2.0");
+    const runner = fakeRun("2.1.0");
+    const { u } = updater({ fetch: fakeFetch("2.2.0").fetch, run: runner.run });
+    expect(await u.install("skills:2.1.0", thread)).toBe("current");
+    expect(runner.calls).toEqual([]);
+  });
+
+  test("two presses at once: one install", async () => {
+    installed("2.1.0");
+    const runner = fakeRun("2.2.0");
+    const { u, posts } = updater({ fetch: fakeFetch("2.2.0").fetch, run: runner.run });
+    const results = await Promise.all([u.install("skills:2.2.0", thread), u.install("skills:2.2.0", thread)]);
+    expect(results.sort()).toEqual(["busy", "updated"]);
+    expect(nodeCalls(runner)).toHaveLength(1);
+    expect(posts.some((p) => p.text.startsWith("Already installing"))).toBe(true);
+  });
+
+  test("a malformed ref (anything but skills:X.Y.Z) runs nothing", async () => {
+    installed("2.1.0");
+    const runner = fakeRun("2.2.0");
+    const gh = fakeFetch("2.2.0");
+    const { u, posts } = updater({ fetch: gh.fetch, run: runner.run });
+    for (const ref of ["skills:latest", "skills:2.2", "skills:2.2.0/../x", "gh:r1:2", ""]) expect(await u.install(ref, thread)).toBe("invalid");
+    expect(runner.calls).toEqual([]);
+    expect(gh.calls).toEqual([]);
+    expect(posts).toEqual([]);
+  });
+
+  test("the download fails: it says so in the thread, and a second press tries again", async () => {
+    installed("2.1.0");
+    const failing = updater({ fetch: fakeFetch("2.2.0", { download: 502 }).fetch, run: fakeRun("2.2.0").run });
+    expect(await failing.u.install("skills:2.2.0", thread)).toBe("failed");
+    expect(failing.posts.at(-1)!.text).toContain("Couldn't install team skills 2.2.0");
+    const retry = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run });
+    expect(await retry.u.install("skills:2.2.0", thread)).toBe("updated");
+  });
+
+  test("the skills installer exits non-zero: reported, and the installed version is unchanged", async () => {
+    installed("2.1.0");
+    const { u, posts, logs } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0", 1).run });
+    expect(await u.install("skills:2.2.0", thread)).toBe("failed");
     expect(installedSkillsVersion(home)).toBe("2.1.0");
-    expect(logs.join("\n")).toContain("trying again at the next check");
+    expect(posts.at(-1)!.text).toContain("Couldn't install");
+    expect(logs.join("\n")).toContain("didn't finish");
   });
 
-  test("the installer says it worked but the version didn't move: treated as a failure, no DM", async () => {
+  test("the installer says it worked but the version didn't move: treated as a failure", async () => {
     installed("2.1.0");
-    const { d, dms } = deps({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun(null).run });
-    expect(await checkSkillsUpdate(d)).toBe("failed");
-    expect(dms).toEqual([]);
+    const { u } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun(null).run });
+    expect(await u.install("skills:2.2.0", thread)).toBe("failed");
   });
 
-  test("the DM fails: the update still counts, and nothing throws", async () => {
+  test("the result can't be posted: the install still counts, and nothing throws", async () => {
     installed("2.1.0");
-    const { d, logs } = deps({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run, notifyFails: true });
-    expect(await checkSkillsUpdate(d)).toBe("updated");
+    const { u, logs } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run, postFails: true });
+    expect(await u.install("skills:2.2.0", thread)).toBe("updated");
     expect(logs.join("\n")).toContain("couldn't tell the owner");
+  });
+
+  test("no thread on the click: the result goes to a new DM", async () => {
+    installed("2.1.0");
+    const { u, posts } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run });
+    expect(await u.install("skills:2.2.0")).toBe("updated");
+    expect(posts.every((p) => p.thread === undefined)).toBe(true);
   });
 });
 
@@ -202,8 +327,15 @@ describe("helpers", () => {
     expect(assetVersion("skill-issue-2.2.0.zip")).toBeNull();
   });
 
-  test("SKILLS_AUTO_UPDATE=off (or false, 0, no) turns it off; anything else, or unset, leaves it on", () => {
+  test("releaseAsset names one version's file the way skill-issue releases are named", () => {
+    expect(releaseAsset("acme/team-skills", "1.2.3")).toEqual({
+      name: "team-skills-1.2.3.tar.gz",
+      browser_download_url: "https://github.com/acme/team-skills/releases/download/v1.2.3/team-skills-1.2.3.tar.gz",
+    });
+  });
+
+  test("SKILLS_AUTO_UPDATE=off (or false, 0, no) turns the check off; anything else, or unset (an old 'on' too), leaves it on", () => {
     for (const v of ["off", "OFF", "false", "0", "no", " off "]) expect(skillsAutoUpdateOn({ SKILLS_AUTO_UPDATE: v })).toBe(false);
-    for (const v of [undefined, "", "on", "yes", "1"]) expect(skillsAutoUpdateOn({ SKILLS_AUTO_UPDATE: v })).toBe(true);
+    for (const v of [undefined, "", "on", "notify", "yes", "1"]) expect(skillsAutoUpdateOn({ SKILLS_AUTO_UPDATE: v })).toBe(true);
   });
 });
