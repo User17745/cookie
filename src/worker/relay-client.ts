@@ -93,6 +93,15 @@ export function relayAddresses(url: string): { ws: string; http: string } {
   return { ws: `${secure ? "wss" : "ws"}://${host}/worker`, http: `${secure ? "https" : "http"}://${host}` };
 }
 
+/**
+ * How long to wait before trying an upload again after a 429, from its Retry-After header (seconds):
+ * what it asks for, at most MAX_UPLOAD_WAIT_MS, and 1 s when it's missing or not a number.
+ */
+export function uploadWaitMs(retryAfter: string | null): number {
+  const asked = Number(retryAfter ?? Number.NaN);
+  return Math.min(MAX_UPLOAD_WAIT_MS, (Number.isFinite(asked) && asked >= 0 ? asked : 1) * 1000);
+}
+
 /** Wait before the nth reconnect: 1 s doubling to 30 s, with up to 30% jitter. */
 export function backoffMs(attempt: number, rand: () => number = Math.random): number {
   const base = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** Math.max(0, attempt));
@@ -471,9 +480,7 @@ export class RelayClient implements SlackTransport {
         const text = await res.text().catch(() => "");
         if (res.status !== 429) throw new Error(`upload refused: ${res.status} ${text}`.trim());
         if (attempt >= UPLOAD_TRIES) throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
-        const asked = Number(res.headers.get("retry-after") ?? Number.NaN);
-        const wait = Math.min(MAX_UPLOAD_WAIT_MS, (Number.isFinite(asked) && asked >= 0 ? asked : 1) * 1000);
-        await new Promise((r) => setTimeout(r, wait));
+        await new Promise((r) => setTimeout(r, uploadWaitMs(res.headers.get("retry-after"))));
       }
     }
   }

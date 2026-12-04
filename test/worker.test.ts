@@ -12,7 +12,7 @@ import { Store } from "../src/store/db.ts";
 import { workspaceData } from "../src/brand.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
 import type { JiraBridge } from "../src/jira/bridge.ts";
-import { RelayClient, backoffMs, loadOrCreateKey, readOwnerPin, relayAddresses, writeOwnerPin } from "../src/worker/relay-client.ts";
+import { RelayClient, backoffMs, loadOrCreateKey, readOwnerPin, relayAddresses, uploadWaitMs, writeOwnerPin } from "../src/worker/relay-client.ts";
 import { botAuthor, type MissedFile } from "../src/slack/adapter.ts";
 import { fileInside, logSafe } from "../src/shared/safe-path.ts";
 import { type WebSocket, WebSocketServer } from "ws";
@@ -1083,6 +1083,14 @@ describe("relay client helpers", () => {
   it("backs off from 1 s, doubling, to 30 s, with jitter", () => {
     expect([0, 1, 2, 5, 10].map((n) => backoffMs(n, () => 1))).toEqual([1000, 2000, 4000, 30000, 30000]);
     expect(backoffMs(0, () => 0)).toBe(700);
+  });
+
+  it("waits what a 429 upload asks for, but never more than 30 s, and 1 s when it doesn't say", () => {
+    expect(uploadWaitMs("2")).toBe(2000);
+    expect(uploadWaitMs("0")).toBe(0);
+    // A proxy asking for an hour would otherwise hold the reply's upload, and its turn, that long per try.
+    expect(uploadWaitMs("3600")).toBe(30_000);
+    for (const odd of ["soon", "-5", null]) expect(uploadWaitMs(odd)).toBe(1000);
   });
 
   it("creates the key once, readable only by this user, and reuses it", () => {

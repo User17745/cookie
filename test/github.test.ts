@@ -3309,6 +3309,27 @@ describe("GithubWatcher", () => {
         expect(gh.visibilityCalls).toBe(1);
       });
 
+      it("reads visibility again after 10 minutes, so a repo made public stops showing steps", async () => {
+        w = make(["acme/app"]);
+        gh.comments_ = [comment()];
+        await w.poll();
+        const row = store.get("new1")!;
+        await w.progress(row, { steps: ["Reading private-org/secret-repo"], elapsedMs: 20_000 });
+        expect(gh.edits.at(-1)!.body).toContain("secret-repo");
+        const calls = gh.visibilityCalls;
+        // Made public while the agent works: within the 10 minutes, the cached answer stands.
+        gh.publicRepos.add("acme/app");
+        minutes(3);
+        await w.progress(row, { steps: ["Reading private-org/secret-repo", "Checking OPS-12"], elapsedMs: 200_000 });
+        expect(gh.visibilityCalls).toBe(calls);
+        expect(gh.edits.at(-1)!.body).toContain("OPS-12");
+        // Past them, it's read again. Before: "private" was kept until the worker restarted.
+        minutes(8);
+        await w.progress(row, { steps: ["Reading private-org/secret-repo", "Checking OPS-12", "Writing to internal.example"], elapsedMs: 700_000 });
+        expect(gh.visibilityCalls).toBe(calls + 1);
+        expect(gh.edits.at(-1)!.body).not.toMatch(/secret-repo|OPS-12|internal\.example/);
+      });
+
       it("shows no steps when the repo's visibility can't be read (counted as public), and asks again next time", async () => {
         w = make(["acme/app"]);
         gh.visibilityFails.add("acme/app");
