@@ -460,8 +460,9 @@ export class Worker {
    * What others posted in a thread since this worker's last reply. "My last reply" is found by the
    * posts this worker recorded itself (Store.recordOwnPost), never by a name a webhook could show.
    * A thread with none recorded (one answered before the worker kept that record) falls back to this
-   * bot's own posts labelled for this owner. This bot's posts without a "for" label (uploads, DM
-   * replies) are left out; another owner's worker's replies are context like anyone else's.
+   * bot's own posts labelled for this owner. After it, this bot's posts unlabelled or labelled for
+   * this owner (uploads, DM replies, the relay's own notes) are left out; another owner's worker's
+   * replies are context like anyone else's.
    */
   #sinceMyReply<T extends { who: string; ts: string; ownBot: boolean }>(channel: string, chat: T[], ownerName: string): T[] {
     const { botName } = this.#d;
@@ -470,8 +471,9 @@ export class Worker {
       chat.map((c) => c.ts),
     );
     const forMe = `${botName} (for ${oneLine(ownerName)})`;
-    const mine = recorded.size ? (c: T) => recorded.has(c.ts) : (c: T) => c.ownBot && (c.who === botName || c.who === forMe);
-    return chat.slice(chat.findLastIndex(mine) + 1).filter((c) => !mine(c) && !(c.ownBot && c.who === botName));
+    const labelledMine = (c: T) => c.ownBot && (c.who === botName || c.who === forMe);
+    const last = recorded.size ? chat.findLastIndex((c) => recorded.has(c.ts)) : chat.findLastIndex(labelledMine);
+    return chat.slice(last + 1).filter((c) => !recorded.has(c.ts) && !labelledMine(c));
   }
 
   /**

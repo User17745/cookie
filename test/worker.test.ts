@@ -1553,7 +1553,8 @@ describe("other people's words", () => {
         { ts: T(1), user: OWNER, text: "make the button bigger" },
         { ts: T(2), user: "U0BOT001", bot_id: "B0OWN", text: "done", ...footed("for Priya") },
         { ts: T(3), user: "U0000002", text: "still small" },
-        // Another owner's worker, whose owner has the same display name.
+        // Not posted by this worker (another owner's with the same name, or a note the relay posted
+        // itself): left out, but not taken as this worker's last reply.
         { ts: T(5), user: "U0BOT001", bot_id: "B0OWN", text: "here's my take", ...footed("for Priya") },
       ],
     });
@@ -1561,7 +1562,8 @@ describe("other people's words", () => {
     openThread(store);
     store.recordOwnPost("C0000001", T(2));
     await worker.handle({ id: "a", trigger: "mention", messages: [ownerSays("again please")] });
-    expect((calls[0] as unknown as FollowUp).args[4].map((c) => c.text.replace(/^\[\d\d:\d\d\] /, ""))).toEqual(["still small", "here's my take"]);
+    // By name alone, T(5) would be the last reply and Bhanu's message would be dropped.
+    expect((calls[0] as unknown as FollowUp).args[4].map((c) => c.text.replace(/^\[\d\d:\d\d\] /, ""))).toEqual(["still small"]);
   });
 
   it("leaves its own uploads out of what others posted since, files and all", async () => {
