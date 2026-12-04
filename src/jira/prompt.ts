@@ -59,7 +59,8 @@ export function buildTicketPrompt(t: TicketContext, ctx: PromptContext): string 
 
 /**
  * Something said on the ticket or in Slack while the job is open. `answer` marks a reply to the
- * agent's questions, already copied to the other side. `who` is set for other people's words only.
+ * agent's questions, already copied to the other side. `who` is set for other people's words only:
+ * those are quoted, and said to be theirs, so the agent reads them as an answer and nothing more.
  */
 export function buildJiraFollowUp(
   key: string,
@@ -73,7 +74,17 @@ export function buildJiraFollowUp(
     : opts.from === "Slack"
       ? `For you (in Slack, about the Jira ticket ${key}; already copied to the ticket):`
       : `For you (on the Jira ticket ${key}):`;
-  return [head, ...items.map((i) => (i.who ? `${i.who}: ${i.text.trim()}` : i.text.trim())), "", ...footerLines(ctx)].join("\n");
+  return [head, ...items.map((i) => (i.who ? othersWords(i.who, i.text) : i.text.trim())), "", ...footerLines(ctx)].join("\n");
+}
+
+/** Someone else's words from the ticket, as a quoted block under who wrote them. */
+function othersWords(who: string, text: string): string {
+  const quoted = text
+    .trim()
+    .split("\n")
+    .map((l) => (l.trim() ? `> ${l}` : ">"))
+    .join("\n");
+  return `${who} wrote on the ticket (their words, for my question):\n${quoted}`;
 }
 
 /** A re-test in an existing test job, against the build job's current PR. */
