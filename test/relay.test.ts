@@ -1149,6 +1149,39 @@ describe("relay", () => {
       expect(first.got.fatal).toContain("another worker connected");
     });
 
+    it("a connection with a different key taking over (a re-pair racing a reconnect) isn't logged as the same key", async () => {
+      const first = await pairPriya(KEY_A);
+      first.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      // The relay reads names again after an hour: hold that lookup, so the old key's reconnect
+      // waits in the middle of connecting.
+      now += 61 * 60_000;
+      const realCall = slack.call.bind(slack);
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      let holding = true;
+      slack.call = async (method, args) => {
+        if (method === "users.info" && holding) {
+          holding = false;
+          await held;
+        }
+        return realCall(method, args);
+      };
+      const k1 = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+      await waitFor(() => !holding);
+      // Meanwhile Priya pairs a new machine by invite; nothing is connected yet to mark as closing.
+      const { token } = db.createInvite(PRIYA, ADMIN);
+      const k2 = rawWorker(KEY_B, { "cf-connecting-ip": "203.0.113.2", [INVITE_HEADER]: token });
+      await waitFor(() => k2.got.messages.some((m) => m.type === "hello"));
+      // The old key's connection now finishes and takes over from the new key's.
+      release();
+      await waitFor(() => k2.got.closed);
+      // Before: logged and audited as "the same key from another address", which it isn't.
+      expect(securityLog.some((l) => l.startsWith("security connection_replaced"))).toBe(false);
+      expect(db.auditLog().filter((a) => a.action === "replaced")).toEqual([]);
+      k1.ws.close();
+    });
+
     it("revoke takes effect on the next call, and the person is told why", async () => {
       const w = await pairPriya();
       db.revoke(PRIYA);
@@ -1289,6 +1322,101 @@ describe("relay", () => {
         await answerPair(DM_PRIYA, PRIYA);
         expect(db.hasKey(PRIYA)).toBe(false);
         expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.notAllowed(ADMIN));
+      });
+
+      it("two people DM one code: the first Confirm pairs it with them, and the other is told it went elsewhere", async () => {
+        db.allow(PRIYA);
+        db.allow(BHANU);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        const code = w.got.codes[0]!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        await dm(BHANU, DM_BHANU, `pair ${code}`);
+        const priyas = pairAsk(DM_PRIYA);
+        await answerPair(DM_BHANU, BHANU);
+        await waitFor(() => w.got.hello);
+        expect(db.ownerOf(hashKeyOf(KEY_A))).toBe(BHANU);
+        // Before: Priya's confirmation said "Confirmed. Pairing that machine with you."
+        const toPriya = slack.of("chat.update").filter((c) => c.args.channel === DM_PRIYA);
+        expect(toPriya.map((c) => [c.args.text, c.args.blocks.length])).toEqual([[relayLines.pairAskTakenByOther(ADMIN), 1]]);
+        // Her buttons are gone: a late Confirm pairs nothing.
+        await relay.onWidgetClick({ actionId: priyas.confirm.action_id, value: priyas.confirm.value, userId: PRIYA, channel: DM_PRIYA });
+        expect(db.hasKey(PRIYA)).toBe(false);
+      });
+
+      it("two people DM one code: one Cancel doesn't kill the other's pairing", async () => {
+        db.allow(PRIYA);
+        db.allow(BHANU);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        const code = w.got.codes[0]!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        await dm(BHANU, DM_BHANU, `pair ${code}`);
+        await answerPair(DM_BHANU, BHANU, "cancel");
+        expect(slack.of("chat.update").at(-1)!.args).toMatchObject({ channel: DM_BHANU, text: relayLines.pairAskCancelled(ADMIN) });
+        // Before: the code was dropped and Priya's machine sent away with a new code.
+        expect(slack.of("chat.update").filter((c) => c.args.channel === DM_PRIYA)).toEqual([]);
+        expect(db.peekCode(code).ok).toBe(true);
+        await answerPair(DM_PRIYA, PRIYA);
+        await waitFor(() => w.got.hello);
+        expect(w.got.hello!.owner.id).toBe(PRIYA);
+        expect(w.got.codes).toEqual([code]);
+        // On her own, a Cancel still drops the code.
+        const w2 = connect(KEY_B);
+        await waitFor(() => w2.got.codes.length);
+        await dm(BHANU, DM_BHANU, `pair ${w2.got.codes[0]}`);
+        await answerPair(DM_BHANU, BHANU, "cancel");
+        expect(db.peekCode(w2.got.codes[0]!)).toEqual({ ok: false, reason: "unknown" });
+      });
+
+      it("a machine that reconnects while Confirm is still updating Slack keeps its new connection", async () => {
+        db.allow(PRIYA);
+        const old = rawWorker(KEY_A);
+        await waitFor(() => old.got.messages.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${old.got.messages[0]!.code}`);
+        // Slack is slow to update the confirmation.
+        const realCall = slack.call.bind(slack);
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        slack.call = async (method, args) => {
+          if (method === "chat.update") await held;
+          return realCall(method, args);
+        };
+        const click = answerPair(DM_PRIYA, PRIYA);
+        await waitFor(() => db.ownerOf(hashKeyOf(KEY_A)) === PRIYA);
+        // Meanwhile the machine's socket died on its side (the relay still has it open), and it reconnects.
+        const fresh = rawWorker(KEY_A);
+        await waitFor(() => fresh.got.messages.some((m) => m.type === "hello"));
+        release();
+        await click;
+        await new Promise((r) => setTimeout(r, 50));
+        // Before: the stale pairing socket took over, and the live one was closed as replaced (4002),
+        // which stops a worker for at least 5 minutes.
+        expect(fresh.got.closed).toBeNull();
+        expect(old.got.messages.some((m) => m.type === "hello")).toBe(false);
+        await waitFor(() => old.got.closed);
+        expect(securityLog.some((l) => l.startsWith("security connection_replaced"))).toBe(false);
+        fresh.ws.close();
+      });
+
+      it("forgets the machine that asked for a code once the code is gone, and not before", async () => {
+        db.allow(PRIYA);
+        const w = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.9" });
+        await waitFor(() => w.got.messages.length);
+        const code = w.got.messages[0]!.code!;
+        w.ws.close();
+        await waitFor(() => w.got.closed);
+        // The code is still live: its machine's address is kept for the confirmation.
+        await relay.sweep();
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        expect(pairAsk(DM_PRIYA).post.args.text).toContain("IP address: 203.0.113.9");
+        // Once the code has expired, the sweep forgets it. Before: kept for good, one entry for
+        // every pairing socket anyone opened.
+        now += CODE_TTL_MS + 1;
+        await relay.sweep();
+        const again = db.createCode(hashKeyOf(KEY_A));
+        await dm(PRIYA, DM_PRIYA, `pair ${again.code}`);
+        expect(pairAsk(DM_PRIYA).post.args.text).toContain("IP address: unknown");
       });
 
       it("never shows a CF-Connecting-IP header that isn't an address", async () => {

@@ -1935,24 +1935,38 @@ export class Relay {
     const ask = this.#pairAsks.get(id);
     if (!ask || ask.user !== user) return this.#widgetNotice(c.userId, c.channel, c.triggerId, relayLines.pairAskExpired);
     // Taken before anything is awaited, so a double click can't act twice. Any other confirmation
-    // for the same code (the code DMed twice) goes with it: only one answer counts, so a Cancel on
-    // the other can't say "not paired" about a machine this Confirm just paired.
+    // of theirs for the same code (the code DMed twice) goes with it: only one answer counts, so a
+    // Cancel on the other can't say "not paired" about a machine this Confirm just paired. Someone
+    // else's confirmation for the code (they DMed it too) is theirs to answer: see `others`.
     this.#pairAsks.delete(id);
     const all = [ask];
     for (const [other, a] of this.#pairAsks)
-      if (a.code === ask.code) {
+      if (a.code === ask.code && a.user === user) {
         this.#pairAsks.delete(other);
         all.push(a);
       }
-    const settle = async (text: string) => void (await Promise.all(all.map((a) => this.#settlePairAsk(a, text))));
-    if (ask.expiresAt < this.#o.now()) return settle(relayLines.pairAskExpired);
+    /** Removes other people's open confirmations for this code, to settle them too. */
+    const others = () => {
+      const found: PairAsk[] = [];
+      for (const [other, a] of this.#pairAsks)
+        if (a.code === ask.code) {
+          this.#pairAsks.delete(other);
+          found.push(a);
+        }
+      return found;
+    };
+    const settle = async (text: string, also: PairAsk[] = []) => void (await Promise.all([...all, ...also].map((a) => this.#settlePairAsk(a, text))));
+    if (ask.expiresAt < this.#o.now()) return settle(relayLines.pairAskExpired, others());
     const peer = this.#codePeers.get(ask.keyHash);
     const ip = peer?.ip ?? "unknown";
     if (action === "pair_cancel") {
+      this.#o.log(securityLine("pair_cancelled", { user, ip }));
+      // Someone else also has this code open: their answer still counts, so the code and the machine
+      // waiting on it stay as they are. Only this person's confirmation goes.
+      if ([...this.#pairAsks.values()].some((a) => a.code === ask.code)) return settle(relayLines.pairAskCancelled(this.#o.adminId));
       this.#o.db.dropCode(ask.code);
       // The machine that asked stops waiting on that code; if it tries again, it gets a new one.
       this.#pairing.get(ask.keyHash)?.close(CLOSE.unpaired, "pairing cancelled");
-      this.#o.log(securityLine("pair_cancelled", { user, ip }));
       return settle(relayLines.pairAskCancelled(this.#o.adminId));
     }
     // Checked again: the admin may have revoked them since they sent the code.
@@ -1963,12 +1977,17 @@ export class Relay {
     const r = this.#o.db.redeem(ask.code, user, ask.keyHash);
     if (!r.ok) {
       this.#o.log(securityLine("pair_refused", { user, reason: `${r.reason} code` }));
-      return settle(relayLines.badCode);
+      return settle(relayLines.badCode, others());
     }
-    await settle(relayLines.pairAskConfirmed);
+    // The pairing socket is taken now, before anything is awaited: if the machine reconnects while
+    // Slack is slow, that new connection is the live one, and this socket mustn't replace it later.
     const ws = this.#pairing.get(r.keyHash);
     this.#pairing.delete(r.keyHash);
     if (ws && ws.readyState === WebSocket.OPEN) this.#pairingDone.get(ws)?.();
+    const lost = others();
+    await settle(relayLines.pairAskConfirmed);
+    // Anyone else who DMed this code: it's used, and the machine isn't theirs now.
+    await Promise.all(lost.map((a) => this.#settlePairAsk(a, relayLines.pairAskTakenByOther(this.#o.adminId))));
     await this.#paired(user, r.keyHash, { via: "code", actor: user, replaced: r.replaced, peer, ws, channel: ask.channel });
   }
 
@@ -2005,6 +2024,13 @@ export class Relay {
     // Every time, not once a day: each one is a different machine taking over this person's account.
     if (o.replaced) await this.#dm(user, relayLines.machineReplaced({ ip, version: o.peer?.version, at: this.#o.now(), via: o.via }, this.#o.adminId));
     await this.#dm(user, relayLines.paired, o.channel);
+    // Not when the same machine has connected again since (a new socket for the same key): that one
+    // is live, and this socket, maybe dead on the worker's side, mustn't replace it.
+    const live = this.#conns.get(user);
+    if (live && live.keyHash === keyHash && live.ws !== o.ws && live.ws.readyState === WebSocket.OPEN) {
+      o.ws?.close(1000, "connected again");
+      return;
+    }
     if (o.ws && o.ws.readyState === WebSocket.OPEN) await this.#connectOwner(o.ws, keyHash, user, o.peer);
   }
 

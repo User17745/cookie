@@ -475,7 +475,10 @@ team's own skills bundle is installed instead of skill-issue.
    and links the key's hash to their Slack ID. Cancel kills the code instead; the machine that
    asked gets a new one if it tries again. Codes, and their confirmations, expire after 10 minutes
    and work once. This stops a code someone talked a teammate into DMing from pairing a stranger's
-   machine as them without a look. Code pairing needs the Slack app's interactivity on.
+   machine as them without a look. When two people DM the same code, each gets their own
+   confirmation: the first Confirm pairs the machine with that person (the other is told someone
+   else confirmed it), and one person's Cancel leaves the other's open. Code pairing needs the
+   Slack app's interactivity on.
 6. **Done.** From then on their worker connects with that key. The key itself never passes through
    Slack or through anyone else.
 

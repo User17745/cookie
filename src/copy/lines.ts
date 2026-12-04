@@ -299,6 +299,9 @@ export const relayLines = {
   pairConfirm: "Confirm",
   pairCancel: "Cancel",
   pairAskConfirmed: "Confirmed. Pairing that machine with you.",
+  /** Two people DMed the same code: the other one confirmed it first. */
+  pairAskTakenByOther: (admin: string) =>
+    `Someone else confirmed this code first, so that machine is paired with them, not you. If it's your machine, tell <@${admin}>.`,
   pairAskCancelled: (admin: string) =>
     `Cancelled. That code won't work any more, and that machine isn't paired with you. If you didn't ask for it, tell <@${admin}>.`,
   get pairAskExpired() {
