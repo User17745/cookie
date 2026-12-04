@@ -1,7 +1,7 @@
 // Buttons, menus and forms on the bot's messages (docs/RELAY.md, "Widgets").
 //
 // A worker never sends Slack blocks: it describes a widget from a fixed set (these types), and
-// whoever holds the Slack connection (the relay, or a standalone worker's own app) turns it into
+// whoever holds the Slack connection (the relay) turns it into
 // blocks with `WidgetKit`. Each button carries only a random token. On a click the kit checks the
 // token is live and that the person clicking is the widget's owner, opens a form if the button has
 // one, and hands the worker a typed event: the action, the worker's own `ref`, and the form's values.
@@ -288,8 +288,7 @@ export function cleanHome(raw: unknown, mask: (s: string) => string = (s) => s):
 }
 
 /**
- * Turns widgets into Slack blocks and clicks back into events. One per Slack connection (the relay,
- * or a standalone worker). Tokens live in memory: after a restart, old buttons say they've expired,
+ * Turns widgets into Slack blocks and clicks back into events. One per Slack connection (the relay). Tokens live in memory: after a restart, old buttons say they've expired,
  * and a typed reply (`approve`, `test`…) still works.
  */
 export class WidgetKit {

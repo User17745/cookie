@@ -1,5 +1,4 @@
-// How a reply becomes Slack message blocks. Shared by the standalone worker and the relay, so a
-// message looks the same either way.
+// How a reply becomes Slack message blocks (used by the relay).
 
 const SECTION_LIMIT = 2900; // Slack allows 3000 characters per section block.
 

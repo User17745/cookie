@@ -112,8 +112,8 @@ export class SlackAdapter implements SlackPort {
   }
 
   /**
-   * Learns this bot's own bot ID without posting first (the relay's hello, or auth.test in
-   * standalone mode): its posts under a custom name can come back with only a bot_id, and after a
+   * Learns this bot's own bot ID without posting first (from the relay's hello): its posts under a
+   * custom name can come back with only a bot_id, and after a
    * restart nothing has been posted yet to learn it from. Anything not shaped like a bot ID is ignored.
    */
   knowOwnBot(botId: string | undefined): void {

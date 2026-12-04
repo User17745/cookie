@@ -1,7 +1,7 @@
 // The worker's side of the relay connection. It keeps a personal key on this machine, connects
 // to the relay with it, pairs on first start, receives the owner's requests, and makes every
 // Slack call through the relay (which checks it). Implements SlackTransport, so the rest of the
-// worker doesn't know whether it runs standalone or through the relay.
+// worker only sees the SlackTransport interface.
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";

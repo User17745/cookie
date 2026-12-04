@@ -257,6 +257,28 @@ export function agentCheckResult(res) {
   return { ok: false, detail: String(why).slice(0, 500) };
 }
 
+/** Below this, T3 Code and the agent don't fit (a "2 GB" machine reports a little under 2 GiB). */
+const MIN_MEMORY = 1.75 * 1024 ** 3;
+
+/**
+ * Why the agent check may have failed for lack of memory, or undefined when nothing points to it.
+ * When memory runs out, the system kills the agent (or T3 Code) outright: T3 reports "terminated by
+ * signal SIGKILL" (exit 137). A machine with under 2 GB of memory is a likely cause on its own.
+ * @param {string} detail what the agent check said
+ * @param {number} totalMem this machine's memory, in bytes
+ * @returns {string | undefined}
+ */
+export function outOfMemoryHint(detail, totalMem) {
+  const killed = /SIGKILL|signal 9\b|(exit|code|status)\D{0,8}137\b|out of memory|\boom\b|oom-kill/i.test(detail);
+  const low = totalMem > 0 && totalMem < MIN_MEMORY;
+  const gb = (totalMem / 1024 ** 3).toFixed(1);
+  if (killed && low)
+    return `The system stopped the agent, most likely for lack of memory: this machine has ${gb} GB, and T3 Code with the agent needs at least 2 GB.`;
+  if (killed) return "The system stopped the agent outright (SIGKILL). That's usually running out of memory: T3 Code with the agent needs at least 2 GB.";
+  if (low) return `This machine has only ${gb} GB of memory, and T3 Code with the agent needs at least 2 GB: that may be why.`;
+  return undefined;
+}
+
 /**
  * The command that installs gh with the system's package manager, or undefined when there's none
  * we use. Linux uses the distro's own package (sudo asks for the password at a terminal; without
@@ -708,8 +730,10 @@ export function servicePaths(platform, home, role = "worker") {
  *   sleep?: (ms: number) => Promise<void>,
  *   secret?: (question: string) => Promise<string>,
  *   portFree?: (port: number) => Promise<boolean>,
+ *   totalMem?: number,
  * }} opts
  *   `secret`: asks a question without showing what's typed (the relay's tokens, --own-relay).
+ *   `totalMem`: this machine's memory in bytes (default os.totalmem()), for the out-of-memory hint.
  * @returns {Promise<number>}
  */
 export async function install(opts) {
@@ -1100,9 +1124,14 @@ export async function install(opts) {
     const answer = agentCheckResult(check);
     if (!answer.ok) {
       log(`\nThe agent didn't answer through T3 Code: ${answer.detail}`);
-      log("  1. Check Claude Code is signed in: run `claude` once.");
-      log("  2. Quit and reopen T3 Code (or restart `t3 serve`), so it sees Claude Code.");
-      log("  3. Run the installer again.");
+      const memory = outOfMemoryHint(answer.detail, opts.totalMem ?? os.totalmem());
+      const steps = [
+        ...(memory ? [`${memory} Close other programs, or give this machine more memory.`] : []),
+        "Check Claude Code is signed in: run `claude` once.",
+        "Quit and reopen T3 Code (or restart `t3 serve`), so it sees Claude Code.",
+        "Run the installer again.",
+      ];
+      steps.forEach((step, i) => log(`  ${i + 1}. ${step}`));
       return 1;
     }
     log("  the agent answered");

@@ -152,6 +152,17 @@ describe("doctor", () => {
     expect(checks.some((c) => c.name === "Skills")).toBe(true);
   });
 
+  it("no relay set: fails, says how to get one, and asks the relay nothing (there's no standalone mode)", async () => {
+    const { deps, fetched } = setup();
+    deps.config.relayUrl = undefined;
+    const checks = await runDoctor(deps);
+    const relay = checks.find((c) => c.name === "Relay");
+    expect(relay?.status).toBe("fail");
+    expect(relay?.fix).toMatch(/--relay <address>.*--own-relay/);
+    expect(fetched).toEqual([]);
+    expect(checks.some((c) => c.name === "Skills")).toBe(true);
+  });
+
   it("checks the Jira login and skills only when Jira is on", async () => {
     expect(requiredSkills({ jira: undefined, github: { enabled: false } } as unknown as Config)).toEqual(["slack-reply"]);
     const { deps } = setup({ jira: true, exec: { "jira auth": { code: 0, stdout: '{"authenticated": false}' } } });

@@ -1,7 +1,5 @@
 // Worker settings, from the worker's .env (written by the installer, see brand.ts) and/or the repo's
-// .env. Two modes:
-// - relay mode (RELAY_URL set): the shared Slack app; no Slack tokens here, the relay holds them.
-// - standalone (no RELAY_URL): the worker runs its own Slack app, for its owner only.
+// .env. The worker talks to Slack only through a relay (RELAY_URL), which holds the Slack tokens.
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -90,18 +88,11 @@ function loadJira(env: NodeJS.ProcessEnv): JiraConfig | undefined {
 export interface Config {
   /** Shown in T3 thread titles and as the author name in transcripts (brand.name). */
   botName: string;
-  /** Set in relay mode: the relay's address (https://… or wss://…). */
+  /** The relay's address (https://… or wss://…). A worker can't run without one; `--doctor` and
+   * `--cleanup` can. */
   relayUrl?: string;
-  /** Where this machine's personal relay key lives (relay mode). */
+  /** Where this machine's personal relay key lives. */
   keyFile: string;
-  /** Standalone only. */
-  slackBotToken?: string;
-  slackAppToken?: string;
-  /** Standalone only: the owner's Slack member ID. In relay mode the relay says who the owner is. */
-  ownerSlackId?: string;
-  /** Standalone only: name and icon on messages (needs chat:write.customize). */
-  displayName: string;
-  iconUrl?: string;
   /** Emoji used for the bot's own reaction (BOT_EMOJI). */
   signatureEmoji?: string;
   /** Folder the agents work from. Must be inside a T3 project (it's added as one if not). */
@@ -174,20 +165,18 @@ function setting(env: NodeJS.ProcessEnv, key: string): string | undefined {
   return env[key]?.trim() || undefined;
 }
 
-function required(env: NodeJS.ProcessEnv, key: string, why: string): string {
-  const v = env[key]?.trim();
-  if (!v) throw new Error(`Missing required setting ${key} (${why}; see .env.example)`);
-  return v;
-}
-
 /** Where the T3 Code desktop app puts its CLI: t3.cmd on Windows, t3 elsewhere. */
 export function defaultT3Bin(platform: NodeJS.Platform = process.platform): string {
   return path.join(os.homedir(), ".t3", "bin", platform === "win32" ? "t3.cmd" : "t3");
 }
 
+/** What to say when there's no RELAY_URL: a worker reaches Slack only through a relay. */
+export function noRelayMessage(envFile: string): string {
+  return `No relay set (RELAY_URL in ${envFile}). Run the installer with the command from your invite, with --relay <address>, or with --own-relay to run a relay of your own: see https://github.com/User17745/cookie/blob/main/docs/INSTALL.md`;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const relayUrl = env.RELAY_URL?.trim() || undefined;
-  const standalone = !relayUrl;
   const workspace = path.resolve(expandHome(setting(env, "WORKER_WORKSPACE") || path.join(workerHome(), "workspace")));
   const [provider, model] = (
     env.AGENT_MODEL?.includes("/") ? env.AGENT_MODEL : `${env.AGENT_PROVIDER?.trim() || "claudeAgent"}/${env.AGENT_MODEL?.trim() || "claude-opus-5-5"}`
@@ -200,11 +189,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     botName: env.BOT_NAME?.trim() || brand.name,
     relayUrl,
     keyFile: path.resolve(expandHome(setting(env, "WORKER_KEY") || path.join(workerHome(), "key"))),
-    slackBotToken: standalone ? required(env, "SLACK_BOT_TOKEN", "standalone mode needs its own Slack app") : undefined,
-    slackAppToken: standalone ? required(env, "SLACK_APP_TOKEN", "standalone mode needs its own Slack app") : undefined,
-    ownerSlackId: standalone ? required(env, "OWNER_SLACK_ID", "standalone mode serves one owner") : undefined,
-    displayName: env.BOT_DISPLAY_NAME?.trim() || env.BOT_NAME?.trim() || brand.name,
-    iconUrl: env.BOT_ICON_URL?.trim() || undefined,
     signatureEmoji: setting(env, "BOT_EMOJI")?.replace(/^:|:$/g, "") || "cookie",
     workspace,
     t3Bin: expandHome(env.T3_BIN?.trim() || defaultT3Bin()),
