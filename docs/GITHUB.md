@@ -112,6 +112,9 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      finished ones, latest first), masked like every other post. The agent's first step shows
      straight away; after that it's edited at most every 2 minutes. This happens in a channel conversation too, where Slack has no
      status line.
+     - **On a public repo the steps aren't shown,** only "Still working (N min)": a step can name
+       a private repo's file, a ticket or an internal host. The same goes for a repo whose
+       visibility GitHub doesn't return (it's asked again after 10 minutes). Slack still shows the steps.
    - The answer then replaces that comment, so a `/cook` leaves one comment. Slack gets it too.
      - If the turn fails or you stop it, the comment says so. `retry` edits the same comment again.
      - If the agent asks you something, the question replaces the comment, and the Slack thread
@@ -142,11 +145,26 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    The card's buttons run the same commands (and **Retry the fix**, the same as replying `retry`).
    `stop` keeps its meaning and also pauses automatic fixes. Stopping an automatic turn undoes
    what it booked, the same way a failed one does, even after you wrote in its thread.
-7. **Reviews when your review is requested** (`GITHUB_AUTO_REVIEW=on`, off by default). When someone
-   asks you, or a team you're in, to review a PR, your agent reviews it on its own.
+7. **Reviews when your review is requested** (`GITHUB_AUTO_REVIEW=on`, off by default). When a
+   person asks you by name to review a teammate's PR, your agent reviews it on its own.
    - Found in your GitHub notifications, once a minute. They're only read, never marked as read.
-     A search for open PRs waiting for your review runs too, because GitHub sends no notification
-     when you request your own review.
+     A search for open PRs waiting for your review by name (`user-review-requested:@me`) runs too,
+     because GitHub sends no notification when you request your own review.
+   - **When it starts.** Nobody typed this request, and the agent reads text the PR's author wrote,
+     so all of these must hold. Each is checked before anything is posted (one GraphQL call for the
+     PR, one REST call for the repo):
+     - **You were asked by name, by a person.** A request to a team you're in doesn't count, so one
+       team request doesn't start a review on every teammate's worker. Neither does a request
+       CODEOWNERS made for you (GitHub's `asCodeOwner`). If you're later asked by name on the same
+       PR, it's reviewed then.
+     - **The author has a say in the repo:** GitHub's `author_association` is `OWNER`, `MEMBER` or
+       `COLLABORATOR`. A PR from an outside contributor or a first-timer is never reviewed on its own.
+     - **The repo isn't public,** unless `GITHUB_AUTO_REVIEW_PUBLIC` lists it. Private and internal
+       repos count as not public.
+     - If GitHub can't answer one of these checks, nothing starts, and the next poll asks again.
+   - Each skip is logged with its reason, e.g. "automatic review of acme/api#12 skipped: requested
+     from a team, not from you". The PR's title isn't logged.
+   - For anything skipped, a `/cook` from you on the PR still works as usual.
    - A new conversation starts in your DM ("Your review was requested on …"). The prompt is the same
      as a `/cook` that says "share a triage of this PR and review it".
    - The review is posted on the PR. It opens with a fixed notice, added by the worker and not the
@@ -171,6 +189,13 @@ Without an App, everything the worker posts (answers, review replies, 👀) show
 account. With one, it shows as the App, with its name and avatar ("Cookie [bot]"). The signature line
 still names you.
 
+- **One App per person, or none. Never share the key.** Each teammate who wants the bot look
+  creates their own App (with its own name) and keeps its key on their own machine. Teammates who
+  don't want one just post as themselves. An App's private key is an org-wide credential: anyone
+  who holds it can get a token for every repo the App is installed on, and post, edit or close
+  issues, PRs and comments there as the App. The "on behalf of" signature is plain text, so with a
+  shared key any holder (or an agent tricked into reading `~/.cookiebot/github-app.pem`) can post
+  as the App in anyone's name. If a key was shared, delete it on the App's page and generate a new one.
 - **Only posts change.** The worker still reads GitHub as you, and commits the agent pushes are still
   yours. Your `/cook` comments are what count, as before. The App's comments are a bot's, so they
   never trigger anything.
@@ -185,7 +210,8 @@ still names you.
      - Repository permissions: **Issues** read and write, **Pull requests** read and write.
        Metadata read-only is set automatically. Nothing else.
      - Where it can be installed: **Only on this account** under the org; **Any account** under your
-       own account, so the org can install it. Without the key, nobody else can use it.
+       own account, so the org can install it. Without the key, nobody else can use it, so keep
+       it to yourself (see "One App per person" above).
   2. On the App's page: upload `assets/cookie-avatar.png` as its logo, note the **App ID**, and
      generate a **private key** (`.pem`).
   3. Install it on the org (Install App). If you're not an org admin, an admin approves the request.
@@ -215,6 +241,10 @@ Everything else is ignored, trigger or not. Also:
 - **Its own comments.** Cookie posts as you, so its own comments would pass the "your comment" check.
   Everything it posts carries a hidden marker (`<!-- cookie -->`), and marked comments are never
   triggers.
+- **Automatic reviews** (`GITHUB_AUTO_REVIEW=on`) are the one thing that starts without your
+  `/cook`. They start only when a person asked you by name, for a PR by an owner, member or
+  collaborator, in a repo that isn't public (or is in `GITHUB_AUTO_REVIEW_PUBLIC`). An outsider
+  who opens a PR in a repo whose CODEOWNERS or team requests you can't start your agent.
 - **Where the trigger counts.** `/cook` only counts at the start of a line, outside quotes (`>`) and
   code blocks.
 - **Edited comments.** A comment someone else edited isn't a trigger. GitHub says who last edited
@@ -275,7 +305,9 @@ relay, and there's no public endpoint.
     10 minutes. They're up to date within seconds, so a `/cook` there starts within a minute. A
     `/cook` in a repo you haven't been active in waits for the feed.
   - With `GITHUB_AUTO_REVIEW=on`: one notifications call and one search call
-    (`is:pr is:open review-requested:@me`).
+    (`is:pr is:open user-review-requested:@me`). A new request also costs one GraphQL call (who
+    asked, and the author's association) and one REST call for the repo's visibility.
+  - Each "working on it" comment reads its repo's visibility once (reused for 10 minutes).
 - **State lives in its own tables** (`gh_watch`, `gh_seen`, `gh_origin`, `gh_link`, `gh_cursor`,
   `gh_pending`, `gh_outbox`, `gh_findings`) in the worker's database. That way GitHub polling never touches a conversation's
   `updatedAt`, which DM continuation and the queue rely on.
@@ -430,7 +462,8 @@ when `auto` is set, so automatic review and CI fixes, including failed ones, sta
 | `GITHUB` | `on` | `off` turns all of this off |
 | `GITHUB_APP_ID` | (none) | Cookie's GitHub App, to post as the App ("Posting as Cookie"). Needs `GITHUB_APP_KEY_FILE` |
 | `GITHUB_APP_KEY_FILE` | (none) | The App's private key, e.g. `~/.cookiebot/github-app.pem` |
-| `GITHUB_AUTO_REVIEW` | `off` | `on`: review PRs where your review is requested, and post the review (with a notice) |
+| `GITHUB_AUTO_REVIEW` | `off` | `on`: review PRs where a person asked you by name for a review, and post the review (with a notice). See "Reviews when your review is requested" for what's skipped |
+| `GITHUB_AUTO_REVIEW_PUBLIC` | (none) | Public repos where automatic reviews may start anyway, as `owner/repo` separated by commas or spaces. Every other public repo is skipped |
 | `GITHUB_ACCOUNT` | gh's active account, written by the installer | The `gh` login the worker uses on GitHub, and whose `/cook` comments count. With several `gh` logins, set it to the one that can see your repos. Re-running the installer keeps it. |
 | `GITHUB_REVIEW_BOTS` | `coderabbitai,greptile-apps,macroscopeapp` | AI reviewers whose findings are fixed automatically |
 | `GITHUB_POLL_MS` | `60000` | How often to check GitHub |

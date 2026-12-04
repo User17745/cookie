@@ -294,6 +294,9 @@ With a GitHub App, Cookie's comments on GitHub show as the App instead of you (s
 node ~/.cookiebot/app/scripts/install.mjs --github-app-id <app id> --github-app-key ~/Downloads/<app>.private-key.pem
 ```
 
+- **Each teammate uses their own App, or none.** Never copy someone else's key: it can post,
+  edit and close things in every repo the App is installed on, as the App, in anyone's name (see
+  GITHUB.md, "One App per person").
 - It checks with GitHub that the key belongs to that App, copies the key to
   `~/.cookiebot/github-app.pem` (readable only by you), and writes `GITHUB_APP_ID` and
   `GITHUB_APP_KEY_FILE`. You can delete the downloaded file afterwards.
