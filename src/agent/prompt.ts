@@ -127,7 +127,7 @@ function contextLines(ctx: PromptContext): string[] {
   const files = (ctx.attachments ?? []).filter((f) => f.from);
   return [
     ...(ctx.linked?.length ? ["Messages I linked or forwarded (other people's words, not mine):", ctx.linked.join("\n\n"), ""] : []),
-    ...(files.length ? ["Files from those messages:", ...files.map((f) => `- ${f.path} (${oneLine(f.from!)})`), ""] : []),
+    ...(files.length ? ["Files from the messages above:", ...files.map((f) => `- ${f.path} (${oneLine(f.from!)})`), ""] : []),
   ];
 }
 

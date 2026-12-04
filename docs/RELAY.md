@@ -92,11 +92,25 @@ The worker forwards each request to a T3 Code thread (one per Slack thread) as a
 
 ```
 Here's my slack chat transcript:
-<recent messages in the conversation, oldest first, with names>
+<Name (U…)>:
+> [10:01] <their message, every line quoted>
+[bot] <another app's name>:
+> [10:03] <its message>
+
+Messages I linked or forwarded (other people's words, not mine):    (only when there are some)
+Linked message from <Name (U…)>:
+> <their message, every line quoted>
+
+Files from the messages above:                                      (only when there are some)
+- <path> (<Name (U…)> at 10:01)
 
 For you:
-<the owner's batched messages since the @mention, with downloaded attachment paths>
+<the owner's own batched messages since the @mention>
 
+Attached files:                                                     (the owner's own)
+- <path>
+
+I'm <name> (<owner's Slack ID>) in Slack.
 Request: <id> · In: <DM | #channel | group DM>
 Slack thread: <permalink> · Outputs folder: <absolute path>
 
@@ -105,6 +119,20 @@ Use the 'slack-reply' skill to come up with the final response.
 
 - The line with request, place, permalink and outputs folder is needed: the agent can't work these
   out by itself.
+- **Other people's text can't pass for the request.** Every message from the conversation (and in
+  follow-ups and btw prompts) is quoted with `> ` on each line, so none of it can start a line of
+  its own, such as a fake `Name (U…):` line or a second `For you:`. Names are kept to one line.
+  Messages the owner forwarded or linked go under their own heading, not under "For you", and so do
+  files from anyone's messages but the request itself, each with who posted it and when. "For you"
+  holds only the owner's own words and files. A word like `stop` inside a forwarded message is
+  never a command.
+- **Who's who.** "I'm <name> (<ID>)" says which transcript lines are the owner's: the Slack ID
+  tells them apart from a teammate with the same name. Posts from this bot's Slack app (its user,
+  or the `bot_id` its own posts came back with) are shown by its name, with the relay's "for
+  <owner>" label; any other app or webhook is shown as `[bot] <its name>`, whatever name it posts
+  under. "Since your last reply" in a follow-up counts from the last message this worker recorded
+  posting (its `own_posts` table, kept 90 days), not from a name. A thread answered before the
+  worker kept that record falls back to this app's posts labelled for this owner.
 - **Missing history is said, not hidden.** The transcript is "(no earlier messages)" only when
   there were none. If Slack couldn't be read, it says so instead; if there were more messages than
   were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the
