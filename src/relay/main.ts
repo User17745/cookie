@@ -372,7 +372,7 @@ function admin(cmd: string, args: string[]): void {
     }
     if (cmd === "allow") {
       db.allow(user, "admin");
-      console.log(`${user} can now pair a worker. They run the installer, then DM @${brand.handle} the code it shows.`);
+      console.log(`${user} can now pair a worker. They run the installer, DM @${brand.handle} the code it shows, then press Confirm on the bot's reply.`);
       console.log(`To skip the code, send them an invite instead: pnpm relay invite ${user} (or Allow on the admin page, which DMs it).`);
     } else if (cmd === "invite") {
       // The command line can't DM (the running relay holds the Slack connection): print the message to send.

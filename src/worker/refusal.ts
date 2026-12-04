@@ -3,7 +3,7 @@
 //
 // It exits with REFUSED_EXIT_CODE, not 0, so the service manager counts it as failed and starts it
 // again (launchd: KeepAlive SuccessfulExit=false, ThrottleInterval 30 s; systemd: Restart=on-failure,
-// RestartSec=30; Windows: the task's RestartOnFailure, if Task Scheduler counts the exit code). Those
+// RestartSec=30; Windows: the launcher script itself, after 30 s; see windowsCmd in scripts/install.mjs). Those
 // restarts come within a minute, so each refusal is also saved in `refused.json` next to the key, and
 // the next start waits before connecting: 5 minutes after the first refusal, doubling to 6 hours. A
 // refusal more than a day after the last one starts again from 5 minutes, and a new version (an
@@ -155,7 +155,11 @@ export function refusalExit(o: {
     } catch {
       // Exiting 0 doesn't depend on it.
     }
-    return { code: 0, line: `stopping: ${o.why}. It stays stopped. Run \`node src/index.ts --pair\` to pair it again.` };
+    // `--pair` only pairs: the service, which left this run stopped, needs starting again.
+    return {
+      code: 0,
+      line: `stopping: ${o.why}. It stays stopped. Run \`node src/index.ts --pair\` in the app folder to pair it again, then run the installer again to start it.`,
+    };
   }
   const last = readRefusal(o.file);
   if (replaced && last?.replaced && inARow(last, o.version, now)) {
@@ -166,7 +170,7 @@ export function refusalExit(o: {
     }
     return {
       code: 0,
-      line: `stopping: ${o.why}. It happened twice in a row, so another machine is using this key: this one stays stopped. Stop the worker on one of them, then start this one again if it's the one to keep.`,
+      line: `stopping: ${o.why}. It happened twice in a row, so another machine is using this key: this one stays stopped. Stop the worker on one of them; if this is the one to keep, run the installer again to start it.`,
     };
   }
   const stopping = `stopping: ${o.why}.${refusedFix(o.pairAgain, replaced)}`;

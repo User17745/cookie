@@ -669,7 +669,8 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 - **No `event` message.** Threads need an @mention for now, so a mid-run message arrives as a
   normal `request` and the worker sees its thread is running. If thread replies without an @ come
   back (back burner), the relay will need to learn which threads are running.
-- **Close codes:** 4001 code expired or its pairing cancelled (reconnect for a new one), 4002
+- **Close codes:** 4001 code expired or its pairing cancelled (a service run reconnects for a new
+  one; `--pair` stops there and exits 1, so the installer says pairing failed), 4002
   replaced by a newer connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's
   protocol is too old (the worker stops and says to update it). For 4003 and 4004, and for 4002
   from a different IP address while the old connection was still alive, the relay also DMs the paired person why (see "Telling people what
@@ -677,8 +678,9 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 - **A refused worker** (4002, 4003, 4004, a relay too old for it, or a hello naming someone else)
   logs why and what to do, and exits with code 3, not 0, so its service counts it as failed and
   starts it again (launchd: `KeepAlive` `SuccessfulExit=false`, after `ThrottleInterval` 30 s;
-  systemd: `Restart=on-failure`, `RestartSec=30`; Windows: the task's `RestartOnFailure`, which
-  hasn't been checked on a real Windows machine and may not count an exit code as a failure). So it
+  systemd: `Restart=on-failure`, `RestartSec=30`; Windows: the launcher script runs it again after
+  30 s, since the task's `RestartOnFailure` may not count an exit code as a failure; that loop
+  hasn't been checked on a real Windows machine yet). So it
   doesn't knock on the relay every 30 s, it saves the refusal in `~/.cookiebot/refused.json`, and
   the next start waits before connecting: 5 minutes, doubling with each refusal in a row to 6 hours
   (`src/worker/refusal.ts`). A refusal a day after the last starts from 5 minutes again; a new
@@ -688,13 +690,14 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   itself exits with 1 and saves nothing. Exceptions:
   - **Replaced twice in a row** (4002 by the same version within a day): another machine is using
     this key. The worker exits 0, which the service leaves stopped, and its log says to stop the
-    worker on one of the machines. Otherwise the two would take turns knocking each other off for
+    worker on one of the machines, then run the installer again on the one to keep. Otherwise the two would take turns knocking each other off for
     ever. A first 4002 still exits 3 (it may be this machine reconnecting), and its log no longer
     suggests `--pair`, which would only knock the other machine off again.
   - **Offered a pairing code after a pairing refusal** (unpaired, revoked, or another machine paired
     as this person): the relay no longer knows this key, so the worker exits 0 and stays stopped
     instead of waiting for a code nobody sees, and asking for a new one every few hours. Its log
-    says `--pair` brings it back.
+    says to pair it again with `--pair` and then run the installer again: `--pair` only pairs, and
+    the service, which left this run stopped, needs starting again.
   - **`--pair` running on this machine.** `--pair` writes `~/.cookiebot/pairing.json` (again with
     each new code) and removes it when it ends, however it ends. A service start waits while it's
     there and less than 15 minutes old, so it doesn't connect with the same unpaired key and take
@@ -1030,9 +1033,14 @@ one stops before the new one starts:
    Remove any `RELAY_DB` or `RELAY_BACKUP_DIR` line in that `.env` that names a path on the old host.
 4. **New host: start the relay from a release.** With the installer: `touch
    ~/.cookiebot-relay/set-up-by-installer`, then the one-line install with `--own-relay`, as in
-   [the section above](#run-the-relay-from-a-release-not-a-dev-checkout). Without it: clone a
-   release tag and run `RELAY_ENV_FILE=~/.cookiebot-relay/.env node <clone>/src/relay/main.ts start`
-   under the host's service manager.
+   [the section above](#run-the-relay-from-a-release-not-a-dev-checkout). The installer sets up a
+   worker on that host as well, so it needs what a worker needs there first: Claude Code installed
+   and signed in (`claude auth status`; the installer stops before starting the relay if it isn't),
+   and the T3 Code CLI (on Linux the installer sets that up itself). For a server that should only
+   run the relay, skip the installer: clone a release tag, run `pnpm install --prod
+   --frozen-lockfile` in the clone (the relay needs its dependencies, such as `ws` and
+   `@slack/bolt`), then run `RELAY_ENV_FILE=~/.cookiebot-relay/.env node <clone>/src/relay/main.ts
+   start` under the host's service manager.
 
    The installer also sets up a worker on the new host, and once the relay is running it shows a
    pairing code for that worker. **Don't DM or confirm that code** unless the new host's worker is

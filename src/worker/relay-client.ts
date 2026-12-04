@@ -138,6 +138,12 @@ export interface RelayClientOptions {
   /** botHandle: the Slack app's bot username, from relays that send it. */
   onPairCode: (code: string, expiresAt: number, botHandle?: string) => void;
   /**
+   * The relay ended the pairing code it showed (it expired, or the person pressed Cancel: 4001).
+   * Given, the client stops there; left out, it reconnects and the relay offers a new code, as a
+   * service run wants. `--pair` gives it, so it fails instead of showing code after code.
+   */
+  onCodeEnded?: (reason: string) => void;
+  /**
    * A request from the owner. It's acknowledged (the relay stops holding it) when the returned
    * promise settles, or earlier when `saved` is called; if nothing is returned, at once.
    */
@@ -160,7 +166,8 @@ export interface RelayClientOptions {
 }
 
 export class RelayClient implements SlackTransport {
-  readonly #o: Required<RelayClientOptions>;
+  /** The options with their defaults; `onCodeEnded` stays optional (whether it's given matters). */
+  readonly #o: Required<Omit<RelayClientOptions, "onCodeEnded">> & Pick<RelayClientOptions, "onCodeEnded">;
   readonly #addr: { ws: string; http: string };
   readonly #pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   #ws: WebSocket | null = null;
@@ -271,6 +278,12 @@ export class RelayClient implements SlackTransport {
               : "another worker connected with the same key";
         this.#o.log(`relay closed the connection: ${why}`);
         this.#o.onFatal(why, code !== CLOSE.outdated, code === CLOSE.replaced);
+        return;
+      }
+      if (code === CLOSE.unpaired && this.#o.onCodeEnded) {
+        const why = reason.toString() || "pairing code expired or cancelled";
+        this.#o.log(`relay closed the connection: ${why}`);
+        this.#o.onCodeEnded(why);
         return;
       }
       const wait = backoffMs(this.#attempt++);

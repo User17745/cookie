@@ -375,6 +375,9 @@ async function runRelayMode(cfg: Config): Promise<void> {
       if (botHandle && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = botHandle;
       console.log(`\nDM @${brand.handle}: pair ${code}\n(the code works once and expires in ${mins} min)\n`);
     },
+    // `--pair` ends when its code does (expired, or Cancel pressed): the installer says pairing
+    // failed, rather than this run showing a new code that anyone could confirm.
+    ...(pairOnly ? { onCodeEnded: (why: string) => refused(`the relay ended the pairing (${why})`, true) } : {}),
     onHello: async (hello) => {
       identity = { botUserId: hello.botUserId, ownerId: hello.owner.id };
       // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).

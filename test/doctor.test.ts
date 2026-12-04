@@ -122,7 +122,8 @@ describe("doctor", () => {
     }
     expect(out).toContain("❌ Relay: https://relay.example is up but not ready (Slack is disconnected)");
     expect(out).toContain("❌ Pairing: this machine's key isn't paired");
-    expect(out).toContain("→ Run `node src/index.ts --pair`");
+    // Pairing by code needs Confirm too: before, this stopped at "DM the code".
+    expect(out).toContain("→ Run `node src/index.ts --pair`, DM the code it shows, then press Confirm on the bot's reply");
     expect(out).toContain("⚠️  Service: com.cookiebot.worker isn't loaded");
     expect(out).toContain("❌ T3 Code: connect ECONNREFUSED 127.0.0.1:3773");
     expect(out).toContain("→ Open T3 Code");

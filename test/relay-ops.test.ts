@@ -1,5 +1,6 @@
 // What an operator needs to see from a running relay: a second relay on the same Slack app
 // (src/relay/connections.ts) and which code is live (gitCommit in src/version.ts).
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -131,5 +132,19 @@ describe("gitCommit", () => {
     expect(gitCommit(repo({ HEAD: "ref: refs/heads/gone\n" }))).toBeUndefined();
     expect(gitCommit(repo({ HEAD: "ref: refs/heads/../../../etc/passwd\n" }))).toBeUndefined();
     expect(gitCommit(repo({ HEAD: "ref: refs/heads/main\n", "refs/heads/main": "not a sha\n" }))).toBeUndefined();
+  });
+});
+
+describe("pnpm relay allow", () => {
+  it("tells the admin the whole way to pair by code, Confirm included", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "relay-allow-"));
+    writeFileSync(path.join(dir, ".env"), `RELAY_DB=${path.join(dir, "relay.db")}\n`);
+    const out = execFileSync(process.execPath, [path.join(import.meta.dirname, "..", "src", "relay", "main.ts"), "allow", "U0123ABCD"], {
+      cwd: dir,
+      env: { ...process.env, RELAY_ENV_FILE: path.join(dir, ".env"), BOT_HANDLE: "cook" },
+      encoding: "utf8",
+    });
+    // Before: it stopped at "DM the code", and nothing is paired until Confirm.
+    expect(out).toContain("They run the installer, DM @cook the code it shows, then press Confirm on the bot's reply.");
   });
 });

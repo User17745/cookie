@@ -544,18 +544,33 @@ WantedBy=default.target
 /**
  * Windows launcher script that Task Scheduler runs at logon. The worker logs to <worker home>/worker.log,
  * the relay to <relay home>/relay.log.
+ *
+ * The worker's launcher starts it again itself when it exits with code 3 (the relay refused it, and
+ * its next run waits before connecting: src/worker/refusal.ts), after 30 seconds, as launchd and
+ * systemd do. Task Scheduler's RestartOnFailure may not count an exit code as a failure, so it isn't
+ * relied on for that. Any other exit ends the launcher. (`ping` waits: `timeout` needs a console.)
  * @param {{ nodePath: string, appDir: string, home: string, role?: "worker" | "relay" }} opts
  */
 export function windowsCmd({ nodePath, appDir, home, role = "worker" }) {
   const r = serviceRole(role, appDir, home);
   const logFile = role === "relay" ? path.join(relayDir(home), "relay.log") : path.join(home, `.${SLUG}`, "worker.log");
+  const run = `${[nodePath, r.script, ...r.args].map((a) => `"${a}"`).join(" ")} >> "${logFile}" 2>&1`;
   return [
     "@echo off",
     `rem Written by scripts/install.mjs. Started by the "${role === "relay" ? RELAY_TASK_NAME : TASK_NAME}" scheduled task.`,
     `set "${r.envVar}=${r.envFile}"`,
     'set "T3CODE_TELEMETRY_ENABLED=false"',
     `cd /d "${appDir}"`,
-    `${[nodePath, r.script, ...r.args].map((a) => `"${a}"`).join(" ")} >> "${logFile}" 2>&1`,
+    ...(role === "relay"
+      ? [run]
+      : [
+          ":run",
+          run,
+          "rem Code 3: refused by the relay. Start again after 30 s; the worker waits more itself.",
+          "if %errorlevel% neq 3 goto :eof",
+          "ping -n 31 127.0.0.1 >nul",
+          "goto run",
+        ]),
     "",
   ].join("\r\n");
 }

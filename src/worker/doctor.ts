@@ -127,7 +127,7 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
             name: "Pairing",
             status: "fail",
             detail: "this machine's key isn't paired (or you were removed from the list)",
-            fix: "Run `node src/index.ts --pair`, then DM the code it shows",
+            fix: "Run `node src/index.ts --pair`, DM the code it shows, then press Confirm on the bot's reply",
           });
         else if (!r.online)
           add({

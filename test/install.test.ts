@@ -539,6 +539,18 @@ describe("service files", () => {
     expect(w).toContain(`"/n/bin/node" "${path.join("/app", "src", "index.ts")}" >> "${path.join("/h", ".cookiebot", "worker.log")}" 2>&1`);
     expect(w).toContain("\r\n");
   });
+  it("windows launcher starts a refused worker (exit 3) again itself, after 30 s, and stops on any other exit", () => {
+    const lines: string[] = windowsCmd(opts).split("\r\n");
+    const run = lines.findIndex((l) => l.startsWith('"/n/bin/node"'));
+    // Before: node ran once, so a refused worker stayed stopped until the next logon, while its
+    // log said the service would start it again.
+    expect(lines[run - 1]).toBe(":run");
+    expect(lines.slice(run + 1).filter((l) => !l.startsWith("rem"))).toEqual(["if %errorlevel% neq 3 goto :eof", "ping -n 31 127.0.0.1 >nul", "goto run", ""]);
+    // The relay's launcher has no loop: it never exits with 3 for a refusal.
+    const relay = windowsCmd({ ...opts, role: "relay" });
+    expect(relay).not.toContain("goto run");
+    expect(relay).not.toContain("errorlevel");
+  });
 });
 
 describe("install() dry run", () => {

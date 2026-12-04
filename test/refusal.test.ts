@@ -146,7 +146,7 @@ describe("refusals", () => {
     const second = replaced(now + 6 * MIN);
     expect(second.code).toBe(0);
     expect(second.line).toBe(
-      "stopping: another worker connected with the same key. It happened twice in a row, so another machine is using this key: this one stays stopped. Stop the worker on one of them, then start this one again if it's the one to keep.",
+      "stopping: another worker connected with the same key. It happened twice in a row, so another machine is using this key: this one stays stopped. Stop the worker on one of them; if this is the one to keep, run the installer again to start it.",
     );
     // A replacement after some other refusal, or a day later, is a first one again.
     const g = file();
@@ -208,7 +208,8 @@ describe("refusals", () => {
     });
     expect(offered.code).toBe(0);
     expect(offered.line).toBe(
-      "stopping: this machine isn't paired any more (the relay offered a new pairing code). It stays stopped. Run `node src/index.ts --pair` to pair it again.",
+      // Before: "--pair" alone, which pairs but leaves the stopped service stopped.
+      "stopping: this machine isn't paired any more (the relay offered a new pairing code). It stays stopped. Run `node src/index.ts --pair` in the app folder to pair it again, then run the installer again to start it.",
     );
     // Still saved, so the next start (a login, a reboot) ends the same way.
     expect(pairCodeEndsRun(f, false)).toBe(true);

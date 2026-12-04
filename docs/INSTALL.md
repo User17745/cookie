@@ -234,7 +234,8 @@ agent uses it straight away, but if you'd rather not, leave it out and pair with
 4. **Pairing without an invite:** the install prints `DM @<bot>: pair XXXX-XXXX` and waits. Show
    the person that line exactly, and ask them to send it as a DM to the bot in Slack, then press
    **Confirm** on the bot's reply if the machine it describes is this one. The code expires after
-   10 minutes; if it does, run the install again for a new one.
+   10 minutes; if it does (or they press Cancel), the install stops and says pairing failed: run
+   it again for a new code.
 5. **If it stops**, it prints what's wrong and the one thing to do next. Do it if you can, or ask
    the person when only they can (signing in, sudo's password, installing the T3 app), then run
    the install again. Running it again is always safe.
@@ -334,12 +335,14 @@ time it's refused in a row) with a line starting `waiting … before connecting`
 (`--pair`, above) or, for a worker too old for the relay, updating (the install command) fixes it,
 and the waiting worker connects within 30 seconds. While `--pair` runs, the service waits for it
 rather than connect with the same key. A machine the relay no longer knows (you paired another
-machine, or were unpaired) stops for good on its next try, with a line saying `--pair` brings it back.
+machine, or were unpaired) stops for good on its next try, and the service leaves it stopped. Pair
+it again with `--pair` (above), then run the installer again to start it: `--pair` only pairs.
 
 Another machine with the same key (a copied `~/.cookiebot`): each connection replaces the other.
 The first time, the worker restarts after a wait; replaced again, it stays stopped, with a log line
-saying another machine is using this key. Stop the worker on one of them, then start the one you
-keep (`--pair` won't help: it would only knock the other one off again).
+saying another machine is using this key. Stop the worker on one of them, then run the installer
+again on the one you keep to start it (`--pair` won't help: it would only knock the other one off
+again).
 
 ## Updating
 

@@ -53,14 +53,15 @@ From the rollout hardening (v0.44.0), left out on purpose or not checked live:
   values under `url`, lowercase PAN, binary files, text that isn't UTF-8, files the worker attaches
   to Jira, and the phone formats RELAY.md lists as not covered. The prompt's PII note and the skills
   don't yet say text files are masked.
-- **Skills supply chain:** releases have no checksum or signature, upstream skills aren't pinned,
-  releases have no CI gate, `install.sh` is served from `main`, npm installs run without a lockfile,
+- **Skills supply chain:** releases have no checksum or signature, upstream skills aren't pinned
+  before team skills 2.3.0, releases have no CI gate, `install.sh` is served from `main`, npm installs run without a lockfile,
   and the installer doesn't confirm a `RELAY_SKILLS` repo. An Install update button from before a
   relay restart says it has expired, and no second DM comes for that version (the DM names the
   install command for that case).
 - **Skill text to match the prompts** (agent-skills repo): `slack-reply` 1.4.0 and
   `jira-build-support` / `jira-test-support` 1.2.0 cover the requester's lines and other people's
-  words as data, in team skills 2.3.0 (to be tagged once the agent-skills branch merges). Still to
+  words as data, in team skills 2.3.0 (to be tagged once the agent-skills branch merges), which
+  also pins the upstream skills (`frontend-design`, `sentry-cli`) to commit SHAs. Still to
   do: `github-pr-support` should say never to run a PR's code during an automatic review.
 - **Jira with teammates:** the footer filter still hides teammates' worker comments from Slack, the
   shared label only triggers for whoever added it first, the reporter is read at poll time, and

@@ -1384,6 +1384,47 @@ describe("relay client protocol revision", () => {
     }
   });
 
+  it("stops when the relay ends its pairing code, if asked to (`--pair`); otherwise asks for a new one", async () => {
+    const relay = await fakeRelay((ws) => {
+      ws.send(JSON.stringify({ type: "pairCode", code: "1234-5678", expiresAt: Date.now() + 600_000 }));
+      ws.close(CLOSE.unpaired, "pairing code expired");
+    });
+    const ended: string[] = [];
+    const codes: string[] = [];
+    const pairing = new RelayClient({
+      url: relay.url,
+      key: "k".repeat(43),
+      onHello: () => {},
+      onPairCode: (code) => codes.push(code),
+      onCodeEnded: (why) => ended.push(why),
+      onRequest: () => {},
+      log: () => {},
+    });
+    pairing.start();
+    try {
+      const end = Date.now() + 3000;
+      while (!ended.length && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      // Before: it reconnected and showed a new code, again and again, so the installer never failed.
+      expect(ended).toEqual(["pairing code expired"]);
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(relay.sent).toHaveLength(1);
+      expect(codes).toEqual(["1234-5678"]);
+    } finally {
+      pairing.stop();
+    }
+    // A service run (no onCodeEnded) still reconnects for a new code.
+    const service = new RelayClient({ url: relay.url, key: "k".repeat(43), onHello: () => {}, onPairCode: () => {}, onRequest: () => {}, log: () => {} });
+    service.start();
+    try {
+      const end = Date.now() + 4000;
+      while (relay.sent.length < 3 && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      expect(relay.sent.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      service.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
   it("stops without reconnecting when the relay closes it as outdated", async () => {
     const relay = await fakeRelay((ws) => ws.close(CLOSE.outdated, "protocol 1 is too old; this relay accepts 2 and up"));
     const fatal: Array<[string, boolean]> = [];
