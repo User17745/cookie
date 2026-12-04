@@ -89,6 +89,32 @@ describe("WidgetKit tokens", () => {
     expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
   });
 
+  it("the relay's own buttons come back to the relay, only from their owner, and never as a worker event or form", () => {
+    const kit = new WidgetKit();
+    const blocks = kit.relayButtons("U1", [
+      { action: "pair_confirm", label: "Confirm", ref: "ask1", style: "primary" },
+      { action: "pair_cancel", label: "Cancel", ref: "ask1" },
+    ]) as Array<{ elements: Array<{ action_id: string; value: string; style?: string }> }>;
+    expect(blockProblems(blocks)).toEqual([]);
+    const [confirm, cancel] = blocks[0]!.elements;
+    expect(confirm!.style).toBe("primary");
+    expect(kit.click({ actionId: confirm!.action_id, value: confirm!.value, userId: "U1", channel: "D1", ts: "1.2" })).toEqual({
+      kind: "relay",
+      owner: "U1",
+      action: "pair_confirm",
+      ref: "ask1",
+    });
+    expect(kit.click({ actionId: cancel!.action_id, value: cancel!.value, userId: "U1" })).toMatchObject({ kind: "relay", action: "pair_cancel" });
+    expect(kit.click({ actionId: confirm!.action_id, value: confirm!.value, userId: "U2" })).toEqual({ kind: "notice", text: WIDGET_NOT_YOURS });
+    // A forged form submit with a relay token is refused.
+    expect(kit.submit({ privateMetadata: JSON.stringify({ id: confirm!.value }), userId: "U1", state: {} })).toEqual({
+      kind: "errors",
+      errors: { f0: WIDGET_NOT_YOURS },
+    });
+    // And a worker can't ask for one.
+    expect(() => cleanWidget({ buttons: [{ action: "pair_confirm", label: "Confirm", ref: "ask1" }] })).toThrow(/invalid widget action/);
+  });
+
   it("GitHub's card buttons pass the check and come back as the GitHub action", () => {
     const kit = new WidgetKit();
     const w = cleanWidget({

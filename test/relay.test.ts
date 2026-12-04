@@ -29,7 +29,7 @@ import { Supervisor } from "../src/runs/supervisor.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
 import { Store } from "../src/store/db.ts";
 import type { T3Port, ThreadView } from "../src/agent/t3.ts";
-import { CLOSE, PROTOCOL, PROTOCOL_HEADER, type WorkerRequest } from "../src/shared/protocol.ts";
+import { CLOSE, INVITE_HEADER, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type WorkerRequest } from "../src/shared/protocol.ts";
 import { WebSocket } from "ws";
 import { retryable, slackErrorCode } from "../src/slack/transport.ts";
 import { blockProblems, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WIDGET_OFFLINE, type WidgetEvent } from "../src/slack/widgets.ts";
@@ -185,11 +185,33 @@ describe("relay", () => {
 
   const dm = (user: string, channel: string, text: string) => relay.onSlackMessage({ channel, channel_type: "im", user, text, ts: ts() });
 
+  /** The latest pairing confirmation posted in a DM: the post, and its Confirm and Cancel buttons. */
+  const pairAsk = (channel: string) => {
+    const post = slack
+      .of("chat.postMessage")
+      .filter((c) => c.args.channel === channel && String(c.args.text).startsWith("A machine asked to pair"))
+      .at(-1)!;
+    const [confirm, cancel] = post.args.blocks[1].elements as Array<{ action_id: string; value: string }>;
+    return { post, confirm: confirm!, cancel: cancel! };
+  };
+
+  /** Presses a button on the latest pairing confirmation in `channel`, as `clicker`. */
+  const answerPair = (channel: string, clicker: string, which: "confirm" | "cancel" = "confirm") => {
+    const button = pairAsk(channel)[which];
+    return relay.onWidgetClick({ actionId: button.action_id, value: button.value, userId: clicker, channel });
+  };
+
+  /** How a person pairs by code: DM `pair <code>`, then press Confirm. */
+  async function pairWith(user: string, channel: string, code: string) {
+    await dm(user, channel, `pair ${code}`);
+    await answerPair(channel, user);
+  }
+
   async function pairPriya(key = KEY_A) {
     db.allow(PRIYA);
     const w = connect(key);
     await waitFor(() => w.got.codes.length);
-    await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+    await pairWith(PRIYA, DM_PRIYA, w.got.codes[0]!);
     await waitFor(() => w.got.hello);
     return w;
   }
@@ -668,7 +690,7 @@ describe("relay", () => {
       const got: Array<{ type: string; code?: string; protocol?: number }> = [];
       ws.on("message", (d) => got.push(JSON.parse(String(d))));
       await waitFor(() => got.length);
-      await dm(PRIYA, DM_PRIYA, `pair ${got[0]!.code}`);
+      await pairWith(PRIYA, DM_PRIYA, got[0]!.code!);
       await waitFor(() => got.some((m) => m.type === "hello"));
       expect(got.find((m) => m.type === "hello")!.protocol).toBe(PROTOCOL.speaks);
       ws.close();
@@ -699,7 +721,7 @@ describe("relay", () => {
       await dm(PRIYA, DM_PRIYA, `pair ${code}`);
       expect(slack.texts().at(-1)).toContain("didn't work");
       now -= CODE_TTL_MS + 1;
-      await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+      await pairWith(PRIYA, DM_PRIYA, code);
       await waitFor(() => w.got.hello);
       await dm(BHANU, DM_BHANU, `pair ${code}`); // used once already
       expect(slack.texts().at(-1)).toContain("didn't work");
@@ -720,7 +742,7 @@ describe("relay", () => {
         expect(token).toMatch(/^[\w-]{32}$/);
         expect(text).toContain(`curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --invite ${token}`);
         expect(text).toContain(`$env:INSTALL_ARGS="--invite ${token}"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex`);
-        expect(text).toContain("expires in 7 days");
+        expect(text).toContain("expires in 24 hours");
         expect(text).toContain("Don't share this message");
         expect(text).not.toContain("--relay");
         expect(db.auditLog()[0]).toMatchObject({ action: "invite", target: BHANU, actor: ADMIN });
@@ -752,7 +774,9 @@ describe("relay", () => {
         expect(w.got.codes).toEqual([]);
         expect(db.ownerOf(hashKeyOf(KEY_A))).toBe(BHANU);
         expect(slack.of("chat.postMessage").at(-1)!.args).toMatchObject({ channel: BHANU, text: relayLines.paired });
-        expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: BHANU, detail: "by invite" });
+        // The pair is recorded as the invite issuer's doing, with the machine's address.
+        expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: BHANU, actor: ADMIN });
+        expect(db.auditLog()[0]!.detail).toMatch(/^by invite; from (::ffff:)?127\.0\.0\.1$/);
       });
 
       it("works once: a second machine with the same invite gets a code instead", async () => {
@@ -790,7 +814,7 @@ describe("relay", () => {
         const second = tokenIn(slack.texts().at(-1)!);
         expect(second).not.toBe(first);
         expect(db.redeemInvite(first, "h1")).toEqual({ ok: false, reason: "unknown" });
-        expect(db.redeemInvite(second, "h2")).toEqual({ ok: true, user: BHANU });
+        expect(db.redeemInvite(second, "h2")).toEqual({ ok: true, user: BHANU, actor: ADMIN, replaced: false });
         expect(db.redeemInvite(second, "h3")).toEqual({ ok: false, reason: "used" });
       });
 
@@ -802,6 +826,23 @@ describe("relay", () => {
         await waitFor(() => old.got.fatal);
         expect(db.ownerOf(hashKeyOf(KEY_B))).toBe(PRIYA);
         expect(db.ownerOf(hashKeyOf(KEY_A))).toBeUndefined();
+      });
+
+      it("a relay.db from before invites recorded their issuer gains the column, and its invites still work", async () => {
+        const file = path.join(mkdtempSync(path.join(os.tmpdir(), "relay-db-")), "relay.db");
+        const { DatabaseSync } = await import("node:sqlite");
+        const before = new DatabaseSync(file);
+        before.exec(`CREATE TABLE allowed (user TEXT PRIMARY KEY, addedAt INTEGER NOT NULL);`);
+        before.exec(`CREATE TABLE invites (tokenHash TEXT PRIMARY KEY, user TEXT NOT NULL, expiresAt INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);`);
+        before.prepare(`INSERT INTO allowed (user, addedAt) VALUES (?, ?)`).run(BHANU, now);
+        before.prepare(`INSERT INTO invites (tokenHash, user, expiresAt) VALUES (?, ?, ?)`).run(hashKeyOf("t".repeat(32)), BHANU, now + 1000);
+        before.close();
+        const upgraded = new RelayDb(file, () => now);
+        expect(upgraded.redeemInvite("t".repeat(32), "h1")).toEqual({ ok: true, user: BHANU, actor: null, replaced: false });
+        expect(upgraded.createInvite(BHANU, ADMIN).token).toMatch(/^[\w-]{32}$/);
+        upgraded.close();
+        // Opening it again doesn't try to add the column twice.
+        new RelayDb(file, () => now).close();
       });
 
       it("says so when the invite DM can't be sent; they're still allowed", async () => {
@@ -860,11 +901,283 @@ describe("relay", () => {
       expect(first.got.fatal).toContain("another worker connected");
     });
 
-    it("revoke takes effect on the next call", async () => {
+    it("revoke takes effect on the next call, and the person is told why", async () => {
       const w = await pairPriya();
       db.revoke(PRIYA);
       await expect(w.client.call("users.info", { user: PRIYA })).rejects.toThrow();
       await waitFor(() => w.got.fatal);
+      await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedRevoked(ADMIN)));
+    });
+
+    /** DMs the bot sent straight to a person (by their member ID). */
+    const dmsTo = (user: string) => slack.texts().filter((_, i) => slack.of("chat.postMessage")[i]!.args.channel === user);
+
+    /** A raw worker socket, so the address and version headers can be anything. */
+    function rawWorker(key: string, headers: Record<string, string> = {}) {
+      const got = { messages: [] as Array<{ type: string; code?: string }>, closed: null as null | { code: number; reason: string } };
+      const ws = new WebSocket(`${url.replace("http", "ws")}/worker`, {
+        headers: { Authorization: `Bearer ${key}`, [PROTOCOL_HEADER]: String(PROTOCOL.speaks), ...headers },
+      });
+      ws.on("message", (d) => got.messages.push(JSON.parse(String(d))));
+      ws.on("close", (code, reason) => (got.closed = { code, reason: String(reason) }));
+      ws.on("error", () => {});
+      return { ws, got };
+    }
+
+    describe("confirming a code", () => {
+      it("pairs nothing until Confirm, and shows the machine's address, version and when its code was made", async () => {
+        db.allow(PRIYA);
+        const w = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.7", [VERSION_HEADER]: "9.8.7" });
+        await waitFor(() => w.got.messages.length);
+        const code = w.got.messages[0]!.code!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        // The old relay paired here, on the DM alone.
+        expect(db.hasKey(PRIYA)).toBe(false);
+        const { post } = pairAsk(DM_PRIYA);
+        expect(post.args.text).toContain(`code \`${code}\``);
+        expect(post.args.text).toContain("IP address: 203.0.113.7");
+        expect(post.args.text).toContain("version: 9.8.7");
+        expect(post.args.text).toContain(`<!date^${Math.floor(now / 1000)}^`);
+        expect(post.args.text).toContain(`tell <@${ADMIN}>`);
+        expect(blockProblems(post.args.blocks)).toEqual([]);
+        await answerPair(DM_PRIYA, PRIYA);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        expect(db.ownerOf(hashKeyOf(KEY_A))).toBe(PRIYA);
+        // The buttons go, and the confirmation says what happened.
+        expect(slack.of("chat.update").at(-1)!.args).toMatchObject({ channel: DM_PRIYA, text: relayLines.pairAskConfirmed });
+        expect(slack.texts().at(-1)).toBe(relayLines.paired);
+        expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: PRIYA, actor: PRIYA, detail: "by code; from 203.0.113.7" });
+        w.ws.close();
+      });
+
+      it("only the person who sent the code can confirm it", async () => {
+        db.allow(PRIYA);
+        db.allow(BHANU);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        await answerPair(DM_PRIYA, BHANU);
+        expect(slack.of("chat.postEphemeral").at(-1)!.args).toMatchObject({ user: BHANU, text: WIDGET_NOT_YOURS });
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(db.hasKey(BHANU)).toBe(false);
+        // Priya can still confirm it.
+        await answerPair(DM_PRIYA, PRIYA);
+        await waitFor(() => w.got.hello);
+        expect(w.got.hello!.owner.id).toBe(PRIYA);
+      });
+
+      it("Cancel kills the code: nothing is paired, and the machine that asked gets a new code", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        const code = w.got.codes[0]!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        await answerPair(DM_PRIYA, PRIYA, "cancel");
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(db.peekCode(code)).toEqual({ ok: false, reason: "unknown" });
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.pairAskCancelled(ADMIN));
+        expect(slack.of("chat.update").at(-1)!.args.blocks).toHaveLength(1);
+        await waitFor(() => w.got.codes.length === 2, 5000);
+        expect(w.got.codes[1]).not.toBe(code);
+        // The old code doesn't work in a new DM either, and a second click does nothing.
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        expect(slack.texts().at(-1)).toBe(relayLines.badCode);
+        expect(w.got.hello).toBeNull();
+      });
+
+      it("lapses with its code: a late Confirm pairs nothing, and the sweep retires the buttons", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        now += CODE_TTL_MS + 1;
+        await answerPair(DM_PRIYA, PRIYA);
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.pairAskExpired);
+        // An ask nobody answers is retired by the sweep.
+        now -= CODE_TTL_MS + 1;
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        const updates = slack.of("chat.update").length;
+        now += CODE_TTL_MS + 1;
+        await relay.sweep();
+        expect(slack.of("chat.update")).toHaveLength(updates + 1);
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.pairAskExpired);
+        await answerPair(DM_PRIYA, PRIYA);
+        expect(slack.of("chat.postEphemeral").at(-1)!.args.text).toBe(WIDGET_EXPIRED);
+        expect(db.hasKey(PRIYA)).toBe(false);
+      });
+
+      it("a double click pairs once", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        await Promise.all([answerPair(DM_PRIYA, PRIYA), answerPair(DM_PRIYA, PRIYA)]);
+        await waitFor(() => w.got.hello);
+        expect(db.auditLog().filter((a) => a.action === "pair")).toHaveLength(1);
+        expect(slack.texts().filter((t) => t === relayLines.paired)).toHaveLength(1);
+        expect(slack.of("chat.update").filter((u) => u.args.text === relayLines.badCode)).toEqual([]);
+      });
+
+      it("refuses at Confirm someone revoked after sending the code", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        db.revoke(PRIYA);
+        await answerPair(DM_PRIYA, PRIYA);
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.notAllowed(ADMIN));
+      });
+
+      it("never shows a CF-Connecting-IP header that isn't an address", async () => {
+        db.allow(PRIYA);
+        const w = rawWorker(KEY_A, { "cf-connecting-ip": "<!here> call 555" });
+        await waitFor(() => w.got.messages.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.messages[0]!.code}`);
+        const text = String(pairAsk(DM_PRIYA).post.args.text);
+        expect(text).not.toContain("<!here>");
+        expect(text).toMatch(/IP address: (::ffff:)?127\.0\.0\.1/);
+        w.ws.close();
+      });
+    });
+
+    describe("telling people their pairing or connection was replaced", () => {
+      it("a re-pair by code while the old machine is offline is still recorded as replacing it, and the person is told", async () => {
+        const old = await pairPriya(KEY_A);
+        old.client.stop();
+        await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+        const w = rawWorker(KEY_B, { "cf-connecting-ip": "198.51.100.9" });
+        await waitFor(() => w.got.messages.length);
+        await pairWith(PRIYA, DM_PRIYA, w.got.messages[0]!.code!);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        // The old relay looked only at live connections, so this read as a plain pair.
+        expect(db.auditLog()[0]).toMatchObject({ action: "pair", actor: PRIYA, detail: "by code; from 198.51.100.9; replaced the machine paired before" });
+        const alert = dmsTo(PRIYA).find((t) => t.startsWith("A different machine was just paired"));
+        expect(alert).toContain("by code, from IP address 198.51.100.9");
+        expect(alert).toContain(`tell <@${ADMIN}> and DM me \`unpair\``);
+        w.ws.close();
+      });
+
+      it("a re-pair by invite names the invite's issuer, closes the old machine, and tells the person", async () => {
+        const old = await pairPriya(KEY_A);
+        await relay.invite(PRIYA, BHANU);
+        const token = /--invite ([\w-]+)/.exec(slack.texts().at(-1)!)![1]!;
+        const w = rawWorker(KEY_B, { "cf-connecting-ip": "2001:db8::5", [INVITE_HEADER]: token });
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        await waitFor(() => old.got.fatal);
+        expect(db.auditLog()[0]).toMatchObject({
+          action: "pair",
+          target: PRIYA,
+          actor: BHANU,
+          detail: "by invite; from 2001:db8::5; replaced the machine paired before",
+        });
+        expect(dmsTo(PRIYA).some((t) => t.includes("by invite, from IP address 2001:db8::5"))).toBe(true);
+        w.ws.close();
+      });
+
+      it("a first pairing, or the same machine pairing again, isn't called a replacement", async () => {
+        await pairPriya(KEY_A);
+        expect(db.auditLog()[0]!.detail).not.toContain("replaced");
+        expect(dmsTo(PRIYA).filter((t) => t.startsWith("A different machine"))).toEqual([]);
+      });
+
+      it("another machine connecting with the same key is audited and the person told, once a day per address; a reconnect isn't", async () => {
+        db.allow(PRIYA);
+        const first = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+        await waitFor(() => first.got.messages.length);
+        await pairWith(PRIYA, DM_PRIYA, first.got.messages[0]!.code!);
+        await waitFor(() => first.got.messages.some((m) => m.type === "hello"));
+        const audits = db.auditLog().length;
+        // The same address again (e.g. after sleep): nothing to tell.
+        const again = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+        await waitFor(() => first.got.closed && again.got.messages.length);
+        expect(first.got.closed!.code).toBe(CLOSE.replaced);
+        expect(db.auditLog()).toHaveLength(audits);
+        // Another address: audited and told.
+        const other = rawWorker(KEY_A, { "cf-connecting-ip": "198.51.100.2" });
+        await waitFor(() => again.got.closed && other.got.messages.length);
+        expect(db.auditLog()[0]).toMatchObject({
+          action: "replaced",
+          target: PRIYA,
+          actor: "same key",
+          detail: "a connection from 198.51.100.2 replaced one from 203.0.113.1",
+        });
+        await waitFor(() => dmsTo(PRIYA).some((t) => t.startsWith("Another machine connected")));
+        const alert = dmsTo(PRIYA).find((t) => t.startsWith("Another machine connected"))!;
+        expect(alert).toContain("from IP address 198.51.100.2");
+        expect(alert).toContain("the one on 203.0.113.1 was disconnected");
+        // Back and forth with the same new address the same day: audited, but told once.
+        const back = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+        await waitFor(() => other.got.closed && back.got.messages.length);
+        const third = rawWorker(KEY_A, { "cf-connecting-ip": "198.51.100.2" });
+        await waitFor(() => back.got.closed && third.got.messages.length);
+        await new Promise((r) => setTimeout(r, 30));
+        expect(dmsTo(PRIYA).filter((t) => t.includes("from IP address 198.51.100.2"))).toHaveLength(1);
+        third.ws.close();
+      });
+    });
+
+    describe("telling people why their worker was disconnected", () => {
+      it("a paired worker too old for the relay: the person is told to update, once a day", async () => {
+        await pairPriya(KEY_A);
+        const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
+        await waitFor(() => old.got.closed);
+        expect(old.got.closed!.code).toBe(CLOSE.outdated);
+        await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedOutdated));
+        const again = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
+        await waitFor(() => again.got.closed);
+        await new Promise((r) => setTimeout(r, 30));
+        expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedOutdated)).toHaveLength(1);
+        // An unpaired key has nobody to tell.
+        const stranger = rawWorker(KEY_B, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
+        await waitFor(() => stranger.got.closed);
+        expect(dmsTo(BHANU)).toEqual([]);
+      });
+
+      it("revoked from the admin page: told why; unpaired by themselves: only the usual reply", async () => {
+        const w = await pairPriya();
+        await dm(PRIYA, DM_PRIYA, "unpair");
+        await waitFor(() => w.got.fatal);
+        expect(slack.texts().at(-1)).toBe(relayLines.unpaired);
+        expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedRevoked(ADMIN) || t === relayLines.closedUnpaired(ADMIN))).toEqual([]);
+        const again = await pairPriya(KEY_B);
+        relay.revoke(PRIYA, "admin page");
+        await waitFor(() => again.got.fatal);
+        await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedRevoked(ADMIN)));
+      });
+    });
+
+    describe("open invites", () => {
+      const tokenOf = () =>
+        /--invite ([\w-]+)/.exec(
+          slack
+            .texts()
+            .filter((t) => t.includes("--invite"))
+            .at(-1)!,
+        )![1]!;
+
+      it("are cancelled when the person pairs by code instead", async () => {
+        await relay.invite(PRIYA, ADMIN);
+        const token = tokenOf();
+        await pairPriya();
+        expect(db.redeemInvite(token, "h1")).toEqual({ ok: false, reason: "unknown" });
+      });
+
+      it("are cancelled when the person unpairs", async () => {
+        await pairPriya();
+        await relay.invite(PRIYA, ADMIN);
+        const token = tokenOf();
+        await dm(PRIYA, DM_PRIYA, "unpair");
+        expect(db.redeemInvite(token, "h1")).toEqual({ ok: false, reason: "unknown" });
+      });
+
+      it("last 24 hours", async () => {
+        await relay.invite(BHANU, ADMIN);
+        const token = tokenOf();
+        now += 24 * 3600_000 + 1;
+        expect(db.redeemInvite(token, "h1")).toEqual({ ok: false, reason: "expired" });
+      });
     });
   });
 
@@ -1027,7 +1340,7 @@ describe("relay", () => {
       const crashing = new RelayClient({
         url,
         key: KEY_A,
-        onPairCode: (code) => void dm(PRIYA, DM_PRIYA, `pair ${code}`),
+        onPairCode: (code) => void pairWith(PRIYA, DM_PRIYA, code),
         onHello: () => {},
         onRequest: (r) => (got.push(r), new Promise(() => {})),
         log: () => {},
@@ -1506,7 +1819,7 @@ describe("relay", () => {
         return save(value);
       });
       await waitFor(() => w.got.codes.length);
-      await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+      await pairWith(PRIYA, DM_PRIYA, w.got.codes[0]!);
       await waitFor(() => w.got.hello);
       await new Promise((r) => setTimeout(r, 30)); // its public key arrives right after hello
       return { w, opened };
@@ -1633,7 +1946,7 @@ describe("relay", () => {
     const client = new RelayClient({
       url,
       key: KEY_A,
-      onPairCode: (code) => void dm(PRIYA, DM_PRIYA, `pair ${code}`),
+      onPairCode: (code) => void pairWith(PRIYA, DM_PRIYA, code),
       onHello: (h) => {
         identity = { botUserId: h.botUserId, ownerId: h.owner.id };
         const adapter = new SlackAdapter(client);
@@ -1741,6 +2054,10 @@ describe("relay", () => {
       expect(JSON.stringify(slack.of("chat.postMessage").at(-1)!.args.blocks)).not.toContain("sneaky");
       await expect(
         w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "delete_everything", label: "x", ref: "r" }] } }),
+      ).rejects.toThrow(/invalid widget action/);
+      // The relay's own pairing buttons can't be put on a worker's message either.
+      await expect(
+        w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "pair_confirm", label: "Confirm", ref: "r" }] } }),
       ).rejects.toThrow(/invalid widget action/);
       await expect(
         w.client.call("chat.postMessage", {

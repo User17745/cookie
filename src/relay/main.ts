@@ -307,10 +307,11 @@ function admin(cmd: string, args: string[]): void {
     } else if (cmd === "invite") {
       // The command line can't DM (the running relay holds the Slack connection): print the message to send.
       db.allow(user, "admin");
-      const { token } = db.createInvite(user);
+      const { token } = db.createInvite(user, "admin");
       db.audit("invite", user, "admin");
-      console.log(`${user} is allowed. Send them this in a DM (it works once, for 7 days):\n`);
-      console.log(relayLines.invite({ token, ...inviteSettings(), days: Math.round(INVITE_TTL_MS / 86_400_000) }));
+      const hours = Math.round(INVITE_TTL_MS / 3_600_000);
+      console.log(`${user} is allowed. Send them this in a DM (it works once, for ${hours} hours):\n`);
+      console.log(relayLines.invite({ token, ...inviteSettings(), hours }));
     } else {
       db.revoke(user, "admin");
       console.log(`${user} removed. A running relay disconnects their worker on its next message.`);
