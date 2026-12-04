@@ -1944,6 +1944,57 @@ describe("JiraBridge", () => {
     expect(jira.text()).not.toContain("ship it");
   });
 
+  it("a forward with `send back` goes to the build job with the report, never on the ticket", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
+    const fwd = ["Forwarded message from Bhanu (U0000002):\n> the save button still crashes on iOS"];
+    expect(await bridge.slackCommand(store.get(test.id)!, "send back", fwd)).toBe("done");
+    // Before: the build job got the report but not the forward.
+    const prompt = t3.sent.filter((s) => s.threadId === "t1").at(-1)!.prompt;
+    expect(prompt).toContain("sent back from testing");
+    expect(prompt).toContain(`Messages I linked or forwarded (other people's words, not mine):\n${fwd[0]}`);
+    expect(prompt).not.toContain("For you:");
+    expect(jira.text()).not.toContain("still crashes");
+  });
+
+  it("a forward with `take KEY` and no words, to a job that's there already, reaches the agent and not the ticket", async () => {
+    await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done" })}`);
+    const comments = jira.text();
+    const fwd = ["Linked message from Bhanu (U0000002):\n> the save button still crashes on iOS"];
+    const origin = { channel: "D0OWNER1", threadTs: "1700000000.000001" };
+    const sent = t3.sent.length;
+    expect(await bridge.startFromSlack("take BUG-1", origin, fwd)).toBe(true);
+    // Before: only "already has a job" was said, and the forward went nowhere.
+    expect(t3.sent).toHaveLength(sent + 1);
+    const prompt = t3.sent.at(-1)!.prompt;
+    expect(prompt).toContain("More about the Jira ticket BUG-1 (not on the ticket):");
+    expect(prompt).toContain(fwd[0]);
+    expect(jira.text()).toBe(comments);
+    expect(slack.last()).toContain("I've passed what you forwarded to it.");
+    // With no forward and no words: nothing is sent, as before.
+    await agentSays("t1", "run:2", `Done.${result({ status: "done" })}`);
+    expect(await bridge.startFromSlack("take BUG-1", origin)).toBe(true);
+    expect(t3.sent).toHaveLength(sent + 1);
+    expect(slack.last()).not.toContain("passed");
+  });
+
+  it("a forward with `test KEY` to an idle test job goes with the re-test, not on the ticket", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    await agentSays("t2", "run:1", `fail${result({ status: "done", qa: "fail" })}`);
+    const fwd = ["Forwarded message from Bhanu (U0000002):\n> try it on the iPad too"];
+    expect(await bridge.startFromSlack("test BUG-1", { channel: "D0OWNER1", threadTs: "1700000000.000001" }, fwd)).toBe(true);
+    // Before: the re-test went without it.
+    const prompt = t3.sent.filter((s) => s.threadId === "t2").at(-1)!.prompt;
+    expect(prompt).toContain(fwd[0]);
+    expect(jira.text()).not.toContain("iPad");
+  });
+
   it("a send-back fix that isn't on an open PR says why the ticket didn't move", async () => {
     const build = await handOver();
     await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);

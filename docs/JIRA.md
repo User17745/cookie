@@ -181,8 +181,10 @@ ticket wasn't moved and why.
 A `take BUG-123 <note>` to a ticket that already has a job is commented on the ticket ("From <you>
 (in Slack): …") before it goes to the agent. Messages you link or forward with `take`, `test` or
 `send back` are other people's words: they go to the agent in a section of their own, never under
-"For you", in the note or reason, or on the ticket. `approve` or `test` with a link or forward isn't
-a command; it goes to the agent. Everything that can start a job on a ticket (`take` /
+"For you", in the note or reason, or on the ticket. With `send back` they go to the build job with
+the test report (when there's no build job to send it to, they go nowhere). With `take` / `test` to
+a ticket that already has a job, they go to that job, even with no note. `approve` or `test` with a
+link or forward isn't a command; it goes to the agent. Everything that can start a job on a ticket (`take` /
 `test` in any thread, `test` in a job's thread or on its card, the label or an `@cook` on the
 ticket) runs one at a time for that ticket on your worker, so two at once start one job: the second finds the
 first's job and its note goes there (a second `test` is told a test is running). On Jira, your own `@cook <note>` to a job waiting on

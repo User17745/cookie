@@ -16,8 +16,11 @@ export const jiraLines = {
   /** In the Slack thread where `take` / `test` was typed. */
   startedElsewhere: (key: string, permalink: string | undefined) =>
     `On it: ${key} is being worked on in ${permalink ? `<${permalink}|your DM with me>` : "your DM with me"}, where the ticket's comments are copied.`,
-  alreadyRunning: (key: string, m: string, permalink: string | undefined, noted = false) =>
-    `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}.${noted ? " I've passed your note to it." : ""}`,
+  /** `passed`: what was handed to the job with it (the owner's note, or only what they forwarded or linked). */
+  alreadyRunning: (key: string, m: string, permalink: string | undefined, passed?: "note" | "linked") =>
+    `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}.${
+      passed === "note" ? " I've passed your note to it." : passed === "linked" ? " I've passed what you forwarded to it." : ""
+    }`,
   whichSite: (key: string, profiles: string[]) =>
     `${key.split("-")[0]} is on more than one of your Jira sites (jira profiles ${profiles.join(", ")}), so I haven't picked one. Hand ${key} over on the ticket itself (the label or a comment), or narrow JIRA_PROFILE.`,
   notFound: (key: string, why: string) => `I couldn't open ${key} in Jira: ${why}`,

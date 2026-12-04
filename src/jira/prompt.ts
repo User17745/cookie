@@ -91,7 +91,19 @@ function othersWords(who: string, text: string): string {
 
 /** A re-test in an existing test job, against the build job's current PR. */
 export function buildRetest(key: string, profile: string, prUrl: string | undefined, ctx: PromptContext, note?: string): string {
-  return [ask(key, profile, "test", true), ...(prUrl ? [`PR: ${prUrl} (its latest commits)`] : []), ...forYou(note), "", ...footerLines(ctx)].join("\n");
+  return [
+    ask(key, profile, "test", true),
+    ...(prUrl ? [`PR: ${prUrl} (its latest commits)`] : []),
+    ...forYou(note),
+    "",
+    ...linkedLines(ctx),
+    ...footerLines(ctx),
+  ].join("\n");
+}
+
+/** Messages the owner forwarded or linked to an open job with no words of their own: for the agent only, never on the ticket. */
+export function buildJiraLinked(key: string, ctx: PromptContext): string {
+  return [`More about the Jira ticket ${key} (not on the ticket):`, "", ...linkedLines(ctx), ...footerLines(ctx)].join("\n");
 }
 
 /** A test result sent back by the owner: the report, word for word, for the build job to fix. */
@@ -105,6 +117,7 @@ export function buildSentBack(key: string, report: string, ctx: PromptContext, r
     "",
     report.trim(),
     "",
+    ...linkedLines(ctx),
     ...footerLines(ctx),
   ].join("\n");
 }

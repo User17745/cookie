@@ -281,6 +281,16 @@ describe("several Jira sites", () => {
     expect(await sites.startFromSlack("take SHA-256 out of the hasher", { channel: "C0TEAM01", threadTs: "1.3" })).toBe(false);
   });
 
+  it("passes what the owner forwarded with `take` or a thread command on to the site's job", async () => {
+    const fwd = ["Forwarded message from Bhanu (U0000002):\n> the save button still crashes on iOS"];
+    // Before: dropped here, so the job never saw it.
+    expect(await sites.startFromSlack("take OPS-7", { channel: "C0TEAM01", threadTs: "1.1" }, fwd)).toBe(true);
+    expect(t3.started[0]!.prompt).toContain(fwd[0]);
+    const row = store.jira("site-b").findByJira("OPS-7")!;
+    // `approve` with a forward isn't a command: the site's bridge must see the forward to say so.
+    expect(await sites.slackCommand(row, "approve", fwd)).toBe(false);
+  });
+
   it("`take` still finds the site while Jira can't list projects, from the last list it gave", async () => {
     expect(await sites.startFromSlack("take SHA-256 out", { channel: "C0TEAM01", threadTs: "1.0" })).toBe(false); // lists each site's projects
     now += 2 * 3600_000; // the list is due again, and Jira can't give it

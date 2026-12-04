@@ -16,7 +16,7 @@ import { fileHoldsOwnSecret, looksSecret, maskSecrets } from "../shared/secrets.
 import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, otherLiveJob, type JiraEvent, type JobMode } from "./events.ts";
-import { buildJiraFollowUp, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
+import { buildJiraFollowUp, buildJiraLinked, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
 import { answerText, answerWidget, type HomeSpec, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { card, failedChecks, homeSpec, signOffWidget, testWidget, type HomeItem } from "./widgets.ts";
 
@@ -697,12 +697,26 @@ export class JiraBridge {
         const blocked = this.#testBlocked(key, existing);
         if (blocked) await say(blocked);
         else {
-          await this.#retest(existing, note);
+          await this.#retest(existing, note, linked);
           await say(jiraLines.retesting(key, existing.permalink ?? undefined));
         }
         return true;
       }
-      await say(jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined, !!note));
+      await say(jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined, note ? "note" : linked.length ? "linked" : undefined));
+      // Only something forwarded or linked, no words of their own: to the agent, nothing on the ticket.
+      if (!note && linked.length) {
+        await this.#d.supervisor.submitFollowUp(
+          existing,
+          await this.#requester(),
+          [],
+          undefined,
+          undefined,
+          "jira",
+          (ctx) => buildJiraLinked(key, ctx),
+          undefined,
+          linked,
+        );
+      }
       if (note) {
         // On the ticket too, so people there see what the reply answers.
         try {
@@ -778,7 +792,8 @@ export class JiraBridge {
         return "refused";
       }
       const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
-      return (await this.verdict(row, APPROVE.test(t), reason)) ? "done" : "refused";
+      // What they linked with a `send back` goes with the report to the build job (never the ticket).
+      return (await this.verdict(row, APPROVE.test(t), reason, undefined, linked)) ? "done" : "refused";
     }
     // One at a time per ticket with every other start (see #starts); looked up again once it's this
     // one's turn, so a `test BUG-1` typed elsewhere at the same time finds this test job, or this the other's.
@@ -813,8 +828,11 @@ export class JiraBridge {
     return null;
   }
 
-  /** The test job tests again, against the build job's current PR. The old result is void. */
-  async #retest(testJob: RequestRow, note: string): Promise<void> {
+  /**
+   * The test job tests again, against the build job's current PR. The old result is void. `linked`:
+   * what the owner forwarded or linked with `test KEY`, for the agent only.
+   */
+  async #retest(testJob: RequestRow, note: string, linked: readonly string[] = []): Promise<void> {
     const key = testJob.jiraKey!;
     const requester = await this.#requester();
     const prUrl = this.#j.findByJira(key, "build")?.prUrl ?? undefined;
@@ -822,8 +840,16 @@ export class JiraBridge {
     await this.#retire(`signoff:${testJob.id}`, jiraLines.retestVoid);
     this.#cancelReminder(key);
     await this.#retire(`testMsg:${key}`, jiraLines.testStarted);
-    await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, "jira", (ctx) =>
-      buildRetest(key, this.#d.profile, prUrl, ctx, note && this.#clean(note)),
+    await this.#d.supervisor.submitFollowUp(
+      testJob,
+      requester,
+      [note || "Test it again"],
+      undefined,
+      undefined,
+      "jira",
+      (ctx) => buildRetest(key, this.#d.profile, prUrl, ctx, note && this.#clean(note)),
+      undefined,
+      linked.length ? [...linked] : undefined,
     );
     await this.#refresh(key);
   }
@@ -863,8 +889,11 @@ export class JiraBridge {
   }
 
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
-  /** True when it was signed off; false when it couldn't be (the reason is posted). */
-  async verdict(row: RequestRow, pass: boolean, reason?: string, seq?: number): Promise<boolean> {
+  /**
+   * True when it was signed off; false when it couldn't be (the reason is posted). `linked`: what the
+   * owner forwarded or linked with a `send back`, which goes with the report to the build job only.
+   */
+  async verdict(row: RequestRow, pass: boolean, reason?: string, seq?: number, linked: readonly string[] = []): Promise<boolean> {
     // Buttons, typed replies and Jira comments can sign off at the same time: every check below runs
     // on the stored row, and the sign-off is claimed before the first await, so exactly one wins.
     row = this.#d.store.get(row.id) ?? row;
@@ -907,14 +936,17 @@ export class JiraBridge {
     this.#signing.add(row.id);
     try {
       // The reason is kept masked, as other Slack text kept here is, until the sign-off is done.
-      return await this.#signOff(row, left ?? { seq: qaSeq, pass, ...(reason ? { reason: this.#clean(reason) } : {}) }, !left);
+      return await this.#signOff(row, left ?? { seq: qaSeq, pass, ...(reason ? { reason: this.#clean(reason) } : {}) }, !left, linked);
     } finally {
       this.#signing.delete(row.id);
     }
   }
 
-  /** The sign-off itself (see verdict): the comment unless it's on the ticket already, then each step left. */
-  async #signOff(row: RequestRow, s: VerdictSteps, comment: boolean): Promise<boolean> {
+  /**
+   * The sign-off itself (see verdict): the comment unless it's on the ticket already, then each step
+   * left. `linked` goes with the report to the build job (not kept for a sign-off finished later).
+   */
+  async #signOff(row: RequestRow, s: VerdictSteps, comment: boolean, linked: readonly string[] = []): Promise<boolean> {
     const key = row.jiraKey!;
     const { pass, reason } = s;
     const save = () => this.#j.setJiraState(`verdict:${row.id}`, JSON.stringify(s));
@@ -951,8 +983,16 @@ export class JiraBridge {
         this.#j.setJiraState(`sentBack:${build.id}`, "1");
         // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
         const merged = build.prState === "MERGED" || build.prState === "CLOSED";
-        await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) =>
-          buildSentBack(key, report, ctx, reason, merged ? (build.prUrl ?? undefined) : undefined),
+        await this.#d.supervisor.submitFollowUp(
+          build,
+          requester,
+          [report],
+          undefined,
+          undefined,
+          "jira",
+          (ctx) => buildSentBack(key, report, ctx, reason, merged ? (build.prUrl ?? undefined) : undefined),
+          undefined,
+          linked.length ? [...linked] : undefined,
         );
         s.sentBack = true;
         save();
