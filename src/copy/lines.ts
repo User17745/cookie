@@ -363,6 +363,7 @@ export const relayLines = {
   secretNotYours: "Only the person who asked for this can answer it.",
   secretEmpty: "Please enter a value.",
   secretBusy: "Still sending the last one. Please wait a moment.",
+  secretOtherMachine: "This was asked for by a machine that isn't paired with you any more, so it wasn't sent. Ask again from the one you use now.",
   get secretOffline() {
     return `Your ${brand.name} isn't connected right now, so this wasn't sent. Try again once it's running.`;
   },

@@ -306,6 +306,8 @@ interface SecretAsk {
   /** The ask message (with the button). */
   ts: string;
   expiresAt: number;
+  /** The key of the machine that asked: the value goes only to that machine, not one paired since. */
+  keyHash: string | undefined;
   /** Set while a sealed value is on its way to the worker. */
   sending?: NodeJS.Timeout;
 }
@@ -1416,7 +1418,15 @@ export class Relay {
     });
     if (!res?.ts) throw new PolicyError("post_failed");
     this.#o.db.recordPost(channel, res.ts, owner);
-    this.#secretAsks.set(id, { owner, requestId, label, channel, ts: res.ts, expiresAt: this.#o.now() + SECRET_TTL_MS });
+    this.#secretAsks.set(id, {
+      owner,
+      requestId,
+      label,
+      channel,
+      ts: res.ts,
+      expiresAt: this.#o.now() + SECRET_TTL_MS,
+      keyHash: this.#conns.get(owner)?.keyHash,
+    });
     return { ok: true, ts: res.ts };
   }
 
@@ -1486,6 +1496,16 @@ export class Relay {
     if (ask.sending) return relayLines.secretBusy;
     const conn = this.#conns.get(ask.owner);
     if (!conn?.publicKey || !this.#stillValid(conn)) return relayLines.secretOffline;
+    // Another machine was paired with the owner since this was asked: it never asked, so it gets
+    // nothing. The ask is closed; the machine they use now asks again if it needs the value.
+    if (conn.keyHash !== ask.keyHash) {
+      this.#secretAsks.delete(submit.id);
+      const text = relayLines.secretLapsed(ask.label);
+      void this.#o.slack
+        .call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] })
+        .catch(() => {});
+      return relayLines.secretOtherMachine;
+    }
     const sealed = seal(conn.publicKey, submit.value, sealAad(ask.owner, ask.requestId));
     if (!this.#send(conn.ws, { type: "secret", id: submit.id, requestId: ask.requestId, label: ask.label, sealed })) return relayLines.secretOffline;
     ask.sending = setTimeout(() => void this.#onSecretAck(ask.owner, submit.id, false), SECRET_ACK_MS);

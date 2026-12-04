@@ -271,7 +271,8 @@ picked by what the relay offers (it says so in `hello`):
   4. On submit the relay **seals** the value to the requester's worker (X25519 + AES-256-GCM, a new
      key pair each time the worker starts, bound to the owner and request) and sends it at once.
      It is never stored, queued, logged or put in the form's metadata. If the worker isn't connected,
-     the form shows an error and nothing is kept.
+     the form shows an error and nothing is kept. Only the machine that asked gets it: if another
+     machine was paired with the owner since, nothing is sent and the ask is closed.
   5. The worker opens it, saves it to `<workspace>/.cookiebot/secrets/<id>.txt` (mode 600, deleted
      after a day) and confirms at once; the ask then shows "received privately". If the worker
      can't save it, the button comes back. After confirming, the worker tells the agent the file

@@ -3760,6 +3760,31 @@ describe("relay", () => {
       expect(opened).toHaveLength(0);
     });
 
+    it("sends the value only to the machine that asked, never to one paired with the owner since", async () => {
+      const { opened } = await withForm();
+      const { id } = await askFor();
+      // A second machine is paired with Priya before she fills the form in.
+      const toB: string[] = [];
+      const b = connect(KEY_B, async (secret) => (toB.push(secret.requestId), true));
+      await waitFor(() => b.got.codes.length);
+      await pairWith(PRIYA, DM_PRIYA, b.got.codes[0]!);
+      await waitFor(() => b.got.hello);
+      await new Promise((r) => setTimeout(r, 30));
+      // Before: sealed to B's key and sent to B.
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "sk_test_123" })).toBe(relayLines.secretOtherMachine);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(toB).toEqual([]);
+      expect(opened).toEqual([]);
+      await waitFor(() => lastUpdate().text.includes("expired"));
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "again" })).toBe(relayLines.secretExpired);
+      // B asking for itself still works.
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: "Stripe test key", requestId: "req-b" });
+      const again = slack.of("chat.postMessage").at(-1)!.args.blocks[1].elements[0].value as string;
+      expect(relay.onSecretSubmit({ id: again, userId: PRIYA, value: "sk_test_456" })).toBeNull();
+      await waitFor(() => toB.length === 1);
+      expect(toB).toEqual(["req-b"]);
+    });
+
     it("brings the button back when the worker can't save it", async () => {
       const { opened } = await withForm(() => false);
       const { id } = await askFor();
