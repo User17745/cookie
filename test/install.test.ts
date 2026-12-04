@@ -1181,6 +1181,8 @@ describe("Claude Code, gh and the agent check", () => {
       );
       expect(installer.outOfMemoryHint(KILLED, 16 * GB)).toMatch(/^The system stopped the agent outright \(SIGKILL\)/);
       expect(installer.outOfMemoryHint("exited with code 137", 16 * GB)).toBeDefined();
+      // The other way T3 said it on that VM, on a second run.
+      expect(installer.outOfMemoryHint("Killed: out of memory.", 0.93 * GB)).toMatch(/most likely for lack of memory: this machine has 0\.9 GB/);
       expect(installer.outOfMemoryHint("no reply within 3 minutes", 0.93 * GB)).toMatch(/only 0\.9 GB of memory/);
       // A "2 GB" machine reports a little under 2 GiB: that's enough.
       expect(installer.outOfMemoryHint("no reply within 3 minutes", 1.9 * GB)).toBeUndefined();
