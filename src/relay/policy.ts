@@ -47,7 +47,7 @@ export interface ReadGrant {
   from?: string;
   /** thread only: the replies may be read page by page (the thread the bot was called into). */
   paging?: boolean;
-  /** Messages read through this grant so far, and the most it allows. */
+  /** Messages read (or reserved by a read on its way) through this grant so far, and the most it allows. */
   served: number;
   cap: number;
 }
@@ -58,8 +58,9 @@ export interface VettedCall {
   args: Record<string, unknown>;
   /** The relay must record the posted message as this owner's. */
   recordPost?: boolean;
-  /** A read: the relay adds the messages it returns to this grant's count. */
+  /** A read: `reserved` messages were charged to this grant; the relay corrects it to what Slack returned. */
   grant?: ReadGrant;
+  reserved?: number;
 }
 
 /** How far back a request's channel history reaches, in seconds (the worker reads the last 24 hours). */
@@ -132,10 +133,20 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
   const readable = async (): Promise<{ channel: string; grants: ReadGrant[] }> => {
     const channel = await member();
     if (await ctx.isExternal(channel)) throw new PolicyError("external_channel");
-    const all = ctx.reads(channel);
-    const grants = all.filter((g) => g.served < g.cap);
-    if (!grants.length) throw new PolicyError(all.length ? "read_limit" : "no_open_request");
+    const grants = ctx.reads(channel);
+    if (!grants.length) throw new PolicyError("no_open_request");
     return { channel, grants };
+  };
+  /**
+   * Charges a read to its grant: refused once the grant has read its most, else the read's limit is
+   * reserved now, in the same step as the check, so reads sent all at once can't overrun the grant.
+   * The relay corrects it to what Slack returned (`reserved`).
+   */
+  const spend = (grant: ReadGrant, call: { method: string; args: Record<string, unknown> }): VettedCall => {
+    if (grant.served >= grant.cap) throw new PolicyError("read_limit");
+    const reserved = Number(call.args.limit);
+    grant.served += reserved;
+    return { ...call, grant, reserved };
   };
   const ownPost = (channel: string): string => {
     const ts = need("ts", TS);
@@ -192,15 +203,14 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
       const oldest = time("oldest");
       // A pasted link: just that message.
       const link = latest !== undefined && grants.find((g) => g.kind === "message" && Number(g.ts) === latest);
-      if (link) return { method, grant: link, args: { channel, latest: link.ts, oldest: link.ts, inclusive: true, limit: 1 } };
+      if (link) return spend(link, { method, args: { channel, latest: link.ts, oldest: link.ts, inclusive: true, limit: 1 } });
       // The request's own window: up to its last message, back 24 hours from its first. No paging:
       // a cursor is dropped, and `oldest` is moved up to the window's start.
       const start = (g: ReadGrant) => Number(g.from ?? g.ts) - HISTORY_WINDOW_S;
       const window = grants.find((g) => g.kind === "history" && (latest === undefined || (latest <= Number(g.ts) && latest > start(g))));
       if (!window) throw new PolicyError("no_open_request");
-      return {
+      return spend(window, {
         method,
-        grant: window,
         args: clean({
           channel,
           latest: latest === undefined ? window.ts : str("latest"),
@@ -208,7 +218,7 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
           inclusive: a.inclusive === true ? true : undefined,
           limit: int("limit", HISTORY_LIMIT) ?? HISTORY_LIMIT,
         }),
-      };
+      });
     }
     case "conversations.replies": {
       const { channel, grants } = await readable();
@@ -220,7 +230,7 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
       const cursor = str("cursor");
       if (cursor && !grant.paging) throw new PolicyError("invalid_arguments: cursor");
       const most = grant.kind === "message" ? LINKED_LIMIT : REPLIES_LIMIT;
-      return { method, grant, args: clean({ channel, ts, limit: int("limit", most) ?? most, cursor }) };
+      return spend(grant, { method, args: clean({ channel, ts, limit: int("limit", most) ?? most, cursor }) });
     }
     case "conversations.info":
       return { method, args: { channel: await member() } };

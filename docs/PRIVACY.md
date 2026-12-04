@@ -43,8 +43,10 @@ Cookie sends nothing to any service of its own: no telemetry, no analytics. It t
 channel's last 24 hours, at most 50 messages) and the messages its owner linked to, while that
 request is open. The relay refuses anything else, so a worker can't page through a channel's
 history on its own. Channels shared with another organisation (Slack Connect) are off by default:
-nothing from them reaches a worker unless the admin sets `RELAY_ALLOW_EXTERNAL=on`. See
-docs/RELAY.md, "The read window".
+their messages aren't passed on to a worker or readable by one, unless the admin sets
+`RELAY_ALLOW_EXTERNAL=on`. Files shared there can still be downloaded by a worker whose owner is in
+the channel, and a worker can still post there. See docs/RELAY.md, "The read window" and "Channels
+shared with another organisation".
 
 **Logs** (`~/Library/Logs/cookiebot-relay.log`): Slack member IDs, request and event IDs, error
 codes. No message text.

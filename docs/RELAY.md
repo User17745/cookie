@@ -278,9 +278,11 @@ worker, it opens (in memory, per owner):
 
 Each grant lasts 30 minutes from when the request was sent (workers read as they pick a request up),
 and caps how many messages it reads: 150 for a channel window, 2,400 for a thread (two full reads),
-400 for a linked thread and 120 for a linked message. Past that, reads are refused (`read_limit`)
-until another request there opens it again. While the worker reports that request still going there
-(the `runs` message, revision 4), its grants stay open for up to a day. A report alone never opens
+400 for a linked thread and 120 for a linked message. Each read reserves its limit before it's made
+(and is corrected to what Slack returned), so reads sent all at once can't overrun the cap. Past
+it, reads are refused (`read_limit`) until another request there opens it again. While the worker
+reports a request still going in that conversation (the `runs` message, revision 4), its grants
+there stay open for up to a day. A report alone never opens
 anything: the relay keeps open only what it sent. Anything else is refused with `no_open_request`.
 Workers on older revisions get the same window (they read the same way), just without the extension.
 Jira and GitHub jobs, button presses and the Home tab read nothing from Slack, so they need no window.
@@ -293,9 +295,11 @@ skipped too. Workers can't read those channels either, even through a pasted lin
 `is_pending_ext_shared`, or `is_shared` without `is_org_shared` (`sharedOutside` in
 `src/relay/policy.ts`); the answer is kept for 10 minutes. When Slack won't say, a tag still goes
 through (logged), but reads fail with an error the worker retries. A sender counts as from another
-team when the event's `user_team` (or `team`) isn't this workspace's (`auth.test`). On Enterprise
-Grid with several workspaces that may also catch colleagues from a sibling workspace. To take
-requests in shared channels anyway, set `RELAY_ALLOW_EXTERNAL=on` in the relay's `.env`.
+team when the event's `user_team` isn't this workspace's (`auth.test`); not checked against live
+Slack yet. On Enterprise Grid with several workspaces that may also catch colleagues from a sibling
+workspace. Each refusal is logged (`security request_refused … reason=…`). Files shared in those
+channels and posts by a worker aren't refused (see BACKLOG.md). To take requests in shared channels
+anyway, set `RELAY_ALLOW_EXTERNAL=on` in the relay's `.env`.
 
 - Every message the bot posts carries the owner's name ("for Abhishek"), since all replies come
   from the one bot identity. The relay builds the message blocks itself, with the name in

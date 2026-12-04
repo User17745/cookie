@@ -666,8 +666,13 @@ export class Relay {
       if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
       return res;
     }
-    const res = await this.#o.slack.call(vetted.method, vetted.args);
-    if (vetted.grant) vetted.grant.served += Array.isArray(res?.messages) ? res.messages.length : 0;
+    let res;
+    try {
+      res = await this.#o.slack.call(vetted.method, vetted.args);
+    } finally {
+      // A read was charged its limit up front (vetCall): now it counts what Slack returned (none on an error).
+      if (vetted.grant) vetted.grant.served += (Array.isArray(res?.messages) ? res.messages.length : 0) - (vetted.reserved ?? 0);
+    }
     if (vetted.method === "conversations.open" && res?.channel?.id) this.#o.db.recordDm(res.channel.id, owner);
     // A deleted message (a finished run's status line) shows no buttons any more.
     if (vetted.method === "chat.delete") this.#kit.shown(`${vetted.args.channel}:${vetted.args.ts}`, []);
@@ -806,21 +811,22 @@ export class Relay {
   }
 
   /**
-   * True when a message comes from outside this workspace, and the relay doesn't take those: its
-   * sender is in another Slack team, or its channel is shared with another organisation. When Slack
-   * won't say what the channel is, the message counts as from inside (logged): a worker still
-   * can't read that channel until Slack answers.
+   * Why a message comes from outside this workspace, or null when it doesn't (or the relay takes
+   * those): its sender is in another Slack team (`user_team`), or its channel is shared with another
+   * organisation. When Slack won't say what the channel is, the message counts as from inside
+   * (logged): a worker still can't read that channel until Slack answers.
    */
-  async #fromOutside(event: Record<string, unknown>, m: SlackMessage): Promise<boolean> {
-    if (this.#o.allowExternal) return false;
+  async #fromOutside(event: Record<string, unknown>, m: SlackMessage): Promise<string | null> {
+    if (this.#o.allowExternal) return null;
     const raw = (event.subtype === "message_changed" && event.message && typeof event.message === "object" ? event.message : event) as Record<string, unknown>;
-    const team = raw.user_team ?? raw.team;
-    if (this.#o.teamId && typeof team === "string" && team && team !== this.#o.teamId) return true;
-    if (m.channel_type === "im") return false;
-    return this.#isExternal(m.channel).catch((err) => {
+    const team = raw.user_team;
+    if (this.#o.teamId && typeof team === "string" && team && team !== this.#o.teamId) return "sender from another Slack team";
+    if (m.channel_type === "im") return null;
+    const shared = await this.#isExternal(m.channel).catch((err) => {
       this.#o.log("couldn't tell whether a channel is shared outside the workspace", slackErrorCode(err) ?? err);
       return false;
     });
+    return shared ? "channel shared with another organisation" : null;
   }
 
   async #isSolo(channel: string): Promise<boolean> {
@@ -886,7 +892,9 @@ export class Relay {
       return this.#maybeFollowUp(m);
     }
     // A channel shared with another organisation (or a sender from one): not passed on, said privately.
-    if (await this.#fromOutside(event, m)) {
+    const outside = await this.#fromOutside(event, m);
+    if (outside) {
+      this.#o.log(securityLine("request_refused", { user: m.user ?? "", channel: m.channel, reason: outside }));
       if (d.kind === "collect") await this.#noticeOnce(m.user!, "external", m, relayLines.external);
       return;
     }

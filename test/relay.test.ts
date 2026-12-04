@@ -1570,6 +1570,21 @@ describe("relay", () => {
       expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, cursor }))).toBe("ok");
     });
 
+    it("reads sent all at once can't overrun a grant's cap", async () => {
+      const { msg } = await asked();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.history"
+          ? { ok: true, messages: Array.from({ length: 50 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) }
+          : realCall(method, args);
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts }))),
+      );
+      // 150 messages for a channel window: three reads of 50.
+      expect(results.filter((r) => r === "ok")).toHaveLength(3);
+      expect(results.filter((r) => r === "read_limit")).toHaveLength(7);
+    });
+
     it("a DM, and a follow-up under a top-level message, read as before", async () => {
       const { w, msg, adapter } = await asked();
       expect((await adapter.conversation(CHAN, msg.ts, msg.ts, "Cookie")).history).toBeUndefined();
@@ -1675,11 +1690,24 @@ describe("relay", () => {
     });
 
     it("refuses a sender from another Slack team, even in a DM", async () => {
-      const other = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "g", now: () => now, log: () => {}, teamId: "T0HOME01" });
+      const logs: string[] = [];
+      const other = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "g",
+        now: () => now,
+        log: (m) => logs.push(m),
+        teamId: "T0HOME01",
+      });
       try {
         db.allow(PRIYA);
         await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0OTHER1", text: "hi", ts: ts() });
         expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.external]);
+        // Logged, so a refusal never looks like a dead bot.
+        expect(logs).toContain(`security request_refused user=${PRIYA} channel=${DM_PRIYA} reason="sender from another Slack team"`);
         // Their own team: on as usual (here, "not set up", since Priya has no worker).
         await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0HOME01", text: "hi", ts: ts() });
         await waitFor(() => slack.texts("chat.postEphemeral").length === 2);
