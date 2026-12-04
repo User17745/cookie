@@ -14,7 +14,7 @@ What's been tried, and what hasn't, is said at each step.
 ## 1. Pick the machine
 
 The relay should run where it's always on: requests sent while it's down get no reply. It needs
-little: Node 24 and a few hundred MB of memory. Whoever runs it can read every message it routes
+little: Node 24, and memory to spare (on a test VM the relay peaked at about 100 MB). Whoever runs it can read every message it routes
 (in memory, before masking) and holds the Slack tokens, so settle who that is first
 ([PRIVACY.md](PRIVACY.md)).
 
@@ -52,14 +52,16 @@ against a live connection). More than one logs `security slack_connections count
 The relay listens on `127.0.0.1:8787` only. Workers on other machines connect to it over
 WebSockets, so it needs a public HTTPS address that forwards to `http://localhost:8787`:
 
-- **Cloudflare Tunnel** (what this project's own relay uses, tried end to end). Needs a domain on
-  Cloudflare.
-  1. In the Cloudflare dashboard (Zero Trust, then Networks, then Tunnels), create a tunnel and
-     add a public hostname, e.g. `relay.example.com`, pointing at `http://localhost:8787`.
-  2. Save the tunnel's token in a file only you can read: `~/.cloudflared/<tunnel>.token`, mode
-     600. It's a secret: anyone with it can run your tunnel.
+- **Cloudflare Tunnel** (what this project's own relay uses). Needs a domain on Cloudflare. What
+  was done for it, and works:
+  1. Create a tunnel in the Cloudflare dashboard, and route a hostname such as
+     `relay.example.com` to `http://localhost:8787` (its DNS record was made with
+     `cloudflared tunnel route dns <tunnel> relay.example.com`). Where these are in the dashboard
+     changes over time; Cloudflare's own tunnel docs have the current steps.
+  2. Save the tunnel's run token in a file only you can read: `~/.cloudflared/<tunnel>.token`,
+     mode 600. It's a secret: anyone with it can run your tunnel.
   3. Run `cloudflared tunnel run --token-file ~/.cloudflared/<tunnel>.token`, as a service so it
-     survives restarts (a LaunchAgent on macOS, a systemd user unit on Linux).
+     survives restarts (a LaunchAgent on macOS; a systemd user unit on Linux, not tried).
 - **Another tunnel or reverse proxy** (for example `tailscale funnel`, or nginx with a certificate on
   a server with a public IP) should work the same way, as long as it forwards WebSockets. Not tried.
 
@@ -149,7 +151,7 @@ between steps 2 and 4):
    that database, so there's no code to DM; its `RELAY_URL` becomes `ws://127.0.0.1:8787`.
 5. **Check:** `curl -s http://127.0.0.1:8787/ready` shows `"ready":true`, `"slackConnections":1`,
    no `warning`, and the release's `version`. From now on the admin commands are the installer's
-   (step 4 above).
+   (see [Add teammates](#4-add-teammates)).
 6. **Take the tokens out of the repo:** delete `<checkout>/.env` once the new relay has run for a
    day.
 
