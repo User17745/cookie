@@ -245,6 +245,12 @@ Always on in relay mode, with no switch (`src/relay/redact.ts`).
   `x.sql` can't skip it). Text that isn't UTF-8 is left as it is.
 - **Not covered:** binary files (images, PDFs, videos) pass through as they are, files the worker
   attaches to Jira don't go through the relay, and a standalone worker has no relay, so no masking.
+- **Tokens and keys, going out** (`src/shared/secrets.ts`): in what a worker posts (text, footer,
+  buttons) and uploads (name, title, text contents), GitHub, Slack, Anthropic and OpenAI tokens,
+  AWS key IDs and private key blocks become `[token]`. Not on the way in: a token someone pastes
+  reaches the agent. The worker's own relay key has no shape to match, so the worker masks it in
+  its posts before they're sent and refuses to upload a file that holds it; it does the same for
+  Jira comments and attachments and GitHub replies.
 - **When the agent needs a real value:** see "Private values" below.
 
 ## Private values

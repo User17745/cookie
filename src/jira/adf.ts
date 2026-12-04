@@ -138,6 +138,17 @@ export function toAdf(text: string): AdfDoc {
   return { type: "doc", version: 1, content: content.length ? content : [{ type: "paragraph", content: [] }] };
 }
 
+/** The document with `fn` applied to every piece of text and every link target in it. */
+export function mapAdfText<T extends AdfDoc | AdfNode>(node: T, fn: (text: string) => string): T {
+  const n = node as AdfNode;
+  return {
+    ...node,
+    ...(typeof n.text === "string" ? { text: fn(n.text) } : {}),
+    ...(n.marks ? { marks: n.marks.map((m) => (typeof m.attrs?.href === "string" ? { ...m, attrs: { ...m.attrs, href: fn(m.attrs.href) } } : m)) } : {}),
+    ...(n.content ? { content: n.content.map((c) => mapAdfText(c, fn)) } : {}),
+  };
+}
+
 /** Adds a small italic footer line (who posted it, links) at the end. */
 export function withAdfFooter(doc: AdfDoc, footer: string): AdfDoc {
   return { ...doc, content: [...doc.content, { type: "rule" }, { type: "paragraph", content: inline(footer, [{ type: "em" }]) }] };

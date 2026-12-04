@@ -52,6 +52,7 @@ import {
   waitOutRefusal,
 } from "./worker/refusal.ts";
 import { VERSION } from "./version.ts";
+import { rememberSecret } from "./shared/secrets.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 loadSettings(process.env.WORKER_ENV_FILE || path.join(workerHome(), ".env"), path.join(root, ".env"));
@@ -299,6 +300,8 @@ function startPolling(supervisor: Supervisor, worker: Worker, ms: number): void 
 
 async function runRelayMode(cfg: Config): Promise<void> {
   const key = loadOrCreateKey(cfg.keyFile);
+  // Masked in anything posted to Jira or GitHub, and refused in uploads (see src/shared/secrets.ts).
+  rememberSecret(key);
   // The last time the relay refused this worker (src/worker/refusal.ts). The service restarts a
   // refused worker within a minute, so a run started soon after waits before connecting again.
   const refusedFile = path.join(path.dirname(cfg.keyFile), "refused.json");

@@ -14,6 +14,7 @@ import { Store } from "../src/store/db.ts";
 import { parseAgentReply } from "../src/agent/result.ts";
 import { brand } from "../src/brand.ts";
 import { jiraLines } from "../src/copy/jira.ts";
+import { forgetSecrets, rememberSecret } from "../src/shared/secrets.ts";
 import { FakeJira, FakeSlack, FakeT3, OTHER, OWNER, REPORTER, T0, iso, result } from "./fixtures/jira.ts";
 import type { Widget } from "../src/slack/widgets.ts";
 
@@ -561,11 +562,12 @@ describe("JiraBridge", () => {
       expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
     });
 
-    it("goes when the finished result is held back (it looks like it holds a secret)", async () => {
+    it("goes when a finished result with a token in it is posted, the token masked", async () => {
       await handOver();
       const [receipt] = receiptIds();
       await agentSays("t1", "run:1", `Done, token ghp_${"a1B2".repeat(9)}.${result({ status: "done", job: "build" })}`);
-      expect(slack.posts.some((p) => p.text.includes(jiraLines.secretHeld))).toBe(true);
+      expect(jira.text()).toContain("Done, token [token].");
+      expect(jira.text()).not.toContain("ghp_");
       expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
     });
 
@@ -741,49 +743,77 @@ describe("JiraBridge", () => {
 
   describe("the token guard on write-back", () => {
     const token = `ghp_${"a1B2".repeat(9)}`;
-
-    it("a reply that looks like it holds a token isn't posted on the ticket, nor its files", async () => {
-      const row = await handOver();
-      const before = jira.posted.length;
-      // A screenshot in the job's outputs folder, named in the reply.
+    /** A file named in the reply, in the job's outputs folder. */
+    const output = (name: string, body: string) => {
       const outputs = /Outputs folder: (\S+)/.exec(t3.started[0]!.prompt)![1]!;
       mkdirSync(outputs, { recursive: true });
-      writeFileSync(path.join(outputs, "after.png"), "png");
+      writeFileSync(path.join(outputs, name), body);
+      return path.join(outputs, name);
+    };
+
+    it("a reply holding a token goes on the ticket with the token masked, and its files", async () => {
+      await handOver();
+      const before = jira.posted.length;
+      output("after.png", "png");
+      // Before: nothing went on the ticket, not even the files.
       await agentSays(
         "t1",
         "run:1",
         `Done. The key is \`${token}\`.${result({ status: "done", job: "build", media: [{ kind: "after", path: "after.png" }] })}`,
       );
-      expect(jira.posted.length).toBe(before);
-      expect(jira.uploads).toEqual([]);
-      expect(slack.inThread(row.threadTs).join("\n")).toContain("I couldn't post this on BUG-1: it looked like it held a token or key");
+      expect(jira.posted.length).toBe(before + 1);
+      expect(jira.text()).toContain("The key is [token].");
+      expect(jira.text()).not.toContain(token);
+      expect(jira.uploads).toHaveLength(1);
     });
 
-    it("a token inside a code block is caught too", async () => {
+    it("a token inside a code block or a link is masked too", async () => {
       await handOver();
-      const before = jira.posted.length;
-      await agentSays("t1", "run:1", `Here:\n\n\`\`\`\nAWS=AKIA${"Q".repeat(16)}\n\`\`\`${result({ status: "done", job: "build" })}`);
-      expect(jira.posted.length).toBe(before);
+      await agentSays(
+        "t1",
+        "run:1",
+        `Here:\n\n\`\`\`\nAWS=AKIA${"Q".repeat(16)}\n\`\`\`\n<https://example.com/?t=${token}|the link>${result({ status: "done", job: "build" })}`,
+      );
+      const body = JSON.stringify(jira.posted.at(-1)!.body);
+      expect(body).toContain("AWS=[token]");
+      expect(body).not.toContain("AKIA");
+      expect(body).not.toContain(token);
     });
 
-    it("a reply with no token is posted as before", async () => {
+    it("a reply with no token is posted as it is", async () => {
       await handOver();
       const before = jira.posted.length;
       await agentSays("t1", "run:1", `Set GITHUB_TOKEN in .env (not shown here).${result({ status: "done", job: "build" })}`);
       expect(jira.posted.length).toBe(before + 1);
+      expect(jira.text()).toContain("Set GITHUB_TOKEN in .env (not shown here).");
     });
 
-    it("an Answer form answer with a token is held: not on the ticket, not sent to the agent", async () => {
+    it("an Answer form answer with a token goes on the ticket masked, and on to the agent", async () => {
       const row = await handOver();
       await agentSays("t1", "run:1", `Which token?${result({ status: "needs_input" })}`);
       const before = jira.posted.length;
-      expect(await bridge.fromSlack(store.get(row.id)!, owner, [`use ${token}`])).toBe("held");
-      expect(jira.posted.length).toBe(before);
-      // Not "send it again to retry": the same answer would be held again.
-      expect(slack.last()).toBe(
-        "⚠️ I didn't copy your answer to BUG-1 or send it to the agent: it looked like it held a token or key. Send it again without it.",
-      );
-      expect(t3.sent).toEqual([]);
+      expect(await bridge.fromSlack(store.get(row.id)!, owner, [`use ${token}`])).not.toBe("held");
+      expect(jira.posted.length).toBe(before + 1);
+      expect(adfToText(jira.posted.at(-1)!.body)).toContain("use [token]");
+      expect(adfToText(jira.posted.at(-1)!.body)).not.toContain(token);
+    });
+
+    it("this machine's relay key never goes on the ticket, in a comment or a file", async () => {
+      const key = `${"k".repeat(20)}Relay_Key-123`;
+      rememberSecret(key);
+      try {
+        await handOver();
+        output("key.txt", `${key}\n`);
+        output("ok.txt", "fine");
+        const media = ["key.txt", "ok.txt"].map((f) => ({ kind: "file", path: f }));
+        await agentSays("t1", "run:1", `The key is ${key}.${result({ status: "done", job: "build", media })}`);
+        expect(jira.text()).toContain("The key is [token].");
+        expect(jira.text()).not.toContain(key);
+        expect(jira.uploads.flatMap((u) => u.files.map((f) => path.basename(f)))).toEqual(["ok.txt"]);
+        expect(slack.posts.map((p) => p.text).join("\n")).toContain(jiraLines.keyFileLeftOut(1));
+      } finally {
+        forgetSecrets();
+      }
     });
   });
 
@@ -2008,6 +2038,20 @@ describe("JiraBridge", () => {
       await agentSays("t2", "run:1", `${report}${result({ status: "done", qa })}`);
       return { build, test };
     };
+
+    it("a branch named like a key (sk-…) doesn't hold back the result, its moves or its sign-off", async () => {
+      // Before: "sk-" and 20 more letters counted as a key, so nothing went on the ticket, it wasn't
+      // moved, and a test job got no Approve / Send back buttons.
+      const branch = "sk-bug-722-fix-login-redirect";
+      const build = await handOver();
+      await agentSays("t1", "run:1", `Pushed ${branch}.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+      expect(jira.text()).toContain(`Pushed ${branch}.`);
+      expect(jira.moves.length).toBeGreaterThan(0);
+      await bridge.slackCommand(store.get(build.id)!, "test");
+      await agentSays("t2", "run:1", `Tested on ${branch}: pass${result({ status: "done", qa: "pass" })}`);
+      expect(jira.text()).toContain(`Tested on ${branch}: pass`);
+      expect(buttons(slack.withWidget())).toEqual(["jira_approve", "jira_send_back"]);
+    });
 
     it("a test result gets Approve / Send back buttons; Approve signs off that result", async () => {
       const { test } = await tested("pass");

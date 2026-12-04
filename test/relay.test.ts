@@ -3412,6 +3412,46 @@ describe("relay", () => {
       expect(posted.text).toBe("Sent it to [email]");
       expect(JSON.stringify(posted.blocks)).not.toContain("jane@example.com");
     });
+
+    it("tokens and keys are masked in what a worker posts: text, footer, buttons and files", async () => {
+      await pairPriya();
+      const token = `ghp_${"a1B2".repeat(9)}`;
+      const stop = { buttons: [{ action: "run_stop", label: `Stop ${token}`, ref: "run:r1" }] };
+      // Before: posted to Slack as it was.
+      const { ts: at } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: `here: ${token}`, footer: `t ${token}`, widget: stop })) as {
+        ts: string;
+      };
+      const posted = slack.of("chat.postMessage").at(-1)!.args;
+      expect(posted.text).toBe("here: [token]");
+      expect(JSON.stringify(posted.blocks)).not.toContain(token);
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: at, text: `now xoxb-1234567890-abcdefghij` });
+      expect(slack.of("chat.update").at(-1)!.args.text).toBe("now [token]");
+      const up = await fetch(`${url}/upload?channel=${CHAN}&filename=${token}.txt&title=${encodeURIComponent(`log ${token}`)}`, {
+        method: "POST",
+        body: `GITHUB_TOKEN=${token}\n`,
+        headers: { Authorization: `Bearer ${KEY_A}` },
+      });
+      expect(up.status).toBe(200);
+      const file = slack.uploads.at(-1)!;
+      expect(file.file.toString()).toBe("GITHUB_TOKEN=[token]\n");
+      expect(file.title).toBe("log [token]");
+      expect(file.filename).not.toContain(token);
+    });
+
+    it("a worker never sends its own relay key, which the relay can't recognise, in a post or a file", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: CHAN, text: `my key is ${KEY_A}`, footer: KEY_A });
+      const posted = slack.of("chat.postMessage").at(-1)!.args;
+      expect(posted.text).toBe("my key is [token]");
+      expect(JSON.stringify(posted.blocks)).not.toContain(KEY_A);
+      const dir = mkdtempSync(path.join(os.tmpdir(), "key-"));
+      writeFileSync(path.join(dir, "key"), `${KEY_A}\n`);
+      const uploads = slack.uploads.length;
+      await expect(w.client.upload(CHAN, "1700000000.000001", [{ path: path.join(dir, "key"), title: "key" }])).rejects.toThrow(
+        "holds this machine's relay key",
+      );
+      expect(slack.uploads).toHaveLength(uploads);
+    });
   });
 
   describe("private values through a Slack form", () => {

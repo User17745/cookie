@@ -10,6 +10,7 @@ import { type RelayDb, securityLine, hashKey, INVITE_TTL_MS } from "./db.ts";
 import { PolicyError, sharedOutside, vetCall, type ReadGrant } from "./policy.ts";
 import { CallBudget, type BucketSpec, type BucketStats, type CallFamily } from "./budget.ts";
 import { parseMessageLinks } from "../slack/forwarded.ts";
+import { maskSecrets } from "../shared/secrets.ts";
 import { isTextFile, redactDeep, redactFileBody, redactFileName, redactText, redactUploadBody, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
@@ -916,14 +917,14 @@ export class Relay {
     // Buttons only when they're on; tokens are made fresh for each post or edit. An edit without a
     // widget removes the buttons (that's how a worker retires them).
     const controls = this.#o.widgets && widget ? this.#kit.blocks(owner, widget as Widget) : [];
-    // Personal details are masked on the way out too, so an agent can't post them to Slack, and
-    // an @here or @channel the agent copied from somewhere doesn't ping the whole channel.
-    rest.text = defuseBroadcasts(redactText(String(rest.text)));
+    // Personal details, tokens and keys are masked on the way out too, so an agent can't post them
+    // to Slack, and an @here or @channel the agent copied from somewhere doesn't ping the whole channel.
+    rest.text = defuseBroadcasts(redactText(maskSecrets(String(rest.text))));
     // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
     // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
     // The worker's own footer comes first, cleaned so it can't hold personal details or a fake label.
     const label = ownDm(String(rest.channel)) ? undefined : await this.#label(owner);
-    const foot = footerOf(typeof footer === "string" ? cleanFooter(footer) : undefined, label);
+    const foot = footerOf(typeof footer === "string" ? cleanFooter(maskSecrets(footer)) : undefined, label);
     let res;
     let shown = controls;
     try {
@@ -2087,10 +2088,10 @@ export class Relay {
     // address, and cutting could leave half of one.
     const asked = url.searchParams.get("filename") ?? "file";
     const filename =
-      redactFileName(asked)
+      redactFileName(maskSecrets(asked))
         .replace(/[^\w.\- [\]]+/g, "_")
         .slice(0, 120) || "file";
-    const title = defuseBroadcasts(redactText(url.searchParams.get("title") ?? filename)).slice(0, 200);
+    const title = defuseBroadcasts(redactText(maskSecrets(url.searchParams.get("title") ?? filename))).slice(0, 200);
     const file = redactUploadBody(Buffer.concat(chunks));
     // Files carry the owner's name too, unless the message right above them already does: the
     // owner's own labelled reply or file, posted moments ago in this thread with nobody's message

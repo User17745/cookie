@@ -9,6 +9,8 @@
 // A real value the agent needs goes from the owner to their own machine with T3's request_secret
 // card, never through Slack or the relay.
 
+import { maskSecrets } from "../shared/secrets.ts";
+
 export const MASK = {
   email: "[email]",
   phone: "[phone]",
@@ -210,14 +212,14 @@ export function isTextFile(file: FileKind): boolean {
  * Masks a text file's contents. Bytes that aren't valid UTF-8 come back as they are (there is no
  * safe way to edit them), and so does a file with nothing to mask, byte for byte.
  */
-export function redactFileBody(body: Buffer): Buffer {
+export function redactFileBody(body: Buffer, mask: (text: string) => string = redactText): Buffer {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
   } catch {
     return body;
   }
-  const masked = redactText(text);
+  const masked = mask(text);
   return masked === text ? body : Buffer.from(masked, "utf8");
 }
 
@@ -228,7 +230,8 @@ export function redactFileBody(body: Buffer): Buffer {
  * like `dump` or `x.sql` would otherwise skip masking.
  */
 export function redactUploadBody(body: Buffer): Buffer {
-  return body.includes(0) ? body : redactFileBody(body);
+  // Going out, tokens and keys are masked too (see src/shared/secrets.ts).
+  return body.includes(0) ? body : redactFileBody(body, (text) => redactText(maskSecrets(text)));
 }
 
 /**

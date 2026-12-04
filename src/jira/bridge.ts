@@ -12,8 +12,8 @@ import { redactText } from "../relay/redact.ts";
 import { retryable } from "../slack/transport.ts";
 import { brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
-import { looksSecret } from "../shared/secrets.ts";
-import { adfToText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
+import { fileHoldsOwnSecret, maskSecrets } from "../shared/secrets.ts";
+import { mapAdfText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, otherLiveJob, type JiraEvent, type JobMode } from "./events.ts";
 import { buildJiraFollowUp, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
@@ -818,8 +818,7 @@ export class JiraBridge {
         await this.#comment(row.jiraKey, toAdf(jiraLines.slackAnswer(requester.name, this.#clean(text))), requester.name);
       } catch (err) {
         // Not copied, so not sent either: both sides keep reading the same. The job keeps waiting.
-        const secret = err instanceof Error && err.message === jiraLines.secretHeld;
-        await this.#d.slack.post(row.channel, row.threadTs, secret ? jiraLines.answerSecret(row.jiraKey) : jiraLines.answerHeld(row.jiraKey, errText(err)));
+        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerHeld(row.jiraKey, errText(err)));
         return "held";
       }
       this.#j.setJiraState(copied, mark);
@@ -976,9 +975,13 @@ export class JiraBridge {
       }
       await this.#comment(key, doc, row.requesterName, row.prUrl);
       await this.#dropReceipt(row, key);
-      if (info.media.length) {
-        await jira.upload(key, info.media).catch((err) => extra.push(`couldn't attach the files: ${errText(err)}`));
-        if (!extra.length) extra.push(`${info.media.length} file${info.media.length === 1 ? "" : "s"} attached`);
+      // Never a file holding this machine's relay key: whoever has it can connect as the owner.
+      const media = info.media.filter((f) => !fileHoldsOwnSecret(f));
+      if (media.length < info.media.length) extra.push(jiraLines.keyFileLeftOut(info.media.length - media.length));
+      if (media.length) {
+        const before = extra.length;
+        await jira.upload(key, media).catch((err) => extra.push(`couldn't attach the files: ${errText(err)}`));
+        if (extra.length === before) extra.push(`${media.length} file${media.length === 1 ? "" : "s"} attached`);
       }
       // Work began (it didn't stop to ask first): the start move, then the PR move.
       if (status !== "needs_input") {
@@ -994,11 +997,9 @@ export class JiraBridge {
       if (fixedAfterSendBack) this.#j.setJiraState(`sentBack:${row.id}`, "");
       else if (status === "done" && this.#j.jiraState(`sentBack:${row.id}`) === "1") extra.push(jiraLines.fixNotOnOpenPr);
     } catch (err) {
+      // The receipt is kept: Jira is likely down, so deleting it would fail too, and the next reply
+      // that posts takes it.
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
-      // A job that's over (not waiting on its questions) whose result was held back (it looked like
-      // it held a secret) leaves no receipt behind saying it's still being worked on. When Jira is
-      // down the receipt is kept: deleting it would fail too, and the next reply that posts takes it.
-      if (status !== "needs_input" && (err as Error)?.message === jiraLines.secretHeld) await this.#dropReceipt(row, key);
       return;
     }
     let tail = "";
@@ -1451,10 +1452,15 @@ export class JiraBridge {
   async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null): Promise<string> {
     // The last line of defence: nothing is posted on a ticket the owner stopped following.
     if (this.#unwatched(key)) throw new Error("you stopped following this ticket");
-    // Nor anything that looks like it holds a token or key, as on GitHub: everyone who can see the
-    // ticket would read it. The caller says so in Slack; a reply's files aren't attached either.
-    if (looksSecret(adfToText(doc))) throw new Error(jiraLines.secretHeld);
-    const id = await this.#d.jira.comment(key, withAdfFooter(doc, jiraLines.footer(owner, prUrl)));
+    // Tokens and keys (this machine's relay key among them) are masked: everyone who can see the
+    // ticket would read them. Masked, not refused, so a false match can't hold back a whole result.
+    const id = await this.#d.jira.comment(
+      key,
+      withAdfFooter(
+        mapAdfText(doc, (t) => maskSecrets(t)),
+        jiraLines.footer(owner, prUrl),
+      ),
+    );
     this.#j.markJiraSeen(`comment:${id}`);
     return id;
   }

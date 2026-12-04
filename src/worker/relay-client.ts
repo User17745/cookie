@@ -27,6 +27,7 @@ import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts"
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
 import { logSafe } from "../shared/safe-path.ts";
+import { holdsOwnSecret, maskSecrets } from "../shared/secrets.ts";
 
 const CALL_TIMEOUT_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -406,8 +407,18 @@ export class RelayClient implements SlackTransport {
     return this.#send({ type: "runs", runs });
   }
 
-  /** A Slack call made by the relay on the owner's behalf. Rejects like Slack's client does. */
+  /**
+   * A Slack call made by the relay on the owner's behalf. Rejects like Slack's client does. A post's
+   * text and footer never carry this machine's relay key: the relay can't know it, so it's masked here.
+   */
   call(method: string, args: Record<string, unknown>): Promise<any> {
+    if ((method === "chat.postMessage" || method === "chat.update") && typeof args.text === "string") {
+      args = {
+        ...args,
+        text: maskSecrets(args.text, [this.#o.key]),
+        ...(typeof args.footer === "string" ? { footer: maskSecrets(args.footer, [this.#o.key]) } : {}),
+      };
+    }
     return new Promise((resolve, reject) => {
       if (!this.#ready) return reject(Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } }));
       const id = randomUUID();
@@ -442,6 +453,8 @@ export class RelayClient implements SlackTransport {
     for (const f of files) {
       const q = new URLSearchParams({ channel, thread_ts: threadTs, filename: path.basename(f.path), title: f.title });
       const body = await readFile(f.path);
+      // Never this machine's relay key: whoever has it can connect as the owner.
+      if (holdsOwnSecret(body, [this.#o.key])) throw new Error(`upload refused: ${path.basename(f.path)} holds this machine's relay key`);
       for (let attempt = 1; ; attempt++) {
         const res = await fetch(`${this.#addr.http}/upload?${q}`, {
           method: "POST",

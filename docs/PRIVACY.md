@@ -136,8 +136,9 @@ from a teammate's; the transcript already carries everyone's name and ID. Cookie
   under the owner's own logins; that text isn't masked (AGENTS.md, principle 8).
 - **What goes back out.** Messages Cookie posts to Slack, and the names and titles of files it
   uploads, are masked on the way out, and so are uploads whose contents are text; images and PDFs
-aren't. Files attached
-  to a Jira ticket go straight from the worker with the `jira` CLI, so they aren't masked at all.
+aren't. Tokens and keys are masked as `[token]` too (docs/RELAY.md, "Personal details"). Files attached
+  to a Jira ticket go straight from the worker with the `jira` CLI, so they aren't masked at all
+  (one holding the worker's relay key isn't attached).
 - **Which Jira tickets the worker reads.** Since v0.30.0, with no `JIRA_PROFILE` or `JIRA_PROJECTS`,
   the worker searches every site the owner's `jira` CLI is signed in to, across every project their
   login can see, for tickets updated lately that carry the trigger label or word or already have a

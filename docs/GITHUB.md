@@ -275,8 +275,8 @@ Everything else is ignored, trigger or not. Also:
   - It ends with a small signature line: "Cookie, on behalf of Ada ([ada-l](https://github.com/ada-l))".
     The name is your GitHub profile name, cut down to plain words, and the login is a link, not an
     @mention. Without a profile name it shows just the login.
-  - If it looks like it holds a token or private key, it isn't posted at all; you're told in Slack
-    instead.
+  - If it looks like it holds a token or private key, or this machine's relay key, it isn't posted
+    at all; you're told in Slack instead.
   - On a public repo the full answer is still posted. Writing `/cook` there is an explicit request
     for an answer there.
 - **Only what it was given:** the agent's report can only answer or resolve findings its own turn

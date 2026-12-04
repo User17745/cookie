@@ -7,6 +7,7 @@
 
 import { cleanWidget } from "../slack/widgets.ts";
 import { redactText } from "./redact.ts";
+import { maskSecrets } from "../shared/secrets.ts";
 import { defuseBroadcasts } from "../slack/blocks.ts";
 
 export class PolicyError extends Error {
@@ -162,7 +163,7 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
   const widget = () => {
     if (a.widget === undefined) return undefined;
     try {
-      return cleanWidget(a.widget, (s) => defuseBroadcasts(redactText(s)));
+      return cleanWidget(a.widget, (s) => defuseBroadcasts(redactText(maskSecrets(s))));
     } catch (err) {
       throw new PolicyError(`invalid_arguments: ${(err as Error).message}`);
     }

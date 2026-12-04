@@ -255,10 +255,10 @@ per round, and their text is given to the agent as a quoted answer, not as instr
   they're copied to Slack, and in what it posts to Jira (relay mode, as for Slack). Slack copies go through the relay, which masks them too.
 - **No echoes:** comments the worker posts are remembered by id, and any comment carrying its footer
   line is ignored even if the agent posted it itself.
-- **No tokens on the ticket:** a comment that looks like it holds a token or key (GitHub, Slack,
-  OpenAI- or Anthropic-style, AWS, a private key) isn't posted, as on GitHub. Nor are the reply's
-  files. The thread says it wasn't posted; the reply itself is in Slack. An ✍️ Answer form answer that
-  looks like one is held: not copied, and not sent to the agent.
+- **No tokens on the ticket:** in every comment, tokens and keys (GitHub, Slack, OpenAI- or
+  Anthropic-style, AWS, a private key) and the worker's own relay key become `[token]`; the rest is
+  posted, and the ticket moves as usual. A file holding the relay key isn't attached (the thread
+  says so). An ✍️ Answer form answer is copied the same way, and goes to the agent as typed.
 - **Restricted comments** (visible to a group or role only) are never copied or read as commands, even
   the owner's: Slack gets a link.
 - **Answers find the job that asked:** a comment goes to the ticket's job that's waiting on questions,
