@@ -1,7 +1,7 @@
 // Starts a worker: one person's bot, running on its owner's machine with their own T3 Code and logins.
 //
-//   node src/index.ts          run (relay mode when RELAY_URL is set, otherwise standalone)
-//   node src/index.ts --pair   relay mode only: pair this machine, then exit (the installer uses this;
+//   node src/index.ts          run (needs RELAY_URL: the relay this worker pairs with)
+//   node src/index.ts --pair   pair this machine with the relay, then exit (the installer uses this;
 //                              with WORKER_INVITE set to an invite token, no code is needed)
 //   node src/index.ts --doctor check this machine's worker (read only) and say what to fix
 //   node src/index.ts --cleanup [--days N] [--yes]   preview (then remove) old inbox and outputs files
@@ -13,15 +13,13 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import bolt from "@slack/bolt";
-import { loadConfig, loadSettings, type Config } from "./config.ts";
+import { loadConfig, loadSettings, noRelayMessage, type Config } from "./config.ts";
 import { brand, workerHome } from "./brand.ts";
 import { T3Cli, winQuote } from "./agent/t3.ts";
 import { T3Activity } from "./agent/t3-activity.ts";
 import { Store } from "./store/db.ts";
 import { Supervisor } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
-import { BoltTransport, logRateLimits } from "./slack/transport.ts";
 import { Worker, repeat } from "./worker/worker.ts";
 import { GithubWatcher } from "./github/watcher.ts";
 import { GhCli } from "./github/gh.ts";
@@ -29,10 +27,8 @@ import { GithubApp } from "./github/app.ts";
 import { GithubStore } from "./github/store.ts";
 import { combineHooks } from "./runs/supervisor.ts";
 import { RelayClient, loadOrCreateKey } from "./worker/relay-client.ts";
-import { Batcher, decide, mentionAddedByEdit, SeenEvents } from "./shared/router.ts";
-import { PROTOCOL, REVISION, pickMessage } from "./shared/protocol.ts";
-import { SIGNATURE_REACTION, pickOpening, reactionDelayMs } from "./copy/lines.ts";
-import { stripMention } from "./shared/router.ts";
+import { PROTOCOL, REVISION } from "./shared/protocol.ts";
+import { reactionDelayMs } from "./copy/lines.ts";
 import { JiraBridge } from "./jira/bridge.ts";
 import { JiraCli, jiraProfiles } from "./jira/cli.ts";
 import { JiraSites, migrateOldJobs } from "./jira/sites.ts";
@@ -58,10 +54,6 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 loadSettings(process.env.WORKER_ENV_FILE || path.join(workerHome(), ".env"), path.join(root, ".env"));
 
 const pairOnly = process.argv.includes("--pair");
-if (pairOnly && !process.env.RELAY_URL?.trim()) {
-  console.error(`--pair needs RELAY_URL (relay mode), e.g. in ${path.join(workerHome(), ".env")}.`);
-  process.exit(1);
-}
 let config: Config;
 try {
   config = loadConfig();
@@ -458,73 +450,6 @@ async function runRelayMode(cfg: Config): Promise<void> {
   });
 }
 
-async function runStandalone(cfg: Config): Promise<void> {
-  const app = new bolt.App({ token: cfg.slackBotToken, appToken: cfg.slackAppToken, socketMode: true, logLevel: bolt.LogLevel.INFO });
-  logRateLimits(app.client, (m) => log(m));
-  const transport = new BoltTransport(app.client, { username: cfg.displayName, iconUrl: cfg.iconUrl });
-  const auth = await app.client.auth.test();
-  const identity = { botUserId: auth.user_id ?? "", ownerId: cfg.ownerSlackId! };
-  if (auth.user && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = auth.user;
-  // Buttons, forms and the Home tab come from the relay; a standalone worker uses typed replies.
-  const { store, slack, supervisor, worker, github, jira } = buildWorker(cfg, transport, () => identity, await watchedJiraProfiles(cfg));
-  // Its posts under the custom name can come back with only a bot_id: known as its own from the start.
-  slack.knowOwnBot(auth.bot_id);
-
-  // Channels where the owner is the only human count as DMs. "Solo" is re-checked after a minute,
-  // "not solo" after 10, and a join or leave clears it at once (as the relay does).
-  const solo = new Map<string, { value: boolean; at: number }>();
-  const isSolo = async (channel: string) => {
-    const hit = solo.get(channel);
-    if (hit && Date.now() - hit.at < (hit.value ? 60_000 : 10 * 60_000)) return hit.value;
-    const value = (await slack.humanMemberCount(channel)) === 1;
-    solo.set(channel, { value, at: Date.now() });
-    return value;
-  };
-  app.event("member_joined_channel", async ({ event }) => void solo.delete(event.channel));
-  app.event("member_left_channel", async ({ event }) => void solo.delete(event.channel));
-  let n = 0;
-  const batcher = new Batcher(cfg.burstQuietMs, (_owner, trigger, messages) => void worker.handle({ id: `local-${++n}`, trigger, messages }));
-
-  const events = new SeenEvents();
-  app.event("message", async ({ event, body }) => {
-    // Slack can deliver one event twice (a retry, a reconnect); a repeat is dropped.
-    if (!events.first((body as { event_id?: string }).event_id)) return;
-    const raw = event as unknown as Record<string, unknown>;
-    // Apps made before the member_joined_channel subscription still get join and leave messages.
-    if (/^(channel|group)_(join|leave)$/.test(String(raw.subtype))) solo.delete(String(raw.channel));
-    // A tag added by editing counts as sent now (see the relay for the same rule).
-    const edited = mentionAddedByEdit(raw, identity.botUserId);
-    const m = edited ?? pickMessage(raw);
-    // Standalone serves its owner only; everyone else is ignored.
-    if (m.user !== identity.ownerId) return;
-    if (edited && (m.channel_type === "im" || (await isSolo(m.channel)))) return;
-    const d = await decide(m, { botUserId: identity.botUserId, hasOpenBatch: (k) => batcher.has(k), isSolo });
-    if (d.kind === "ignore") return;
-    if (d.kind === "thanks") return void slack.react(m.channel, m.ts, SIGNATURE_REACTION);
-    const count = batcher.add(d.key, d.trigger, m);
-    await slack.react(m.channel, m.ts, count === 1 ? pickOpening(stripMention(m.text ?? "", identity.botUserId)).reaction : "eyes");
-  });
-
-  await app.start();
-  await supervisor.recover();
-  startPolling(supervisor, worker, cfg.pollIntervalMs);
-  startGithub(cfg, github);
-  startJira(jira, cfg);
-  // No buttons standalone: the DM names the command that installs the update.
-  startSkillsUpdate(
-    slack,
-    () => identity.ownerId,
-    () => false,
-  );
-  log(`${brand.name} is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
-  shutdownHooks.push(async () => {
-    batcher.flushAll();
-    if (worker.inFlight.size) await Promise.race([Promise.allSettled([...worker.inFlight]), new Promise((r) => setTimeout(r, 75_000))]);
-    await app.stop();
-    store.close();
-  });
-}
-
 /** Set once shutdown starts: a signal while the relay's "closed for good" shutdown runs is ignored. */
 let stopping = false;
 async function shutdown(signal: string, code = 0): Promise<void> {
@@ -586,8 +511,12 @@ if (process.argv.includes("--doctor")) {
 } else if (process.argv.includes("--cleanup")) {
   cleanup(config);
 } else {
+  if (!config.relayUrl) {
+    console.error(`${brand.tag} ${noRelayMessage(path.join(workerHome(), ".env"))}`);
+    process.exit(1);
+  }
   if (!pairOnly) checkSkill();
-  (config.relayUrl ? runRelayMode(config) : runStandalone(config)).catch((err) => {
+  runRelayMode(config).catch((err) => {
     console.error(`${brand.tag} failed to start`, err);
     process.exit(1);
   });

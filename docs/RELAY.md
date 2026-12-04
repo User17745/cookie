@@ -22,9 +22,9 @@ Slack ⇄ Socket Mode ⇄ Relay (one process) ⇄ WebSocket + personal key ⇄ e
 
 - **Relay** (`src/relay/`): holds the Slack connection and bot token, decides which worker
   (if any) a message is for, and makes Slack calls for workers after checking them.
-- **Worker**, "their worker": the older `cookie-slack` bot's code, slimmed down. With `RELAY_URL` set it gets
-  events from the relay and sends Slack calls through it. Without it, it runs standalone with its
-  own Slack app, as the older bot does.
+- **Worker**, "their worker": the older `cookie-slack` bot's code, slimmed down. It gets events from the relay
+  (`RELAY_URL`) and sends Slack calls through it. It has no Slack app of its own: an early
+  standalone mode, where it did, was removed in 0.46.0.
 - **Hosting:** the relay runs on this Mac behind the Cloudflare tunnel `slacko-bot`
   (`https://cookie.abhishekaggarwal.com` → `localhost:8787`). Later the same process moves to an
   EC2 instance or a VPS with a different `.env`. See [Tunnel setup](#tunnel-setup).
@@ -46,7 +46,7 @@ Deterministic rules, checked by the relay:
   for that sender in that place; their next messages there, tagged or not, join it until the
   adaptive wait below runs out. The relay then sends the whole batch to their worker as one
   request. A message after the batch has gone needs a new @mention. The relay runs this itself
-  (`src/shared/router.ts`, also used by a standalone worker), since the rule is deterministic.
+  (`src/shared/router.ts`), since the rule is deterministic.
 - **Adaptive wait**, counted from the sender's latest message in the batch:
 
   | Last message | Wait |
@@ -86,7 +86,7 @@ a question.
 - **No answer, no action:** an ask lapses after 10 minutes. An @mention in the meantime cancels it,
   so nothing is sent twice; the worker reads the whole thread anyway.
 - **Yes** sends the messages to the sender's worker like a tagged request (allow-list and pairing
-  checked again). Standalone workers don't have this yet.
+  checked again).
 
 ## What the agent receives
 
@@ -245,8 +245,8 @@ Always on in relay mode, with no switch (`src/relay/redact.ts`).
   whenever they're text, judged by the bytes alone: valid UTF-8 with no NUL byte, whatever the file
   is called (the worker sends every upload as `application/octet-stream`, so a name like `dump` or
   `x.sql` can't skip it). Text that isn't UTF-8 is left as it is.
-- **Not covered:** binary files (images, PDFs, videos) pass through as they are, files the worker
-  attaches to Jira don't go through the relay, and a standalone worker has no relay, so no masking.
+- **Not covered:** binary files (images, PDFs, videos) pass through as they are, and files the worker
+  attaches to Jira don't go through the relay.
 - **Tokens and keys, going out** (`src/shared/secrets.ts`): in what a worker posts (text, footer,
   buttons and their link URLs, a private-value ask's label) and uploads (name, title, text
   contents), GitHub, Slack, Anthropic and OpenAI tokens, AWS key IDs and private key blocks become
@@ -280,7 +280,7 @@ picked by what the relay offers (it says so in `hello`):
      can't save it, the button comes back. After confirming, the worker tells the agent the file
      path, never the value; if that fails, it says so in the thread.
   6. Limit: 3000 characters (Slack's). Longer values use T3's card.
-- **T3 card** (no form, standalone, or long values): the agent calls T3's `request_secret`. The value
+- **T3 card** (no form, or long values): the agent calls T3's `request_secret`. The value
   goes from the owner to their own machine and never touches Slack or the relay. Slack tags the
   owner with the card's label and a link to the T3 thread (which opens on the phone app too). T3
   doesn't count these cards as pending requests, so the worker spots them in the activity log.
@@ -411,7 +411,7 @@ anyway, set `RELAY_ALLOW_EXTERNAL=on` in the relay's `.env`.
   real broadcast, even inside code (checked 2026-11-30). The relay puts an invisible word joiner
   after the @ in those, and turns `<!here>`-style and user-group tokens into the same plain text,
   in message text, button labels and the private-value ask (`defuseBroadcasts` in
-  `src/slack/blocks.ts`; a standalone worker does the same). Plain `@group` handles weren't
+  `src/slack/blocks.ts`). Plain `@group` handles weren't
   checked: the test workspace has no user groups.
 - Every call is rebuilt from an explicit list of arguments per method. Nothing else the worker
   sends (`username`, `icon_url`, `blocks`, `as_user`…) is passed on. Buttons come only from a
@@ -857,10 +857,11 @@ CI runs its tests on Windows (`windows-tests.yml`) as well as Linux. The worker 
 
 ## Build order
 
-Each step keeps `pnpm test`, `pnpm typecheck` and standalone mode working.
+Each step kept `pnpm test` and `pnpm typecheck` passing, and standalone mode working (until it was
+removed in 0.46.0).
 
-1. ✅ **Worker seam.** `SlackTransport` (`src/slack/transport.ts`): Bolt in standalone mode, the
-   relay socket in relay mode; picked by `RELAY_URL`.
+1. ✅ **Worker seam.** `SlackTransport` (`src/slack/transport.ts`): Bolt in standalone mode (since
+   removed), the relay socket in relay mode; picked by `RELAY_URL`.
 2. ✅ **Simplify the worker.** The trigger rules and fixed prompt above; what's in "Dropped from
    the older bot" removed; the new name in user-facing text (now set in `src/brand.ts`).
 3. ✅ **Relay core.** Pairing, keys, hello, routing, the allow-listed calls. Tests cover the

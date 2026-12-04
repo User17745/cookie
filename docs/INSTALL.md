@@ -95,7 +95,7 @@ time it starts) it looks for a newer release of the same repo and, when there is
 for that version, with the repo, a link to its release notes and an **Install update** button.
 Pressing it installs exactly that version (never a later one you haven't seen), the same way the
 installer does, and says in the DM's thread how it went. Until your relay is updated (it needs
-protocol revision 5), and with a standalone worker, the DM has no button and names the command to run
+protocol revision 5), the DM has no button and names the command to run
 instead: the installer again (`node ~/.cookiebot/app/scripts/install.mjs`; the DM gives the full path),
 which installs the latest release, keeps your settings and restarts the worker. If `node` isn't
 found, use the installer's own Node as in [doctor](#somethings-not-working-doctor). After a relay

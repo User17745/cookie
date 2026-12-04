@@ -137,7 +137,7 @@ describe("the daily skills check", () => {
     expect(runner.calls).toEqual([]);
   });
 
-  test("a relay too old for the button (or no widgets, or standalone): the DM says which command installs it", async () => {
+  test("a relay too old for the button (or no widgets): the DM says which command installs it", async () => {
     installed("2.1.0");
     const { u, posts } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun("2.2.0").run, button: false });
     expect(await u.check()).toBe("notified");

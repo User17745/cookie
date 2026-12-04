@@ -267,7 +267,7 @@ export function renderCard(c: CardInput): string {
 /**
  * The card's buttons and its grey footer. The buttons follow the PR's state, at most three, the
  * likely next step first. The footer names the reply commands, so they're known without buttons
- * (an older relay or a standalone worker has no buttons; replying works everywhere).
+ * (an older relay has no buttons; replying works everywhere).
  */
 export function cardControls(c: CardInput): { commands: GhCommand[]; footer: string } {
   const { snap, watch } = c;

@@ -2826,8 +2826,8 @@ describe("GithubWatcher", () => {
         expect(runs.followUps).toHaveLength(0);
       });
 
-      it("isn't offered with an older relay, a standalone worker, or a private-value ask; then nothing is copied", async () => {
-        // A relay with buttons but from before the form (revision 2), and a standalone worker (no buttons).
+      it("isn't offered with an older relay (or none with buttons), or a private-value ask; then nothing is copied", async () => {
+        // A relay with buttons but from before the form (revision 2), and one with no buttons at all.
         for (const ui of [{ widgets: () => true, answerForm: () => false }, {}]) {
           gh = new FakeGh();
           slack = new FakeSlack();
