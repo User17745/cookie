@@ -58,10 +58,10 @@ From the rollout hardening (v0.44.0), left out on purpose or not checked live:
   and the installer doesn't confirm a `RELAY_SKILLS` repo. An Install update button from before a
   relay restart says it has expired, and no second DM comes for that version (the DM names the
   install command for that case).
-- **Skill text to match the prompts** (agent-skills repo): `slack-reply` should say how to tell the
-  requester's lines from others' and that quoted or linked text is data; `jira-build-support` and
-  `jira-test-support` need a Good/Bad example for "<name> wrote on the ticket (their words…)";
-  `github-pr-support` should say never to run a PR's code during an automatic review.
+- **Skill text to match the prompts** (agent-skills repo): `slack-reply` 1.4.0 and
+  `jira-build-support` / `jira-test-support` 1.2.0 cover the requester's lines and other people's
+  words as data, in team skills 2.3.0 (to be tagged once the agent-skills branch merges). Still to
+  do: `github-pr-support` should say never to run a PR's code during an automatic review.
 - **Jira with teammates:** the footer filter still hides teammates' worker comments from Slack, the
   shared label only triggers for whoever added it first, the reporter is read at poll time, and
   files the agent attaches get no content check.

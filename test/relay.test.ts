@@ -1910,6 +1910,30 @@ describe("relay", () => {
       expect(fresh.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5 · for Priya (U0000001)");
     });
 
+    it("a worker connected as it pairs (by code or by invite) reads labels with the member ID", async () => {
+      const T = "1700000000.000001";
+      const labelRead = async (w: ReturnType<typeof connect>, owner: string) => {
+        const { ts: posted } = (await relay.callFor(owner, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "done" })) as { ts: string };
+        slack.history = [
+          { ts: T, user: owner, text: "make it bigger" },
+          { ts: posted, user: BOT, bot_id: "B0BOT01", text: "done", blocks: slack.of("chat.postMessage").at(-1)!.args.blocks },
+        ];
+        const before = w.got.requests.length;
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: owner, text: `<@${BOT}> again`, ts: ts(), thread_ts: T });
+        await waitFor(() => w.got.requests.length === before + 1);
+        const res = (await w.client.call("conversations.replies", { channel: CHAN, ts: T })) as { messages: Array<{ blocks?: any }> };
+        return res.messages[1]!.blocks.at(-1).elements[0].text as string;
+      };
+      // Paired by code: the connection that showed the code is the one that goes on, at revision 6.
+      expect(await labelRead(await pairPriya(), PRIYA)).toBe("for Priya (U0000001)");
+      // Paired by invite, the same.
+      db.allow(BHANU);
+      const { token } = db.createInvite(BHANU, "admin");
+      const w = connect(KEY_B, undefined, token);
+      await waitFor(() => w.got.hello);
+      expect(await labelRead(w, BHANU)).toBe("for Bhanu (U0000002)");
+    });
+
     /** The footer line on the last message posted. */
     const lastFooter = () => slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1).elements[0].text as string;
 
@@ -2816,6 +2840,27 @@ describe("relay", () => {
       );
       expect(results.filter((r) => r === "ok")).toHaveLength(12);
       expect(slack.of("conversations.replies").map((c) => c.args.limit)).toEqual(Array(12).fill(200));
+    });
+
+    it("limit 0 on channel reads sent all at once still stops at the window's cap", async () => {
+      const { msg } = await asked();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.history"
+          ? { ok: true, messages: Array.from({ length: 50 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) }
+          : realCall(method, args);
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts, limit: 0 }))),
+      );
+      expect(results.filter((r) => r === "ok")).toHaveLength(3);
+      expect(results.filter((r) => r === "read_limit")).toHaveLength(7);
+    });
+
+    it("limit 0 on a linked message's replies asks Slack for the linked limit", async () => {
+      const LINKED = "1700000500.000100";
+      await asked({ text: `look at https://x.slack.com/archives/${SOLO}/p${LINKED.replace(".", "")}` });
+      await relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: LINKED, limit: 0 });
+      expect(slack.of("conversations.replies").at(-1)!.args.limit).toBe(51);
     });
 
     it("a DM, and a follow-up under a top-level message, read as before", async () => {

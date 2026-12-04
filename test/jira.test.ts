@@ -569,6 +569,19 @@ describe("JiraBridge", () => {
       expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
     });
 
+    it("stays when a finished result couldn't be posted because Jira is down, for the next reply to take", async () => {
+      const row = await handOver();
+      const comment = jira.comment.bind(jira);
+      jira.comment = async () => {
+        throw new Error("Jira is down");
+      };
+      await agentSays("t1", "run:1", `Fixed it.${result({ status: "done", job: "build" })}`);
+      expect(jira.deleted).toEqual([]);
+      // Still known, so the next reply that posts deletes it.
+      expect(store.jira("site-a").jiraState(`receipt:${row.id}`)).toBe(receiptIds()[0]);
+      jira.comment = comment;
+    });
+
     it("a receipt that can't be deleted stays, and the job carries on", async () => {
       const row = await handOver();
       jira.failDelete = true;

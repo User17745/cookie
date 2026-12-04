@@ -995,9 +995,10 @@ export class JiraBridge {
       else if (status === "done" && this.#j.jiraState(`sentBack:${row.id}`) === "1") extra.push(jiraLines.fixNotOnOpenPr);
     } catch (err) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
-      // A job that's over (not waiting on its questions) whose result couldn't go on the ticket (held
-      // back, or Jira down) leaves no receipt behind saying it's still being worked on.
-      if (status !== "needs_input") await this.#dropReceipt(row, key);
+      // A job that's over (not waiting on its questions) whose result was held back (it looked like
+      // it held a secret) leaves no receipt behind saying it's still being worked on. When Jira is
+      // down the receipt is kept: deleting it would fail too, and the next reply that posts takes it.
+      if (status !== "needs_input" && (err as Error)?.message === jiraLines.secretHeld) await this.#dropReceipt(row, key);
       return;
     }
     let tail = "";
