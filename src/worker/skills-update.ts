@@ -138,7 +138,7 @@ export class SkillsUpdater {
     const notes = releaseNotesUrl(this.#repo, latest);
     const button = this.#d.canOfferButton();
     const text = button
-      ? lines.skillsAvailable(installed, latest, this.#repo, notes)
+      ? lines.skillsAvailable(installed, latest, this.#repo, notes, this.#d.installCommand)
       : lines.skillsAvailableRun(installed, latest, this.#repo, notes, this.#d.installCommand);
     const widget: Widget | undefined = button
       ? { buttons: [{ action: "skills_install", label: lines.skillsInstallButton, ref: `skills:${latest}`, style: "primary" }] }

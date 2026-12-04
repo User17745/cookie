@@ -133,8 +133,9 @@ export const lines = {
   draftFollowUp: (who: string, label: string | null) =>
     `${who} the draft change${label ? ` (${label})` : ""} is still waiting here. Want me to finalize it (full checks, then a PR), or keep iterating?`,
   /** The daily skills check found a newer release; the Install update button is under it (src/worker/skills-update.ts). */
-  skillsAvailable: (from: string, to: string, repo: string, notes: string) =>
-    `Team skills ${to} is out (you have ${from}), from ${repo}. Have a look at the <${notes}|release notes>, then press Install update if you want it.`,
+  /** With the Install update button; the command too, since a button can expire and no second DM comes. */
+  skillsAvailable: (from: string, to: string, repo: string, notes: string, command: string) =>
+    `Team skills ${to} is out (you have ${from}), from ${repo}. Have a look at the <${notes}|release notes>, then press Install update if you want it. If the button has expired, run \`${command}\` on this machine.`,
   /** The same, when the relay can't show the button yet: the command that installs it. */
   skillsAvailableRun: (from: string, to: string, repo: string, notes: string, command: string) =>
     `Team skills ${to} is out (you have ${from}), from ${repo}. Have a look at the <${notes}|release notes>. To install it, run \`${command}\` on this machine.`,
@@ -257,6 +258,9 @@ export const relayLines = {
   paused: (reason?: string) =>
     `New requests are paused here for now${reason ? ` (${reason})` : ""}, so I haven't passed this on. Work already running carries on, and \`stop\` still works. Try again later.`,
   external: `This channel is shared with another organisation, so I haven't passed this on. Ask me in one of this workspace's own channels, or in a DM.`,
+  /** A sender whose Slack team isn't this workspace's (a guest from elsewhere, or on Enterprise Grid a sibling workspace). */
+  externalSender: (admin: string) =>
+    `You're in another Slack workspace or organisation, so I haven't passed this on. If you work here, ask <@${admin}> about it.`,
   homeOffline: `Your agent's machine is offline, so there's nothing to show yet. This tab fills in once it's back.`,
   linkPrompt: (key: string) => `You linked *${key}*. Hand it to your agent?`,
   linkBuild: "Build it",

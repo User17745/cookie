@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { request as httpRequest } from "node:http";
-import { adminServer, ADMIN_HEADER, GLOBAL_MAX_TRIES, LOCK_MS, MAX_LOCK_MS, MAX_TRIES, TRIES_FORGET_MS } from "../src/relay/admin.ts";
+import { adminServer, ADMIN_HEADER, GLOBAL_MAX_TRIES, LOCK_MS, LOCKS_FORGET_MS, MAX_LOCK_MS, MAX_TRIES, TRIES_FORGET_MS } from "../src/relay/admin.ts";
 import { relayLines } from "../src/copy/lines.ts";
 import {
   Relay,
@@ -688,6 +688,29 @@ describe("relay", () => {
       expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.9.9" })).status).toBe(200);
     });
 
+    it("the admin's own right sign-ins don't count toward the lock for everyone", async () => {
+      // Every try is counted before the password is checked; a right one is taken back. Without
+      // that, a few tabs or expired sessions in 15 minutes would lock everyone out.
+      // beforeEach signed in once; with these, one short of the limit for everyone.
+      for (let i = 0; i < GLOBAL_MAX_TRIES - 2; i++) expect((await signIn(PASSWORD)).status).toBe(200);
+      // A single typo then is just a wrong password, not a lock for everyone.
+      expect((await signIn("typo")).status).toBe(401);
+      expect(security.some((l) => l.includes("scope=everyone"))).toBe(false);
+    });
+
+    it("lock lengths drop back to a minute after a day with no tries", async () => {
+      const lockOnce = async () => {
+        for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
+        return (await (await signIn("last guess")).json()) as { retryInMs: number };
+      };
+      expect((await lockOnce()).retryInMs).toBe(LOCK_MS);
+      now += LOCK_MS + 1;
+      expect((await lockOnce()).retryInMs).toBe(2 * LOCK_MS);
+      // A day later (with no right sign-in in between), the doubling starts again.
+      now += LOCKS_FORGET_MS + 1;
+      expect((await lockOnce()).retryInMs).toBe(LOCK_MS);
+    });
+
     it("forgets wrong tries after a quiet spell", async () => {
       for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
       now += TRIES_FORGET_MS + 1;
@@ -864,6 +887,21 @@ describe("relay", () => {
   });
 
   describe("pairing", () => {
+    it("a code pairs only the key it was shown for: Confirm can't pair a different machine", () => {
+      db.allow(PRIYA);
+      const mine = hashKeyOf(KEY_A);
+      const other = hashKeyOf("b".repeat(43));
+      const { code } = db.createCode(mine);
+      // The confirmation showed KEY_A's machine: asked to pair another key with that code, nothing changes.
+      expect(db.redeem(code, PRIYA, other)).toEqual({ ok: false, reason: "unknown" });
+      expect(db.hasKey(PRIYA)).toBe(false);
+      expect(db.ownerOf(other)).toBeUndefined();
+      expect(db.peekCode(code)).toMatchObject({ ok: true, keyHash: mine });
+      // The key it was made for pairs.
+      expect(db.redeem(code, PRIYA, mine)).toMatchObject({ ok: true, keyHash: mine });
+      expect(db.ownerOf(mine)).toBe(PRIYA);
+    });
+
     it("links a key to the person who DMs its code, and says hello", async () => {
       const w = await pairPriya();
       expect(w.got.hello!.owner).toEqual({ id: PRIYA, name: "Priya" });
@@ -1162,6 +1200,29 @@ describe("relay", () => {
         await answerPair(DM_PRIYA, PRIYA);
         await waitFor(() => w.got.hello);
         expect(w.got.hello!.owner.id).toBe(PRIYA);
+      });
+
+      it("a code sent twice: Confirm on one retires the other, so its Cancel can't claim nothing was paired", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        const code = w.got.codes[0]!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        const first = pairAsk(DM_PRIYA);
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        const second = pairAsk(DM_PRIYA);
+        expect(second.confirm.value).not.toBe(first.confirm.value);
+        await relay.onWidgetClick({ actionId: first.confirm.action_id, value: first.confirm.value, userId: PRIYA, channel: DM_PRIYA });
+        await waitFor(() => w.got.hello);
+        // Both confirmations lost their buttons with the first answer.
+        const confirmed = slack.of("chat.update").filter((c) => c.args.channel === DM_PRIYA && c.args.text === relayLines.pairAskConfirmed);
+        expect(new Set(confirmed.map((c) => c.args.ts)).size).toBe(2);
+        // Before: this Cancel said "that machine isn't paired with you" while it stayed paired.
+        await relay.onWidgetClick({ actionId: second.cancel.action_id, value: second.cancel.value, userId: PRIYA, channel: DM_PRIYA });
+        expect(slack.of("chat.update").map((c) => c.args.text)).not.toContain(relayLines.pairAskCancelled(ADMIN));
+        expect(securityLog.some((l) => l.startsWith("security pair_cancelled"))).toBe(false);
+        expect(db.hasKey(PRIYA)).toBe(true);
+        expect(w.got.fatal).toBeNull();
       });
 
       it("Cancel kills the code: nothing is paired, and the machine that asked gets a new code", async () => {
@@ -1884,6 +1945,21 @@ describe("relay", () => {
       slack.realNames[BHANU] = " ** ";
       await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "hello" });
       expect(lastFooter()).toBe("for U0000002");
+    });
+
+    it("drops a footer part hiding a fake label behind zero-width characters or look-alike letters", async () => {
+      const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
+      // Before: these showed in Slack as "for Bhanu (U0000002)" / "for Bhanu", ahead of the real label.
+      await post("claude-opus-5-5 · f\u200bor Bhanu (U\u200b0000002)");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      await post("claude-opus-5-5 · f\u043er Bhanu");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      // Full-width letters read like plain ones too.
+      await post("\uff46\uff4f\uff52 Bhanu");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // Ordinary parts, accented Latin letters included, stay.
+      await post("claude-opus-5-5 · café build");
+      expect(lastFooter()).toBe("claude-opus-5-5 · café build · for Priya (U0000001)");
     });
 
     it("cleans the worker's footer: no second 'for' label, no personal details, mentions or line breaks", async () => {
@@ -2803,6 +2879,30 @@ describe("relay", () => {
       expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SECRET, latest: LINKED }))).toBe("not_in_channel");
     });
 
+    it("opens at most 10 pasted links per message, and keeps at most 200 grants per person", async () => {
+      const link = (n: number) => `https://x.slack.com/archives/${SOLO}/p${1700001000 + n}000100`;
+      const linkTs = (n: number) => `${1700001000 + n}.000100`;
+      const read = (n: number) => code(relay.callFor(PRIYA, "conversations.history", { channel: SOLO, latest: linkTs(n) }));
+      // Twelve links in one message: the first ten open, the rest don't.
+      const { w } = await asked({ text: `see ${Array.from({ length: 12 }, (_, i) => link(i)).join(" ")}` });
+      expect(await read(9)).toBe("ok");
+      expect(await read(10)).toBe("no_open_request");
+      expect(await read(11)).toBe("no_open_request");
+      // Many more requests, ten links each: the oldest grants go once there are 200.
+      for (let r = 1; r <= 21; r++) {
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          user: PRIYA,
+          text: `<@${BOT}> and ${Array.from({ length: 10 }, (_, i) => link(100 * r + i)).join(" ")}`,
+          ts: ts(),
+        });
+        await waitFor(() => w.got.requests.length === r + 1);
+      }
+      expect(await read(0)).toBe("no_open_request");
+      expect(await read(2109)).toBe("ok");
+    });
+
     it("lapses after 30 minutes, unless the worker reports the request still going there (up to a day)", async () => {
       const { w, msg } = await asked();
       now += READ_GRANT_MS;
@@ -2862,13 +2962,49 @@ describe("relay", () => {
       try {
         db.allow(PRIYA);
         await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0OTHER1", text: "hi", ts: ts() });
-        expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.external]);
+        // Before: told "This channel is shared with another organisation… ask me in a DM", in a DM.
+        expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.externalSender(ADMIN)]);
+        expect(relayLines.externalSender(ADMIN)).not.toMatch(/in a DM|shared/);
         // Logged, so a refusal never looks like a dead bot.
         expect(logs).toContain(`security request_refused user=${PRIYA} channel=${DM_PRIYA} reason="sender from another Slack team"`);
         // Their own team: on as usual (here, "not set up", since Priya has no worker).
         await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0HOME01", text: "hi", ts: ts() });
         await waitFor(() => slack.texts("chat.postEphemeral").length === 2);
-        expect(slack.texts("chat.postEphemeral")[1]).not.toBe(relayLines.external);
+        expect(slack.texts("chat.postEphemeral")[1]).not.toBe(relayLines.externalSender(ADMIN));
+      } finally {
+        await other.stop();
+      }
+    });
+
+    it("refuses a tag added by editing from a sender in another Slack team, even when Slack won't say whether the channel is shared", async () => {
+      const logs: string[] = [];
+      const other = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "g",
+        now: () => now,
+        log: (m) => logs.push(m),
+        teamId: "T0HOME01",
+      });
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.info" ? Promise.reject(Object.assign(new Error("fatal_error"), { data: { error: "fatal_error" } })) : realCall(method, args);
+      try {
+        db.allow(PRIYA);
+        // The outer event has no user_team: only the edited message inside it says which team.
+        await other.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "message_changed",
+          message: { user: PRIYA, user_team: "T0OTHER1", text: `<@${BOT}> also lint.`, ts: "1700000200.000002", edited: { user: PRIYA } },
+          previous_message: { user: PRIYA, user_team: "T0OTHER1", text: "also lint.", ts: "1700000200.000002" },
+          ts: ts(),
+        });
+        expect(logs).toContain(`security request_refused user=${PRIYA} channel=${CHAN} reason="sender from another Slack team"`);
+        expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.externalSender(ADMIN)]);
       } finally {
         await other.stop();
       }

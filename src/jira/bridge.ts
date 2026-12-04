@@ -351,6 +351,8 @@ export class JiraBridge {
         const row = this.#j.findByJira(ev.key);
         this.#j.setJiraState(`unwatched:${ev.key}`, "1");
         if (!row) return;
+        // Nobody works on it now: no receipt says otherwise.
+        for (const job of this.#j.jiraJobs(ev.key)) await this.#dropReceipt(job, ev.key);
         await this.#stopAll(ev.key);
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unlabeled(ev.key, config.trigger));
         await this.#retireAll(ev.key);
@@ -945,6 +947,9 @@ export class JiraBridge {
     const status = info.result?.status;
     // The turn has ended, so any earlier round of questions is over; a new one opens below, if any.
     if (key) await this.#closeAsk(row.id);
+    // Stopped or failed with nothing for the ticket: the receipt goes, so teammates aren't told for
+    // a week that the ticket is still with this agent. (A retry starts a turn without one.)
+    if (key && !info.result && !info.auto) await this.#dropReceipt(row, key);
     // Automatic turns (the GitHub integration's review and CI fixes) stay off the ticket.
     if (!key || !info.result || info.auto || this.#unwatched(key)) return;
     // What goes on the ticket: replies to turns Jira started (and the job's first turn), answers to
@@ -990,6 +995,9 @@ export class JiraBridge {
       else if (status === "done" && this.#j.jiraState(`sentBack:${row.id}`) === "1") extra.push(jiraLines.fixNotOnOpenPr);
     } catch (err) {
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
+      // A job that's over (not waiting on its questions) whose result couldn't go on the ticket (held
+      // back, or Jira down) leaves no receipt behind saying it's still being worked on.
+      if (status !== "needs_input") await this.#dropReceipt(row, key);
       return;
     }
     let tail = "";

@@ -168,6 +168,12 @@ const NAME_TTL_MS = 60 * 60_000;
 const FOOTER_MAX = 200;
 /** A footer part that says "for …", which could pass for the relay's label: dropped. */
 const LOOKS_LIKE_LABEL = /(?:^|[^\p{L}\p{N}])for(?![\p{L}\p{N}])/iu;
+/**
+ * What a footer part may not hold, since it could hide a fake label from the checks above: an
+ * invisible format character (zero-width space or joiner, direction marks), or a letter from
+ * another script that can look like a Latin one (Cyrillic "о" in "fоr").
+ */
+const DISGUISE = /[\p{Cf}]|(?![\p{Script=Latin}])\p{L}/u;
 /** Something shaped like a Slack member ID, which only the relay's label may show. */
 const MEMBER_ID = /(?<![A-Za-z0-9])[UW][A-Z0-9]{6,}(?![A-Za-z0-9])/;
 /** Message subtypes that are a new post (not an edit, deletion or join), from a person or an app. */
@@ -189,6 +195,8 @@ const TS = /^\d{10}\.\d{6}$/;
 const ownDm = (channel: string) => channel.startsWith("D");
 const PAIR = /^\s*pair\s+(\d{4}-\d{4})\s*$/i;
 const UNPAIR = /^\s*unpair\s*$/i;
+/** Why #fromOutside refuses a sender whose Slack team isn't this workspace's. */
+const SENDER_OUTSIDE = "sender from another Slack team";
 /** The worker's own stop words (src/worker/worker.ts): these pass a pause. */
 const STOP_WORD = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
 
@@ -245,7 +253,8 @@ function plainName(name: string): string {
  * Each " · " part is kept on one line, with mentions removed, and its text and link labels masked
  * like message text (link targets are left alone: a long number in a URL isn't a phone number).
  * A part whose visible text says "for …" or shows a member ID is dropped, so it can't pass for a
- * second owner label. Parts past FOOTER_MAX characters are left off whole (cutting one could
+ * second owner label; so is one with invisible characters or letters from a non-Latin script,
+ * which could disguise either. Parts past FOOTER_MAX characters are left off whole (cutting one could
  * break a link).
  */
 function cleanFooter(footer: string): string {
@@ -255,9 +264,13 @@ function cleanFooter(footer: string): string {
       .replace(/<@[UW][A-Z0-9]+(?:\|[^>]*)?>/g, "")
       .replace(/\s+/g, " ")
       .trim();
-    // What Slack shows: a link's label, or its target when it has none.
-    const visible = one.replace(/<[^|>]*\|([^>]*)>/g, "$1").replace(/<([^>]*)>/g, "$1");
-    if (!visible || LOOKS_LIKE_LABEL.test(visible) || MEMBER_ID.test(visible)) continue;
+    // What Slack shows: a link's label, or its target when it has none. Compared in NFKC form, so
+    // full-width or styled letters ("ｆｏｒ") read as the plain ones they look like.
+    const visible = one
+      .replace(/<[^|>]*\|([^>]*)>/g, "$1")
+      .replace(/<([^>]*)>/g, "$1")
+      .normalize("NFKC");
+    if (!visible || DISGUISE.test(visible) || LOOKS_LIKE_LABEL.test(visible) || MEMBER_ID.test(visible)) continue;
     const part = defuseBroadcasts(
       one.replace(/<(?!mailto:|tel:)([^|>]+)\|([^>]*)>|[^<]+|</gi, (m, target?: string, label?: string) =>
         target === undefined ? redactText(m) : `<${target}|${redactText(label ?? "")}>`,
@@ -1062,7 +1075,7 @@ export class Relay {
     if (this.#o.allowExternal) return null;
     const raw = (event.subtype === "message_changed" && event.message && typeof event.message === "object" ? event.message : event) as Record<string, unknown>;
     const team = raw.user_team;
-    if (this.#o.teamId && typeof team === "string" && team && team !== this.#o.teamId) return "sender from another Slack team";
+    if (this.#o.teamId && typeof team === "string" && team && team !== this.#o.teamId) return SENDER_OUTSIDE;
     if (m.channel_type === "im") return null;
     const shared = await this.#isExternal(m.channel).catch((err) => {
       this.#o.log("couldn't tell whether a channel is shared outside the workspace", slackErrorCode(err) ?? err);
@@ -1212,7 +1225,11 @@ export class Relay {
     const outside = await this.#fromOutside(event, m);
     if (outside) {
       this.#o.log(securityLine("request_refused", { user: m.user ?? "", channel: m.channel, reason: outside }));
-      if (d.kind === "collect") await this.#noticeOnce(m.user!, "external", m, relayLines.external);
+      if (d.kind === "collect") {
+        // Said for what's really outside: the sender's team, or the channel (a DM never is).
+        const sender = outside === SENDER_OUTSIDE;
+        await this.#noticeOnce(m.user!, sender ? "external-sender" : "external", m, sender ? relayLines.externalSender(this.#o.adminId) : relayLines.external);
+      }
       return;
     }
     // A tag settles it: untagged messages waiting to be asked about, or an open ask, are dropped.
@@ -1834,9 +1851,18 @@ export class Relay {
   async #onPairAnswer(action: RelayAction, id: string, user: string, c: { userId: string; channel?: string; triggerId?: string }): Promise<void> {
     const ask = this.#pairAsks.get(id);
     if (!ask || ask.user !== user) return this.#widgetNotice(c.userId, c.channel, c.triggerId, relayLines.pairAskExpired);
-    // Taken before anything is awaited, so a double click can't act twice.
+    // Taken before anything is awaited, so a double click can't act twice. Any other confirmation
+    // for the same code (the code DMed twice) goes with it: only one answer counts, so a Cancel on
+    // the other can't say "not paired" about a machine this Confirm just paired.
     this.#pairAsks.delete(id);
-    if (ask.expiresAt < this.#o.now()) return this.#settlePairAsk(ask, relayLines.pairAskExpired);
+    const all = [ask];
+    for (const [other, a] of this.#pairAsks)
+      if (a.code === ask.code) {
+        this.#pairAsks.delete(other);
+        all.push(a);
+      }
+    const settle = async (text: string) => void (await Promise.all(all.map((a) => this.#settlePairAsk(a, text))));
+    if (ask.expiresAt < this.#o.now()) return settle(relayLines.pairAskExpired);
     const peer = this.#codePeers.get(ask.keyHash);
     const ip = peer?.ip ?? "unknown";
     if (action === "pair_cancel") {
@@ -1844,19 +1870,19 @@ export class Relay {
       // The machine that asked stops waiting on that code; if it tries again, it gets a new one.
       this.#pairing.get(ask.keyHash)?.close(CLOSE.unpaired, "pairing cancelled");
       this.#o.log(securityLine("pair_cancelled", { user, ip }));
-      return this.#settlePairAsk(ask, relayLines.pairAskCancelled(this.#o.adminId));
+      return settle(relayLines.pairAskCancelled(this.#o.adminId));
     }
     // Checked again: the admin may have revoked them since they sent the code.
     if (!this.#o.db.isAllowed(user)) {
       this.#o.log(securityLine("pair_refused", { user, reason: "not allowed" }));
-      return this.#settlePairAsk(ask, relayLines.notAllowed(this.#o.adminId));
+      return settle(relayLines.notAllowed(this.#o.adminId));
     }
     const r = this.#o.db.redeem(ask.code, user, ask.keyHash);
     if (!r.ok) {
       this.#o.log(securityLine("pair_refused", { user, reason: `${r.reason} code` }));
-      return this.#settlePairAsk(ask, relayLines.badCode);
+      return settle(relayLines.badCode);
     }
-    await this.#settlePairAsk(ask, relayLines.pairAskConfirmed);
+    await settle(relayLines.pairAskConfirmed);
     const ws = this.#pairing.get(r.keyHash);
     this.#pairing.delete(r.keyHash);
     if (ws && ws.readyState === WebSocket.OPEN) this.#pairingDone.get(ws)?.();

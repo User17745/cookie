@@ -116,6 +116,9 @@ describe("the daily skills check", () => {
     expect(posts[0]!.text).toContain("Team skills 2.2.0 is out (you have 2.1.0), from User17745/skill-issue");
     expect(posts[0]!.text).toContain("<https://github.com/User17745/skill-issue/releases/tag/v2.2.0|release notes>");
     expect(posts[0]!.widget).toEqual({ buttons: [{ action: "skills_install", label: "Install update", ref: "skills:2.2.0", style: "primary" }] });
+    // Buttons expire (a relay restart, or two weeks) and no second DM comes for this version: the
+    // DM names the command too. Before: an expired press only said to reply `approve` or `test`.
+    expect(posts[0]!.text).toContain("If the button has expired, run `node /app/scripts/install.mjs` on this machine.");
     expect(posts[0]!.thread).toBeUndefined();
   });
 
@@ -323,6 +326,24 @@ describe("the Install update button", () => {
     expect(await u.install("skills:2.2.0", thread)).toBe("updated");
     // The API's own download link (fakeFetch serves it from example.test), not a guessed one.
     expect(gh.calls).toEqual(["https://example.test/skill-issue-2.2.0.tar.gz"]);
+  });
+
+  test("an older DM's button installs its own version, not the file saved for a newer DM", async () => {
+    installed("2.1.0");
+    let latest = "2.2.0";
+    const calls: string[] = [];
+    const fetch = (async (url: string) => {
+      calls.push(String(url));
+      return fakeFetch(latest).fetch(url);
+    }) as typeof globalThis.fetch;
+    const { u } = updater({ fetch, run: fakeRun("2.2.0").run });
+    expect(await u.check()).toBe("notified");
+    latest = "2.3.0";
+    expect(await u.check()).toBe("notified");
+    calls.length = 0;
+    // The 2.2.0 DM's button is still in Slack. It must fetch 2.2.0, never 2.3.0's saved file.
+    expect(await u.install("skills:2.2.0", thread)).toBe("updated");
+    expect(calls).toEqual([releaseAsset("User17745/skill-issue", "2.2.0").browser_download_url]);
   });
 
   test("the installer says it worked but the version didn't move: treated as a failure", async () => {

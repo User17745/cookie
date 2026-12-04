@@ -3,9 +3,12 @@
 // `pnpm relay backup` copies it on demand. See docs/RELAY.md, "Backups".
 //
 // Each copy is a whole, consistent database (SQLite's VACUUM INTO, which includes rows still in the
-// write-ahead log), written under a temporary name and renamed when complete, so a folder never
-// holds half a backup. Only the newest `keep` copies stay; other files in the folder are never touched.
-import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+// write-ahead log), written under a temporary name of its own (owner-only from the start) and
+// renamed when complete, so a folder never holds half a backup. Only the newest `keep` copies stay;
+// other files in the folder are never touched, except partial copies an hour old (a backup killed
+// mid-write), which are removed.
+import { randomBytes } from "node:crypto";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { expandHome } from "../config.ts";
 import type { RelayDb } from "./db.ts";
@@ -30,6 +33,11 @@ export function backupSettings(env: NodeJS.ProcessEnv, relayHome: string): { dai
     keep: keep >= 1 ? keep : DEFAULT_BACKUP_KEEP,
   };
 }
+
+/** A partial copy, while a backup is written (its backup's name, then a unique part). */
+const PARTIAL = /^relay-.*\.partial$/;
+/** A partial copy this old is left over from a backup that was killed, not one in progress. */
+const STALE_PARTIAL_MS = 3600_000;
 
 /** A backup's file name:`relay-2026-12-04T09-30-00Z.db` (no colons, which Windows refuses). */
 const NAME = /^relay-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})Z\.db$/;
@@ -66,10 +74,13 @@ export function backupDue(dir: string, now: number): boolean {
  */
 export function backupNow(o: { db: RelayDb; dir: string; keep: number; now: number }): { file: string; removed: string[] } {
   mkdirSync(o.dir, { recursive: true, mode: 0o700 });
+  removeStalePartials(o.dir);
   const file = path.join(o.dir, backupName(o.now));
-  const partial = `${file}.partial`;
-  // VACUUM INTO refuses a file that exists: clear one a crash left behind.
-  rmSync(partial, { force: true });
+  // Unique, so two backups in the same second (`pnpm relay backup` during the daily check) don't
+  // share one. Created empty and owner-only first ("wx": never someone else's file), which VACUUM
+  // INTO accepts: the copy is never readable by others, even while it's written.
+  const partial = `${file}.${process.pid}-${randomBytes(4).toString("hex")}.partial`;
+  closeSync(openSync(partial, "wx", 0o600));
   try {
     o.db.backupTo(partial);
     // It holds key hashes and member IDs: readable only by the relay's user.
@@ -84,6 +95,18 @@ export function backupNow(o: { db: RelayDb; dir: string; keep: number; now: numb
   const removed = all.slice(0, Math.max(0, all.length - keep));
   for (const n of removed) rmSync(path.join(o.dir, n), { force: true });
   return { file, removed };
+}
+
+/** Removes partial copies an hour old or more in `dir`: left by a backup that was killed mid-write. */
+function removeStalePartials(dir: string): void {
+  for (const n of readdirSync(dir).filter((x) => PARTIAL.test(x))) {
+    const p = path.join(dir, n);
+    try {
+      if (Date.now() - statSync(p).mtimeMs >= STALE_PARTIAL_MS) rmSync(p, { force: true });
+    } catch {
+      // Gone already (another backup cleared it).
+    }
+  }
 }
 
 /**

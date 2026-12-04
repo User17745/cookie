@@ -1,7 +1,7 @@
 // relay.db backups (src/relay/backup.ts): a consistent copy that includes rows still in the
 // write-ahead log, rotation that keeps the newest N and nothing else, and the daily schedule.
 import { DatabaseSync } from "node:sqlite";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -105,6 +105,30 @@ describe("relay.db backups", () => {
     expect(() => backupNow({ db: live, dir: out, keep: 3, now: T0 + 3 * DAY })).toThrow();
     expect(listBackups(out)).toHaveLength(3);
     expect(readdirSync(out).some((n) => n.endsWith(".partial"))).toBe(false);
+  });
+
+  it("clears a partial copy a killed backup left behind, and never collides with one in progress", () => {
+    const dir = tmp();
+    const live = db(path.join(dir, "relay.db"));
+    const out = path.join(dir, "backups");
+    backupNow({ db: live, dir: out, keep: 3, now: T0 });
+    // A backup killed mid-write an hour ago (its partial copy holds key hashes and member IDs), and
+    // one another process is writing right now.
+    const stale = path.join(out, `${backupName(T0)}.123-abcd.partial`);
+    const busy = path.join(out, `${backupName(T0 + DAY)}.456-ef01.partial`);
+    writeFileSync(stale, "half a database");
+    writeFileSync(busy, "being written");
+    const hourAgo = new Date(Date.now() - 2 * 3600_000);
+    utimesSync(stale, hourAgo, hourAgo);
+    // Before: only a partial with this backup's own name was removed, so the old one stayed for good.
+    backupNow({ db: live, dir: out, keep: 3, now: T0 + DAY });
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(busy)).toBe(true);
+    // Two backups in the same second (`pnpm relay backup` during the daily check) both work.
+    backupNow({ db: live, dir: out, keep: 3, now: T0 + 2 * DAY });
+    backupNow({ db: live, dir: out, keep: 3, now: T0 + 2 * DAY });
+    expect(listBackups(out)).toEqual([0, 1, 2].map((i) => backupName(T0 + i * DAY)));
+    if (process.platform !== "win32") expect(statSync(path.join(out, backupName(T0 + 2 * DAY))).mode & 0o777).toBe(0o600);
   });
 
   it("is due when there's no backup or the newest is a day old", () => {

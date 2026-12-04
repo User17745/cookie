@@ -46,7 +46,7 @@ export const MAX_LOCK_MS = 15 * 60_000;
 export const GLOBAL_MAX_TRIES = 20;
 /** Wrong tries are forgotten after this long with none; locks (for the doubling) after a quiet day. */
 export const TRIES_FORGET_MS = 15 * 60_000;
-const LOCKS_FORGET_MS = 24 * 3600_000;
+export const LOCKS_FORGET_MS = 24 * 3600_000;
 /** Addresses tracked at once; the oldest is dropped beyond this (the global count still holds). */
 const MAX_SOURCES = 1000;
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);

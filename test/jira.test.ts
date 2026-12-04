@@ -543,6 +543,32 @@ describe("JiraBridge", () => {
       expect(jira.deleted).toHaveLength(1);
     });
 
+    it("goes when the turn is stopped (or fails) with nothing for the ticket", async () => {
+      // Before: each of these left the receipt, so teammates were told for a week that the ticket
+      // was still with this agent.
+      const row = await handOver();
+      const [first] = receiptIds();
+      await sup.stop(store.get(row.id)!);
+      expect(jira.deleted).toEqual([{ key: "BUG-1", id: first }]);
+    });
+
+    it("goes when the owner takes the label off", async () => {
+      await handOver();
+      const [receipt] = receiptIds();
+      now += 60_000;
+      jira.label("BUG-1", OWNER, false);
+      await bridge.poll();
+      expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
+    });
+
+    it("goes when the finished result is held back (it looks like it holds a secret)", async () => {
+      await handOver();
+      const [receipt] = receiptIds();
+      await agentSays("t1", "run:1", `Done, token ghp_${"a1B2".repeat(9)}.${result({ status: "done", job: "build" })}`);
+      expect(slack.posts.some((p) => p.text.includes(jiraLines.secretHeld))).toBe(true);
+      expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
+    });
+
     it("a receipt that can't be deleted stays, and the job carries on", async () => {
       const row = await handOver();
       jira.failDelete = true;
@@ -783,6 +809,37 @@ describe("JiraBridge", () => {
       expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("done");
       expect(t3.started).toHaveLength(2);
       expect(slack.posts.filter((p) => p.text.includes("already with"))).toHaveLength(1);
+    });
+
+    it("an older Start anyway, replaced by a newer offer, starts nothing", async () => {
+      widgetsOn = true;
+      theirs(jiraLines.receipt(undefined));
+      now += 1_000;
+      jira.label("BUG-1", OWNER);
+      await bridge.poll();
+      // A newer offer with another instruction (seq 2), while the first button is still on screen.
+      expect(await bridge.startFromSlack("take BUG-1: only the copy", { channel: "D0OWNER1", threadTs: "1.0" })).toBe(true);
+      expect(slack.withWidget()!.widget!.buttons![0]!.ref).toBe("anyway:BUG-1:2");
+      await bridge.onAction({ action: "jira_take", ref: "anyway:BUG-1:1" });
+      expect(t3.started).toEqual([]);
+      expect(slack.last()).toBe(jiraLines.staleAnyway);
+      // The current one starts the job with the instruction it showed.
+      await bridge.onAction({ action: "jira_take", ref: "anyway:BUG-1:2" });
+      expect(t3.started).toHaveLength(1);
+      expect(t3.started[0]!.prompt).toContain("only the copy");
+    });
+
+    it("Start anyway after the job was started another way starts nothing", async () => {
+      widgetsOn = true;
+      theirs(jiraLines.receipt(undefined));
+      now += 1_000;
+      jira.label("BUG-1", OWNER);
+      await bridge.poll();
+      await bridge.startJob({ issue: await jira.issue("BUG-1"), instruction: "", via: "Slack" });
+      expect(t3.started).toHaveLength(1);
+      await bridge.onAction({ action: "jira_take", ref: "anyway:BUG-1:1" });
+      expect(t3.started).toHaveLength(1);
+      expect(slack.last()).toBe(jiraLines.staleAnyway);
     });
 
     it("Start anyway that can't start keeps its button, to try again", async () => {
