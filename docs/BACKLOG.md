@@ -13,7 +13,6 @@ any of them would be re-implemented, not ported, because of its licence.
 - **Daily digest.** Jira and GitHub should share one summary, not have one each (see `JIRA.md`,
   "Not in this version").
 - **Soft limits.** Not specified yet; Switch has them.
-- **Masking text files** that come in as attachments, not only message text.
 - **Pairing confirmation.** Not specified yet; Switch has it.
 - **T3 approvals and interrupt** from Slack. These are blocked until the `t3` CLI supports them.
 

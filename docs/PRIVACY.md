@@ -2,11 +2,32 @@
 
 Everything Cookie stores, where it lives, how long it stays, and whether personal details in it are
 masked. Read this before onboarding a team. Masking means email addresses, phone numbers, card,
-Aadhaar and PAN numbers are replaced with `[email]`, `[phone]` and so on (`src/relay/redact.ts`,
-relay mode only). "Not masked" means kept as it arrived.
+Aadhaar and PAN numbers are replaced with `[email]`, `[phone]` and so on (`src/relay/redact.ts`).
+Slack and Jira text is masked in relay mode only; what Cookie posts to GitHub is masked in both
+modes. "Not masked" means kept as it arrived.
 
 Cookie sends nothing to any service of its own: no telemetry, no analytics. It talks only to Slack
 (through the relay), to the owner's own T3 Code, and to Jira and GitHub through the owner's own CLIs.
+The owner's agent, though, sends what it works on to its model provider: see "Sent to Anthropic".
+
+## Sent to Anthropic
+
+Each request runs in the requester's own agent (Claude Code in T3 Code), signed in with their own
+seat. Whatever the agent reads goes to Anthropic with its prompts, under that seat:
+
+- **Colleagues' messages.** The Slack conversation around a request: messages from everyone in
+  the channel or thread, not only the person who asked, with each author's display name and Slack
+  member ID. Names and IDs aren't masked; emails, phone numbers and the like are (relay mode).
+- **Files.** Attachments and recent files in the conversation, and anything the agent makes and
+  opens. Text files are masked on the way in (relay mode); images and PDFs aren't.
+- **Jira and GitHub text** the agent fetches itself with the `jira` and `gh` CLIs: tickets,
+  comments, attachments, issues, PRs and code. Not masked (AGENTS.md, principle 8).
+- **What it reads on the machine:** the workspace, repos, command output.
+
+How long Anthropic keeps it follows that seat's settings (for a team plan, what the organisation's
+admin has set). Copies also stay on the requester's machine: Claude Code's session transcripts in
+`~/.claude/projects/`, and the T3 thread (see "In T3 Code"). Nobody in the channel is told when
+their messages go to someone's agent; tell your team before you add the bot to shared channels.
 
 ## On the relay host
 
@@ -54,8 +75,8 @@ codes. No message text.
 
 | Folder | Holds | Masked? | Kept |
 | --- | --- | --- | --- |
-| `inbox/` | Files downloaded from Slack for the agent (attachments, recent files in the conversation) | **Not masked**: files pass through as they are | Until `--cleanup` (see INSTALL.md) |
-| `runs/<request>/` | What the agent made: screenshots, reports | As the agent wrote them | Until `--cleanup` |
+| `inbox/` | Files downloaded from Slack for the agent (attachments, recent files in the conversation) | Relay mode: file names, snippets and text files masked; images, PDFs and other binary files **not masked**. Standalone: not masked | Until `--cleanup` (see INSTALL.md) |
+| `runs/<request>/` | What the agent made: screenshots, reports | As the agent wrote them (masked only in the copy posted to Slack, see below) | Until `--cleanup` |
 | `secrets/` | Values entered in the private form, one file each, readable only by the owner | Real values, by design | Deleted after a day |
 
 **Other files** in the worker's home: `key` (the relay key, mode 600), `t3-read.json` (a read-only
@@ -73,10 +94,15 @@ masked in relay mode) and everything the agent did and wrote. Cookie never delet
 
 ## Not masked (known and accepted)
 
-- **Files.** Screenshots, PDFs and logs from Slack reach the agent as they are.
+- **Binary files.** Images, PDFs, videos and other files that aren't text reach the agent as they
+  are, and go out to Slack as they are. Text files (txt, md, csv, tsv, json, log, yaml, xml, html,
+  Slack snippets, or a text content type) are masked both ways in relay mode, unless they aren't
+  UTF-8. Masking can change a number in a CSV or JSON file to `[phone]`.
 - **What the agent fetches itself.** It reads Jira tickets with the `jira` CLI and GitHub with `gh`,
-  under the owner's own logins; that text isn't masked (AGENTS.md, principle 8). Anything Cookie
-  posts back to Slack is masked again on the way out.
+  under the owner's own logins; that text isn't masked (AGENTS.md, principle 8).
+- **What goes back out.** Messages Cookie posts to Slack, and the names and titles of files it
+  uploads, are masked on the way out, and so are text files; images and PDFs aren't. Files attached
+  to a Jira ticket go straight from the worker with the `jira` CLI, so they aren't masked at all.
 - **Which Jira tickets the worker reads.** Since v0.30.0, with no `JIRA_PROFILE` or `JIRA_PROJECTS`,
   the worker searches every site the owner's `jira` CLI is signed in to, across every project their
   login can see, for tickets updated lately that carry the trigger label or word or already have a
@@ -84,5 +110,6 @@ masked in relay mode) and everything the agent did and wrote. Cookie never delet
   `take KEY` and link prompts). Only the owner's own label or comment starts anything, and other
   comments only reach Slack for a ticket that already has a job. `JIRA_PROFILE` and `JIRA_PROJECTS`
   narrow this; `JIRA=off` stops it.
-- **Standalone mode.** No relay, so no masking anywhere.
+- **Standalone mode.** No relay, so Slack and Jira text and files aren't masked. What Cookie posts
+  to GitHub (replies, questions, answers) is masked in both modes.
 - **The relay host** sees every message it routes, in memory, before masking.

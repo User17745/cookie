@@ -168,13 +168,22 @@ Always on in relay mode, with no switch (`src/relay/redact.ts`).
 
 - **What's masked:** email addresses, phone numbers, payment card numbers (Luhn-checked), Aadhaar
   numbers (Verhoeff-checked) and PAN numbers become `[email]`, `[phone]`, `[card]`, `[aadhaar]`
-  and `[pan]`. Checksums keep ordinary numbers (order IDs, builds, timestamps) intact.
+  and `[pan]`. Phone numbers: anything with a `+` country code (`+44 20 7946 0958`,
+  `+1 (415) 555-0100`), North American numbers (`(415) 555-0100`, `415-555-0100`,
+  `415.555.0100`) and Indian mobiles (`98765 43210`, `091…`). Checksums, a card network's first
+  digit and the shapes above keep ordinary numbers (order IDs, builds, timestamps, versions, Slack
+  `ts` values, Jira keys, git SHAs) intact.
 - **Where:** in every request sent to a worker, in everything a worker reads through the relay
   (`conversations.history`, `conversations.replies`, `conversations.info`, pasted links), and in
-  everything it posts (`chat.postMessage`, `chat.update`). `users.info` is cut to name and bot
-  flag, so profile emails and phone numbers never leave the relay.
-- **Not covered:** files (screenshots, PDFs) pass through as they are, and a standalone worker has
-  no relay, so no masking.
+  everything it posts (`chat.postMessage`, `chat.update`). File names, titles and previews in
+  messages are masked too. `users.info` is cut to name and bot flag, so profile emails and phone
+  numbers never leave the relay.
+- **Files:** `/files/:id` masks Slack snippets and text files before the worker gets them, and
+  `/upload` masks a file's name and title always and its contents when it's a text file. Text
+  means a Slack snippet, a `txt`, `md`, `csv`, `tsv`, `json`, `log`, `yaml`, `xml` or `html` name,
+  or a text content type. Text that isn't UTF-8 is left as it is.
+- **Not covered:** binary files (images, PDFs, videos) pass through as they are, files the worker
+  attaches to Jira don't go through the relay, and a standalone worker has no relay, so no masking.
 - **When the agent needs a real value:** see "Private values" below.
 
 ## Private values

@@ -37,7 +37,8 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 - **No accidental @here:** an `@here`, `@channel`, `@everyone` or user-group mention in anything
   the bot posts is shown as text and notifies nobody.
 - **Personal details are masked:** emails, phone numbers, card, Aadhaar and PAN numbers are replaced
-  (e.g. `[email]`) before a request reaches anyone's agent, and in what it posts back. Files aren't masked.
+  (e.g. `[email]`) before a request reaches anyone's agent, and in what it posts back. Text files are
+  masked too; images and PDFs aren't.
   [PRIVACY.md](docs/PRIVACY.md) lists everything kept, where, for how long, and what isn't masked.
 - **Private values:** when the agent needs a real value (a key, a password), you get an **Enter it
   privately** button in the thread (experimental), or a private card in T3 Code.
