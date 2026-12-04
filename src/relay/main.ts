@@ -64,6 +64,11 @@ function inviteSettings(): { scriptBase: string; relayUrl: string; skills?: stri
   return { scriptBase: env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE, relayUrl, skills };
 }
 
+/** RELAY_ALLOW_EXTERNAL=on: take requests in channels shared with other organisations (off by default). */
+function allowExternal(): boolean {
+  return /^(on|true|1|yes)$/i.test(env.RELAY_ALLOW_EXTERNAL?.trim() ?? "");
+}
+
 async function start(): Promise<void> {
   const startedAt = Date.now();
   const adminId = need("RELAY_ADMIN_SLACK_ID");
@@ -86,6 +91,8 @@ async function start(): Promise<void> {
     slackConnected: () => slackUp,
     db,
     botUserId: auth.user_id ?? "",
+    teamId: auth.team_id ?? undefined,
+    allowExternal: allowExternal(),
     adminId,
     quietMs: Number(env.BURST_QUIET_MS) || 15_000,
     guideUrl: env.RELAY_GUIDE_URL?.trim() || "https://github.com/User17745/cookie/blob/main/docs/INSTALL.md",
@@ -255,6 +262,7 @@ function settings(port: number, adminPort: number, adminId: string): Array<{ key
     { key: "BOT_ICON_URL", value: opt("BOT_ICON_URL", "none") },
     { key: "BOT_EMOJI", value: opt("BOT_EMOJI", "cookie") },
     { key: "BURST_QUIET_MS", value: opt("BURST_QUIET_MS", "15000") },
+    { key: "RELAY_ALLOW_EXTERNAL", value: allowExternal() ? "on" : "off (default)" },
     { key: "Follow-up ask, private-value form, buttons", value: "on (set in relay.ts)" },
   ];
 }
