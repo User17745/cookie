@@ -43,6 +43,10 @@ From the install work (v0.37.0), on the back burner:
 
 These are left until one of them causes a real problem.
 
+**A PR card stuck in an unreachable channel** (v0.44.0). A `/cook` on a PR always starts a fresh DM
+conversation, so it no longer moves the PR's card away from a conversation whose channel the bot
+can't post in any more (left or archived). The card, pings and automatic fixes stay there.
+
 **Possible double handling** (#44). The design favours handling a request twice over losing it.
 
 - A crash part-way through a follow-up, `stop` or `retry` can handle it twice.

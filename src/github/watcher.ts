@@ -1199,11 +1199,6 @@ export class GithubWatcher implements SupervisorHooks {
     } catch (err) {
       this.#d.log("reading the owner's GitHub activity failed", err);
     }
-    const watched = new Map<string, string>();
-    for (const w of gstore.watches()) {
-      const pr = parsePrUrl(w.prUrl);
-      if (pr && (!w.state || w.state === "OPEN")) watched.set(`${pr.repo}#${pr.number}`.toLowerCase(), w.requestId);
-    }
     // The feed can lag by minutes: the comment lists of the repos the owner works in don't.
     const since = new Date(Math.max(Date.parse(start), now - COMMENT_LOOKBACK_MS)).toISOString();
     fresh.push(...(await this.#repoComments(viewer, since, now)));
@@ -1215,7 +1210,7 @@ export class GithubWatcher implements SupervisorHooks {
       if (!todo.has(key)) todo.set(key, c);
     }
     for (const [key, c] of todo) {
-      const wait = await this.#consider(key, c, viewer, now, watched);
+      const wait = await this.#consider(key, c, viewer, now);
       if (wait && !gstore.seen(key)) gstore.pend(key, c);
       else gstore.unpend(key);
     }
@@ -1259,13 +1254,15 @@ export class GithubWatcher implements SupervisorHooks {
   }
 
   /** Handles one comment of the owner's. True: not done yet, try it again next time. */
-  async #consider(key: string, c: GhComment, viewer: string, now: number, watched: Map<string, string>): Promise<boolean> {
+  async #consider(key: string, c: GhComment, viewer: string, now: number): Promise<boolean> {
     const { gh, gstore } = this.#d;
     if (gstore.seen(key) || c.authorType === "Bot" || c.author.toLowerCase() !== viewer.toLowerCase()) return false;
     const text = parseTrigger(c.body);
     if (text === null) return false;
     const target = `${c.repo}#${c.number}`.toLowerCase();
-    const requestId = gstore.linked(target) ?? watched.get(target);
+    // A /cook on a PR always starts a fresh conversation (and agent thread): a review is more reliable
+    // without the context of the work it reviews. On an issue it continues the one already there.
+    const requestId = c.onPr ? undefined : gstore.linked(target);
     // Edited by someone other than the owner (or GitHub won't say who): not a request. REST's
     // updated_at can't tell this (a comment in a submitted review is "updated" at submit time),
     // so GitHub is asked who edited it, only for comments that would trigger.
@@ -1366,9 +1363,6 @@ export class GithubWatcher implements SupervisorHooks {
   /** Starts the review of one requested PR. False: try again later. True: handled (or skipped). */
   async #autoReview(r: GhReviewRequest, viewer: string): Promise<boolean> {
     const { gh, gstore, runs, slack } = this.#d;
-    const target = `${r.repo}#${r.number}`.toLowerCase();
-    // Already a conversation about it (the owner's own /cook): theirs to drive.
-    if (gstore.linked(target)) return true;
     const pr = await gh.issue(r.repo, r.number);
     if (!pr.isPr || !pr.open || pr.author.toLowerCase() === viewer.toLowerCase()) return true;
     const ownerId = this.#d.ownerId();
@@ -1392,10 +1386,10 @@ export class GithubWatcher implements SupervisorHooks {
         messages: [`Review requested on ${r.repo}#${r.number}`],
         prompt: (ctx) => triggerPrompt({ url: pr.url, onPr: true, text: AUTO_REVIEW_ASK }, ctx),
         transcript: [],
-        // Tied before its turn starts, like a /cook: a later /cook on the PR continues this conversation.
+        // Tied before its turn starts, like a /cook. Always a fresh conversation, even when the PR has
+        // one; the PR's link stays with the conversation that watches it.
         onCreated: (row) => {
           handled();
-          gstore.link(target, row.id);
           gstore.setOrigin({ requestId: row.id, ...origin });
         },
       });
@@ -1422,7 +1416,14 @@ export class GithubWatcher implements SupervisorHooks {
         .catch(() => ""));
     if (prAuthor.toLowerCase() !== viewer.toLowerCase()) return;
     const prUrl = `https://github.com/${c.repo}/pull/${c.number}`;
+    // Another conversation (the one that opened it, or an earlier /cook) already watches it while it's
+    // open: one card is enough.
+    const other = this.#d.gstore
+      .watches()
+      .some((w) => w.requestId !== requestId && w.prUrl.toLowerCase() === prUrl.toLowerCase() && (!w.state || w.state === "OPEN"));
+    if (other) return;
     this.#d.gstore.addWatch(requestId, prUrl, true);
+    this.#d.gstore.link(`${c.repo}#${c.number}`.toLowerCase(), requestId);
     this.#d.gstore.updateWatch(requestId, { enrolled: 1 });
     // On the conversation too, so its merge or close is reported (and Jira hears it) like any other PR.
     const row = this.#d.store.get(requestId);
@@ -1484,7 +1485,6 @@ export class GithubWatcher implements SupervisorHooks {
       // line, the conversation is busy with it after the restart (the /cook waits), and its turn's end
       // marks it handled (afterReply).
       gstore.markSeen(`comment:${c.kind}:${c.id}`);
-      if (c.onPr && !gstore.watch(row.id)) await this.#enroll(row.id, c, viewer);
       this.#d.log(`/cook on ${c.url} continues ${row.id}`);
       return true;
     }
@@ -1516,7 +1516,9 @@ export class GithubWatcher implements SupervisorHooks {
         // Tied before its turn starts: a Slack reply in the new thread then joins it, not GitHub.
         onCreated: (r) => {
           handled();
-          gstore.link(`${c.repo}#${c.number}`.toLowerCase(), r.id);
+          // An issue's next /cook continues this conversation. A PR's link stays with the
+          // conversation that watches it (#enroll); every /cook on a PR is a fresh conversation.
+          if (!issue.isPr) gstore.link(`${c.repo}#${c.number}`.toLowerCase(), r.id);
           gstore.setOrigin({ requestId: r.id, ...started });
         },
       });

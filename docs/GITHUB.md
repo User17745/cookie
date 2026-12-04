@@ -92,16 +92,19 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    - **Your own PR that Cookie didn't open:** a `/cook` on it also turns on everything above for that
      PR: the card, AI findings, red CI, and the merged/closed message (Jira hears it too). What's already on it counts as seen; to have existing
      reviews handled, say so in the `/cook`.
-   - **An issue or PR that already has a conversation:** the `/cook` continues that conversation,
-     in the same Slack thread and the same agent thread.
+   - **A PR:** a `/cook` always starts a new conversation in your DM, with a fresh agent thread, even
+     when the PR already has one. Follow-up `/cook`s on it do too. This keeps a review from being
+     biased by the work it reviews. The PR's card stays with the conversation that watches it.
+   - **An issue that already has a conversation:** the `/cook` continues that conversation,
+     in the same Slack thread and the same agent thread. This is for issues only.
      - When the conversation is a DM, your comment is copied into the thread and so is the answer.
      - In a channel, only links are posted (to your comment, then to the answer on GitHub), because
        people there may not have access to the repo. That holds when the turn fails or asks you
        something too.
      - If the agent is busy, the turn runs as soon as it's free.
      - If that conversation's Slack thread can't be reached any more (you or the bot left the
-       channel, or it was archived), a new conversation starts in your DM instead, and the PR is
-       watched from there.
+       channel, or it was archived), a new conversation starts in your DM instead, and the issue
+       moves to it.
    - Anywhere else, a new conversation starts in your DM with Cookie. The prompt is a short ask with
      the link ("Can you please check this GitHub issue <link>?") and `For you:` with your comment; the agent reads the rest
      with `gh`. The `github-issue-support` skill has it check the issue is valid first, then fix it in
@@ -155,12 +158,13 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    - Like a `/cook`, it starts with a "working on it" comment on the PR (with the notice), which
      shows progress and then becomes the review.
    - Only new requests: the ones already in your notifications (or the search) when it's first
-     turned on are left alone. Each PR is reviewed once; after that, ask again with `/cook` (the same conversation
-     continues, and its answers have no notice).
+     turned on are left alone. Each PR is reviewed once; after that, ask again with `/cook` (it starts a
+     fresh conversation, and its answers have no notice).
    - If the worker stops after posting the DM heading but before the conversation is saved, the
      request is picked up again on the next start, so its DM heading (and "Working on it") can show
      twice.
-   - Skipped: your own PRs, closed or merged ones, and PRs that already have a conversation.
+   - Skipped: your own PRs, and closed or merged ones. A PR that already has a conversation gets a
+     fresh one for the review.
    - If the agent asks you something, or you write in its Slack thread while it runs, it carries on
      in Slack. The "working on it" comment says so, and nothing else goes on the PR until you
      `/cook` there.
