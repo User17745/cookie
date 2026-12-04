@@ -10,6 +10,7 @@ import { logRateLimits } from "../slack/transport.ts";
 import { expandHome, loadSettings } from "../config.ts";
 import { brand, relayHome } from "../brand.ts";
 import { adminServer } from "./admin.ts";
+import { splitCalls } from "./quota.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 // The relay's .env wins over the shell, so Slack tokens some other tool left there can't pick the app.
@@ -74,7 +75,14 @@ async function start(): Promise<void> {
   const adminId = need("RELAY_ADMIN_SLACK_ID");
   const invite = inviteSettings();
   const app = new bolt.App({ token: need("SLACK_BOT_TOKEN"), appToken: need("SLACK_APP_TOKEN"), socketMode: true, logLevel: bolt.LogLevel.INFO });
-  logRateLimits(app.client, (m) => log(m));
+  // Two clients over the same token: Bolt's (posts, edits, reactions, uploads, forms) and one for
+  // reads (src/relay/quota.ts). On a 429 a client pauses all its calls, so someone's agent paging a
+  // long channel no longer holds up everyone's replies. Keep the log level at INFO or above.
+  const clients = { posts: app.client, reads: new bolt.webApi.WebClient(need("SLACK_BOT_TOKEN"), { logLevel: bolt.LogLevel.INFO }) };
+  // The relay is made below (it needs auth.test's answer); 429s before then are only logged.
+  let relay: Relay | undefined;
+  for (const scope of ["posts", "reads"] as const)
+    logRateLimits(clients[scope], (m) => log(m), Date.now, { scope, onLimit: (method, sec) => relay?.rateLimited(scope, method, sec) });
   const auth = await app.client.auth.test();
   // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).
   if (auth.user && !env.BOT_HANDLE) env.BOT_HANDLE = auth.user;
@@ -86,7 +94,7 @@ async function start(): Promise<void> {
   const socket = (app as unknown as { receiver?: { client?: { on?: (e: string, f: () => void) => void } } }).receiver?.client;
   socket?.on?.("connected", () => (slackUp = true));
   for (const e of ["disconnected", "reconnecting"]) socket?.on?.(e, () => (slackUp = false));
-  const relay = new Relay({
+  relay = new Relay({
     log,
     slackConnected: () => slackUp,
     db,
@@ -101,7 +109,7 @@ async function start(): Promise<void> {
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
     signatureEmoji: env.BOT_EMOJI?.trim().replace(/^:|:$/g, "") || "cookie",
     slack: {
-      call: (method, args) => app.client.apiCall(method, args),
+      call: splitCalls(clients),
       upload: async ({ thread_ts, ...rest }) => {
         // Slack's types want thread_ts present only when posting into a thread.
         await app.client.files.uploadV2(thread_ts ? { ...rest, thread_ts } : rest);

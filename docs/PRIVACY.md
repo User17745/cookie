@@ -62,6 +62,8 @@ their messages go to someone's agent; tell your team before you add the bot to s
 | Whether a channel is shared with another organisation | No content | 10 minutes |
 | Each person's call budget: tokens left, times of refused calls | No content | Until the bucket is full again and an hour has passed with no refusal |
 | Slack event IDs (to drop repeats) | No content | 1 hour |
+| A status-line edit waiting to be merged into the next one (its text and buttons) | Masked when sent | Up to about 30 s, or until it's replaced |
+| Slack quota counts: calls per method, calls per person's worker, 429s (method, wait, when). Shown on the admin page | No content | 1 minute per method, 10 minutes per person, the latest 20 429s |
 
 **What a worker can read from Slack.** Only the conversation it was called into (a thread, or a
 channel's last 24 hours, at most 50 messages) and the messages its owner linked to, while that

@@ -503,6 +503,12 @@ SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds
   started and last changed, turns, and whether its status line is on hold. Workers on protocol 3 or
   older don't report, so they show none.
 - **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told).
+- **Slack quota:** calls in the last minute per method, with a bar against Slack's documented
+  limit for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar),
+  the latest 429s (method, client, wait), whether the reads or posts client is paused and for how
+  long, the top callers by worker calls in the last 10 minutes, and how many status-line edits were
+  merged (Slack calls saved), sent after waiting, or are waiting now. It's in memory: a restart
+  starts it again.
 - **Pauses**, with pause and resume; **Settings** from `.env` (tokens only as set or missing); and
   **Activity**: the audit log and the relay's latest 300 log lines.
 
@@ -617,12 +623,38 @@ connection drops (their 2 minutes start then), so a reconnect doesn't lose messa
 
 ## Rate limits
 
-Every worker's calls share one app's Slack quota. `conversations.history` is Tier 3 (about 50 a
-minute). That's fine for 5–6 people, and forwarding only the sender's own triggered messages keeps
-traffic low. Bolt's client already retries on `ratelimited`. While it waits it holds back every
-Slack call, so the log says when that starts (which call, how long) and when it ends
-(`logRateLimits` in `src/slack/transport.ts`); otherwise a long wait looks like a broken bot. At about 80 people the relay will
-probably need to cache history and members; that stays inside the relay, with no worker changes.
+Every worker's calls share one app's Slack quota. Slack limits each method on its own, by tier:
+`conversations.history`, `conversations.replies` and `chat.update` are Tier 3 (about 50 a minute).
+These figures are from Slack's docs, not measured here. Forwarding only the sender's own triggered
+messages keeps traffic low. The relay does three things so one person's burst doesn't stop Slack
+for everyone (`src/relay/quota.ts`):
+
+- **Two Slack clients.** On a 429, Bolt's client retries, and holds back every call through it for
+  the wait Slack asked for. The relay has one client for reads (history, replies, members, info,
+  `users.info`, `files.info`, permalinks) and one for everything else (posts, edits, deletes,
+  reactions, uploads, forms, the Home tab), picked by method. So someone's agent paging a long
+  channel can't pause replies. The log says when a wait starts (which call, which client, how long)
+  and when it ends (`logRateLimits` in `src/slack/transport.ts`).
+  - A post still needs to know the owner is in the channel. While the reads client is paused, a
+    post (or edit, delete, reaction) uses a member list up to 10 minutes old (2 minutes otherwise),
+    rather than wait. With no list, or the owner's name not yet known, it's refused as
+    `ratelimited`, which a worker tries again later. So during a pause, someone who just left a
+    channel can still post there for up to 10 minutes. Reads don't use the older list: they wait.
+    The admin page shows a person's member ID while their name can't be looked up.
+- **Merged status-line edits.** A `chat.update` with the same buttons as the last edit the relay
+  sent to that message is a status-line edit: only its text changes (a run's ⏳ timeline, a Jira or
+  PR card). It goes at most once every 30 s per message. Edits in between wait, and a newer one
+  replaces the waiting one, so only the latest text is sent. The worker's call is answered `ok` at
+  once. Past an overall budget of 40 `chat.update` calls a minute, status-line edits wait even when
+  their 30 s are up. Everything else goes at once: the first edit the relay sees for a message, an
+  edit with no buttons (a finished run's line), and one that adds, removes or changes buttons. Edits
+  to one message go one at a time, in order, so an older text can't land after the final one. A
+  waiting edit is sent on shutdown, and dropped when its message is deleted, the relay puts the run
+  on hold, or its owner is revoked or unpairs.
+- **A quota monitor:** the admin page's "Slack quota" section (see "Admin page").
+
+At about 80 people the relay will probably also need to cache history and members; that stays
+inside the relay, with no worker changes.
 
 **Per-owner budget** (`src/relay/budget.ts`). So that one machine stuck in a loop can't use up the
 team's quota, each owner's worker calls spend tokens from a bucket per kind of call, refilled at a

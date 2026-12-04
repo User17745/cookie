@@ -34,6 +34,7 @@ import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, 
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
+import { SlackQuota, StatusEdits, clientFor, type QuotaView, type SlackClientName } from "./quota.ts";
 
 /** The relay's Slack connection (Bolt's client in production, a fake in tests). */
 export interface RelaySlack {
@@ -120,6 +121,10 @@ export const SECRET_MAX_CHARS = 3000;
 /** Someone other than the bot is addressed: a user, a user group, @here, @channel or @everyone. */
 const ADDRESSES_OTHERS = (botUserId: string) => new RegExp(`<@(?!${botUserId}>)[UW][A-Z0-9]+>|<!(here|channel|everyone)\\b|<!subteam\\^`);
 const MEMBERS_TTL_MS = 2 * 60_000;
+/** The oldest member list used while Slack has the reads client paused (see #memberIds). */
+const STALE_MEMBERS_MS = 10 * 60_000;
+/** Slack's own error for a rate limit, which a worker treats as "try again later" (see retryable()). */
+const ratelimitedError = () => Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
 /** How long a worker is offline before its runs' status lines are marked on hold. */
 export const OFFLINE_HOLD_MS = 15 * 60_000;
 const SOLO_TTL_MS = 10 * 60_000;
@@ -296,10 +301,17 @@ export class Relay {
   #persona: { username?: string; icon_url?: string } | null;
   /** The bot's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
   #signatureEmoji: string | undefined;
+  /** Every Slack call the relay makes and Slack's 429s, for the admin page (src/relay/quota.ts). */
+  readonly #quota: SlackQuota;
+  /** Status-line edits waiting to be merged into the next one. */
+  readonly #edits: StatusEdits;
 
   constructor(opts: RelayOptions) {
+    const now = opts.now ?? Date.now;
+    const quota = new SlackQuota(now);
+    this.#quota = quota;
     this.#o = {
-      now: Date.now,
+      now,
       log: (m, e) => console.log(`[relay] ${m}`, e ?? ""),
       followUpAsk: true,
       secretForm: true,
@@ -308,7 +320,24 @@ export class Relay {
       slackConnected: () => true,
       invite: { scriptBase: DEFAULT_SCRIPT_BASE },
       ...opts,
+      // Every call is counted on its way out, whoever makes it.
+      slack: {
+        call: (method, args) => {
+          quota.called(method);
+          return opts.slack.call(method, args);
+        },
+        upload: (args) => {
+          quota.called("files.uploadV2");
+          return opts.slack.upload(args);
+        },
+        fetchFile: (url) => opts.slack.fetchFile(url),
+      },
     };
+    this.#edits = new StatusEdits({
+      now,
+      updatesLastMinute: () => quota.lastMinute("chat.update"),
+      onError: (key, err) => this.#o.log(`a merged status edit to ${key} failed`, slackErrorCode(err) ?? err),
+    });
     this.#kit = new WidgetKit(this.#o.now);
     this.#budget = new CallBudget(this.#o.now, opts.budgets);
     this.#events = new SeenEvents(this.#o.now);
@@ -337,6 +366,7 @@ export class Relay {
     server.on("request", (req, res) => void this.#onHttp(req, res));
     this.#timers.push(setInterval(() => this.#ping(), PING_MS));
     this.#timers.push(setInterval(() => void this.sweep(), 10_000));
+    this.#timers.push(setInterval(() => void this.#edits.flush(), 5_000));
   }
 
   /**
@@ -350,11 +380,11 @@ export class Relay {
     // Untagged messages are only ever asked about, never sent; on shutdown they're dropped.
     this.#maybe.discardAll();
     // A channel batch checks who's in the channel before it's sent, so it isn't sent yet: wait for it.
-    if (this.#delivering.size) {
-      let timer: NodeJS.Timeout | undefined;
-      await Promise.race([Promise.allSettled([...this.#delivering]), new Promise((r) => (timer = setTimeout(r, maxWaitMs)))]);
-      clearTimeout(timer);
-    }
+    // Status-line edits still waiting are sent too, so no line is left on an older text.
+    const sending = [...this.#delivering, this.#edits.flush(true)];
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([Promise.allSettled(sending), new Promise((r) => (timer = setTimeout(r, maxWaitMs)))]);
+    clearTimeout(timer);
     for (const c of this.#conns.values()) c.ws.close(1001);
     for (const ws of this.#pairing.values()) ws.close(1001);
     this.#wss.close();
@@ -404,8 +434,19 @@ export class Relay {
     return this.#budget.stats();
   }
 
-  /** A person's display name (cached), for the admin page. */
-  nameOf(user: string): Promise<string> {
+  /** Slack calls, 429s and merged status edits, for the admin page's "Slack quota". No text. */
+  quotaView(): QuotaView {
+    return this.#quota.view(this.#edits.stats());
+  }
+
+  /** Slack answered 429 on one of the relay's clients (main.ts reports it from Bolt's event). */
+  rateLimited(client: SlackClientName, method: string, retrySec: number): void {
+    this.#quota.rateLimited(client, method, retrySec);
+  }
+
+  /** A person's display name (cached), for the admin page. Their ID while Slack has reads paused, so the page doesn't hang. */
+  async nameOf(user: string): Promise<string> {
+    if (!this.#names.has(user) && this.#quota.paused("reads")) return user;
     return this.#name(user);
   }
 
@@ -428,6 +469,7 @@ export class Relay {
    */
   revoke(user: string, actor: string): void {
     this.#o.db.revoke(user, actor);
+    this.#edits.dropOwner(user);
     const conn = this.#conns.get(user);
     if (conn) {
       conn.closeWhy = "key revoked";
@@ -682,50 +724,32 @@ export class Relay {
 
   /** Checks a worker's call against its owner, then makes it. Public for tests. */
   async callFor(owner: string, method: string, args: unknown): Promise<unknown> {
+    this.#quota.calledFor(owner);
     // Over budget: refused as Slack would, so the worker tries again later (see budget.ts).
     if (!this.#budget.take(owner, method)) throw new PolicyError("ratelimited");
     if (method === "relay.askSecret") return this.#askSecret(owner, args);
     if (method === "relay.publishHome") return this.#publishHome(owner, args);
     if (method === "relay.watchLinks") return this.#watchLinks(owner, args);
+    // A post must not queue behind the reads client while Slack has it paused: the worker tries again.
+    if (clientFor(method) === "posts" && !this.#names.has(owner) && this.#quota.paused("reads")) throw new PolicyError("ratelimited");
     const name = await this.#name(owner);
     const vetted = await vetCall(method, args, {
       owner: { id: owner, name },
-      isMember: (channel) => this.isMember(owner, channel),
+      isMember: (channel) => this.isMember(owner, channel, clientFor(method) === "posts"),
       postOwner: (channel, ts) => this.#o.db.postOwner(channel, ts),
       reads: (channel) => this.#reads(owner, channel),
       isExternal: (channel) => this.#isExternal(channel),
     });
-    if (vetted.method === "chat.postMessage" || vetted.method === "chat.update") {
-      const { footer, widget, ...rest } = vetted.args;
-      // Buttons only when they're on; tokens are made fresh for each post or edit. An edit without a
-      // widget removes the buttons (that's how a worker retires them).
-      const controls = this.#o.widgets && widget ? this.#kit.blocks(owner, widget as Widget) : [];
-      // Personal details are masked on the way out too, so an agent can't post them to Slack, and
-      // an @here or @channel the agent copied from somewhere doesn't ping the whole channel.
-      rest.text = defuseBroadcasts(redactText(String(rest.text)));
-      // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
-      // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
-      const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
-      const foot = footerOf(typeof footer === "string" ? defuseBroadcasts(footer) : undefined, label);
-      let res;
-      let shown = controls;
-      try {
-        res = await this.#post(vetted.method, { ...rest, blocks: withWidget(withFooter(String(rest.text), foot), controls) });
-      } catch (err) {
-        // If Slack ever rejects a table or a widget, send the reply as plain text rather than lose it.
-        if (!/invalid_blocks/.test(slackErrorCode(err) ?? "")) throw err;
-        this.#o.log(`Slack rejected the message blocks (${slackErrorCode(err)}); sending without tables or buttons`);
-        res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot, { tables: false }) });
-        shown = [];
-      }
-      // The buttons this message showed before are now only reachable from a form left open.
-      const at = vetted.method === "chat.postMessage" ? res?.ts : rest.ts;
-      if (at) this.#kit.shown(`${rest.channel}:${at}`, shown);
-      if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
-      this.#noteReply(owner, String(rest.channel), vetted.method === "chat.postMessage" ? res?.ts : String(rest.ts), rest.thread_ts as string | undefined);
-      if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
-      return res;
+    if (vetted.method === "chat.update") {
+      // A status-line edit (same buttons as the last one, new text) may wait and be merged into the
+      // next one; anything else goes at once (see StatusEdits). A kept edit is answered with ok at
+      // once: the worker's call doesn't wait 30 s, and its text will be shown, or replaced by a newer one.
+      const { widget } = vetted.args;
+      const key = `${vetted.args.channel}:${vetted.args.ts}`;
+      const res = await this.#edits.submit(key, owner, widget ? JSON.stringify(widget) : null, () => this.#postFor(owner, name, vetted));
+      return res ?? { ok: true, channel: vetted.args.channel, ts: vetted.args.ts };
     }
+    if (vetted.method === "chat.postMessage") return this.#postFor(owner, name, vetted);
     let res;
     try {
       res = await this.#o.slack.call(vetted.method, vetted.args);
@@ -734,11 +758,51 @@ export class Relay {
       if (vetted.grant) vetted.grant.served += (Array.isArray(res?.messages) ? res.messages.length : 0) - (vetted.reserved ?? 0);
     }
     if (vetted.method === "conversations.open" && res?.channel?.id) this.#o.db.recordDm(res.channel.id, owner);
-    // A deleted message (a finished run's status line) shows no buttons any more.
-    if (vetted.method === "chat.delete") this.#kit.shown(`${vetted.args.channel}:${vetted.args.ts}`, []);
+    // A deleted message (a finished run's status line) shows no buttons any more, and an edit still
+    // waiting for it is dropped.
+    if (vetted.method === "chat.delete") {
+      this.#kit.shown(`${vetted.args.channel}:${vetted.args.ts}`, []);
+      this.#edits.drop(`${vetted.args.channel}:${vetted.args.ts}`);
+    }
     // What a worker reads from Slack has personal details masked; profiles are cut to name and bot flag.
     if (vetted.method === "users.info") return slimUser(res);
     return redactDeep(res);
+  }
+
+  /**
+   * Sends a worker's vetted chat.postMessage or chat.update: buttons, the "for <name>" label and
+   * masking are added here, at send time, so an edit merged into a later one mints no button tokens.
+   */
+  async #postFor(owner: string, name: string, vetted: { method: string; args: Record<string, unknown>; recordPost?: boolean }) {
+    const { footer, widget, ...rest } = vetted.args;
+    // Buttons only when they're on; tokens are made fresh for each post or edit. An edit without a
+    // widget removes the buttons (that's how a worker retires them).
+    const controls = this.#o.widgets && widget ? this.#kit.blocks(owner, widget as Widget) : [];
+    // Personal details are masked on the way out too, so an agent can't post them to Slack, and
+    // an @here or @channel the agent copied from somewhere doesn't ping the whole channel.
+    rest.text = defuseBroadcasts(redactText(String(rest.text)));
+    // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
+    // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
+    const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
+    const foot = footerOf(typeof footer === "string" ? defuseBroadcasts(footer) : undefined, label);
+    let res;
+    let shown = controls;
+    try {
+      res = await this.#post(vetted.method, { ...rest, blocks: withWidget(withFooter(String(rest.text), foot), controls) });
+    } catch (err) {
+      // If Slack ever rejects a table or a widget, send the reply as plain text rather than lose it.
+      if (!/invalid_blocks/.test(slackErrorCode(err) ?? "")) throw err;
+      this.#o.log(`Slack rejected the message blocks (${slackErrorCode(err)}); sending without tables or buttons`);
+      res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot, { tables: false }) });
+      shown = [];
+    }
+    // The buttons this message showed before are now only reachable from a form left open.
+    const at = vetted.method === "chat.postMessage" ? res?.ts : rest.ts;
+    if (at) this.#kit.shown(`${rest.channel}:${at}`, shown);
+    if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
+    this.#noteReply(owner, String(rest.channel), vetted.method === "chat.postMessage" ? res?.ts : String(rest.ts), rest.thread_ts as string | undefined);
+    if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
+    return res;
   }
 
   async #post(method: string, args: Record<string, unknown>) {
@@ -757,13 +821,15 @@ export class Relay {
 
   /**
    * True when `user` is a member of the conversation. Throws (see #memberIds) when Slack won't say
-   * who's in a channel, so the call is refused with an error the worker can retry.
+   * who's in a channel, so the call is refused with an error the worker can retry. `forPost`: the
+   * check is for a call through the posts client, which mustn't wait while Slack has reads paused.
    */
-  async isMember(user: string, channel: string): Promise<boolean> {
+  async isMember(user: string, channel: string, forPost = false): Promise<boolean> {
     if (!CONVERSATION.test(channel)) return false;
     if (channel.startsWith("D")) {
       const known = this.#o.db.dmUser(channel);
       if (known) return known === user;
+      if (forPost && this.#quota.paused("reads")) throw ratelimitedError();
       try {
         const info = await this.#o.slack.call("conversations.info", { channel });
         const other = info?.channel?.user as string | undefined;
@@ -773,12 +839,18 @@ export class Relay {
         return false;
       }
     }
-    return (await this.#memberIds(channel)).has(user);
+    return (await this.#memberIds(channel, forPost)).has(user);
   }
 
-  async #memberIds(channel: string): Promise<Set<string>> {
+  async #memberIds(channel: string, forPost = false): Promise<Set<string>> {
     const hit = this.#members.get(channel);
     if (hit && this.#o.now() - hit.at < MEMBERS_TTL_MS) return hit.ids;
+    // While Slack has the reads client paused, a post uses a list up to STALE_MEMBERS_MS old rather
+    // than wait behind it; with none, the worker is told to try again (ratelimited). Reads just wait.
+    if (forPost && this.#quota.paused("reads")) {
+      if (hit && this.#o.now() - hit.at < STALE_MEMBERS_MS) return hit.ids;
+      throw ratelimitedError();
+    }
     const ids = new Set<string>();
     try {
       let cursor: string | undefined;
@@ -1458,6 +1530,7 @@ export class Relay {
     }
     for (const [channel, hit] of this.#external) if (now - hit.at >= EXTERNAL_TTL_MS) this.#external.delete(channel);
     this.#budget.sweep();
+    await this.#edits.flush();
     await this.#holdOfflineRuns(now);
     // The queue is changed before any notice is sent: a request queued while a notice is on its way
     // must not be overwritten by this pass's older copy of the queue.
@@ -1483,6 +1556,8 @@ export class Relay {
       if (this.#conns.has(r.owner) || this.#o.db.postOwner(r.channel, r.statusTs) !== r.owner) continue;
       try {
         const label = ownDm(r.channel) ? "" : `for ${await this.#name(r.owner)}`;
+        // An edit still waiting would put the old line back over "on hold".
+        this.#edits.drop(`${r.channel}:${r.statusTs}`);
         await this.#o.slack.call("chat.update", { channel: r.channel, ts: r.statusTs, text: relayLines.onHold, blocks: withFooter(relayLines.onHold, label) });
         // Its Stop and Open in T3 buttons went with the edit.
         this.#kit.shown(`${r.channel}:${r.statusTs}`, []);
@@ -1667,6 +1742,7 @@ export class Relay {
   async #unpair(m: SlackMessage): Promise<void> {
     const user = m.user!;
     const had = this.#o.db.unpair(user);
+    this.#edits.dropOwner(user);
     if (had) this.#o.db.audit("unpair", user, user);
     const conn = this.#conns.get(user);
     if (conn) {

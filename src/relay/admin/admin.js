@@ -251,6 +251,52 @@ function drawPauses(s) {
   );
 }
 
+/** The "Slack quota" section: per-method bars (a <meter>, since the CSP allows no inline styles). */
+function drawQuota(s) {
+  const q = s.quota;
+  const paused = q.paused.map((p) => `${p.client} paused for another ${span(p.until - s.now)}`);
+  const pause = $("quota-pause");
+  pause.textContent = paused.length ? `Paused now: ${paused.join(", ")}.` : "Nothing is paused.";
+  pause.className = paused.length ? "quota-paused" : "muted";
+  fill(
+    $("quota-methods"),
+    ["Method", "Client", "Tier", "Last minute", ""],
+    q.methods.map((m) => [
+      el("td", { class: "id", text: m.method }),
+      m.client,
+      m.tier ? String(m.tier) : "",
+      m.limit ? `${m.lastMinute} of about ${m.limit}` : String(m.lastMinute),
+      m.limit
+        ? el("meter", {
+            min: 0,
+            max: m.limit,
+            low: m.limit * 0.6,
+            high: m.limit * 0.85,
+            optimum: 0,
+            value: Math.min(m.lastMinute, m.limit),
+            title: `${m.lastMinute} of about ${m.limit} a minute`,
+          })
+        : "",
+    ]),
+    "No Slack calls in the last minute.",
+  );
+  fill(
+    $("quota-limits"),
+    ["When", "Method", "Client", "Wait"],
+    q.recentLimits.map((r) => [el("span", { title: stamp(r.at) }, ago(r.at, s.now)), el("td", { class: "id", text: r.method }), r.client, `${r.retrySec} s`]),
+    "No rate limits since the relay started.",
+  );
+  fill(
+    $("quota-owners"),
+    ["Person", "Calls"],
+    q.topOwners.map((o) => [person(o.owner), String(o.calls)]),
+    "No worker calls in the last 10 minutes.",
+  );
+  const e = q.edits;
+  $("quota-edits").textContent =
+    `Status-line edits: ${e.saved} merged into a later one (Slack calls saved), ${e.delayed} sent after waiting, ${e.waiting} waiting now.`;
+}
+
 function drawSettings(s) {
   fill(
     $("settings-table"),
@@ -286,6 +332,7 @@ function draw(s) {
   drawRuns(s);
   drawHeld(s);
   drawPauses(s);
+  drawQuota(s);
   drawSettings(s);
   drawActivity(s);
   $("updated").textContent = `Updated ${new Date(s.now).toLocaleTimeString()}`;

@@ -26,6 +26,7 @@ import {
 } from "../src/relay/relay.ts";
 import { sharedOutside } from "../src/relay/policy.ts";
 import { DEFAULT_BUDGETS } from "../src/relay/budget.ts";
+import { STATUS_EDIT_GAP_MS, UPDATE_BUDGET_PER_MINUTE } from "../src/relay/quota.ts";
 import { RelayDb, CODE_TTL_MS, INVITE_TTL_MS, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
@@ -473,6 +474,42 @@ describe("relay", () => {
       expect(s.settings).toEqual([{ key: "SLACK_BOT_TOKEN", value: "set" }]);
       expect(s.log).toEqual(logLines);
       expect(JSON.stringify(s)).not.toContain(KEY_A);
+    });
+
+    it("shows the Slack quota: calls per method, 429s, the pause, top callers and merged edits, with no text", async () => {
+      const posted = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "secret plans" })) as { ts: string };
+      // conversations.info: a read that needs no open request (history would, see "the read window").
+      await relay.callFor(BHANU, "conversations.info", { channel: CHAN });
+      await relay.callFor(BHANU, "conversations.info", { channel: CHAN });
+      const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: posted.ts, text: "⏳ one", widget: stop });
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: posted.ts, text: "⏳ two", widget: stop });
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: posted.ts, text: "⏳ three", widget: stop });
+      relay.rateLimited("reads", "conversations.history", 30);
+      const q = ((await (await get("/api/state")).json()) as Record<string, any>).quota;
+      expect(q.methods.find((m: any) => m.method === "conversations.info")).toEqual({
+        method: "conversations.info",
+        client: "reads",
+        lastMinute: 2,
+        tier: 3,
+        limit: 50,
+      });
+      // chat.postMessage has no tier (Slack limits it per channel): no bar, no guessed limit.
+      expect(q.methods.find((m: any) => m.method === "chat.postMessage")).toEqual({ method: "chat.postMessage", client: "posts", lastMinute: 1 });
+      expect(q.recentLimits).toEqual([{ at: now, client: "reads", method: "conversations.history", retrySec: 30 }]);
+      expect(q.paused).toEqual([{ client: "reads", until: now + 30_000 }]);
+      expect(q.topOwners).toEqual([
+        { owner: PRIYA, calls: 4 },
+        { owner: BHANU, calls: 2 },
+      ]);
+      expect(q.edits).toEqual({ waiting: 1, saved: 1, delayed: 0 });
+      expect(JSON.stringify(q)).not.toContain("secret plans");
+      expect(JSON.stringify(q)).not.toContain("⏳");
+      // The page draws it with textContent and a <meter> (the CSP allows no inline style).
+      const js = await (await get("/admin.js")).text();
+      expect(js).toContain("drawQuota");
+      expect(js).not.toMatch(/innerHTML|style\s*=|\.style\./);
+      expect(await (await get("/")).text()).toContain('id="quota"');
     });
 
     it("needs the password: signed out, it shows only the sign-in page", async () => {
@@ -1550,6 +1587,168 @@ describe("relay", () => {
       await relay.callFor(PRIYA, "chat.postMessage", { channel: DM_PRIYA, text: "last bubble", footer: "claude-opus-5-5" });
       expect(slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5" }] });
       await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: DM_BHANU, text: "hi" })).rejects.toThrow();
+    });
+  });
+
+  describe("Slack quota: merged status edits and the reads client", () => {
+    const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
+    const update = (ts: string, text: string, widget: unknown = stop) =>
+      relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts, text, ...(widget ? { widget } : {}) });
+    const statusLine = async () => ((await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working", widget: stop })) as { ts: string }).ts;
+    /** The buttons on a Slack call's blocks. */
+    const elements = (call: { args: Record<string, any> }) =>
+      (call.args.blocks as Array<{ type: string; elements?: unknown[] }>).filter((b) => b.type === "actions").flatMap((b) => b.elements ?? []);
+
+    it("merges a burst of status-line edits into one per 30 s, sending the latest text", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      // Both answered ok at once, so the worker doesn't wait; neither reaches Slack yet.
+      await expect(update(line, "⏳ two")).resolves.toMatchObject({ ok: true, ts: line });
+      await expect(update(line, "⏳ three")).resolves.toMatchObject({ ok: true, ts: line });
+      expect(slack.texts("chat.update")).toEqual(["⏳ one"]);
+      now += STATUS_EDIT_GAP_MS - 1;
+      await relay.sweep();
+      expect(slack.texts("chat.update")).toEqual(["⏳ one"]);
+      now += 1;
+      await relay.sweep();
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "⏳ three"]);
+      // The merged edit carries the buttons and the owner label, made when it was sent.
+      expect(elements(slack.of("chat.update").at(-1)!)).toHaveLength(1);
+      expect(relay.quotaView().edits).toEqual({ waiting: 0, saved: 1, delayed: 1 });
+      await relay.sweep();
+      expect(slack.of("chat.update")).toHaveLength(2);
+    });
+
+    it("sends the final edit (no buttons) at once and never lets an older text land after it", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      await update(line, "⏳ two");
+      await update(line, "Done in 3 min.", null);
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "Done in 3 min."]);
+      now += STATUS_EDIT_GAP_MS;
+      await relay.sweep();
+      expect(slack.texts("chat.update").at(-1)).toBe("Done in 3 min.");
+      expect(relay.quotaView().edits).toMatchObject({ waiting: 0, saved: 1 });
+    });
+
+    it("sends an edit that changes the buttons at once", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      const more = { buttons: [...stop.buttons, { action: "run_retry", label: "Retry", ref: "run:r1" }] };
+      await update(line, "⏳ two", more);
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "⏳ two"]);
+      expect(elements(slack.of("chat.update").at(-1)!)).toHaveLength(2);
+    });
+
+    it("an edit sent while a merged one is still on its way to Slack goes after it", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      await update(line, "⏳ two");
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const landed: string[] = [];
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "chat.update" && args.text === "⏳ two") await gate;
+        const res = await realCall(method, args);
+        if (method === "chat.update") landed.push(String(args.text));
+        return res;
+      };
+      now += STATUS_EDIT_GAP_MS;
+      const flushing = relay.sweep();
+      const final = update(line, "Done.", null);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(landed).toEqual([]);
+      release();
+      await Promise.all([flushing, final]);
+      expect(landed).toEqual(["⏳ two", "Done."]);
+    });
+
+    it("keeps to an overall chat.update budget: past it, status-line edits wait", async () => {
+      // This test needs more posts in a minute than one owner's call budget allows (budget.ts), so
+      // that budget is lifted here: the Slack-wide chat.update budget is what's under test.
+      await relay.stop();
+      relay = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        now: () => now,
+        log: () => {},
+        reactionDelayMs: () => 0,
+        budgets: { ...DEFAULT_BUDGETS, post: { capacity: 1000, perSecond: 1 } },
+      });
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      // Other messages' first edits always go at once; they use up the minute's budget.
+      for (let i = 0; i < UPDATE_BUDGET_PER_MINUTE; i++) await update(await statusLine(), `other ${i}`);
+      now += STATUS_EDIT_GAP_MS;
+      // The relay's regular passes in between don't make it forget the line (and its budget).
+      await relay.sweep();
+      await update(line, "⏳ two");
+      expect(slack.texts("chat.update")).not.toContain("⏳ two");
+      await relay.sweep();
+      expect(slack.texts("chat.update")).not.toContain("⏳ two");
+      now += 31_000; // the earlier calls are now over a minute old
+      await relay.sweep();
+      expect(slack.texts("chat.update").at(-1)).toBe("⏳ two");
+    });
+
+    it("drops a waiting edit when the message is deleted, or its owner is revoked", async () => {
+      const a = await statusLine();
+      await update(a, "⏳ one");
+      await update(a, "⏳ two");
+      await relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: a });
+      const b = await statusLine();
+      await update(b, "⏳ one");
+      await update(b, "⏳ two");
+      relay.revoke(PRIYA, "admin");
+      now += STATUS_EDIT_GAP_MS;
+      await relay.sweep();
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "⏳ one"]);
+    });
+
+    it("sends waiting edits on shutdown", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      await update(line, "⏳ two");
+      await relay.stop();
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "⏳ two"]);
+    });
+
+    it("while Slack has the reads client paused, a post doesn't wait behind it: it's refused as retryable", async () => {
+      relay.rateLimited("reads", "conversations.history", 30);
+      const err = await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hi" }).catch((e) => e);
+      expect((err as { code?: string }).code ?? slackErrorCode(err)).toBe("ratelimited");
+      expect(slack.of("users.info")).toHaveLength(0);
+      expect(slack.of("conversations.members")).toHaveLength(0);
+      // Once the wait is over, posts go through as before.
+      now += 30_000;
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hi" })).resolves.toMatchObject({ ok: true });
+    });
+
+    it("while reads are paused, a recent member list is reused and an unknown DM is retryable, not refused", async () => {
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "warm up" });
+      const reads = slack.of("conversations.members").length;
+      now += 3 * 60_000; // past the 2-minute member cache
+      relay.rateLimited("reads", "conversations.replies", 20);
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still posts" })).resolves.toMatchObject({ ok: true });
+      expect(slack.of("conversations.members")).toHaveLength(reads);
+      // A read gains nothing from the old list: it checks membership afresh (and waits its turn).
+      await relay.callFor(PRIYA, "conversations.info", { channel: CHAN });
+      expect(slack.of("conversations.members")).toHaveLength(reads + 1);
+      // The admin page shows an unknown person's ID rather than wait for their name.
+      expect(await relay.nameOf(BHANU)).toBe(BHANU);
+      expect(slack.of("users.info").some((c) => c.args.user === BHANU)).toBe(false);
+      const err = await relay.callFor(PRIYA, "chat.postMessage", { channel: DM_PRIYA, text: "hi" }).catch((e) => e);
+      expect(slackErrorCode(err)).toBe("ratelimited");
+      expect(retryable(err)).toBe(true);
+      // A member list older than 10 minutes isn't trusted, even during a pause.
+      now += 10 * 60_000;
+      relay.rateLimited("reads", "conversations.replies", 20);
+      expect(slackErrorCode(await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "x" }).catch((e) => e))).toBe("ratelimited");
     });
   });
 
@@ -2663,11 +2862,14 @@ describe("relay", () => {
       const [approve] = elements();
       const status = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working" })) as { ts: string };
       const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
-      // Each update makes new tokens; 20,000 of them fill the map. One a second, within the post budget.
+      // Each update makes new tokens; 20,000 of them fill the map. Each is 30 s after the last, so
+      // none is merged into the next (and all stay within the post budget).
       for (let i = 0; i < 20_000; i++) {
-        now += 1000;
         await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: status.ts, text: `⏳ step ${i}`, widget: stop });
+        now += STATUS_EDIT_GAP_MS;
       }
+      // (Pairing's Confirm edit is to the DM, so count the status line's own edits.)
+      expect(slack.of("chat.update").filter((c) => c.args.ts === status.ts)).toHaveLength(20_000);
       await relay.onWidgetClick({ actionId: approve!.action_id, value: approve!.value, userId: PRIYA, channel: CHAN, ts: "1.1" });
       await waitFor(() => w.got.actions.length === 1);
       expect(w.got.actions[0]).toMatchObject({ action: "jira_approve", ref: "r1:1" });
