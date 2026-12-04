@@ -18,8 +18,8 @@ import { parseTrigger, slackToMarkdown, githubBody, MARKER, looksSecret, CARD_FO
 import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
 import { GithubWatcher, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";
-import type { GhComment, GhIssue, GhPort, GhReviewRequest } from "../src/github/gh.ts";
-import { runIdsOf, GhCli } from "../src/github/gh.ts";
+import type { GhComment, GhIssue, GhPort, GhReviewInfo, GhReviewRequest } from "../src/github/gh.ts";
+import { runIdsOf, GhCli, parseReviewInfo, REVIEW_INFO_QUERY } from "../src/github/gh.ts";
 import { Store, type RequestRow } from "../src/store/db.ts";
 import type { NewRequestInput, Requester } from "../src/runs/supervisor.ts";
 import { Supervisor, combineHooks, type SlackPort } from "../src/runs/supervisor.ts";
@@ -278,6 +278,40 @@ describe("GitHub settings", () => {
   it("no longer reads GITHUB_REPOS, even a bad value", () => {
     expect(() => loadConfig({ ...base, GITHUB_REPOS: "just-a-name" } as NodeJS.ProcessEnv)).not.toThrow();
   });
+  it("reads GITHUB_AUTO_REVIEW_PUBLIC as lower-case owner/repo names, empty by default, and rejects anything else", () => {
+    expect([...loadConfig(base as NodeJS.ProcessEnv).github.autoReviewPublic]).toEqual([]);
+    expect([...loadConfig({ ...base, GITHUB_AUTO_REVIEW_PUBLIC: " Acme/Docs, acme/site.io " } as NodeJS.ProcessEnv).github.autoReviewPublic]).toEqual([
+      "acme/docs",
+      "acme/site.io",
+    ]);
+    expect(() => loadConfig({ ...base, GITHUB_AUTO_REVIEW_PUBLIC: "acme" } as NodeJS.ProcessEnv)).toThrow(/GITHUB_AUTO_REVIEW_PUBLIC/);
+    expect(() => loadConfig({ ...base, GITHUB_AUTO_REVIEW_PUBLIC: "acme/*" } as NodeJS.ProcessEnv)).toThrow(/GITHUB_AUTO_REVIEW_PUBLIC/);
+  });
+});
+
+describe("parseReviewInfo (who asked for the owner's review)", () => {
+  const reply = (nodes: unknown[], authorAssociation = "MEMBER") => ({
+    data: { repository: { pullRequest: { authorAssociation, reviewRequests: { nodes } } } },
+  });
+  const user = (login: string, asCodeOwner = false) => ({ asCodeOwner, requestedReviewer: { __typename: "User", login } });
+  const team = (asCodeOwner = false) => ({ asCodeOwner, requestedReviewer: { __typename: "Team" } });
+
+  it("a person asking the owner by name is direct (login in any case)", () => {
+    expect(parseReviewInfo(reply([team(), user("Owner-GH")]), "owner-gh")).toEqual({ authorAssociation: "MEMBER", request: "direct" });
+  });
+  it("CODEOWNERS naming the owner is a code-owner request", () => {
+    expect(parseReviewInfo(reply([user("owner-gh", true)]), "owner-gh").request).toBe("codeowner");
+  });
+  it("only a team (or a code-owner team) is a team request", () => {
+    expect(parseReviewInfo(reply([team(), team(true), user("someone-else")]), "owner-gh").request).toBe("team");
+  });
+  it("no request for the owner is none", () => {
+    expect(parseReviewInfo(reply([user("someone-else")]), "owner-gh").request).toBe("none");
+  });
+  it("an unexpected reply gives no association and no request", () => {
+    expect(parseReviewInfo(null, "owner-gh")).toEqual({ authorAssociation: "", request: "none" });
+    expect(parseReviewInfo({ data: { repository: null } }, "owner-gh")).toEqual({ authorAssociation: "", request: "none" });
+  });
 });
 
 describe("GhCli", () => {
@@ -420,7 +454,37 @@ describe("GhCli", () => {
       return { stdout: JSON.stringify({ total_count: 2, items }), stderr: "", code: 0 };
     });
     expect(await gh.requestedReviews()).toEqual([{ repo: "Org/Repo", number: 508, title: "Dev wm api" }]);
-    expect(calls[0]).toEqual(["api", "-X", "GET", "search/issues", "-f", "q=is:pr is:open review-requested:@me archived:false", "-f", "per_page=100"]);
+    // Requests made to the owner by name only: a team's request isn't found.
+    expect(calls[0]).toEqual(["api", "-X", "GET", "search/issues", "-f", "q=is:pr is:open user-review-requested:@me archived:false", "-f", "per_page=100"]);
+  });
+
+  it("reads a PR's review requests and author association in one GraphQL call", async () => {
+    const calls: string[][] = [];
+    const gh = new GhCli("gh", async (_b, args) => {
+      calls.push(args);
+      const nodes = [{ asCodeOwner: false, requestedReviewer: { __typename: "User", login: "me" } }];
+      return {
+        stdout: JSON.stringify({ data: { repository: { pullRequest: { authorAssociation: "COLLABORATOR", reviewRequests: { nodes } } } } }),
+        stderr: "",
+        code: 0,
+      };
+    });
+    expect(await gh.reviewInfo("Org/Repo", 7, "me")).toEqual({ authorAssociation: "COLLABORATOR", request: "direct" });
+    expect(calls[0]).toEqual(["api", "graphql", "-F", "owner=Org", "-F", "name=Repo", "-F", "number=7", "-f", `query=${REVIEW_INFO_QUERY}`]);
+    await expect(gh.reviewInfo("Org/Repo; rm -rf", 7, "me")).rejects.toThrow(/bad repo/);
+  });
+
+  it("tells private and internal repos from public ones", async () => {
+    let repo: Record<string, unknown> = {};
+    const gh = new GhCli("gh", async () => ({ stdout: JSON.stringify(repo), stderr: "", code: 0 }));
+    repo = { private: true, visibility: "private" };
+    expect(await gh.repoPrivate("Org/Repo")).toBe(true);
+    repo = { private: false, visibility: "internal" };
+    expect(await gh.repoPrivate("Org/Repo")).toBe(true);
+    repo = { private: false, visibility: "public" };
+    expect(await gh.repoPrivate("Org/Repo")).toBe(false);
+    await expect(gh.repoPrivate("bad name")).rejects.toThrow(/bad repo/);
+    await expect(new GhCli("gh", async () => ({ stdout: "", stderr: "HTTP 404", code: 1 })).repoPrivate("Org/Gone")).rejects.toThrow(/HTTP 404/);
   });
 
   it("lists the repos in the owner's feed, newest first, once each", async () => {
@@ -575,6 +639,22 @@ class FakeGh implements GhPort {
   issueOver: Partial<GhIssue> = {};
   async issue(repo: string, number: number): Promise<GhIssue> {
     return { title: "Login breaks", isPr: false, url: `https://github.com/${repo}/issues/${number}`, author: "someone", open: true, ...this.issueOver };
+  }
+  /** By default every requested PR passes the automatic-review checks: asked by name, a member's PR. */
+  reviewInfoOver: Partial<GhReviewInfo> = {};
+  reviewInfoCalls: string[] = [];
+  async reviewInfo(repo: string, number: number): Promise<GhReviewInfo> {
+    this.reviewInfoCalls.push(`${repo}#${number}`);
+    return { authorAssociation: "MEMBER", request: "direct", ...this.reviewInfoOver };
+  }
+  /** Repos treated as public (every other one is private); a repo in `visibilityFails` can't be read. */
+  publicRepos = new Set<string>();
+  visibilityFails = new Set<string>();
+  visibilityCalls = 0;
+  async repoPrivate(repo: string) {
+    this.visibilityCalls++;
+    if (this.visibilityFails.has(repo)) throw new Error("HTTP 502");
+    return !this.publicRepos.has(repo);
   }
   reviewRequests_: GhReviewRequest[] = [];
   reviewSince: Array<string | null> = [];
@@ -2029,17 +2109,21 @@ describe("GithubWatcher", () => {
   });
 
   describe("review requests (GITHUB_AUTO_REVIEW)", () => {
-    const auto = () =>
+    let logs: string[] = [];
+    beforeEach(() => {
+      logs = [];
+    });
+    const auto = (autoReviewPublic: string[] = []) =>
       new GithubWatcher({
         gh,
         gstore,
         store,
         runs,
         slack,
-        settings: { bots: BOTS, autoReview: true, maxRounds: 2, maxCiFixes: 2 },
+        settings: { bots: BOTS, autoReview: true, autoReviewPublic: new Set(autoReviewPublic), maxRounds: 2, maxCiFixes: 2 },
         ownerId: () => "U1",
         now: () => now,
-        log: () => {},
+        log: (msg) => logs.push(msg),
       });
     const req = (number: number, repo = "acme/api"): GhReviewRequest => ({ repo, number, title: `PR ${number}` });
     const prOf = (number: number, repo = "acme/api") => ({
@@ -2153,6 +2237,152 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(runs.news).toHaveLength(0);
       expect(gstore.seen("review-request:acme/api#2")).toBe(true);
+      expect(logs).toEqual(
+        expect.arrayContaining([
+          "automatic review of acme/api#2 skipped: your own PR",
+          "automatic review of acme/api#3 skipped: closed or merged",
+          "automatic review of acme/api#4 skipped: it already has a conversation",
+        ]),
+      );
+    });
+
+    describe("who and where it starts for", () => {
+      /** Nothing at all happened for the request: no run, no DM, nothing on GitHub. */
+      const nothingStarted = () => {
+        expect(runs.news).toHaveLength(0);
+        expect(slack.posts).toHaveLength(0);
+        expect(gh.posted).toHaveLength(0);
+        expect(gh.replies).toHaveLength(0);
+      };
+
+      it("skips a request made only to a team, then reviews the PR once the owner is asked by name", async () => {
+        w = auto();
+        await w.poll();
+        gh.issueOver = prOf(2);
+        gh.reviewInfoOver = { request: "team" };
+        gh.reviewRequests_ = [req(2)];
+        minutes(1);
+        await w.poll();
+        nothingStarted();
+        expect(logs).toContain("automatic review of acme/api#2 skipped: requested from a team, not from you");
+        expect(gstore.seen("review-request:acme/api#2")).toBe(false);
+        // Later someone asks the owner directly: reviewed.
+        gh.reviewInfoOver = {};
+        minutes(1);
+        await w.poll();
+        expect(runs.news).toHaveLength(1);
+      });
+
+      it("skips a PR with no open request for the owner, without holding the notifications cursor", async () => {
+        w = auto();
+        await w.poll();
+        gh.issueOver = prOf(2);
+        gh.reviewInfoOver = { request: "none" };
+        gh.reviewRequests_ = [req(2)];
+        minutes(1);
+        await w.poll();
+        nothingStarted();
+        minutes(1);
+        await w.poll();
+        expect(gh.reviewSince.at(-1)).toBe(new Date(now - 60_000 - 60_000).toISOString());
+      });
+
+      it("skips a request CODEOWNERS made, for good", async () => {
+        w = auto();
+        await w.poll();
+        gh.issueOver = prOf(2);
+        gh.reviewInfoOver = { request: "codeowner" };
+        gh.reviewRequests_ = [req(2)];
+        minutes(1);
+        await w.poll();
+        nothingStarted();
+        expect(logs).toContain("automatic review of acme/api#2 skipped: requested by CODEOWNERS, not by a person");
+        expect(gstore.seen("review-request:acme/api#2")).toBe(true);
+      });
+
+      it.each(["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE", "MANNEQUIN", ""])(
+        "skips a PR whose author is an outsider (%s), even when asked by name",
+        async (association) => {
+          w = auto();
+          await w.poll();
+          gh.issueOver = prOf(2);
+          gh.reviewInfoOver = { authorAssociation: association };
+          gh.reviewRequests_ = [req(2)];
+          minutes(1);
+          await w.poll();
+          nothingStarted();
+          expect(logs).toContain(`automatic review of acme/api#2 skipped: its author isn't a member or collaborator (${association || "unknown"})`);
+          expect(gstore.seen("review-request:acme/api#2")).toBe(true);
+        },
+      );
+
+      it.each(["OWNER", "MEMBER", "COLLABORATOR"])("reviews a PR by a %s", async (association) => {
+        w = auto();
+        await w.poll();
+        gh.issueOver = prOf(2);
+        gh.reviewInfoOver = { authorAssociation: association };
+        gh.reviewRequests_ = [req(2)];
+        minutes(1);
+        await w.poll();
+        expect(runs.news).toHaveLength(1);
+      });
+
+      it("skips a public repo unless GITHUB_AUTO_REVIEW_PUBLIC lists it", async () => {
+        gh.publicRepos.add("acme/site").add("Acme/Docs");
+        w = auto(["acme/docs"]);
+        await w.poll();
+        gh.issue = async (repo: string, number: number) => ({ ...prOf(number, repo), open: true });
+        gh.reviewRequests_ = [req(2, "acme/site")];
+        minutes(1);
+        await w.poll();
+        nothingStarted();
+        expect(logs).toContain("automatic review of acme/site#2 skipped: public repo, not in GITHUB_AUTO_REVIEW_PUBLIC");
+        expect(gstore.seen("review-request:acme/site#2")).toBe(true);
+        // Listed (any case): reviewed.
+        gh.reviewRequests_ = [req(3, "Acme/Docs")];
+        minutes(1);
+        await w.poll();
+        expect(runs.news).toHaveLength(1);
+      });
+
+      it("starts nothing when GitHub can't say who asked or whether the repo is public, and tries again next time", async () => {
+        w = auto();
+        await w.poll();
+        gh.issueOver = prOf(2);
+        gh.reviewRequests_ = [req(2)];
+        const reviewInfo = gh.reviewInfo.bind(gh);
+        gh.reviewInfo = async () => {
+          throw new Error("HTTP 502");
+        };
+        minutes(1);
+        await w.poll();
+        nothingStarted();
+        gh.reviewInfo = reviewInfo;
+        gh.visibilityFails.add("acme/api");
+        minutes(1);
+        await w.poll();
+        nothingStarted();
+        expect(gstore.seen("review-request:acme/api#2")).toBe(false);
+        gh.visibilityFails.clear();
+        minutes(1);
+        await w.poll();
+        expect(runs.news).toHaveLength(1);
+      });
+
+      it("a team request found in the notifications and an outsider's PR found by search start nothing", async () => {
+        let searched: GhReviewRequest[] = [];
+        gh.requestedReviews = async () => searched;
+        w = auto();
+        await w.poll();
+        gh.issue = async (repo: string, number: number) => ({ ...prOf(number, repo), open: true });
+        gh.reviewInfo = async (_repo, number) =>
+          number === 2 ? { authorAssociation: "MEMBER", request: "team" } : { authorAssociation: "NONE", request: "direct" };
+        gh.reviewRequests_ = [req(2)];
+        searched = [req(3)];
+        minutes(1);
+        await w.poll();
+        nothingStarted();
+      });
     });
 
     it("tries again next time when GitHub fails, and never starts twice when starting fails", async () => {
@@ -3058,6 +3288,40 @@ describe("GithubWatcher", () => {
         expect(gh.posted).toHaveLength(1);
         expect(gh.postedNow[0]!.body).toContain("The cookie is SameSite=None.");
         expect(gh.postedNow[0]!.body).not.toContain("Working on it");
+      });
+
+      it("on a public repo shows only the minutes, never the agent's steps", async () => {
+        w = make(["acme/app"]);
+        gh.publicRepos.add("acme/app");
+        gh.comments_ = [comment()];
+        await w.poll();
+        expect(gh.posted[0]!.body).toContain("**Working on it.** The answer replaces this comment.");
+        expect(gh.posted[0]!.body).not.toContain("My steps show here");
+        const row = store.get("new1")!;
+        await w.progress(row, { steps: ["Reading private-org/secret-repo/src/auth.ts"], elapsedMs: 20_000 });
+        minutes(2);
+        await w.progress(row, { steps: ["Reading private-org/secret-repo/src/auth.ts", "Checking OPS-12 on internal.example"], elapsedMs: 140_000 });
+        expect(gh.edits).toHaveLength(2);
+        for (const e of gh.edits) expect(e.body).toContain("⏳ Still working");
+        expect(JSON.stringify(gh.edits)).not.toMatch(/secret-repo|OPS-12|internal\.example/);
+        // Visibility is read once, then reused.
+        expect(gh.visibilityCalls).toBe(1);
+      });
+
+      it("shows no steps when the repo's visibility can't be read (counted as public), and asks again next time", async () => {
+        w = make(["acme/app"]);
+        gh.visibilityFails.add("acme/app");
+        gh.comments_ = [comment()];
+        await w.poll();
+        expect(gh.posted[0]!.body).not.toContain("My steps show here");
+        await w.progress(store.get("new1")!, { steps: ["Reading private-org/secret-repo"], elapsedMs: 20_000 });
+        expect(gh.edits).toHaveLength(1);
+        expect(gh.edits[0]!.body).not.toContain("secret-repo");
+        // GitHub answers again: a private repo's steps show.
+        gh.visibilityFails.clear();
+        minutes(2);
+        await w.progress(store.get("new1")!, { steps: ["Reading private-org/secret-repo"], elapsedMs: 140_000 });
+        expect(gh.edits[1]!.body).toContain("⏳ _Reading private-org/secret-repo_");
       });
 
       it("shows only the latest steps, and nothing once the owner joined in Slack", async () => {

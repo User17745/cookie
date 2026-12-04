@@ -37,12 +37,58 @@ export interface GhIssue {
   open: boolean;
 }
 
-/** A pull request someone asked the owner (or a team they're in) to review, from their notifications. */
+/** A pull request someone asked the owner (or a team they're in) to review, from their notifications or search. */
 export interface GhReviewRequest {
   /** owner/repo, as GitHub writes it. */
   repo: string;
   number: number;
   title: string;
+}
+
+/**
+ * How the owner was asked to review a PR, from the PR's open review requests:
+ * - "direct": by name, by a person.
+ * - "codeowner": by name, but only because CODEOWNERS lists them.
+ * - "team": only through a team.
+ * - "none": no open request for them (already reviewed, or the request was removed).
+ */
+export type GhReviewRequestKind = "direct" | "codeowner" | "team" | "none";
+
+/** What decides whether a requested review may start on its own (GITHUB_AUTO_REVIEW). */
+export interface GhReviewInfo {
+  /**
+   * The PR author's tie to the repo, as GitHub names it: OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR,
+   * FIRST_TIME_CONTRIBUTOR, FIRST_TIMER or NONE. "" when GitHub doesn't say.
+   */
+  authorAssociation: string;
+  request: GhReviewRequestKind;
+}
+
+/** The GraphQL query behind GhPort.reviewInfo: the PR author's association and its open review requests. */
+export const REVIEW_INFO_QUERY = `query($owner:String!,$name:String!,$number:Int!){
+  repository(owner:$owner,name:$name){
+    pullRequest(number:$number){
+      authorAssociation
+      reviewRequests(first:100){ nodes{ asCodeOwner requestedReviewer{ __typename ... on User{ login } } } }
+    }
+  }
+}`;
+
+/**
+ * Reads REVIEW_INFO_QUERY's answer for `viewer`. A reply in an unexpected shape gives no
+ * association and no request, so nothing starts.
+ */
+export function parseReviewInfo(raw: unknown, viewer: string): GhReviewInfo {
+  const pr = (raw as any)?.data?.repository?.pullRequest;
+  const nodes = (pr?.reviewRequests?.nodes ?? []) as Array<Record<string, any>>;
+  const mine = nodes.filter(
+    (n) => n?.requestedReviewer?.__typename === "User" && String(n.requestedReviewer.login ?? "").toLowerCase() === viewer.toLowerCase(),
+  );
+  let request: GhReviewRequestKind = "none";
+  if (mine.some((n) => n.asCodeOwner === false)) request = "direct";
+  else if (mine.length) request = "codeowner";
+  else if (nodes.some((n) => n?.requestedReviewer?.__typename === "Team")) request = "team";
+  return { authorAssociation: String(pr?.authorAssociation ?? "").toUpperCase(), request };
 }
 
 export interface GhPort {
@@ -64,10 +110,14 @@ export interface GhPort {
    */
   reviewRequests(since: string | null): Promise<GhReviewRequest[]>;
   /**
-   * Open PRs where the owner's review is requested (to them or a team they're in), from GitHub
+   * Open PRs where the owner's review is requested by name (not through a team), from GitHub
    * search. Unlike notifications, this includes a request the owner made themselves.
    */
   requestedReviews?(): Promise<GhReviewRequest[]>;
+  /** Who wrote a PR (their association with the repo), and how `viewer` was asked to review it. */
+  reviewInfo(repo: string, number: number, viewer: string): Promise<GhReviewInfo>;
+  /** True when the repo isn't public (private, or internal to an enterprise). */
+  repoPrivate(repo: string): Promise<boolean>;
   /** Repos the owner was recently active in, newest first, from their activity feed. */
   activeRepos?(login: string): Promise<string[]>;
   /**
@@ -282,7 +332,7 @@ export class GhCli implements GhPort {
       "GET",
       "search/issues",
       "-f",
-      "q=is:pr is:open review-requested:@me archived:false",
+      "q=is:pr is:open user-review-requested:@me archived:false",
       "-f",
       "per_page=100",
     ])) as Record<string, any> | null;
@@ -292,6 +342,20 @@ export class GhCli implements GhPort {
       if (repo && i.number) out.push({ repo, number: Number(i.number), title: String(i.title ?? "") });
     }
     return out;
+  }
+
+  async reviewInfo(repo: string, number: number, viewer: string): Promise<GhReviewInfo> {
+    const m = /^([\w.-]+)\/([\w.-]+)$/.exec(repo);
+    if (!m) throw new Error(`bad repo: ${repo}`);
+    const raw = await this.#json(["api", "graphql", "-F", `owner=${m[1]}`, "-F", `name=${m[2]}`, "-F", `number=${number}`, "-f", `query=${REVIEW_INFO_QUERY}`]);
+    return parseReviewInfo(raw, viewer);
+  }
+
+  async repoPrivate(repo: string): Promise<boolean> {
+    if (!REPO.test(repo)) throw new Error(`bad repo: ${repo}`);
+    const r = (await this.#json(["api", `repos/${repo}`])) as Record<string, any>;
+    // "internal": private to the members of an enterprise.
+    return r.private === true || r.visibility === "private" || r.visibility === "internal";
   }
 
   async activeRepos(login: string): Promise<string[]> {
