@@ -3,7 +3,7 @@
 // ticket itself with the `jira` CLI, and the `jira-build-support` / `jira-test-support` skills say
 // how to work and reply. It never names the bot, the owner, or gives the agent an identity. See
 // AGENTS.md and docs/JIRA.md, "The agent's job".
-import { footerLines, type PromptContext } from "../agent/prompt.ts";
+import { footerLines, oneLine, quote, type PromptContext } from "../agent/prompt.ts";
 import type { JobMode } from "./events.ts";
 
 export interface TicketContext {
@@ -77,16 +77,15 @@ export function buildJiraFollowUp(
   return [head, ...items.map((i) => (i.who ? othersWords(i.who, i.text) : i.text.trim())), "", ...footerLines(ctx)].join("\n");
 }
 
-/** Someone else's words from the ticket, as a quoted block under who wrote them. */
+/**
+ * Someone else's words from the ticket, as a quoted block under who wrote them. Quoted the way Slack
+ * transcripts are (`quote` splits on every kind of line break, not only "\n"), so no line of theirs
+ * can pass for a section of the prompt.
+ */
 function othersWords(who: string, text: string): string {
-  const quoted = text
-    .trim()
-    .split("\n")
-    .map((l) => (l.trim() ? `> ${l}` : ">"))
-    .join("\n");
   // A display name is free text its owner sets: kept to one short line, so it can't add lines of its own.
-  const name = who.replace(/\s+/g, " ").trim().slice(0, 60) || "someone";
-  return `${name} wrote on the ticket (their words, for my question):\n${quoted}`;
+  const name = oneLine(who, 60) || "someone";
+  return `${name} wrote on the ticket (their words, for my question):\n${quote(text).join("\n")}`;
 }
 
 /** A re-test in an existing test job, against the build job's current PR. */

@@ -293,8 +293,8 @@ function drawQuota(s) {
   );
   fill(
     $("quota-owners"),
-    ["Person", "Calls"],
-    q.topOwners.map((o) => [person(o.owner), String(o.calls)]),
+    ["Person", "Calls", "Refused (last hour)"],
+    q.topOwners.map((o) => [person(o.owner), String(o.calls), o.refused ? String(o.refused) : ""]),
     "No worker calls in the last 10 minutes.",
   );
   const e = q.edits;

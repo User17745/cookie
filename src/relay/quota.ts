@@ -95,12 +95,13 @@ export interface MethodUse {
 }
 
 /**
- * One owner's worker calls in the last 10 minutes. An object, so later columns (such as how many of
- * that owner's calls the relay refused) can be added beside `calls` without changing the shape.
+ * One owner's worker calls in the last 10 minutes, and how many of their calls the relay refused in
+ * the last hour for going over their budget (src/relay/budget.ts).
  */
 export interface OwnerUse {
   owner: string;
   calls: number;
+  refused: number;
 }
 
 /** What the admin page's "Slack quota" section shows. No message text, IDs only for owners. */
@@ -177,8 +178,12 @@ export class SlackQuota {
     return times.length;
   }
 
-  /** What the admin page shows. `edits` comes from the relay's StatusEdits. */
-  view(edits: EditStats): QuotaView {
+  /**
+   * What the admin page shows. `edits` comes from the relay's StatusEdits, `refused` from its
+   * per-owner budget: calls refused in the last hour, by owner. Anyone with refusals is listed under
+   * top callers even when they aren't among the busiest, since that's who the admin wants to see.
+   */
+  view(edits: EditStats, refused: ReadonlyMap<string, number> = new Map()): QuotaView {
     const now = this.#now();
     const methods: MethodUse[] = [];
     for (const [method, times] of this.#calls) {
@@ -191,15 +196,17 @@ export class SlackQuota {
       methods.push({ method, client: clientFor(method), lastMinute: times.length, ...(tier ? { tier, limit: TIER_PER_MINUTE[tier] } : {}) });
     }
     methods.sort((a, b) => b.lastMinute - a.lastMinute || a.method.localeCompare(b.method));
-    const topOwners: OwnerUse[] = [];
+    const owners: OwnerUse[] = [];
     for (const [owner, times] of this.#owners) {
       prune(times, now - OWNER_WINDOW_MS);
-      if (times.length) topOwners.push({ owner, calls: times.length });
+      if (times.length) owners.push({ owner, calls: times.length, refused: refused.get(owner) ?? 0 });
       else this.#owners.delete(owner);
     }
-    topOwners.sort((a, b) => b.calls - a.calls || a.owner.localeCompare(b.owner));
+    for (const [owner, n] of refused) if (n > 0 && !this.#owners.has(owner)) owners.push({ owner, calls: 0, refused: n });
+    owners.sort((a, b) => b.calls - a.calls || a.owner.localeCompare(b.owner));
+    const topOwners = owners.filter((o, i) => i < TOP_OWNERS || o.refused > 0);
     const paused = (["reads", "posts"] as const).filter((c) => this.#pausedUntil[c] > now).map((client) => ({ client, until: this.#pausedUntil[client] }));
-    return { methods, recentLimits: [...this.#limits], paused, topOwners: topOwners.slice(0, TOP_OWNERS), edits };
+    return { methods, recentLimits: [...this.#limits], paused, topOwners, edits };
   }
 }
 

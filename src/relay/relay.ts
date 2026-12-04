@@ -518,9 +518,14 @@ export class Relay {
     return this.#budget.stats();
   }
 
-  /** Slack calls, 429s and merged status edits, for the admin page's "Slack quota". No text. */
+  /**
+   * Slack calls, 429s, merged status edits and each owner's calls refused by their budget, for the
+   * admin page's "Slack quota". No text.
+   */
   quotaView(): QuotaView {
-    return this.#quota.view(this.#edits.stats());
+    const refused = new Map<string, number>();
+    for (const b of this.rateStats()) if (b.refusedLastHour) refused.set(b.owner, (refused.get(b.owner) ?? 0) + b.refusedLastHour);
+    return this.#quota.view(this.#edits.stats(), refused);
   }
 
   /** Slack answered 429 on one of the relay's clients (main.ts reports it from Bolt's event). */

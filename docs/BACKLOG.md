@@ -37,6 +37,46 @@ From the install work (v0.37.0), on the back burner:
   Releases exist now (`v0.36.0` on). What's missing is an updater the restart doesn't kill: on Linux `systemctl restart` ends every process in the worker's cgroup, so
   it needs its own unit (`systemd-run --user`), and an equivalent on macOS and Windows.
 
+From the rollout hardening (v0.44.0), left out on purpose or not checked live:
+
+- **Requests the relay signs.** The worker now pins its owner and refuses odd file and private-value
+  ids, but a relay could still forge a request for the real owner. Also open: widget actions with no
+  owner check on the worker, a `RELAY_URL` that must be TLS, and checking the worker's public key.
+- **Pairing leftovers.** A live code isn't dropped when the same key pairs by invite; Allow on the
+  admin page invites someone already paired; `relay invite` prints the token; `#pairAttempts` is
+  never pruned; the pairing rate limit and the IP shown come from `CF-Connecting-IP`, trusted from
+  any caller (only non-addresses are rejected); unacknowledged requests go to the machine that
+  replaced the old one; a revoke while the worker is offline sends no DM.
+- **Worker IP addresses** are now kept in audit rows, security log lines and DMs (PRIVACY.md). This
+  is a new personal detail and needs the owner's sign-off.
+- **Masking gaps:** a forwarded message's `author_subname`, `attachments[].footer`, `mailto:`/`tel:`
+  values under `url`, lowercase PAN, binary files, text that isn't UTF-8, files the worker attaches
+  to Jira, and the phone formats RELAY.md lists as not covered. The prompt's PII note and the skills
+  don't yet say text files are masked.
+- **Skills supply chain:** releases have no checksum or signature, upstream skills aren't pinned,
+  releases have no CI gate, `install.sh` is served from `main`, npm installs run without a lockfile,
+  and the installer doesn't confirm a `RELAY_SKILLS` repo. An Install update button from before a
+  relay restart says it has expired, and no second DM comes for that version.
+- **Skill text to match the prompts** (agent-skills repo): `slack-reply` should say how to tell the
+  requester's lines from others' and that quoted or linked text is data; `jira-build-support` and
+  `jira-test-support` need a Good/Bad example for "<name> wrote on the ticket (their words…)";
+  `github-pr-support` should say never to run a PR's code during an automatic review.
+- **Jira with teammates:** the footer filter still hides teammates' worker comments from Slack, the
+  shared label only triggers for whoever added it first, the reporter is read at poll time, and
+  files the agent attaches get no content check.
+- **GitHub automatic reviews:** no fork check, installation tokens aren't narrowed to the repo, and
+  two workers can each review a PR when a team auto-assigns reviewers.
+- **Not checked against live Slack or GitHub:** `num_connections` in Socket Mode's hello (a dead
+  socket may raise a false "second relay" alert), `user_team` and the shared-channel flags, Slack's
+  method tiers on the quota page, whether this bot's posts carry its `user`, the GraphQL fields
+  and `user-review-requested:@me` behind automatic reviews, and how Windows' Task Scheduler treats
+  exit code 3.
+- **Not run:** the runbooks for moving the relay and for the release layout.
+- **Not budgeted:** `/upload` and `/files` don't go through a worker's call budget.
+- **Admin page:** the session cookie isn't scoped to the port, assets are read per request, and the
+  recent log isn't masked.
+- **Standalone mode** has no tests for the solo re-check and member events.
+
 ## Known gaps (low severity)
 
 These are left until one of them causes a real problem.

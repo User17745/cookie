@@ -531,8 +531,8 @@ describe("relay", () => {
       expect(q.recentLimits).toEqual([{ at: now, client: "reads", method: "conversations.history", retrySec: 30 }]);
       expect(q.paused).toEqual([{ client: "reads", until: now + 30_000 }]);
       expect(q.topOwners).toEqual([
-        { owner: PRIYA, calls: 4 },
-        { owner: BHANU, calls: 2 },
+        { owner: PRIYA, calls: 4, refused: 0 },
+        { owner: BHANU, calls: 2, refused: 0 },
       ]);
       expect(q.edits).toEqual({ waiting: 1, saved: 1, delayed: 0 });
       expect(JSON.stringify(q)).not.toContain("secret plans");
@@ -540,6 +540,7 @@ describe("relay", () => {
       // The page draws it with textContent and a <meter> (the CSP allows no inline style).
       const js = await (await get("/admin.js")).text();
       expect(js).toContain("drawQuota");
+      expect(js).toContain("Refused (last hour)");
       expect(js).not.toMatch(/innerHTML|style\s*=|\.style\./);
       expect(await (await get("/")).text()).toContain('id="quota"');
     });
@@ -2831,6 +2832,23 @@ describe("relay", () => {
       // An hour on, the refusals have aged out and the bucket is full.
       now += 3600_000;
       expect(relay.rateStats()).toContainEqual({ owner: PRIYA, family: "post", tokens: capacity, capacity, refusedLastHour: 0 });
+    });
+
+    it("shows each person's refused calls on the admin page's Slack quota, by person across kinds of call", async () => {
+      db.allow(PRIYA);
+      const { capacity } = DEFAULT_BUDGETS.post;
+      for (let i = 0; i < capacity; i++) await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: `${i}` });
+      for (let i = 0; i < 2; i++) await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "over" }).catch(() => {});
+      // Reads have their own bucket; their refusals add to the same person's count.
+      for (let i = 0; i <= DEFAULT_BUDGETS.read.capacity; i++) await relay.callFor(PRIYA, "conversations.history", { channel: CHAN }).catch(() => {});
+      await relay.callFor(BHANU, "users.info", { user: PRIYA });
+      expect(relay.quotaView().topOwners).toEqual([
+        { owner: PRIYA, calls: capacity + 2 + DEFAULT_BUDGETS.read.capacity + 1, refused: 3 },
+        { owner: BHANU, calls: 1, refused: 0 },
+      ]);
+      // Past the top callers' 10 minutes, someone refused in the last hour is still listed.
+      now += 11 * 60_000;
+      expect(relay.quotaView().topOwners).toEqual([{ owner: PRIYA, calls: 0, refused: 3 }]);
     });
 
     it("gives history and thread reads a tighter budget than posts", async () => {

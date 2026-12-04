@@ -536,7 +536,8 @@ It refreshes every 5 seconds and shows:
 - **Slack quota:** calls in the last minute per method, with a bar against Slack's documented
   limit for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar),
   the latest 429s (method, client, wait), whether the reads or posts client is paused and for how
-  long, the top callers by worker calls in the last 10 minutes, and how many status-line edits were
+  long, the top callers by worker calls in the last 10 minutes (with the calls their own budget
+  refused in the last hour; see "Per-owner budget" under "Rate limits"), and how many status-line edits were
   merged (Slack calls saved), sent after waiting, or are waiting now. It's in memory: a restart
   starts it again.
 - **Pauses**, with pause and resume; **Settings** from `.env` (tokens only as set or missing); and
@@ -661,8 +662,8 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   requests and those finished in the last day (state, place and times, no text) on each hello and
   whenever they change; the relay checks every field (`cleanRunReports`) and keeps them for the
   admin page and the on-hold check. An older relay ignores the message. Revision 5 added the
-`skills_install` button (Install update on a new team skills release); a worker on an older relay
-leaves it off and its DM names the command that installs the update instead. When a change
+  `skills_install` button (Install update on a new team skills release); a worker on an older relay
+  leaves it off and its DM names the command that installs the update instead. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
   teammates update their workers at different times, a relay sending something new should check the
   worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:
@@ -738,7 +739,9 @@ The read burst covers a busy pickup (a thread of five pages plus ten pasted link
 each). A call over budget is refused with `ratelimited`, which workers already treat as "try again
 later" (a final reply is posted on a later poll). Refused calls still spend a token. The running
 relay's `rateStats()` gives, per owner and kind, the tokens left and the calls refused in the last
-hour, for the admin page. Buckets live in memory: a restart fills them up again.
+hour. The admin page's "Slack quota" shows each person's refused calls (all kinds together) beside
+their calls, and lists anyone refused in the last hour even when they aren't a top caller. Buckets
+live in memory: a restart fills them up again.
 
 ## Config
 
@@ -825,7 +828,7 @@ change), after stopping this Mac's relay and tunnel for good: see
   [Run the relay from a release](#run-the-relay-from-a-release-not-a-dev-checkout).
 - Check it's up: `curl https://<relay host>/health` returns `ok` (the process
   answers). `/ready` says whether it can do its job: `200` with
-  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3,"version":"0.43.0","commit":"65b4fac1d2e3","slackConnections":1}`,
+  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3,"version":"0.44.0","commit":"65b4fac1d2e3","slackConnections":1}`,
   or `503` while the Slack connection is down or the database can't be read. The worker count is
   for information only: one person's laptop being asleep doesn't make the relay unready. It names
   no one. `version` is the release that's running, and `commit` the git commit of the folder it
