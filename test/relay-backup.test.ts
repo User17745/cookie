@@ -19,7 +19,8 @@ import {
   scheduleBackups,
 } from "../src/relay/backup.ts";
 
-const DAY = 24 * 3600_000;
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
 const T0 = Date.UTC(2026, 11, 4, 9, 30, 0);
 
 describe("relay.db backups", () => {
@@ -191,5 +192,24 @@ describe("relay.db backups", () => {
     // A backup made by `pnpm relay backup` counts too; with the daily one off, it says so.
     backupNow({ db: live, dir: out, keep: 14, now: T0 + DAY });
     expect(new BackupStatus({ enabled: false, dir: out }).view()).toEqual({ enabled: false, lastOkAt: T0 + DAY, lastError: null, lastErrorAt: null, kept: 2 });
+  });
+
+  it("a failure stays until a backup works: a daily one clears it, and so does a newer one from the backup command", () => {
+    const dir = tmp();
+    const live = db(path.join(dir, "relay.db"));
+    const out = path.join(dir, "backups");
+    const status = new BackupStatus({ enabled: true, dir: out });
+    backupNow({ db: live, dir: out, keep: 14, now: T0 });
+    // A daily backup fails after the newest one in the folder: shown.
+    status.failed(T0 + HOUR, new Error("disk full"));
+    expect(status.view()).toMatchObject({ lastOkAt: T0, lastError: "disk full", lastErrorAt: T0 + HOUR });
+    // `pnpm relay backup` (another process: it can't tell this status) then works: the failure is over.
+    backupNow({ db: live, dir: out, keep: 14, now: T0 + 2 * HOUR });
+    expect(status.view()).toMatchObject({ lastOkAt: T0 + 2 * HOUR, lastError: null, lastErrorAt: null });
+    // A new failure after that is shown again, and a working daily backup clears it.
+    status.failed(T0 + 3 * HOUR, new Error("disk full"));
+    expect(status.view()).toMatchObject({ lastError: "disk full" });
+    scheduleBackups({ db: live, dir: out, keep: 14, log: () => {}, status, now: () => T0 + 2 * DAY })();
+    expect(status.view()).toMatchObject({ lastOkAt: T0 + 2 * DAY, lastError: null });
   });
 });

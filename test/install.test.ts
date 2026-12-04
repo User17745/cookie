@@ -37,6 +37,8 @@ const {
   checkSlackApp,
   relayAdminCommand,
   relayAdminPassword,
+  relayAdminPort,
+  DEFAULT_RELAY_ADMIN_PORT,
   isLoopback,
   RELAY_MARK,
 } = installer;
@@ -1980,6 +1982,9 @@ describe("--own-relay: your own relay and worker on one machine", () => {
       expect(relayAdminPassword("RELAY_ADMIN_PASSWORD=abcdefghijk\n").created).toBe(true);
       // The relay reads the same "abc" (the same parser), so the page was off with it: replaced, and said so.
       expect(relayAdminPassword("RELAY_ADMIN_PASSWORD=abc#defghijklmnop\n")).toMatchObject({ created: true, replaced: true });
+      // Measured trimmed, as the relay does: spaces don't make a short one long enough.
+      expect(relayAdminPassword('RELAY_ADMIN_PASSWORD="   short     "\n')).toMatchObject({ created: true, replaced: true });
+      expect(relayAdminPassword('RELAY_ADMIN_PASSWORD=" abcdefghijkl "\n')).toMatchObject({ created: false });
       expect(relayAdminPassword(undefined).line).toMatch(/^RELAY_ADMIN_PASSWORD="[A-Za-z0-9_-]{24}"$/);
     });
   });
@@ -2015,6 +2020,25 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     expect(pub.code, pub.output).toBe(0);
     expect(pub.output).toContain("Admin page: http://127.0.0.1:9099");
     expect(pub.output).not.toContain("won't work for teammates");
+  });
+
+  it("relayAdminPort reads RELAY_ADMIN_PORT as the relay does", () => {
+    expect(relayAdminPort(undefined)).toBe(DEFAULT_RELAY_ADMIN_PORT);
+    expect(relayAdminPort("  ")).toBe(DEFAULT_RELAY_ADMIN_PORT);
+    expect(relayAdminPort("0")).toBe(0);
+    expect(relayAdminPort(" 9099 ")).toBe(9099);
+    expect(relayAdminPort("65535")).toBe(65535);
+    for (const bad of ["65536", "-1", "80.5", "1e3", "abc", "123456"]) expect(relayAdminPort(bad), bad).toBeUndefined();
+  });
+
+  it("the summary says the admin page is off when RELAY_ADMIN_PORT isn't a port", async () => {
+    const quiet = { portFree: async () => true, sleep: async () => {} };
+    const home = tempHome();
+    fill(home, "RELAY_ADMIN_PORT=70000\n");
+    const r = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+    expect(r.code, r.output).toBe(0);
+    expect(r.output).toContain(`Admin page: off, RELAY_ADMIN_PORT in ${relayEnv(home)} isn't a port (0-65535)`);
+    expect(r.output).not.toContain("http://127.0.0.1:70000");
   });
 
   it("isLoopback: this machine's addresses only", () => {

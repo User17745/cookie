@@ -23,10 +23,9 @@ export function signInMessage(status, data = {}) {
   if (status === 401) {
     const left = data.triesLeft;
     if (!left) return { text: "Wrong password." };
+    // This address's own tries and next lock: the relay never says how close the lock for everyone is.
     const lock = typeof data.nextLockMs === "number" ? ` for ${duration(data.nextLockMs)}` : "";
-    // "everyone": wrong tries from other places count too, and the next lock is for everyone.
-    const whom = data.scope === "everyone" ? " for everyone" : "";
-    return { text: `Wrong password. ${left} ${left === 1 ? "try" : "tries"} left before sign-in is locked${whom}${lock}.` };
+    return { text: `Wrong password. ${left} ${left === 1 ? "try" : "tries"} left before sign-in is locked here${lock}.` };
   }
   if (status === 429) {
     const lockMs = data.retryInMs || DEFAULT_LOCK_MS;

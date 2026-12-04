@@ -8,12 +8,13 @@
 // - a password (RELAY_ADMIN_PASSWORD in the relay's .env; without one the page stays off). Signing
 //   in gives a random session cookie (HttpOnly, SameSite=Strict) kept in memory for 12 hours; a
 //   restart signs everyone out. After 5 wrong tries from one address, sign-in from there is locked
-//   for a minute, doubling with each lock after that (up to 15 minutes). After 20 through the proxy
-//   from everywhere together, it's locked through the proxy for everyone for a minute. Tries
-//   straight from this machine neither count toward that nor wait for it, so guesses from elsewhere
-//   can't lock the admin out here. Each try is counted before anything is awaited, so tries sent all
-//   at once can't slip past the count. Only sign-ins and locks for everyone are kept in relay.db's
-//   events (anyone can cause a wrong try, so those are only logged);
+//   for a minute, doubling with each lock after that (up to 15 minutes). After 20 from everywhere
+//   together, except straight from this machine, sign-in is locked for everyone but this machine for
+//   a minute, doubling the same way. Tries straight from this machine (see isDirect) neither count
+//   toward that nor wait for it, so guesses from elsewhere can't lock the admin out here. Each try
+//   is counted before anything is awaited, so tries sent all at once can't slip past the count.
+//   Only sign-ins and locks for everyone are kept in relay.db's events (anyone can cause a wrong
+//   try, so those are only logged);
 //   Shell access on this machine is admin access anyway: the `pnpm relay` commands need no password;
 // - the Host header must be this port on 127.0.0.1 or localhost, or a host listed in
 //   RELAY_ADMIN_HOSTS (so DNS rebinding can't reach it);
@@ -55,7 +56,7 @@ export const MAX_TRIES = 5;
 export const LOCK_MS = 60_000;
 /** Each further lock on the same address lasts twice as long as the one before, up to this. */
 export const MAX_LOCK_MS = 15 * 60_000;
-/** Wrong passwords through the proxy from every address together before sign-in is locked for everyone (for LOCK_MS). */
+/** Wrong passwords from every address together, except straight from this machine, before sign-in is locked for everyone (see isDirect). */
 export const GLOBAL_MAX_TRIES = 20;
 /** Wrong tries are forgotten after this long with none; locks (for the doubling) after a quiet day. */
 export const TRIES_FORGET_MS = 15 * 60_000;
@@ -63,6 +64,8 @@ export const LOCKS_FORGET_MS = 24 * 3600_000;
 /** Addresses tracked at once; the oldest is dropped beyond this (the global count still holds). */
 export const MAX_SOURCES = 1000;
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+/** Headers a proxy adds (lower case; also any header starting with `tailscale-`): a request with one came through a proxy. */
+const PROXY_HEADERS = ["x-forwarded-for", "x-forwarded-host", "forwarded"];
 /** Wrong Host headers logged (once each) per server; past this, new ones aren't logged. */
 const MAX_BAD_HOSTS = 50;
 /** A Host header is echoed or logged only when it's this short and made of [A-Za-z0-9.:-]. */
@@ -160,7 +163,7 @@ export function adminPasswordProblem(password: string | undefined, envFile: stri
   const length = password?.trim().length ?? 0;
   if (!length) return `admin page is off: set RELAY_ADMIN_PASSWORD (${MIN_ADMIN_PASSWORD}+ characters) in ${envFile} and restart`;
   if (length < MIN_ADMIN_PASSWORD)
-    return `admin page is off: RELAY_ADMIN_PASSWORD in ${envFile} is shorter than ${MIN_ADMIN_PASSWORD} characters (if it contains #, put it in double quotes); set a longer one and restart`;
+    return `admin page is off: RELAY_ADMIN_PASSWORD in ${envFile} is shorter than ${MIN_ADMIN_PASSWORD} characters (if it contains #, put it in quotes: single quotes if it also has " or \\); set a longer one and restart`;
   return undefined;
 }
 
@@ -174,7 +177,8 @@ export function isLoopbackUrl(url: string | undefined): boolean {
 
 /**
  * A Slack ID as typed or pasted: trimmed and upper-cased, from a mention (`<@U0123ABCD>`,
- * `<#C0123ABCD|general>`) or a Slack link ending in the ID. "all" in any case is "all". A name
+ * `<#C0123ABCD|general>`), a Slack link ending in the ID, or a message link
+ * (`…/archives/C0123ABCD/p1712…`, its channel). "all" in any case is "all". A name
  * (`general`, `#General`: letters with no digit, some lower case) comes back as typed, so the
  * caller's ID check refuses it rather than upper-casing it into something that looks like an ID.
  * Anything else comes back trimmed and upper-cased, for the caller's own check.
@@ -184,6 +188,8 @@ export function normalizeSlackId(raw: string): string {
   if (/^all$/i.test(v)) return "all";
   const mention = /^<[@#]([A-Za-z0-9]+)(?:\|[^>]*)?>$/.exec(v);
   if (mention) return mention[1]!.toUpperCase();
+  const message = /^https?:\/\/[^\s]*\/archives\/([A-Za-z0-9]+)\/p\d+\/?(?:[?#].*)?$/i.exec(v);
+  if (message) return message[1]!.toUpperCase();
   const link = /^https?:\/\/[^\s]*\/([A-Za-z0-9]+)\/?(?:[?#].*)?$/i.exec(v);
   if (link) return link[1]!.toUpperCase();
   if (looksLikeName(v)) return v;
@@ -224,7 +230,7 @@ interface Gate {
   sessions: Map<string, number>;
   /** By the address a sign-in comes from (see sourceOf). */
   sources: Map<string, Tries>;
-  /** Every address together (through the proxy only): the ceiling when guesses come from many places. */
+  /** Every address together (except straight from this machine): the ceiling when guesses come from many places. */
   all: Tries;
   /** Wrong Host headers already logged (sanitized), at most MAX_BAD_HOSTS. */
   badHosts: Set<string>;
@@ -232,23 +238,23 @@ interface Gate {
 
 const noTries = (): Tries => ({ wrong: 0, locks: 0, lockedUntil: 0, lastAt: 0 });
 
-/** How long the `n`th lock in a row on one address lasts: LOCK_MS, doubling each time, up to MAX_LOCK_MS. */
+/** How long the `n`th lock in a row lasts (on one address, or for everyone): LOCK_MS, doubling each time, up to MAX_LOCK_MS. */
 function lockLength(n: number): number {
   return Math.min(LOCK_MS * 2 ** (n - 1), MAX_LOCK_MS);
 }
 
 /**
  * Counts one try against `t`, before its password is checked. Returns how long a lock it started
- * (0 for none): reaching `limit` locks for lockLength (when `doubling`) or for LOCK_MS.
+ * (0 for none): reaching `limit` locks for lockLength.
  */
-function countTry(t: Tries, limit: number, now: number, doubling: boolean): number {
+function countTry(t: Tries, limit: number, now: number): number {
   if (now - t.lastAt > TRIES_FORGET_MS) t.wrong = 0;
   if (now - t.lastAt > LOCKS_FORGET_MS) t.locks = 0;
   t.lastAt = now;
   if (++t.wrong < limit) return 0;
   t.wrong = 0;
   t.locks++;
-  const ms = doubling ? lockLength(t.locks) : LOCK_MS;
+  const ms = lockLength(t.locks);
   t.lockedUntil = now + ms;
   return ms;
 }
@@ -264,14 +270,28 @@ function triesFor(gate: Gate, from: string): Tries {
 }
 
 /**
- * Where a sign-in comes from: the connecting address. Through a proxy listed in RELAY_ADMIN_HOSTS
- * (which connects from this machine), the address the proxy appended last to X-Forwarded-For, when
- * it sets one. Anyone can send that header, so it's believed only from a listed proxy's host on
- * this machine; a forged one there is still one of the proxy's clients, and the global count holds.
+ * True when a request comes straight from this machine, not through a proxy: to a local Host
+ * (`hostIsLocal`), from a loopback address, with none of the headers a proxy adds. A proxy on this
+ * machine (`tailscale serve`, nginx) also connects from loopback and may pass the browser's Host on,
+ * so the Host and the address alone could let a caller elsewhere pass as local. A forwarder that
+ * adds none of these headers and keeps the local Host (`ssh -L`, socat, a TCP-mode tunnel) can't
+ * be told apart and passes as direct.
  */
-function sourceOf(req: IncomingMessage, viaProxy: boolean): string {
+function isDirect(req: IncomingMessage, hostIsLocal: boolean): boolean {
+  if (!hostIsLocal || !LOOPBACK.has(req.socket.remoteAddress ?? "")) return false;
+  return !Object.keys(req.headers).some((h) => PROXY_HEADERS.includes(h) || h.startsWith("tailscale-"));
+}
+
+/**
+ * Where a sign-in comes from: the connecting address. Through a proxy (not `direct`, and connecting
+ * from this machine), the address the proxy appended last to X-Forwarded-For, when it sets one.
+ * Anyone can send that header, so it's believed only from a connection on this machine. A local
+ * caller can still forge it on every try for a fresh count each time; those tries count toward the
+ * lock for everyone, which still caps the guessing.
+ */
+function sourceOf(req: IncomingMessage, direct: boolean): string {
   const peer = req.socket.remoteAddress ?? "unknown";
-  if (!viaProxy || !LOOPBACK.has(peer)) return peer;
+  if (direct || !LOOPBACK.has(peer)) return peer;
   const last = String(req.headers["x-forwarded-for"] ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -308,8 +328,8 @@ interface Ctx {
   log: (line: string) => void;
   /** The Host header, lower-cased: one the page answers to. */
   host: string;
-  /** The request came through a proxy listed in RELAY_ADMIN_HOSTS (else straight to 127.0.0.1/localhost). */
-  viaProxy: boolean;
+  /** Looks straight from this machine: no proxy header and a local Host (see isDirect). Such sign-ins skip the lock for everyone. */
+  direct: boolean;
   /** "; Secure" through the HTTPS proxy, so the cookie is never sent over plain http. */
   secure: string;
   /** A JSON request with the x-relay-admin header, from this page's own origin. */
@@ -341,7 +361,7 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
     now,
     log,
     host: checked.host,
-    viaProxy: checked.viaProxy,
+    direct: isDirect(req, !checked.viaProxy),
     secure: checked.viaProxy ? "; Secure" : "",
     fromPage: req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || origins.includes(origin)),
     session: sessionOf(req, gate, now),
@@ -385,7 +405,8 @@ function hostCheck(
     "To open the page at another address, add that host name (with its port, unless it's 443) to RELAY_ADMIN_HOSTS in the relay's .env, then restart the relay.",
     "",
   ].join("\n");
-  res.writeHead(421, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }).end(text);
+  req.resume();
+  res.writeHead(421, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", Connection: "close" }).end(text);
   return null;
 }
 
@@ -407,26 +428,27 @@ function sessionOf(req: IncomingMessage, gate: Gate, now: number): string | null
 }
 
 /**
- * POST /login. 401 { error, triesLeft, nextLockMs, scope } for a wrong password (`scope`: whom the
- * next lock is for); 429 { error: "locked", retryInMs, scope: "you" | "everyone" } while locked;
- * 413 for a body over MAX_BODY (still counted as a wrong try); 200 with the session cookie when right.
+ * POST /login. 401 { error, triesLeft, nextLockMs } for a wrong password: this address's tries left
+ * and its next lock (never the count for everyone, which would tell anyone how close it is);
+ * 429 { error: "locked", retryInMs, scope: "you" | "everyone" } while locked; 413 for a body over
+ * MAX_BODY (still counted as a wrong try); 200 with the session cookie when right.
  */
 async function login(c: Ctx): Promise<void> {
   const { gate, now, res } = c;
-  if (!c.fromPage) return json(res, 403, { error: "sign in from the admin page" });
-  const from = sourceOf(c.req, c.viaProxy);
+  if (!c.fromPage) return early(c, 403, { error: "sign in from the admin page" });
+  const from = sourceOf(c.req, c.direct);
   const where = { from, host: c.host };
   const mine = triesFor(gate, from);
-  // Tries straight from this machine (not through the proxy) neither count toward the lock for
-  // everyone nor wait for it: guesses from elsewhere can't lock the admin out of their own machine.
-  const counted = c.viaProxy;
+  // Tries straight from this machine neither count toward the lock for everyone nor wait for it:
+  // guesses from elsewhere can't lock the admin out of their own machine.
+  const counted = !c.direct;
   const allUntil = counted ? gate.all.lockedUntil : 0;
   const lockedUntil = Math.max(mine.lockedUntil, allUntil);
-  if (lockedUntil > now) return json(res, 429, { error: "locked", retryInMs: lockedUntil - now, scope: allUntil >= mine.lockedUntil ? "everyone" : "you" });
+  if (lockedUntil > now) return early(c, 429, { error: "locked", retryInMs: lockedUntil - now, scope: allUntil >= mine.lockedUntil ? "everyone" : "you" });
   // Counted as wrong now, before the body is awaited, so tries sent all at once can't all get
   // past the limit; taken back below if the password is right.
-  const myLock = countTry(mine, MAX_TRIES, now, true);
-  const allLock = counted ? countTry(gate.all, GLOBAL_MAX_TRIES, now, false) : 0;
+  const myLock = countTry(mine, MAX_TRIES, now);
+  const allLock = counted ? countTry(gate.all, GLOBAL_MAX_TRIES, now) : 0;
   const body = await readJson(c.req);
   const given = typeof body.value?.password === "string" ? body.value.password : "";
   if (!given || !samePassword(given, c.o.password)) {
@@ -437,23 +459,15 @@ async function login(c: Ctx): Promise<void> {
     if (allLock) keep(c, securityLine("admin_login_locked", { scope: "everyone", forSeconds: String(allLock / 1000) }));
     if (myLock || allLock) return json(res, 429, { error: "locked", retryInMs: Math.max(myLock, allLock), scope: allLock >= myLock ? "everyone" : "you" });
     if (body.problem === "too big") return json(res, 413, { error: "request too big" }, true);
-    const mineLeft = MAX_TRIES - mine.wrong;
-    const myNext = lockLength(mine.locks + 1);
-    if (!counted) return json(res, 401, { error: "wrong password", triesLeft: mineLeft, nextLockMs: myNext, scope: "you" });
-    // Through the proxy, whichever limit comes first, chosen as the 429 above chooses its scope.
-    const allLeft = GLOBAL_MAX_TRIES - gate.all.wrong;
-    const everyone = allLeft < mineLeft || (allLeft === mineLeft && LOCK_MS >= myNext);
-    return json(res, 401, {
-      error: "wrong password",
-      triesLeft: Math.min(mineLeft, allLeft),
-      nextLockMs: allLeft === mineLeft ? Math.max(myNext, LOCK_MS) : everyone ? LOCK_MS : myNext,
-      scope: everyone ? "everyone" : "you",
-    });
+    return json(res, 401, { error: "wrong password", triesLeft: MAX_TRIES - mine.wrong, nextLockMs: lockLength(mine.locks + 1) });
   }
   // The right password: this try wasn't a wrong one after all.
   gate.sources.delete(from);
-  if (allLock) gate.all.lockedUntil = 0;
-  else if (counted) gate.all.wrong = Math.max(0, gate.all.wrong - 1);
+  if (allLock) {
+    // The lock it started is undone, and not counted for the doubling.
+    gate.all.lockedUntil = 0;
+    gate.all.locks--;
+  } else if (counted) gate.all.wrong = Math.max(0, gate.all.wrong - 1);
   for (const [t, until] of gate.sessions) if (until < now) gate.sessions.delete(t);
   const token = randomBytes(32).toString("base64url");
   gate.sessions.set(token, now + SESSION_MS);
@@ -474,7 +488,7 @@ function keep(c: Ctx, line: string): void {
 
 /** POST /logout: ends the session and clears the cookie. */
 function logout(c: Ctx): void {
-  if (!c.fromPage) return json(c.res, 403, { error: "sign out from the admin page" });
+  if (!c.fromPage) return early(c, 403, { error: "sign out from the admin page" });
   if (c.session) c.gate.sessions.delete(c.session);
   c.res.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${c.secure}`);
   return json(c.res, 200, { ok: true });
@@ -491,19 +505,22 @@ async function api(c: Ctx): Promise<void> {
   if (!c.session) {
     if (req.method === "GET" && PUBLIC.has(url.pathname)) return sendAsset(res, ASSETS[url.pathname]!);
     if (req.method === "GET" && !isApi) return sendAsset(res, LOGIN_PAGE);
-    return json(res, 401, { error: "signed out" });
+    return early(c, 401, { error: "signed out" });
   }
   if (!isApi) {
-    if (req.method !== "GET") return void res.writeHead(405).end("not allowed");
+    if (req.method !== "GET") {
+      req.resume();
+      return void res.writeHead(405, { Connection: "close" }).end("not allowed");
+    }
     const file = ASSETS[url.pathname];
     return file ? sendAsset(res, file) : void res.writeHead(404).end("not found");
   }
   const name = url.pathname.slice("/api/".length);
-  if (name === "state") return req.method === "GET" ? json(res, 200, await state(c.o)) : json(res, 405, { error: "use GET for /api/state" });
+  if (name === "state") return req.method === "GET" ? json(res, 200, await state(c.o)) : early(c, 405, { error: "use GET for /api/state" });
   const action = Object.hasOwn(ACTIONS, name) ? ACTIONS[name] : undefined;
-  if (!action) return json(res, 404, { error: "unknown action" });
-  if (req.method !== "POST") return json(res, 405, { error: "changes are POST requests" });
-  if (!c.fromPage) return json(res, 403, { error: "changes come from the admin page only" });
+  if (!action) return early(c, 404, { error: "unknown action" });
+  if (req.method !== "POST") return early(c, 405, { error: "changes are POST requests" });
+  if (!c.fromPage) return early(c, 403, { error: "changes come from the admin page only" });
   const body = await readJson(req);
   if (body.problem === "too big") return json(res, 413, { error: "request too big" }, true);
   if (!body.value) return json(res, 400, { error: "bad request body" });
@@ -543,12 +560,13 @@ const ACTIONS: Record<string, (a: ActionInput) => Promise<ActionResult> | Action
     if (!USER.test(user)) return [400, { error: "a Slack member ID looks like U0123ABCD" }];
     return [200, { ok: true, ...(await o.relay.invite(user, ADMIN_ACTOR)) }];
   },
-  /** Revokes someone and closes their worker now. 404 when they weren't on the list (and not connected). */
+  /** Revokes someone and closes their worker now. 404 when there was nothing of theirs to remove (not listed, paired, invited or connected). */
   revoke: ({ o, body }) => {
     const user = field(body, "user");
     if (!USER.test(user)) return [400, { error: "bad member ID" }];
-    if (user === o.relay.adminView().adminId) return [400, { error: "that's the relay's admin (RELAY_ADMIN_SLACK_ID); change that setting instead" }];
-    return o.relay.revoke(user, ADMIN_ACTOR) ? [200, { ok: true }] : [404, { error: "they aren't on the list" }];
+    if (normalizeSlackId(user) === normalizeSlackId(o.relay.adminView().adminId))
+      return [400, { error: "that's the relay's admin (RELAY_ADMIN_SLACK_ID); change that setting instead" }];
+    return o.relay.revoke(user, ADMIN_ACTOR) ? [200, { ok: true }] : [404, { error: "they aren't on the list, paired or invited" }];
   },
   /** Holds back new requests in a channel or everywhere. `replaced`: it was paused already (the reason is replaced). */
   pause: ({ o, body }) => {
@@ -610,9 +628,9 @@ export interface AdminLimits {
   queueTtlMs: number;
   /** How far back the quota's "top callers" looks (quota.ts OWNER_WINDOW_MS). */
   ownerWindowMs: number;
-  /** The first sign-in lock, and the lock for everyone. */
+  /** The first sign-in lock (on one address, or for everyone). */
   lockMs: number;
-  /** The longest sign-in lock on one address. */
+  /** The longest sign-in lock. */
   maxLockMs: number;
   /** How often the page reads /api/state. */
   refreshHintMs: number;
@@ -747,6 +765,16 @@ function sendAsset(res: ServerResponse, a: Asset): void {
 /** A JSON answer. `close`: close the connection after it (a too-big body may still be arriving). */
 function json(res: ServerResponse, code: number, body: unknown, close = false): void {
   res.writeHead(code, { "Content-Type": "application/json", ...(close ? { Connection: "close" } : {}) }).end(JSON.stringify(body));
+}
+
+/**
+ * A JSON answer sent before the request's body is read. The body is thrown away as it arrives
+ * (req.resume), and unless it's a GET or HEAD (no body), the connection is closed after the answer,
+ * so a body still on its way can't hold it open.
+ */
+function early(c: Ctx, code: number, body: unknown): void {
+  c.req.resume();
+  json(c.res, code, body, c.req.method !== "GET" && c.req.method !== "HEAD");
 }
 
 /** A request body read as a JSON object: `value`, or `problem` when it's too big or not a JSON object. */

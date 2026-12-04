@@ -1265,12 +1265,13 @@ export async function install(opts) {
     const relayLog = servicePaths(platform, home, "relay").log;
     const relayEnvFile = path.join(relayHome, ".env");
     const relayEnv = fs.existsSync(relayEnvFile) ? parseEnv(fs.readFileSync(relayEnvFile, "utf8")) : {};
-    const adminPort = String(relayEnv.RELAY_ADMIN_PORT ?? "").trim() ? Number(relayEnv.RELAY_ADMIN_PORT) : DEFAULT_RELAY_ADMIN_PORT;
+    const adminPort = relayAdminPort(relayEnv.RELAY_ADMIN_PORT);
     const adminCmd = relayAdminCommand(platform, nodePath, appDir, home);
     log(`\nYour relay runs on this machine.`);
     log(`  Settings: ${relayEnvFile}`);
     log(`  Logs:     ${relayLog}`);
-    if (adminPort > 0) {
+    if (adminPort === undefined) log(`  Admin page: off, RELAY_ADMIN_PORT in ${relayEnvFile} isn't a port (0-65535)`);
+    else if (adminPort > 0) {
       log(`  Admin page: http://127.0.0.1:${adminPort} (on this machine only)`);
       log(`    Its password is RELAY_ADMIN_PASSWORD in ${relayEnvFile}.`);
     } else log(`  Admin page: off (RELAY_ADMIN_PORT in ${relayEnvFile})`);
@@ -1811,8 +1812,21 @@ export const RELAY_MANAGED = [
 ];
 /** The admin page's port when RELAY_ADMIN_PORT isn't set (as src/relay/main.ts). */
 export const DEFAULT_RELAY_ADMIN_PORT = 8788;
-/** The shortest admin password the relay accepts (as src/relay/main.ts). */
+/** The shortest admin password the relay accepts, after trimming spaces (as src/relay/admin.ts). */
 export const MIN_RELAY_ADMIN_PASSWORD = 12;
+
+/**
+ * RELAY_ADMIN_PORT as the relay reads it (adminPortFrom in src/relay/admin.ts): unset is
+ * DEFAULT_RELAY_ADMIN_PORT, 0 is off, a whole number up to 65535 is the port; anything else is
+ * undefined (the relay then keeps the page off).
+ * @param {string | undefined} raw
+ * @returns {number | undefined}
+ */
+export function relayAdminPort(raw) {
+  const v = String(raw ?? "").trim();
+  if (!v) return DEFAULT_RELAY_ADMIN_PORT;
+  return /^\d{1,5}$/.test(v) && Number(v) <= 65535 ? Number(v) : undefined;
+}
 /** The relay's admin commands, as typed after relayAdminCommand(…). */
 export const RELAY_ADMIN_COMMANDS = [
   "list",
@@ -1903,7 +1917,8 @@ export function relayEnvContent({ values, port, db, publicUrl, adminPasswordLine
  */
 export function relayAdminPassword(oldContent) {
   const old = oldContent ? parseEnv(oldContent).RELAY_ADMIN_PASSWORD : undefined;
-  if (oldContent && old && old.length >= MIN_RELAY_ADMIN_PASSWORD) {
+  // Measured trimmed, as the relay measures it: spaces around a short one don't make it long enough.
+  if (oldContent && old && old.trim().length >= MIN_RELAY_ADMIN_PASSWORD) {
     const lines = oldContent.split(/\r?\n/).filter((l) => /^\s*(?:export\s+)?RELAY_ADMIN_PASSWORD\s*=/.test(l));
     // The last one is the one that counts, as when the relay reads the file.
     const line = lines.at(-1);
@@ -2018,7 +2033,7 @@ async function prepareOwnRelay(o) {
     log(`  wrote ${envFile}`);
     if (adminPassword.replaced)
       log(
-        `  the admin page password in ${envFile} was shorter than ${MIN_RELAY_ADMIN_PASSWORD} characters as the relay reads it (a # starts a comment unless the value is in double quotes), so the page was off; set a new one (RELAY_ADMIN_PASSWORD there)`,
+        `  the admin page password in ${envFile} was shorter than ${MIN_RELAY_ADMIN_PASSWORD} characters as the relay reads it (a # starts a comment unless the value is in quotes), so the page was off; set a new one (RELAY_ADMIN_PASSWORD there)`,
       );
     else if (adminPassword.created) log(`  set a new admin page password (RELAY_ADMIN_PASSWORD in ${envFile})`);
   };

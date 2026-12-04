@@ -351,7 +351,7 @@ function backup(): void {
 /** The commands, in the order help lists them: what each takes and does. */
 const COMMANDS: Record<string, { args: string; about: string }> = {
   start: { args: "", about: "run the relay" },
-  status: { args: "", about: "whether the relay on this machine is up (asks 127.0.0.1:RELAY_PORT)" },
+  status: { args: "[--json]", about: "whether the relay on this machine is up (asks 127.0.0.1:RELAY_PORT)" },
   allow: { args: "<U…>", about: "let someone pair a worker with a code" },
   invite: { args: "<U…>", about: "allow someone and print an invite to DM them (pairs with no code)" },
   revoke: { args: "<U…> [--yes]", about: "remove someone and their paired machine" },
@@ -398,8 +398,23 @@ function distance(a: string, b: string): number {
   return row[b.length]!;
 }
 
+/**
+ * The command someone probably meant, or undefined. A word that starts exactly one command other
+ * than `start` means that one (`stat` is `status`, never `start`, which would connect to Slack);
+ * otherwise the closest command within 2 edits (`lsit` is `list`), any other before `start` when
+ * they're as close (`stauts` is `status`).
+ */
+function didYouMean(cmd: string): string | undefined {
+  const typed = cmd.toLowerCase();
+  const names = Object.keys(COMMANDS);
+  const starts = names.filter((name) => name !== "start" && name.startsWith(typed));
+  if (starts.length === 1) return starts[0];
+  const near = names.map((name) => ({ name, d: distance(typed, name) })).filter((n) => n.d <= 2);
+  return near.sort((a, b) => a.d - b.d || Number(a.name === "start") - Number(b.name === "start"))[0]?.name;
+}
+
 function unknownCommand(cmd: string): void {
-  const near = Object.keys(COMMANDS).find((name) => distance(cmd.toLowerCase(), name) <= 2);
+  const near = didYouMean(cmd);
   console.error(`unknown command '${cmd}'${near ? `. Did you mean '${near}'?` : ""} See: ${CLI} help`);
   process.exitCode = 1;
 }
@@ -506,7 +521,7 @@ async function admin(cmd: string, args: string[]): Promise<void> {
       return;
     }
     // revoke
-    if (!db.revoke(user, "admin")) return fail(`${user} wasn't allowed.`);
+    if (!db.revoke(user, "admin")) return fail(`${user} wasn't allowed, paired or invited.`);
     console.log(`${user} removed. A running relay disconnects their worker within ${PING_MS / 1000} seconds.`);
   } finally {
     db.close();
@@ -566,16 +581,29 @@ function resume(db: RelayDb, scope: string): void {
     console.log(`Still paused: ${left.map((p) => `${p.scope}${p.reason ? ` (${p.reason})` : ""}`).join(", ")}. Resume each with: ${CLI} resume <channel>`);
 }
 
-/** `pnpm relay status`: asks the relay on this machine for /ready. Exit 1 only when nothing answers like a relay. */
-async function status(): Promise<void> {
+/**
+ * `pnpm relay status [--json]`: asks the relay on this machine for /ready. Exit 1 only when nothing
+ * answers like a relay. With --json, prints { up, ready, version, commit?, checks?, error? } to
+ * stdout instead (`error`: why it's down).
+ */
+async function status(args: string[]): Promise<void> {
+  const bad = args.find((a) => a !== "--json");
+  if (bad) return fail(`${CLI} status takes only --json, not ${bad}.`);
+  const asJson = args.includes("--json");
   const port = Number(env.RELAY_PORT) || 8787;
   const where = `127.0.0.1:${port}`;
+  /** Down: the message on stderr, or the JSON on stdout; exit 1 either way. */
+  const down = (error: string) => {
+    if (asJson) console.log(JSON.stringify({ up: false, ready: false, version: null, error }));
+    else console.error(`down: ${error}`);
+    process.exitCode = 1;
+  };
   let res: Response;
   try {
     res = await fetch(`http://${where}/ready`, { signal: AbortSignal.timeout(3000) });
   } catch (err) {
     const why = (err as { cause?: { code?: string } }).cause?.code ?? (err as Error).message;
-    return fail(`down: nothing answered on ${where} (${why}). Start it with: ${CLI} start`);
+    return down(`nothing answered on ${where} (${why}). Start it with: ${CLI} start`);
   }
   const r = (await res.json().catch(() => null)) as {
     ready?: boolean;
@@ -584,7 +612,11 @@ async function status(): Promise<void> {
     checks?: Record<string, boolean>;
     warning?: string;
   } | null;
-  if (!r || typeof r.ready !== "boolean") return fail(`down: something answered on ${where}, but not a relay (HTTP ${res.status}). Check RELAY_PORT.`);
+  if (!r || typeof r.ready !== "boolean") return down(`something answered on ${where}, but not a relay (HTTP ${res.status}). Check RELAY_PORT.`);
+  if (asJson) {
+    const { ready, version = null, commit, checks } = r;
+    return void console.log(JSON.stringify({ up: true, ready, version, ...(commit ? { commit } : {}), ...(checks ? { checks } : {}) }));
+  }
   const version = r.version ? ` · v${r.version}${r.commit ? ` (${r.commit})` : ""}` : "";
   const failing = Object.entries(r.checks ?? {})
     .filter(([, ok]) => !ok)
@@ -604,7 +636,7 @@ if (!cmd || cmd === "help" || cmd === "-h" || cmd === "--help") {
 } else if (cmd === "backup") {
   backup();
 } else if (cmd === "status") {
-  void status();
+  void status(args);
 } else if (Object.hasOwn(ADMIN_FLAGS, cmd)) {
   admin(cmd, args).catch((err) => fail(`${CLI} ${cmd} failed: ${(err as Error).message}`));
 } else {

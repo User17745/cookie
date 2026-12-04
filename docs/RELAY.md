@@ -549,7 +549,8 @@ On Windows: `$env:RELAY_ENV_FILE="$env:USERPROFILE\.cookiebot-relay\.env"; & nod
 - Changes print which database they used, are logged as security lines to stderr, and show in the
   audit log as by `admin`.
 - `status` prints `up on 127.0.0.1:8787 · v… · ready` (or `not ready (slack not working)`), and
-  exits 1 only when nothing answers like a relay.
+  exits 1 only when nothing answers like a relay. `status --json` prints
+  `{ up, ready, version, commit?, checks?, error? }` instead, with the same exit codes.
 
 **`list`** shows everyone allowed, one line each:
 
@@ -592,8 +593,10 @@ The relay serves a page for all of the above, with allow, revoke, pause, resume 
 
 **Quick start**, on the relay's machine:
 
-1. Set `RELAY_ADMIN_PASSWORD` in the relay's `.env`: at least 12 characters, in double quotes if it
-   has a `#` (else the rest reads as a comment). An `--own-relay` install writes a random one.
+1. Set `RELAY_ADMIN_PASSWORD` in the relay's `.env`: at least 12 characters, in quotes if it has a
+   `#` (else the rest reads as a comment). Use single quotes if it has a `"` or a `\`: inside double
+   quotes a `\"` ends the value and `\n` becomes a new line. A single-quoted value can't contain a
+   `'`. An `--own-relay` install writes a random one.
 2. Restart the relay. Without a usable password the page stays off and the relay logs why.
 3. Open `http://127.0.0.1:8788` and sign in.
 
@@ -623,17 +626,30 @@ through a host in `RELAY_ADMIN_HOSTS`), kept in memory for 12 hours, so a restar
   The right password doesn't lift a lock: wait for it to end. A sign-in that works after that
   resets the address's count and its doubling. Wrong tries are forgotten after 15 quiet minutes,
   and the doubling after a quiet day.
-- **Everyone:** after 20 wrong passwords through hosts in `RELAY_ADMIN_HOSTS`, from all addresses
-  together, sign-in through those hosts is locked for everyone for a minute (always a minute, no
-  doubling). Tries straight to `127.0.0.1` or `localhost` neither count toward it nor wait for it,
-  so guesses from elsewhere can't lock the admin out of the relay's own machine.
+- **Everyone:** after 20 wrong passwords from all addresses together, except tries straight from
+  the relay's machine, sign-in is locked for everyone but that machine for a minute, doubling the
+  same way (up to 15 minutes, forgotten after a quiet day). A try is straight from the machine
+  when it's to `127.0.0.1` or `localhost`, from a loopback address, and carries none of the headers
+  a proxy adds (`X-Forwarded-For`, `X-Forwarded-Host`, `Forwarded`, `Tailscale-…`). Those tries
+  neither count toward the lock for everyone nor wait for it, so guesses from elsewhere can't lock
+  the admin out of the relay's own machine. A proxy that passes on a local `Host` still counts if
+  it adds one of those headers. One that adds none and keeps the local `Host` (`ssh -L`, socat, a
+  TCP-mode tunnel) can't be told from the machine itself: its tries skip the lock for everyone, and
+  only the shared `127.0.0.1` count below limits them.
+- A wrong password says how many tries are left from your address and how long its next lock
+  would be; it never says how close the lock for everyone is.
 - Each try is counted the moment it arrives, so tries sent all at once can't get past the limit.
 
-The address is the connection's. Through a proxy in `RELAY_ADMIN_HOSTS`, it's the last address in
-`X-Forwarded-For`, if the proxy sets one (not checked for `tailscale serve`); a header sent straight
-to the page is ignored. Through an SSH tunnel, and on the relay's own machine, every sign-in comes
-from `127.0.0.1`, so they share one count: guessing from anything local can keep the admin locked
-out there, for up to 15 minutes at a time. The admin commands still work then.
+The address is the connection's. Through a proxy on the relay's machine (any sign-in that isn't
+straight from it, as above), it's the last address in `X-Forwarded-For`, if the proxy sets one (not
+checked for `tailscale serve`); the header is ignored on a connection from another machine. Through
+an SSH tunnel, and on the relay's own machine, every sign-in that carries no proxy header comes from
+`127.0.0.1`, so they share one count: guessing from anything local can keep the admin locked out
+there, for up to 15 minutes at a time. The admin commands still work then. A local caller can also
+add a made-up `X-Forwarded-For` to each try and get a fresh count of 5 every time. Those tries count
+toward the lock for everyone, so they can lock out everyone who signs in through a proxy, for up to
+15 minutes at a time. The lock for everyone still caps how fast anyone can guess, and the relay's
+own machine is never locked out by it.
 
 **Shell access is admin access.** The admin commands (`allow`, `invite`, `revoke`, `pause`,
 `backup` …) open `relay.db` directly and ask for no password. Anyone who can run commands as the
@@ -964,7 +980,7 @@ The relay reads its settings from its `.env` (they win over the shell). Required
 | `RELAY_PUBLIC_URL` | required | The relay's address for workers, carried by invites as `--relay`. A loopback address works for this machine only |
 | `RELAY_PORT` | 8787 | The worker endpoint, on 127.0.0.1 (the tunnel points here). `status` asks this port |
 | `RELAY_ADMIN_PORT` | 8788 | The admin page, on 127.0.0.1; `0` turns it off |
-| `RELAY_ADMIN_PASSWORD` | none (page off) | The admin page's password, 12+ characters; double quotes if it has a `#`. `--own-relay` writes one |
+| `RELAY_ADMIN_PASSWORD` | none (page off) | The admin page's password, 12+ characters; quoted if it has a `#`, in single quotes if it has a `"` or `\`. `--own-relay` writes one |
 | `RELAY_ADMIN_HOSTS` | none | Host names the page also answers to over HTTPS, commas between; with `:port` unless it's 443 |
 | `RELAY_DB` | `~/.cookiebot-relay/relay.db` | The database; the admin commands use it too |
 | `RELAY_SKILLS` | none (skill-issue) | A skills repo (`owner/repo`) for invites to install, as `--skills` |

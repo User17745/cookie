@@ -153,8 +153,9 @@ export class RelayDb {
   /**
    * Records a `security …` log line (see securityLine) as a "security" event; any other line is
    * ignored. Its `user=` or `target=` field, when it's a member ID, is kept as the event's user.
-   * Network addresses (`ip=`, `previous_ip=`, `from=`) stay in the log only: relay.db doesn't keep
-   * them (see docs/PRIVACY.md).
+   * Network addresses (`ip=`, `previous_ip=`, `from=`) stay in the log only: the events table doesn't
+   * keep them (see docs/PRIVACY.md). The audit table's pair and replaced-connection notes still hold
+   * a worker's address.
    */
   recordSecurityLine(line: string): void {
     if (!line.startsWith("security ")) return;
@@ -282,12 +283,15 @@ export class RelayDb {
   }
 
   /**
-   * Removes the person from the list and drops their key and open invites. Returns false when they
-   * weren't on the list (their key and invites still go; nothing is audited then).
+   * Removes the person from the list and drops their key and invites. Returns true (and audits it)
+   * when it removed anything at all: their place on the list, a key or an invite. False when there
+   * was nothing of theirs (nothing is audited then).
    */
   revoke(user: string, actor?: string): boolean {
-    const removed = Number(this.#db.prepare(`DELETE FROM allowed WHERE user = ?`).run(user).changes) > 0;
-    this.unpair(user);
+    const listed = Number(this.#db.prepare(`DELETE FROM allowed WHERE user = ?`).run(user).changes) > 0;
+    const invited = Number(this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user).changes) > 0;
+    const keyed = this.unpair(user);
+    const removed = listed || invited || keyed;
     if (removed && actor) this.audit("revoke", user, actor);
     return removed;
   }

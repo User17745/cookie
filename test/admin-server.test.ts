@@ -24,12 +24,12 @@ interface Calls {
 
 /**
  * The parts of Relay the admin server uses, backed by the real db where a change is made. `invite`
- * can be swapped per test (e.g. to reject).
+ * can be swapped per test (e.g. to reject); `adminId` is RELAY_ADMIN_SLACK_ID as written in .env.
  */
-function fakeRelay(db: RelayDb, calls: Calls, invite: { fn: (user: string) => Promise<InviteResult> }): Relay {
+function fakeRelay(db: RelayDb, calls: Calls, invite: { fn: (user: string) => Promise<InviteResult> }, admin: { adminId: string }): Relay {
   return {
     adminView: () => ({
-      adminId: ADMIN,
+      adminId: admin.adminId,
       readiness: { ready: true, checks: { slack: true, db: true }, workersConnected: 0, version: "0.0.0" },
       slackConnections: "unknown",
       connected: [],
@@ -71,6 +71,7 @@ describe("admin server", () => {
   let log: string[];
   let calls: Calls;
   let invite: { fn: (user: string) => Promise<InviteResult> };
+  let admin: { adminId: string };
   /** Keeps connections open between requests, so the long loops below stay quick. */
   let agent: Agent;
 
@@ -107,9 +108,10 @@ describe("admin server", () => {
     log = [];
     calls = { invite: [], revoke: [], dropHeld: [] };
     invite = { fn: async () => ({ sent: true, alreadyAllowed: false, paired: false }) };
+    admin = { adminId: ADMIN };
     agent = new Agent({ keepAlive: true });
     server = adminServer({
-      relay: fakeRelay(db, calls, invite),
+      relay: fakeRelay(db, calls, invite, admin),
       db,
       password: PASSWORD,
       hosts: [PROXY],
@@ -215,7 +217,7 @@ describe("admin server", () => {
     it("a sign-in without the header is refused and isn't counted as a try", async () => {
       for (let i = 0; i < MAX_TRIES + 1; i++)
         expect((await send("POST", "/login", { "content-type": "application/json" }, JSON.stringify({ password: "guess" }))).status).toBe(403);
-      expect((await signIn("guess")).body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS, scope: "you" });
+      expect((await signIn("guess")).body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS });
     });
 
     it("a sign-in body over the limit is a 413 that still counts as a wrong try", async () => {
@@ -223,6 +225,22 @@ describe("admin server", () => {
       expect(r.status).toBe(413);
       expect(r.headers.connection).toBe("close");
       expect((await signIn("guess")).body).toMatchObject({ triesLeft: MAX_TRIES - 2 });
+    });
+
+    it("answers sent before the body is read close the connection, and the server keeps answering", async () => {
+      for (let i = 0; i < MAX_TRIES; i++) await signIn(`guess${i}`);
+      const locked = await signIn(PASSWORD);
+      expect(locked.status).toBe(429);
+      expect(locked.headers.connection).toBe("close");
+      const refused = await send("POST", "/login", { "content-type": "application/json" }, JSON.stringify({ password: "guess" }));
+      expect(refused.status).toBe(403);
+      expect(refused.headers.connection).toBe("close");
+      const signedOut = await send("POST", "/api/pause", { "content-type": "application/json", [ADMIN_HEADER]: "1" }, JSON.stringify({ scope: "all" }));
+      expect(signedOut.status).toBe(401);
+      expect(signedOut.headers.connection).toBe("close");
+      // A GET has no body to wait for: its connection stays open.
+      expect((await send("GET", "/api/state")).headers.connection).not.toBe("close");
+      expect((await send("GET", "/api/state", { cookie })).status).toBe(200);
     });
 
     it("stops reading an endless sign-in body instead of draining it all", async () => {
@@ -298,6 +316,29 @@ describe("admin server", () => {
     });
   });
 
+  describe("revoke", () => {
+    it("refuses the relay's admin however RELAY_ADMIN_SLACK_ID is written (a mention, lower case)", async () => {
+      db.allow(ADMIN);
+      for (const written of [`<@${ADMIN}>`, ` ${ADMIN.toLowerCase()} `]) {
+        admin.adminId = written;
+        const r = await change("revoke", JSON.stringify({ user: ADMIN }));
+        expect(r.status, written).toBe(400);
+      }
+      expect(calls.revoke).toEqual([]);
+      expect(db.isAllowed(ADMIN)).toBe(true);
+    });
+
+    it("revokes someone with an open invite, and 404s once nothing of theirs is left", async () => {
+      db.allow(PERSON);
+      db.createInvite(PERSON, "admin");
+      expect((await change("revoke", JSON.stringify({ user: PERSON }))).status).toBe(200);
+      expect(db.pendingInvites()).toEqual([]);
+      const again = await change("revoke", JSON.stringify({ user: PERSON }));
+      expect(again.status).toBe(404);
+      expect(JSON.parse(again.text)).toEqual({ error: "they aren't on the list, paired or invited" });
+    });
+  });
+
   describe("errors", () => {
     it("an action that throws gets a plain JSON 500, and the details go to the relay's log", async () => {
       invite.fn = () => Promise.reject(new Error("socket hang up"));
@@ -320,7 +361,7 @@ describe("admin server", () => {
         for (let i = 1; i < MAX_TRIES; i++) {
           const wrong = await signIn(`guess${i}`);
           expect(wrong.status).toBe(401);
-          expect(wrong.body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - i, nextLockMs: expected, scope: "you" });
+          expect(wrong.body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - i, nextLockMs: expected });
         }
         const locked = await signIn("last guess");
         expect(locked.status).toBe(429);
@@ -366,14 +407,54 @@ describe("admin server", () => {
       for (let n = 0; n < proxied; n++) await signIn(`guess${n}`, viaProxy(`100.64.20.${Math.floor(n / per)}`));
       // Three from this machine: they count down only this machine's tries.
       for (let i = 1; i <= 3; i++) expect((await signIn(`local${i}`)).body).toMatchObject({ triesLeft: MAX_TRIES - i });
-      // Through the proxy, only the proxied tries are counted: this one leaves 2 before everyone is locked.
-      expect((await signIn("one more", viaProxy("100.64.21.1"))).body).toEqual({
-        error: "wrong password",
-        triesLeft: GLOBAL_MAX_TRIES - proxied - 1,
-        nextLockMs: LOCK_MS,
-        scope: "everyone",
-      });
+      // Only the proxied tries were counted: two more through the proxy still leave one…
+      for (let n = 0; n < 2; n++) expect((await signIn(`more${n}`, viaProxy(`100.64.21.${n}`))).status).toBe(401);
       expect(log.some((l) => l.includes("scope=everyone"))).toBe(false);
+      // …and the third locks everyone.
+      expect((await signIn("last", viaProxy("100.64.22.1"))).body).toEqual({ error: "locked", retryInMs: LOCK_MS, scope: "everyone" });
+    });
+
+    it("a request to a local Host that came through a proxy counts toward the lock for everyone", async () => {
+      const local = `127.0.0.1:${port}`;
+      const per = MAX_TRIES - 1;
+      // A proxy on this machine passing the browser's Host on: connects from loopback, adds X-Forwarded-For.
+      for (let n = 0; n < GLOBAL_MAX_TRIES - 1; n++)
+        expect((await signIn(`guess${n}`, { host: local, "x-forwarded-for": `100.64.70.${Math.floor(n / per)}` })).status).toBe(401);
+      const last = await signIn("last", { host: local, "x-forwarded-for": "100.64.71.1" });
+      expect(last.body).toEqual({ error: "locked", retryInMs: LOCK_MS, scope: "everyone" });
+      // Any header a proxy adds makes it a proxied request, which waits for that lock too.
+      const proxyHeaders: Array<Record<string, string>> = [
+        { "x-forwarded-for": "100.64.72.1" },
+        { "X-Forwarded-Host": "example.test" },
+        { Forwarded: "for=100.64.72.2" },
+        { "Tailscale-User-Login": "someone" },
+      ];
+      for (const extra of proxyHeaders)
+        expect((await signIn(PASSWORD, { host: local, ...extra })).body, JSON.stringify(extra)).toMatchObject({ error: "locked", scope: "everyone" });
+      // Straight from this machine, with none of those headers, it neither counted nor waits.
+      const plain = await signIn(PASSWORD);
+      expect(plain.status).toBe(200);
+      // The cookie is still the local one (no Secure): only a host in RELAY_ADMIN_HOSTS is HTTPS.
+      expect(String(plain.headers["set-cookie"])).not.toContain("Secure");
+    });
+
+    it("plain sign-ins straight from this machine never count toward the lock for everyone", async () => {
+      for (let round = 0; round < GLOBAL_MAX_TRIES / MAX_TRIES + 1; round++) {
+        for (let i = 0; i < MAX_TRIES; i++) await signIn(`local${i}`);
+        now += MAX_LOCK_MS + 1;
+      }
+      expect(log.some((l) => l.includes("scope=everyone"))).toBe(false);
+      expect((await signIn(PASSWORD, viaProxy("100.64.73.1"))).status).toBe(200);
+    });
+
+    it("each lock for everyone in a row lasts twice as long as the one before", async () => {
+      const per = MAX_TRIES - 1;
+      for (const [round, expected] of [LOCK_MS, 2 * LOCK_MS, 4 * LOCK_MS].entries()) {
+        for (let n = 0; n < GLOBAL_MAX_TRIES - 1; n++) await signIn(`guess${n}`, viaProxy(`100.${80 + round}.0.${Math.floor(n / per)}`));
+        expect((await signIn("last", viaProxy(`100.${80 + round}.1.1`))).body).toEqual({ error: "locked", retryInMs: expected, scope: "everyone" });
+        now += expected;
+      }
+      expect(log.filter((l) => l.includes("scope=everyone")).map((l) => /forSeconds=(\d+)/.exec(l)![1])).toEqual(["60", "120", "240"]);
     });
 
     it("the lock for everyone doesn't stop a sign-in straight from this machine", async () => {
@@ -383,20 +464,20 @@ describe("admin server", () => {
       // Straight to 127.0.0.1, the right password still works: guesses from elsewhere can't lock the admin out here.
       expect((await signIn(PASSWORD)).status).toBe(200);
       // A wrong one from here says the next lock is this machine's own.
-      expect((await signIn("typo")).body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS, scope: "you" });
+      expect((await signIn("typo")).body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS });
     });
 
-    it("says when the next lock would be for everyone, and how long it is", async () => {
+    it("a wrong password says only this address's tries and next lock, never how close the lock for everyone is", async () => {
       const a = viaProxy("100.64.50.1");
       // This address is locked twice (its next lock would be 4 minutes)…
       for (let lock = 0; lock < 2; lock++) {
         for (let i = 0; i < MAX_TRIES; i++) await signIn(`guess${i}`, a);
         now += MAX_LOCK_MS + 1;
       }
-      // …but only 2 tries are left for everyone, which is the closer limit.
+      // …and only 2 tries are left for everyone, which isn't said.
       const per = MAX_TRIES - 1;
       for (let n = 0; n < GLOBAL_MAX_TRIES - 2; n++) await signIn(`spread${n}`, viaProxy(`100.64.51.${Math.floor(n / per)}`));
-      expect((await signIn("one", a)).body).toEqual({ error: "wrong password", triesLeft: 1, nextLockMs: LOCK_MS, scope: "everyone" });
+      expect((await signIn("one", a)).body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: 4 * LOCK_MS });
     });
 
     it("keeps sign-ins and locks for everyone in relay.db's events, not wrong tries anyone can send", async () => {

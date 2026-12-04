@@ -591,7 +591,7 @@ describe("relay", () => {
 
     it("locks sign-in for a minute after too many wrong passwords", async () => {
       for (let i = 1; i < MAX_TRIES; i++)
-        expect(await (await signIn("guess" + i)).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - i, nextLockMs: LOCK_MS, scope: "you" });
+        expect(await (await signIn("guess" + i)).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - i, nextLockMs: LOCK_MS });
       const locked = await signIn("last guess");
       expect(locked.status).toBe(429);
       expect(await locked.json()).toEqual({ error: "locked", retryInMs: LOCK_MS, scope: "you" });
@@ -658,7 +658,7 @@ describe("relay", () => {
       expect(security.filter((l) => l.startsWith("security admin_login "))).toHaveLength(1); // only beforeEach's
     });
 
-    it("locks each address on its own, believing X-Forwarded-For only from a listed proxy", async () => {
+    it("locks each address on its own, believing X-Forwarded-For only from a proxy on this machine", async () => {
       // Through the proxy: one address guesses and is locked; another, and this machine, still sign in.
       for (let i = 0; i < MAX_TRIES; i++) await signInWith(`guess${i}`, { host: PROXY, "x-forwarded-for": "100.64.0.1" });
       expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.0.1" })).status).toBe(429);
@@ -667,9 +667,12 @@ describe("relay", () => {
       // The proxy's own entry is the last one: a client's made-up first entry doesn't pick the address.
       expect(security).toContain(`security admin_login from=100.64.0.2 host=${PROXY}`);
       expect((await signIn(PASSWORD)).status).toBe(200);
-      // Straight to the page, the header is ignored: a new made-up address each try is still one address.
-      for (let i = 0; i < MAX_TRIES; i++) await signInWith(`guess${i}`, { "x-forwarded-for": `198.51.100.${i}` });
-      expect((await signIn(PASSWORD)).status).toBe(429);
+      // To the local host with the header, it came through a proxy on this machine: each address
+      // it names is counted on its own, and toward the lock for everyone…
+      for (let i = 0; i < MAX_TRIES; i++) expect((await signInWith(`guess${i}`, { "x-forwarded-for": `198.51.100.${i}` })).status).toBe(401);
+      expect(security).toContain(`security admin_login_refused from=198.51.100.0 host=127.0.0.1:${port} tries=1`);
+      // …so those tries don't lock a plain sign-in straight from this machine.
+      expect((await signIn(PASSWORD)).status).toBe(200);
     });
 
     it("doubles the lock each time an address is locked again, up to a ceiling", async () => {
@@ -741,22 +744,22 @@ describe("relay", () => {
       expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.4.1" })).status).toBe(200);
     });
 
-    it("401s count down the tighter of this address's and everyone's tries, and say how long the next lock would be", async () => {
+    it("401s count down only this address's tries, and say how long its next lock would be", async () => {
       const from = (a: number) => ({ host: PROXY, "x-forwarded-for": `100.64.5.${a}` });
       const per = MAX_TRIES - 1;
-      // Spread over addresses until everyone's count is tighter than a fresh address's.
+      // Spread over addresses until everyone's count is tighter than a fresh address's: not said.
       const sent = GLOBAL_MAX_TRIES - 3;
       for (let n = 0; n < sent; n++) await signInWith("x", from(Math.floor(n / per)));
       const r = await signInWith("y", from(99));
       expect(r.status).toBe(401);
-      expect(r.body).toEqual({ error: "wrong password", triesLeft: GLOBAL_MAX_TRIES - sent - 1, nextLockMs: LOCK_MS, scope: "everyone" });
+      expect(r.body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS });
       // After one lock on an address, its next lock would be twice as long.
       for (let i = 0; i < MAX_TRIES; i++) await signIn(`g${i}`);
       now += LOCK_MS + 1;
-      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: 2 * LOCK_MS, scope: "you" });
+      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: 2 * LOCK_MS });
     });
 
-    it("the lock for everyone lasts a minute each time, with no doubling, and says it's for everyone", async () => {
+    it("the lock for everyone doubles each time, like an address's, and says it's for everyone", async () => {
       const per = MAX_TRIES - 1;
       const lockEveryone = async (round: number) => {
         let last: { status: number; body: any } = { status: 0, body: null };
@@ -767,7 +770,7 @@ describe("relay", () => {
       expect((await lockEveryone(1)).body).toEqual({ error: "locked", retryInMs: LOCK_MS, scope: "everyone" });
       expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.7.1" })).body).toMatchObject({ error: "locked", scope: "everyone" });
       now += LOCK_MS + 1;
-      expect((await lockEveryone(2)).body).toEqual({ error: "locked", retryInMs: LOCK_MS, scope: "everyone" });
+      expect((await lockEveryone(2)).body).toEqual({ error: "locked", retryInMs: 2 * LOCK_MS, scope: "everyone" });
     });
 
     it("lock lengths drop back to a minute after a day with no tries", async () => {
@@ -786,7 +789,7 @@ describe("relay", () => {
     it("forgets wrong tries after a quiet spell", async () => {
       for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
       now += TRIES_FORGET_MS + 1;
-      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS, scope: "you" });
+      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS });
     });
 
     it("signs out, and sessions end after 12 hours", async () => {
@@ -897,7 +900,7 @@ describe("relay", () => {
       const before = db.auditLog().length;
       const missing = await change("revoke", { user: BHANU });
       expect(missing.status).toBe(404);
-      expect(await missing.json()).toEqual({ error: "they aren't on the list" });
+      expect(await missing.json()).toEqual({ error: "they aren't on the list, paired or invited" });
       const self = await change("revoke", { user: ADMIN });
       expect(self.status).toBe(400);
       expect(await self.json()).toEqual({ error: "that's the relay's admin (RELAY_ADMIN_SLACK_ID); change that setting instead" });

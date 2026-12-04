@@ -40,13 +40,13 @@
 
   <main>
     <section id="attention" class="attention" aria-labelledby="attention-title" hidden>
-      <h2 id="attention-title">Needs attention</h2>
+      <h2 id="attention-title" tabindex="-1">Needs attention</h2>
       <ul id="attention-list"></ul>
     </section>
 
     <section id="people" aria-labelledby="people-title">
       <div class="head">
-        <h2 id="people-title">People</h2>
+        <h2 id="people-title" tabindex="-1">People</h2>
         <form id="allow-form" class="inline" novalidate>
           <div class="field">
             <label for="allow-user">Slack member ID</label>
@@ -61,14 +61,14 @@
     </section>
 
     <section id="waiting" aria-labelledby="waiting-title">
-      <h2 id="waiting-title">Waiting for a worker</h2>
+      <h2 id="waiting-title" tabindex="-1">Waiting for a worker</h2>
       <p id="waiting-hint" class="hint">Requests whose worker is offline.</p>
       <div class="scroll" data-region="Waiting for a worker"><table id="held-table"></table></div>
     </section>
 
     <section id="requests" aria-labelledby="requests-title">
       <div class="head">
-        <h2 id="requests-title">Requests</h2>
+        <h2 id="requests-title" tabindex="-1">Requests</h2>
         <label class="check"><input type="checkbox" id="live-only"> Live only</label>
       </div>
       <p class="hint">As each worker reports them: live ones, then those that changed in the last day. A worker that shows "Update needed" doesn't report its requests.</p>
@@ -77,7 +77,7 @@
 
     <section id="pauses" aria-labelledby="pauses-title">
       <div class="head">
-        <h2 id="pauses-title">Pauses</h2>
+        <h2 id="pauses-title" tabindex="-1">Pauses</h2>
         <form id="pause-form" class="inline" novalidate>
           <div class="field">
             <label for="pause-scope">Channel ID, or all</label>
@@ -95,7 +95,7 @@
     </section>
 
     <section id="events" aria-labelledby="events-title">
-      <h2 id="events-title">Recent events</h2>
+      <h2 id="events-title" tabindex="-1">Recent events</h2>
       <h3>Request outcomes</h3>
       <div class="scroll capped" data-region="Request outcomes"><table id="outcomes-table"></table></div>
       <h3>Security and rate limits</h3>
@@ -103,7 +103,7 @@
     </section>
 
     <section id="quota" aria-labelledby="quota-title">
-      <h2 id="quota-title">Slack quota</h2>
+      <h2 id="quota-title" tabindex="-1">Slack quota</h2>
       <p class="hint">Every worker shares this app's Slack limits. On a 429, Slack pauses one of the relay's two clients (reads or posts) for a while.</p>
       <p id="quota-pause" class="muted"></p>
       <h3>Recent rate limits</h3>
@@ -120,20 +120,20 @@
     </section>
 
     <section id="settings" aria-labelledby="settings-title">
-      <h2 id="settings-title">Settings</h2>
+      <h2 id="settings-title" tabindex="-1">Settings</h2>
       <p class="hint">From the relay's <code>.env</code>, read at start. Tokens show only whether they're set. Change them in <code>.env</code> and restart the relay.</p>
       <p id="backup-line" hidden></p>
       <div class="scroll" data-region="Settings"><table id="settings-table"></table></div>
     </section>
 
     <section id="activity" aria-labelledby="activity-title">
-      <h2 id="activity-title">Activity</h2>
+      <h2 id="activity-title" tabindex="-1">Activity</h2>
       <p class="hint">Admin changes, from this page and the relay's command line, newest first.</p>
       <div class="scroll capped" data-region="Admin changes"><table id="audit-table"></table></div>
     </section>
 
     <section id="log-section" aria-labelledby="log-title">
-      <h2 id="log-title">Relay log</h2>
+      <h2 id="log-title" tabindex="-1">Relay log</h2>
       <p class="hint">The latest lines since the relay started. Times are UTC, as the relay writes them.</p>
       <pre id="log" class="log" data-region="Relay log">Loading…</pre>
     </section>

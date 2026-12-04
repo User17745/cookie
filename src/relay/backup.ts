@@ -123,8 +123,10 @@ export interface BackupView {
 }
 
 /**
- * The running relay's backup status: the last failure of the daily backup (cleared by a later
- * success), and what's in the backup folder. In memory; the folder itself says when the last one worked.
+ * The running relay's backup status: the last failure of the daily backup, and what's in the backup
+ * folder. In memory; the folder itself says when the last one worked. A later daily backup that
+ * works clears the failure (succeeded). `pnpm relay backup` runs in its own process and can't reach
+ * this, so a backup in the folder newer than the failure (by its name, to the second) hides it too.
  */
 export class BackupStatus {
   readonly #o: { enabled: boolean; dir: string };
@@ -152,11 +154,13 @@ export class BackupStatus {
       // The folder can't be read: nothing to count.
     }
     const newest = names.at(-1);
+    const lastOkAt = newest === undefined ? null : backupTime(newest)!;
+    const error = this.#error && (lastOkAt === null || lastOkAt <= this.#error.at) ? this.#error : null;
     return {
       enabled: this.#o.enabled,
-      lastOkAt: newest === undefined ? null : backupTime(newest)!,
-      lastError: this.#error?.message ?? null,
-      lastErrorAt: this.#error?.at ?? null,
+      lastOkAt,
+      lastError: error?.message ?? null,
+      lastErrorAt: error?.at ?? null,
       kept: names.length,
     };
   }

@@ -136,13 +136,16 @@ export function changed(cache, name, data) {
 }
 
 /**
- * Where an unpaired person's invite stands: "sent" (with when it expires), "expired" (the audit log
- * shows an invite, but none is open: it expired or was replaced), or "none".
+ * Where an unpaired person's invite stands: "sent" (with when it expires), "expired" (none is open,
+ * and the audit log's latest invite for them is newer than any pairing or unpairing of theirs: it
+ * expired unused), or "none" (no invite, or they paired or unpaired since it).
  */
 export function inviteState(user, invites, audit) {
   const open = invites.find((i) => i.user === user);
   if (open) return { kind: "sent", expiresAt: open.expiresAt };
-  if (audit.some((a) => a.action === "invite" && a.target === user)) return { kind: "expired" };
+  const latest = (actions) => Math.max(-Infinity, ...audit.filter((a) => a.target === user && actions.includes(a.action)).map((a) => a.at));
+  const invited = latest(["invite"]);
+  if (invited > -Infinity && invited > latest(["pair", "unpair"])) return { kind: "expired" };
   return { kind: "none" };
 }
 
@@ -188,33 +191,53 @@ const nameIn = (s, id) => s.names[id] || id;
 
 /**
  * What needs the admin's attention, most serious first, from one state. Each item: `kind` (bad or
- * warn), `text`, where to look (`href`), and a time to show after the text: `until` (time left) or
- * `at` (how long ago). Empty when all is well.
+ * warn), `key` (what it's about, unique among the items, so focus can follow its "Show" link across
+ * redraws), `text`, where to look (`href`), and a time to show after the text: `until` (time left)
+ * or `at` (how long ago). Empty when all is well.
  */
 export function attentionItems(s) {
   const items = [];
   const r = s.relay;
-  const add = (kind, text, href, time = {}) => items.push({ kind, text, href, ...time });
-  if (!r.checks.slack) add("bad", "Slack is disconnected: no new requests come in.", "#top");
-  if (!r.checks.db) add("bad", "The relay's database isn't answering.", "#top");
-  if (r.warning) add("bad", r.warning, "#top");
+  const add = (kind, key, text, href, time = {}) => items.push({ kind, key, text, href, ...time });
+  // The relay's own problems: its log says why.
+  if (!r.checks.slack) add("bad", "slack", "Slack is disconnected: no new requests come in.", "#log-section");
+  if (!r.checks.db) add("bad", "db", "The relay's database isn't answering.", "#log-section");
+  if (r.warning) add("bad", "connections", r.warning, "#log-section");
   else if (r.slackConnectionsStatus === "extra")
-    add("bad", `Slack reports ${r.slackConnections ?? "more"} connections for this app: another relay may be taking its messages.`, "#top");
-  if (r.slackConnectionsStatus === "unknown") add("warn", "Slack didn't say how many connections this app has, so a second relay would go unnoticed.", "#top");
+    add(
+      "bad",
+      "connections",
+      `Slack reports ${r.slackConnections ?? "more"} connections for this app: another relay may be taking its messages.`,
+      "#log-section",
+    );
+  if (r.slackConnectionsStatus === "unknown")
+    add("warn", "connections-unknown", "Slack didn't say how many connections this app has, so a second relay would go unnoticed.", "#log-section");
   for (const p of s.people.filter((x) => x.revokedButConnected))
-    add("bad", `${nameIn(s, p.user)} isn't on the list, but their worker is still connected. The relay closes it at its next check.`, "#people");
+    add(
+      "bad",
+      `revoked:${p.user}`,
+      `${nameIn(s, p.user)} isn't on the list, but their worker is still connected. The relay closes it at its next check.`,
+      "#people",
+    );
   const b = backupState(s.backup, s.now);
-  if (b?.problem) add("bad", `Backups are failing: ${b.problem}`, "#settings");
-  else if (b?.stale) add("warn", "The newest backup is from", "#settings", { at: s.backup.lastOkAt });
-  for (const q of s.quota.paused) add("warn", `Slack is throttling the relay's ${q.client}. They resume in`, "#quota", { until: q.until });
+  if (b?.problem) add("bad", "backup", `Backups are failing: ${b.problem}`, "#settings");
+  else if (b?.stale) add("warn", "backup", "The newest backup is from", "#settings", { at: s.backup.lastOkAt });
+  for (const q of s.quota.paused) add("warn", `quota:${q.client}`, `Slack is throttling the relay's ${q.client}. They resume in`, "#quota", { until: q.until });
   for (const h of s.held)
-    add("warn", `${nameIn(s, h.owner)}'s request in ${h.channel} is waiting for a worker. It's dropped in`, "#waiting", { until: h.at + s.limits.queueTtlMs });
+    add("warn", `held:${h.owner}:${h.id}`, `${nameIn(s, h.owner)}'s request in ${h.channel} is waiting for a worker. It's dropped in`, "#waiting", {
+      until: h.at + s.limits.queueTtlMs,
+    });
   for (const x of s.runs.filter((run) => run.status === "needs_input"))
-    add("warn", `${nameIn(s, x.owner)}'s request in ${x.channel} needs input.`, "#requests");
+    add("warn", `input:${x.owner}:${x.id}`, `${nameIn(s, x.owner)}'s request in ${x.channel} needs input.`, "#requests");
   for (const p of s.people.filter((x) => x.paired && !x.connected && x.staleRuns > 0))
-    add("warn", `${nameIn(s, p.user)}'s worker is offline with ${plural(p.staleRuns, "request")} on hold.`, "#people");
+    add("warn", `offline:${p.user}`, `${nameIn(s, p.user)}'s worker is offline with ${plural(p.staleRuns, "request")} on hold.`, "#people");
   if (s.invitesLocalOnly)
-    add("warn", "RELAY_PUBLIC_URL is on this machine only, so invites work only for a worker here. Set it to the relay's public address.", "#settings");
+    add(
+      "warn",
+      "invites",
+      "RELAY_PUBLIC_URL is on this machine only, so invites work only for a worker here. Set it to the relay's public address.",
+      "#settings",
+    );
   return items;
 }
 
@@ -339,7 +362,8 @@ export function focusAfterRedraw(key, before, after) {
 
 /**
  * Draws one section when its data changed, keeping keyboard focus in it when it's rebuilt under
- * it (see focusAfterRedraw). With nothing left to focus, the section's heading takes it.
+ * it (see focusAfterRedraw). With nothing left to focus, the section's heading (tabindex="-1" in
+ * admin.html, so it can take focus without being in the tab order) takes it.
  */
 function section(name, data, draw) {
   if (!changed(drawn, name, data)) return;
@@ -352,10 +376,19 @@ function section(name, data, draw) {
   if (!key) return;
   const next = focusAfterRedraw(key, before, keys());
   if (next) return root.querySelector(`[data-key="${CSS.escape(next)}"]`)?.focus();
-  const heading = root.querySelector("h2");
-  if (!heading) return;
-  heading.tabIndex = -1;
-  heading.focus();
+  root.querySelector("h2")?.focus();
+}
+
+/**
+ * After a row's action and the refresh that follows. The pressed button was disabled while the
+ * action ran, so focus fell to the page itself: it goes back to the control with the same key when
+ * that's still there, else to the section's heading. Focus somewhere else is left alone.
+ */
+function restoreFocus(key, sectionId) {
+  const active = document.activeElement;
+  if (active && active !== document.body) return;
+  const same = document.querySelector(`[data-key="${CSS.escape(key)}"]`);
+  (same ?? $(sectionId)?.querySelector("h2"))?.focus();
 }
 
 // ---- Sections -----------------------------------------------------------------------------------
@@ -425,7 +458,7 @@ function drawAttention(s) {
             item.until ? [" ", time(item.until, "left"), "."] : null,
             item.at ? [" ", time(item.at), "."] : null,
             " ",
-            el("a", { href: item.href, text: "Show" }),
+            el("a", { href: item.href, "data-key": `show:${item.key}`, text: "Show" }),
           ),
         ),
       ),
@@ -469,7 +502,7 @@ function drawPeople(s) {
       $("people-table"),
       ["Person", "Machine", "Version", "Live", "Waiting", "Drops (24 h)", ACTIONS_HEADER],
       s.people.map((p) => {
-        const isAdmin = p.user === s.relay.adminId;
+        const isAdmin = normalizeSlackId(p.user) === normalizeSlackId(s.relay.adminId);
         return [
           person(p.user, isAdmin ? pill("Relay admin") : null),
           machineCell(s, p),
@@ -510,7 +543,10 @@ function drawRuns(s) {
           x.heldAt ? pill("On hold (worker offline)", "warn") : pill(label, kind),
           x.heldAt ? el("div", { class: "muted" }, "since ", time(x.heldAt)) : null,
         );
-        const at = x.link && /^https:\/\//.test(x.link) ? el("a", { href: x.link, target: "_blank", rel: "noopener noreferrer", text: x.channel }) : x.channel;
+        const at =
+          x.link && /^https:\/\//.test(x.link)
+            ? el("a", { href: x.link, target: "_blank", rel: "noopener noreferrer", "data-key": `link:${x.id}`, text: x.channel })
+            : x.channel;
         return [
           person(x.owner),
           state,
@@ -868,7 +904,7 @@ function setFormBusy(form, busy) {
 
 /**
  * Sends one change. Returns { ok, status, data }, with status 0 when the relay couldn't be reached.
- * A 401 goes back to the sign-in page.
+ * A 401 goes back to the sign-in page and returns null: the page is leaving, so callers stop there.
  */
 async function send(action, body) {
   try {
@@ -972,6 +1008,7 @@ async function revoke(p, button) {
   if (answer.ok) notice(`Revoked ${name}.`);
   else failed(`revoke ${name}`, answer);
   await refresh();
+  restoreFocus(key, "people");
 }
 
 async function pause(form) {
@@ -1009,6 +1046,7 @@ async function resume(scope, button) {
   else if (answer.data.stillPausedEverywhere) notice(`Resumed ${place}, but the pause on everywhere still refuses new requests there.`, "warn");
   else notice(`Resumed ${place}.`);
   await refresh();
+  restoreFocus(key, "pauses");
 }
 
 async function drop(h, button) {
@@ -1023,6 +1061,7 @@ async function drop(h, button) {
   else if (answer.data.told === false) notice("Dropped, but the sender couldn't be told.", "warn");
   else notice("Dropped.");
   await refresh();
+  restoreFocus(key, "waiting");
 }
 
 async function logout() {

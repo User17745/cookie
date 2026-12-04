@@ -729,7 +729,7 @@ export class Relay {
   /**
    * Revokes a person, drops their requests waiting for a worker, and closes their worker's
    * connection now (the command line can't reach it), telling them why. Returns false when there
-   * was nothing to do: they weren't on the list and had no worker connected.
+   * was nothing to do: not on the list, no key or invite, and no worker connected.
    */
   revoke(user: string, actor: string): boolean {
     const removed = this.#o.db.revoke(user, actor);

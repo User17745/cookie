@@ -59,6 +59,24 @@ describe("the page's scripts", () => {
     expect(html).not.toContain('autocapitalize="characters"');
   });
 
+  it("lets focus land on each section's heading after an action, without putting headings in the tab order", () => {
+    const html = source("admin.html");
+    const headings = [...html.matchAll(/<h2 [^>]*>/g)].map((m) => m[0]);
+    expect(headings.length).toBeGreaterThan(5);
+    for (const h of headings) expect(h).toContain('tabindex="-1"');
+    const js = source("admin.js");
+    // Revoke, Resume and Drop put focus back once the refresh is drawn.
+    for (const [action, sectionId] of [
+      ["revoke", "people"],
+      ["resume", "pauses"],
+      ["drop", "waiting"],
+    ])
+      expect(js).toMatch(new RegExp(`async function ${action}\\([^]*?await refresh\\(\\);\\n  restoreFocus\\(key, "${sectionId}"\\);`));
+    // Links the redraw rebuilds carry a key, so focus stays on them.
+    expect(js).toMatch(/"data-key": `link:\$\{x\.id\}`/);
+    expect(js).toMatch(/"data-key": `show:\$\{item\.key\}`/);
+  });
+
   it("keeps the connection alert's text the same while the clock runs, so it's announced once", () => {
     expect(page.connectionAlert("")).toBe("");
     expect(page.connectionAlert("network error")).toBe("Can't reach the relay: network error. Is it running?");
@@ -170,6 +188,17 @@ describe("what the page derives from the state", () => {
     expect(page.inviteState("U0NOBODY1", invites, audit)).toEqual({ kind: "none" });
   });
 
+  it("an invite counts as expired only when it's newer than the person's last pairing or unpairing", () => {
+    const row = (at: number, action: string) => ({ at, action, target: PERSON, actor: "admin page", detail: null });
+    // Newest first, as the relay sends the audit log.
+    expect(page.inviteState(PERSON, [], [row(now - HOUR, "invite"), row(now - 2 * HOUR, "pair")])).toEqual({ kind: "expired" });
+    // Paired with that invite (or after it), then unpaired: not an expired invite, just not paired.
+    expect(page.inviteState(PERSON, [], [row(now - HOUR, "pair"), row(now - 2 * HOUR, "invite")])).toEqual({ kind: "none" });
+    expect(page.inviteState(PERSON, [], [row(now - HOUR, "unpair"), row(now - 3 * HOUR, "pair"), row(now - 4 * HOUR, "invite")])).toEqual({ kind: "none" });
+    // A newer invite after all that is expired again.
+    expect(page.inviteState(PERSON, [], [row(now, "invite"), row(now - HOUR, "unpair"), row(now - 4 * HOUR, "invite")])).toEqual({ kind: "expired" });
+  });
+
   it("the backup pill: off, failing, none yet, out of date after 26 h, fine", () => {
     const b = { enabled: true, lastOkAt: now - HOUR, lastError: null, lastErrorAt: null, kept: 3 };
     expect(page.backupState(null, now)).toBeNull();
@@ -258,9 +287,31 @@ describe("what the page derives from the state", () => {
     expect(items.find((i: any) => /waiting for a worker/.test(i.text))).toMatchObject({ href: "#waiting", until: now + MIN });
     expect(items.find((i: any) => /throttling/.test(i.text))).toMatchObject({ until: now + 30_000 });
     expect(items.find((i: any) => /newest backup/.test(i.text))).toMatchObject({ at: now - 30 * HOUR });
+    // The relay's own problems point at its log, not the header: every "Show" goes to a section.
+    expect(items.find((i: any) => /Slack is disconnected/.test(i.text))).toMatchObject({ href: "#log-section" });
+    const html = source("admin.html");
+    for (const i of items) expect(html, i.href).toMatch(new RegExp(`<section id="${i.href.slice(1)}"`));
     // Most serious first.
     expect(items[0].kind).toBe("bad");
     expect(items.at(-1).kind).toBe("warn");
+  });
+
+  it("needs attention: two items with the same text still get different keys, so focus follows the right Show link", () => {
+    const s = calm();
+    s.held = [
+      { owner: PERSON, id: "h1", at: now - MIN, channel: CHANNEL, trigger: "dm", messages: 1 },
+      { owner: PERSON, id: "h2", at: now - MIN, channel: CHANNEL, trigger: "dm", messages: 1 },
+    ];
+    s.runs = [
+      { owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL },
+      { owner: PERSON, id: "r2", status: "needs_input", channel: CHANNEL },
+    ];
+    const items = page.attentionItems(s);
+    expect(items).toHaveLength(4);
+    // Same owner, channel and time: the texts are twins…
+    expect(new Set(items.map((i: any) => i.text)).size).toBe(2);
+    // …but each key names its own request.
+    expect(items.map((i: any) => i.key)).toEqual([`held:${PERSON}:h1`, `held:${PERSON}:h2`, `input:${PERSON}:r1`, `input:${PERSON}:r2`]);
   });
 
   it("needs attention: a warning from the relay, or extra Slack connections when there's none", () => {
@@ -283,14 +334,11 @@ describe("sign-in messages", () => {
     expect(login.duration(15 * MIN)).toBe("15 min");
   });
 
-  it("a wrong password: tries left and the real length of the next lock", () => {
+  it("a wrong password: this address's tries left and the real length of its next lock", () => {
     expect(login.signInMessage(401, { error: "wrong password", triesLeft: 2, nextLockMs: 2 * MIN })).toEqual({
-      text: "Wrong password. 2 tries left before sign-in is locked for 2 min.",
+      text: "Wrong password. 2 tries left before sign-in is locked here for 2 min.",
     });
-    expect(login.signInMessage(401, { triesLeft: 1, nextLockMs: MIN }).text).toBe("Wrong password. 1 try left before sign-in is locked for 1 min.");
-    expect(login.signInMessage(401, { triesLeft: 2, nextLockMs: MIN, scope: "everyone" }).text).toBe(
-      "Wrong password. 2 tries left before sign-in is locked for everyone for 1 min.",
-    );
+    expect(login.signInMessage(401, { triesLeft: 1, nextLockMs: MIN }).text).toBe("Wrong password. 1 try left before sign-in is locked here for 1 min.");
     expect(login.signInMessage(401, {}).text).toBe("Wrong password.");
   });
 

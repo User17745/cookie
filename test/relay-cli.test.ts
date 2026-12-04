@@ -51,7 +51,7 @@ describe("admin settings and argument checks", () => {
     expect(adminPasswordProblem("   ", "/srv/relay/.env")).toMatch(/^admin page is off: set RELAY_ADMIN_PASSWORD/);
     // Spaces don't count toward the length; a # cut the value short is the usual reason.
     expect(adminPasswordProblem("  short pass  ", "/srv/relay/.env")).toBe(
-      "admin page is off: RELAY_ADMIN_PASSWORD in /srv/relay/.env is shorter than 12 characters (if it contains #, put it in double quotes); set a longer one and restart",
+      'admin page is off: RELAY_ADMIN_PASSWORD in /srv/relay/.env is shorter than 12 characters (if it contains #, put it in quotes: single quotes if it also has " or \\); set a longer one and restart',
     );
     expect(adminPasswordProblem("correct horse battery", "/srv/relay/.env")).toBeUndefined();
   });
@@ -78,6 +78,9 @@ describe("admin settings and argument checks", () => {
     ["<#C0123ABCD|general>", CHANNEL],
     ["https://example.slack.com/archives/C0123ABCD/", CHANNEL],
     ["https://example.slack.com/archives/C0123ABCD?x=1", CHANNEL],
+    // A message link: its channel, not the message's p… part.
+    ["https://example.slack.com/archives/C0123ABCD/p1712345678901234", CHANNEL],
+    ["https://example.slack.com/archives/C0123ABCD/p1712345678901234?thread_ts=1712345678.901234&cid=C0123ABCD", CHANNEL],
     ["ALL", "all"],
     ["not an id", "NOT AN ID"],
     // Names stay as typed, so the ID check refuses them instead of reading GENERAL as an ID.
@@ -140,6 +143,34 @@ describe("relay.db", () => {
     // Only real changes are audited.
     expect(db.auditLog().map((a) => a.action)).toEqual(["pause", "pause", "revoke", "allow"]);
     db.close();
+  });
+
+  it("revoke of someone with a key or an invite but not on the list still removes them, says so and audits it", async () => {
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "relay-revoke-")), "relay.db");
+    const db = new RelayDb(file);
+    // Paired, then taken off the list behind the db's back (as an older relay's revoke could leave it).
+    db.allow(PERSON);
+    expect(db.redeemInvite(db.createInvite(PERSON, "admin").token, hashKey("worker key")).ok).toBe(true);
+    // An open invite for someone not on the list.
+    db.allow(OTHER);
+    db.createInvite(OTHER, "admin");
+    const { DatabaseSync } = await import("node:sqlite");
+    const raw = new DatabaseSync(file);
+    raw.prepare("DELETE FROM allowed").run();
+    raw.close();
+    try {
+      expect(db.isAllowed(PERSON)).toBe(false);
+      expect(db.revoke(PERSON, "admin")).toBe(true);
+      expect(db.hasKey(PERSON)).toBe(false);
+      expect(db.revoke(OTHER, "admin")).toBe(true);
+      expect(db.pendingInvites()).toEqual([]);
+      expect(db.auditLog().map((a) => `${a.action} ${a.target}`)).toEqual([`revoke ${OTHER}`, `revoke ${PERSON}`]);
+      // Nothing left of them: nothing to do, nothing audited.
+      expect(db.revoke(PERSON, "admin")).toBe(false);
+      expect(db.auditLog()).toHaveLength(2);
+    } finally {
+      db.close();
+    }
   });
 
   it("a transaction that throws writes nothing", () => {
@@ -218,6 +249,19 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     expect((await relay(["frobnicate"])).stderr).not.toContain("Did you mean");
   });
 
+  it.each([
+    ["stat", "status"],
+    ["sta", "status"],
+    ["STAT", "status"],
+    ["stauts", "status"],
+    ["rev", "revoke"],
+    ["strat", "start"],
+  ])("guesses '%s' is '%s', and never 'start' for the start of another command", async (typed, meant) => {
+    const r = await relay([typed]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(`Did you mean '${meant}'?`);
+  });
+
   it.each([["list"], ["audit"], ["allow", PERSON], ["revoke", PERSON], ["pause", "all"]])(
     "%s refuses a missing database instead of making one",
     async (...args) => {
@@ -277,7 +321,7 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     makeDb();
     const missing = await relay(["revoke", PERSON]);
     expect(missing.code).toBe(1);
-    expect(missing.stderr).toContain(`${PERSON} wasn't allowed.`);
+    expect(missing.stderr).toContain(`${PERSON} wasn't allowed, paired or invited.`);
     writeFileSync(envFile, `RELAY_ADMIN_SLACK_ID=${OTHER}\n`);
     let db = openDb();
     db.allow(OTHER, "admin");
@@ -296,6 +340,24 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     const ok = await relay(["revoke", PERSON]);
     expect(ok.code).toBe(0);
     expect(ok.stdout).toContain(`${PERSON} removed. A running relay disconnects their worker within 30 seconds.`);
+  });
+
+  it("revoke of someone with only an invite left (not on the list) removes it and audits it", async () => {
+    const db = openDb();
+    db.allow(PERSON);
+    db.createInvite(PERSON, "admin");
+    db.close();
+    const { DatabaseSync } = await import("node:sqlite");
+    const raw = new DatabaseSync(dbFile);
+    raw.prepare("DELETE FROM allowed").run();
+    raw.close();
+    const r = await relay(["revoke", PERSON]);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain(`${PERSON} removed.`);
+    const after = openDb();
+    expect(after.pendingInvites()).toEqual([]);
+    expect(after.auditLog().map((a) => a.action)).toEqual(["revoke"]);
+    after.close();
   });
 
   it("invite checks its settings before writing anything, then writes allow, invite and audit together", async () => {
@@ -414,6 +476,25 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
       const r = await relay(["status"], { RELAY_PORT: String(p) });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("not ready (slack not working)");
+    });
+
+    it("--json prints what /ready said, as JSON on stdout, with the same exit codes", async () => {
+      const downJson = await relay(["status", "--json"]);
+      expect(downJson.code).toBe(1);
+      expect(downJson.stderr).toBe("");
+      expect(JSON.parse(downJson.stdout)).toMatchObject({ up: false, ready: false, version: null, error: expect.stringContaining("nothing answered") });
+      const p = await fakeRelay(503, { ready: false, version: "9.9.9", commit: "abc1234", checks: { slack: false, db: true }, workersConnected: 2 });
+      const up = await relay(["status", "--json"], { RELAY_PORT: String(p) });
+      expect(up.code).toBe(0);
+      expect(JSON.parse(up.stdout)).toEqual({ up: true, ready: false, version: "9.9.9", commit: "abc1234", checks: { slack: false, db: true } });
+      expect((await relay(["status", "--yes"], { RELAY_PORT: String(p) })).code).toBe(1);
+    });
+
+    it("--json: something that isn't a relay is down, with why", async () => {
+      const p = await fakeRelay(200, { hello: "world" });
+      const r = await relay(["status", "--json"], { RELAY_PORT: String(p) });
+      expect(r.code).toBe(1);
+      expect(JSON.parse(r.stdout)).toMatchObject({ up: false, error: expect.stringContaining("not a relay") });
     });
 
     it("something that isn't a relay on the port: exit 1", async () => {
