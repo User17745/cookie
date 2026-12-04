@@ -2,6 +2,7 @@
 // a Slack-formatted reply into something safe to post on GitHub. Pure functions.
 import { footerLines, requestMarker, type PromptContext } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
+import { looksSecret } from "../shared/secrets.ts";
 import { brand } from "../brand.ts";
 import type { Finding, PrSnapshot } from "./snapshot.ts";
 import { isFailing, isInfraFailure, parsePrUrl } from "./snapshot.ts";
@@ -54,14 +55,6 @@ export function slackToMarkdown(text: string): string {
     .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,:;!?]|$)/g, "$1**$2**")
     .replace(/(^|[\s(])~([^~\n]+)~(?=[\s).,:;!?]|$)/g, "$1~~$2~~")
     .trim();
-}
-
-// Tokens and keys that must never be posted: GitHub, Slack, OpenAI/Anthropic-style, AWS, private keys.
-const SECRET =
-  /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-(?:ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/;
-
-export function looksSecret(text: string): boolean {
-  return SECRET.test(text);
 }
 
 /** Whose behalf a GitHub comment is posted on: the gh login, and its profile name when set. */
