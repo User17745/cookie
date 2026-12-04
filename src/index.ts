@@ -40,6 +40,8 @@ import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
 import { otherWork, plainHome } from "./worker/home.ts";
 import { SKILLS_CHECK_MS, checkSkillsUpdate, skillsAutoUpdateOn } from "./worker/skills-update.ts";
 import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
+import { clearRefusal, formatWait, pairCodeEndsRun, refusalExit, refusedFix, waitOutRefusal } from "./worker/refusal.ts";
+import { VERSION } from "./version.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 loadSettings(process.env.WORKER_ENV_FILE || path.join(workerHome(), ".env"), path.join(root, ".env"));
@@ -270,6 +272,15 @@ function startPolling(supervisor: Supervisor, worker: Worker, ms: number): void 
 
 async function runRelayMode(cfg: Config): Promise<void> {
   const key = loadOrCreateKey(cfg.keyFile);
+  // The last time the relay refused this worker (src/worker/refusal.ts). The service restarts a
+  // refused worker within a minute, so a run started soon after waits before connecting again.
+  const refusedFile = path.join(path.dirname(cfg.keyFile), "refused.json");
+  if (!pairOnly)
+    await waitOutRefusal(refusedFile, VERSION, (w) =>
+      log(
+        `waiting ${formatWait(w.ms)} before connecting: the relay refused this worker ${formatWait(Date.now() - w.refusal.at)} ago (${w.refusal.reason}).${refusedFix(w.refusal.pairAgain)}`,
+      ),
+    );
   const jiraOn = pairOnly ? { profiles: [], found: [] } : await watchedJiraProfiles(cfg);
   let identity = { botUserId: "", ownerId: "" };
   let parts: ReturnType<typeof buildWorker> | null = null;
@@ -285,12 +296,36 @@ async function runRelayMode(cfg: Config): Promise<void> {
     if (json !== reported && client.report(runs)) reported = json;
   };
 
+  /**
+   * The relay won't take this worker. Says why and what to do, then stops like any shutdown. A
+   * service run also saves the refusal and exits with REFUSED_EXIT_CODE, so the service starts it
+   * again and that run waits first; `--pair` exits with 1 and saves nothing.
+   */
+  const refused = (why: string, pairAgain: boolean) => {
+    if (stopping) return;
+    const { code, line } = refusalExit({ file: refusedFile, why, pairAgain, pairOnly, version: VERSION });
+    console.error(`${brand.tag} ${line}`);
+    // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
+    // (saved) before the process ends.
+    void shutdown("relay closed the connection", code);
+  };
+
   const client = new RelayClient({
     url: cfg.relayUrl!,
     key,
     // The installer passes the token from an invite DM (--invite) for `--pair` only; it isn't saved.
     invite: pairOnly ? process.env.WORKER_INVITE?.trim() || undefined : undefined,
+    // The owner's Slack id, saved next to the key at the first hello: a later hello naming someone
+    // else is refused. Pairing on purpose (`--pair`) replaces it.
+    ownerFile: path.join(path.dirname(cfg.keyFile), "owner"),
+    repinOwner: pairOnly,
     onPairCode: (code, expiresAt, botHandle) => {
+      // A service run whose key was unpaired or revoked: a code in its log helps nobody, and waiting
+      // for it would keep asking the relay for new ones. Pairing on purpose is `--pair`.
+      if (pairCodeEndsRun(refusedFile, pairOnly)) {
+        client.stop();
+        return refused("this machine isn't paired any more (the relay offered a new pairing code)", true);
+      }
       const mins = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
       // The relay knows the app's real handle; BOT_HANDLE here still wins.
       if (botHandle && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = botHandle;
@@ -302,6 +337,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
       if (hello.botHandle && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = hello.botHandle;
       log(`paired with ${hello.owner.name} (${hello.owner.id})`);
       if (pairOnly) {
+        // Paired again: an earlier refusal no longer applies, so the service connects at once.
+        clearRefusal(refusedFile);
         client.stop();
         process.exit(0);
       }
@@ -345,12 +382,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       // Acknowledged once saved, so a crash while picking it up doesn't lose it (the relay resends).
       return parts.worker.handle(req, saved);
     },
-    onFatal: (why, pairAgain) => {
-      console.error(`${brand.tag} stopping: ${why}.${pairAgain ? " Run `node src/index.ts --pair` to pair again." : ""}`);
-      // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
-      // (saved) before the process ends.
-      void shutdown("relay closed the connection", pairOnly ? 1 : 0);
-    },
+    onFatal: refused,
     log: (m) => log(m),
   });
   client.start();

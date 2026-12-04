@@ -10,8 +10,9 @@ import { Store } from "../src/store/db.ts";
 import { workspaceData } from "../src/brand.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
 import type { JiraBridge } from "../src/jira/bridge.ts";
-import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
-import { botAuthor } from "../src/slack/adapter.ts";
+import { RelayClient, backoffMs, loadOrCreateKey, readOwnerPin, relayAddresses, writeOwnerPin } from "../src/worker/relay-client.ts";
+import { botAuthor, type MissedFile } from "../src/slack/adapter.ts";
+import { fileInside, logSafe } from "../src/shared/safe-path.ts";
 import { type WebSocket, WebSocketServer } from "ws";
 import { CLOSE, PROTOCOL, PROTOCOL_HEADER } from "../src/shared/protocol.ts";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
@@ -19,6 +20,11 @@ import { loadConfig, defaultT3Bin } from "../src/config.ts";
 import { winQuote } from "../src/agent/t3.ts";
 
 const OWNER = "U0000001";
+/** Private-value ids, in the relay's format (randomUUID). */
+const S1 = "11111111-1111-4111-8111-111111111111";
+const S2 = "22222222-2222-4222-8222-222222222222";
+const S3 = "33333333-3333-4333-8333-333333333333";
+const S4 = "44444444-4444-4444-8444-444444444444";
 
 class FakeTransport implements SlackTransport {
   calls: Array<{ method: string; args: Record<string, any> }> = [];
@@ -145,6 +151,58 @@ describe("Worker", () => {
     });
     expect(calls[0]!.args[0]).toMatchObject({ messages: ["see this"], missed: undefined });
     expect(t.calls.some((c) => c.method === "chat.postMessage")).toBe(false);
+  });
+
+  it("builds a path from an outside id only when it stays inside its folder", () => {
+    const dir = path.join(os.tmpdir(), "slacko-safe", "inbox");
+    expect(fileInside(dir, "F01-a.png")).toBe(path.join(dir, "F01-a.png"));
+    expect(fileInside(dir, "..")).toBeNull();
+    expect(fileInside(dir, "../inbox-evil")).toBeNull();
+    expect(fileInside(dir, "a/../../x")).toBeNull();
+    expect(fileInside(dir, "")).toBeNull();
+    expect(fileInside(dir, path.resolve("/etc/passwd"))).toBeNull();
+    // A name that only starts with dots is still inside.
+    expect(fileInside(dir, "..F01")).toBe(path.join(dir, "..F01"));
+    expect(logSafe("a\nb\u0000" + "x".repeat(80))).toBe(JSON.stringify("a?b?" + "x".repeat(36)));
+  });
+
+  it("never downloads a file whose id isn't a Slack file id, so a relay can't write outside the inbox", async () => {
+    const t = new FakeTransport();
+    const asked: string[] = [];
+    // Records where each download would be written (FakeTransport's own takes no arguments).
+    t.download = (async (_f: unknown, dest: string) => {
+      asked.push(dest);
+      writeFileSync(dest, "x");
+      return true;
+    }) as unknown as typeof t.download;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const dir = path.join(mkdtempSync(path.join(os.tmpdir(), "slacko-in-")), "inbox", "batch");
+    const missed: MissedFile[] = [];
+    const saved = await new SlackAdapter(t).downloadFiles(
+      [
+        { id: "../../../../tmp/evil", name: "a.sh" },
+        { id: "F0000001/../../x", name: "b.png" },
+        { id: "f0000001", name: "lower.png" },
+        { id: 7 as unknown as string, name: "num.png" },
+        { id: "F0000002", name: "ok.png" },
+      ],
+      dir,
+      undefined,
+      missed,
+    );
+    const warned = warn.mock.calls.map((c) => String(c[0]));
+    warn.mockRestore();
+    // Only the real Slack id was fetched, and it landed inside the batch folder.
+    expect(asked).toEqual([path.join(dir, "F0000002-ok.png")]);
+    expect(saved).toEqual(asked);
+    expect(missed).toEqual([
+      { name: "a.sh", reason: "failed" },
+      { name: "b.png", reason: "failed" },
+      { name: "lower.png", reason: "failed" },
+      { name: "num.png", reason: "failed" },
+    ]);
+    expect(warned).toHaveLength(4);
+    expect(warned[0]).toContain('refused a file with an unexpected id "../../../../tmp/evil"');
   });
 
   it("starts a new request with the @mention stripped and the batch in order", async () => {
@@ -415,7 +473,7 @@ describe("Worker", () => {
     });
     const keys = generateSealKeys();
     const sealed = seal(keys.publicKey, "sk_test_123", sealAad(OWNER, "q1"));
-    expect(await worker.receiveSecret({ id: "s1", requestId: "q1", label: "Stripe test key", sealed }, keys)).toBe(true);
+    expect(await worker.receiveSecret({ id: S1, requestId: "q1", label: "Stripe test key", sealed }, keys)).toBe(true);
     await worker.settle(1000); // the agent is told after the value is confirmed
     const followUp = calls.find((c) => c.kind === "followUp")!.args as [unknown, unknown, string[]];
     const note = followUp[2][0]!;
@@ -427,8 +485,8 @@ describe("Worker", () => {
 
     // Sealed for another request, another key, or another person's request: refused.
     const other = generateSealKeys();
-    expect(await worker.receiveSecret({ id: "s2", requestId: "q1", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q2")) }, keys)).toBe(false);
-    expect(await worker.receiveSecret({ id: "s3", requestId: "q1", label: "x", sealed: seal(other.publicKey, "v", sealAad(OWNER, "q1")) }, keys)).toBe(false);
+    expect(await worker.receiveSecret({ id: S2, requestId: "q1", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q2")) }, keys)).toBe(false);
+    expect(await worker.receiveSecret({ id: S3, requestId: "q1", label: "x", sealed: seal(other.publicKey, "v", sealAad(OWNER, "q1")) }, keys)).toBe(false);
     store.create({
       id: "q9",
       channel: "C0000001",
@@ -440,7 +498,45 @@ describe("Worker", () => {
       permalink: null,
       status: "needs_input",
     });
-    expect(await worker.receiveSecret({ id: "s4", requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
+    expect(await worker.receiveSecret({ id: S4, requestId: "q9", label: "x", sealed: seal(keys.publicKey, "v", sealAad(OWNER, "q9")) }, keys)).toBe(false);
+  });
+
+  it("refuses a private value whose id isn't the relay's UUID, so it can't be written outside its folder", async () => {
+    const { generateSealKeys, seal, sealAad } = await import("../src/shared/seal.ts");
+    const workspace = mkdtempSync(path.join(os.tmpdir(), "slacko-w-"));
+    const store = new Store(":memory:");
+    const logs: string[] = [];
+    const calls: unknown[] = [];
+    const worker = new Worker({
+      slack: new SlackAdapter(new FakeTransport()),
+      supervisor: { submitFollowUp: async (...a: unknown[]) => void calls.push(a) } as unknown as Supervisor,
+      store,
+      workspace,
+      botName: "Slacko",
+      identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
+      log: (m) => void logs.push(m),
+    });
+    store.create({
+      id: "q1",
+      channel: "C0000001",
+      threadTs: "1700000000.000001",
+      requesterId: OWNER,
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: null,
+      permalink: null,
+      status: "needs_input",
+    });
+    const keys = generateSealKeys();
+    const sealed = seal(keys.publicKey, "evil", sealAad(OWNER, "q1"));
+    // A relay that knows a real request id tries to write `<workspace>/escaped.txt` (and worse).
+    for (const id of ["../../escaped", "/tmp/abs", "s1", "11111111-1111-4111-8111-111111111111/../x", "", 42])
+      expect(await worker.receiveSecret({ id: id as string, requestId: "q1", label: "x", sealed }, keys)).toBe(false);
+    expect(existsSync(path.join(workspace, "escaped.txt"))).toBe(false);
+    expect(existsSync(path.join(workspaceData(workspace), "secrets"))).toBe(false);
+    expect(calls).toEqual([]);
+    expect(logs.filter((l) => l.startsWith("refused a private value"))).toHaveLength(6);
+    expect(logs[0]).toBe('refused a private value with an unexpected id "../../escaped"');
   });
 
   it("deletes private values after a day, without waiting for another one to arrive", () => {
@@ -509,13 +605,13 @@ describe("Worker", () => {
     const send = (id: string) =>
       worker.receiveSecret({ id, requestId: "q1", label: "Stripe test key", sealed: seal(keys.publicKey, "sk", sealAad(OWNER, "q1")) }, keys);
     // The agent's turn hasn't started (it may take longer than the relay waits): still confirmed.
-    const ok = await Promise.race([send("s1"), new Promise((r) => setTimeout(() => r("timed out"), 500))]);
+    const ok = await Promise.race([send(S1), new Promise((r) => setTimeout(() => r("timed out"), 500))]);
     expect(ok).toBe(true);
     expect(worker.inFlight.size).toBe(1);
     followUp();
     await worker.settle(1000);
     // A follow-up that fails is logged and said in the thread, as a failed pickup is.
-    expect(await send("s2")).toBe(true);
+    expect(await send(S2)).toBe(true);
     await new Promise((r) => setTimeout(r, 10));
     fail(new Error("boom"));
     await worker.settle(1000);
@@ -1201,6 +1297,118 @@ describe("relay client protocol revision", () => {
     } finally {
       client.stop();
       await new Promise((r) => relay.wss.close(r));
+    }
+  });
+});
+
+describe("relay client owner pin", () => {
+  const OTHER = "U0000009";
+  /** A fake relay: each connection gets the hello `helloFor(n)` (n from 0); records each connection's messages. */
+  async function fakeRelay(helloFor: (n: number) => unknown, after?: (ws: WebSocket, n: number) => void) {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => wss.once("listening", r));
+    const received: string[][] = [];
+    wss.on("connection", (ws) => {
+      const n = received.length;
+      const mine: string[] = [];
+      received.push(mine);
+      ws.on("message", (data) => void mine.push(JSON.parse(String(data)).type));
+      ws.send(JSON.stringify(helloFor(n)));
+      after?.(ws, n);
+    });
+    return { wss, received, url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}` };
+  }
+  const hello = (id: unknown) => ({ type: "hello", botUserId: "U0BOT001", owner: { id, name: "Someone" } });
+  const pinFile = () => path.join(mkdtempSync(path.join(os.tmpdir(), "slacko-pin-")), "owner");
+
+  /** Starts a client, waits until `done()` or 4 s, and returns what it saw. */
+  async function run(relayUrl: string, ownerFile: string, done: (seen: { hellos: string[]; fatal: Array<[string, boolean]> }) => boolean, repinOwner = false) {
+    const seen = { hellos: [] as string[], fatal: [] as Array<[string, boolean]>, logs: [] as string[] };
+    const client = new RelayClient({
+      url: relayUrl,
+      key: "k".repeat(43),
+      ownerFile,
+      repinOwner,
+      onHello: (h) => void seen.hellos.push(h.owner.id),
+      onPairCode: () => {},
+      onRequest: () => {},
+      onFatal: (why, pairAgain) => void seen.fatal.push([why, pairAgain]),
+      log: (m) => void seen.logs.push(m),
+    });
+    client.start();
+    const end = Date.now() + 4000;
+    while (!done(seen) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    return { ...seen, client };
+  }
+
+  it("saves the owner at the first hello (an install from before the pin too), readable only by this user", async () => {
+    const relay = await fakeRelay(() => hello(OWNER));
+    const file = pinFile();
+    const seen = await run(relay.url, file, (s) => s.hellos.length > 0);
+    try {
+      expect(seen.hellos).toEqual([OWNER]);
+      expect(readOwnerPin(file)).toBe(OWNER);
+      if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(seen.logs).toContain(`saved this machine's owner (${OWNER}) in ${file}`);
+    } finally {
+      seen.client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("refuses a later hello that names someone else, and stops without reconnecting", async () => {
+    // The first connection names the owner, then drops; the reconnect names someone else.
+    const relay = await fakeRelay(
+      (n) => hello(n === 0 ? OWNER : OTHER),
+      (ws, n) => void (n === 0 && setTimeout(() => ws.close(1011, "restarting"), 100)),
+    );
+    const file = pinFile();
+    const seen = await run(relay.url, file, (s) => s.fatal.length > 0);
+    try {
+      expect(seen.hellos).toEqual([OWNER]);
+      expect(seen.fatal).toHaveLength(1);
+      expect(seen.fatal[0]![0]).toContain(`the relay says this machine belongs to ${OTHER}, but it was paired to ${OWNER}`);
+      expect(seen.fatal[0]![1]).toBe(true);
+      // Nothing was sent on the refused connection: no public key for private values, no reports.
+      expect(relay.received[0]).toContain("publicKey");
+      expect(relay.received[1]).toEqual([]);
+      expect(readOwnerPin(file)).toBe(OWNER);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(relay.received).toHaveLength(2);
+    } finally {
+      seen.client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("takes the new owner when pairing again on purpose (--pair)", async () => {
+    const relay = await fakeRelay(() => hello(OTHER));
+    const file = pinFile();
+    writeOwnerPin(file, OWNER);
+    const seen = await run(relay.url, file, (s) => s.hellos.length > 0, true);
+    try {
+      expect(seen.fatal).toEqual([]);
+      expect(seen.hellos).toEqual([OTHER]);
+      expect(readOwnerPin(file)).toBe(OTHER);
+    } finally {
+      seen.client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("refuses a hello with no valid owner id, without a pairing hint", async () => {
+    for (const id of [undefined, "", "../x", 42, "u0000001"]) {
+      const relay = await fakeRelay(() => hello(id));
+      const file = pinFile();
+      const seen = await run(relay.url, file, (s) => s.fatal.length > 0);
+      try {
+        expect(seen.hellos).toEqual([]);
+        expect(seen.fatal).toEqual([[expect.stringContaining("named no valid owner"), false]]);
+        expect(existsSync(file)).toBe(false);
+      } finally {
+        seen.client.stop();
+        await new Promise((r) => relay.wss.close(r));
+      }
     }
   });
 });

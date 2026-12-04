@@ -1,10 +1,10 @@
 import { mkdirSync } from "node:fs";
-import path from "node:path";
 import type { SlackPort } from "../runs/supervisor.ts";
 import type { SlackFileRef } from "../shared/protocol.ts";
 import { SIGNATURE_REACTION } from "../copy/lines.ts";
 import { slackErrorCode, type SlackTransport } from "./transport.ts";
 import { brand } from "../brand.ts";
+import { SLACK_FILE_ID, fileInside, logSafe } from "../shared/safe-path.ts";
 import type { HomeSpec, Widget } from "./widgets.ts";
 
 /** A message someone linked to, with the replies under it when it starts a thread. */
@@ -152,13 +152,16 @@ export class SlackAdapter implements SlackPort {
    * Downloads files into `destDir` and returns their local paths. Skips anything over `maxBytes`
    * and stops after 10 files. Each file left out is added to `missed`, when given, with the reason,
    * so the person and the agent can be told (see "attachment receipts" in docs/RELAY.md).
+   * A file whose id isn't a Slack file id (in relay mode the relay sends them) is refused, logged
+   * and counted as failed, never written: the id becomes part of the path, and `../` in it could
+   * write anywhere this user can.
    */
   async downloadFiles(files: SlackFileRef[], destDir: string, maxBytes = MAX_DOWNLOAD, missed?: MissedFile[]): Promise<string[]> {
     if (!files.length) return [];
     mkdirSync(destDir, { recursive: true });
     const saved: string[] = [];
     for (const [i, f] of files.entries()) {
-      const name = f.name ?? f.id;
+      const name = String(f.name ?? f.id);
       if (i >= MAX_DOWNLOADS) {
         missed?.push({ name, reason: "limit" });
         continue;
@@ -168,7 +171,12 @@ export class SlackAdapter implements SlackPort {
         continue;
       }
       const safe = name.replace(/[^\w.\- ]+/g, "_").slice(0, 120);
-      const file = path.join(destDir, `${f.id}-${safe}`);
+      const file = typeof f.id === "string" && SLACK_FILE_ID.test(f.id) ? fileInside(destDir, `${f.id}-${safe}`) : null;
+      if (!file) {
+        console.warn(`${brand.tag} refused a file with an unexpected id ${logSafe(f.id)}; not saved`);
+        missed?.push({ name, reason: "failed" });
+        continue;
+      }
       try {
         if (await this.#t.download(f, file)) saved.push(file);
         else {

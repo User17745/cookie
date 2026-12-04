@@ -58,7 +58,9 @@ codes. No message text.
 | `runs/<request>/` | What the agent made: screenshots, reports | As the agent wrote them | Until `--cleanup` |
 | `secrets/` | Values entered in the private form, one file each, readable only by the owner | Real values, by design | Deleted after a day |
 
-**Other files** in the worker's home: `key` (the relay key, mode 600), `t3-read.json` (a read-only
+**Other files** in the worker's home: `key` (the relay key, mode 600), `owner` (the owner's Slack ID,
+saved at pairing, mode 600), `refused.json` (when and why the relay last refused this worker, no
+message text), `t3-read.json` (a read-only
 T3 token, 30 days, renewed), `.env` (settings; tokens only in standalone mode), and `github-app.pem`
 when the GitHub App is set up.
 

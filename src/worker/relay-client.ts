@@ -25,6 +25,7 @@ import {
 import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
+import { logSafe } from "../shared/safe-path.ts";
 
 const CALL_TIMEOUT_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -54,6 +55,30 @@ export function loadOrCreateKey(file: string): string {
   return key;
 }
 
+/** A Slack user id (U… or, on Enterprise Grid, W…), as the relay's hello names the owner. Takes every id the relay's allow-list takes. */
+const SLACK_USER_ID = /^[UW][A-Z0-9]+$/;
+
+/** The owner's Slack id this machine was paired to, or null when none is saved yet (or it's unreadable). */
+export function readOwnerPin(file: string): string | null {
+  try {
+    const id = readFileSync(file, "utf8").trim();
+    return SLACK_USER_ID.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Saves the owner's Slack id next to the key, readable only by this user. */
+export function writeOwnerPin(file: string, ownerId: string): void {
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, `${ownerId}\n`, { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    // Windows has no Unix modes; the file sits in the user's own profile folder.
+  }
+}
+
 /** The relay's WebSocket and HTTP addresses from RELAY_URL (https://…, http://…, wss://… or ws://…). */
 export function relayAddresses(url: string): { ws: string; http: string } {
   const u = new URL(url);
@@ -73,6 +98,14 @@ export interface RelayClientOptions {
   key: string;
   /** An invite token from the admin's invite DM: an unpaired key pairs with it, with no code. */
   invite?: string;
+  /**
+   * Where this machine keeps its owner's Slack id (next to the key). The first hello saves it; a
+   * later hello naming someone else is refused, so a relay can't hand this machine to another
+   * person. Left out: no pin (tests).
+   */
+  ownerFile?: string;
+  /** Pairing on purpose (`--pair`): the hello's owner replaces the saved one instead of being refused. */
+  repinOwner?: boolean;
   /** `protocol`: the relay's revision (1 for relays from before revisions). */
   onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures; protocol: number }) => void;
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
@@ -124,6 +157,8 @@ export class RelayClient implements SlackTransport {
       onAction: () => {},
       onHomeOpened: () => {},
       invite: "",
+      ownerFile: "",
+      repinOwner: false,
       deadAfterMs: DEAD_AFTER_MS,
       handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
       ...opts,
@@ -204,7 +239,7 @@ export class RelayClient implements SlackTransport {
           code === CLOSE.revoked
             ? "this worker was unpaired or revoked"
             : code === CLOSE.outdated
-              ? `this worker is too old for the relay (${reason.toString() || "protocol too old"}); update it and start it again`
+              ? `this worker is too old for the relay (${reason.toString() || "protocol too old"}); run the install command again to update it`
               : "another worker connected with the same key";
         this.#o.log(`relay closed the connection: ${why}`);
         this.#o.onFatal(why, code !== CLOSE.outdated);
@@ -231,12 +266,13 @@ export class RelayClient implements SlackTransport {
         // A relay too old for this worker: stop rather than half-work against messages it doesn't know.
         const relaySpeaks = peerRevision(msg.protocol);
         if (relaySpeaks < PROTOCOL.accepts) {
-          const why = `the relay speaks protocol ${relaySpeaks}, and this worker needs ${PROTOCOL.accepts} or newer; ask whoever runs the relay to update it`;
-          this.#o.log(why);
-          this.stop();
-          this.#o.onFatal(why, false);
+          this.#refuse(
+            `the relay speaks protocol ${relaySpeaks}, and this worker needs ${PROTOCOL.accepts} or newer; ask whoever runs the relay to update it`,
+            false,
+          );
           return;
         }
+        if (!this.#ownerAllowed(msg.owner)) return;
         this.#ready = true;
         this.#send({ type: "publicKey", key: this.#keys.publicKey });
         this.#o.onHello({ botUserId: msg.botUserId, botHandle: msg.botHandle, owner: msg.owner, features: msg.features ?? {}, protocol: relaySpeaks });
@@ -293,6 +329,44 @@ export class RelayClient implements SlackTransport {
         return;
       }
     }
+  }
+
+  /**
+   * Checks the owner a hello names against the one saved at pairing, and saves it when there's none
+   * yet (the first hello after pairing, or an install from before the pin). A hello naming someone
+   * else, or no valid Slack id, stops the worker: it would otherwise act for that person.
+   */
+  #ownerAllowed(owner: unknown): boolean {
+    const id = owner && typeof owner === "object" ? (owner as { id?: unknown }).id : undefined;
+    if (typeof id !== "string" || !SLACK_USER_ID.test(id)) {
+      return this.#refuse(`the relay's hello named no valid owner (${logSafe(id)}); ask whoever runs the relay to check it`, false);
+    }
+    const file = this.#o.ownerFile;
+    if (!file) return true;
+    const pinned = readOwnerPin(file);
+    if (pinned === id) return true;
+    if (pinned && !this.#o.repinOwner) {
+      return this.#refuse(
+        `the relay says this machine belongs to ${id}, but it was paired to ${pinned} (saved in ${file}); refusing to work for someone else`,
+        true,
+      );
+    }
+    try {
+      writeOwnerPin(file, id);
+      this.#o.log(pinned ? `paired to a new owner: ${id} (was ${pinned})` : `saved this machine's owner (${id}) in ${file}`);
+    } catch (err) {
+      // Not saved: this run still works, and the next hello tries again.
+      this.#o.log(`couldn't save this machine's owner in ${file}: ${(err as Error).message}`);
+    }
+    return true;
+  }
+
+  /** Stops for good and tells the worker why. Returns false, for `return this.#refuse(…)`. */
+  #refuse(why: string, pairAgain: boolean): false {
+    this.#o.log(why);
+    this.stop();
+    this.#o.onFatal(why, pairAgain);
+    return false;
   }
 
   #send(msg: unknown): boolean {

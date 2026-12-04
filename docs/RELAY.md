@@ -162,6 +162,18 @@ change. The relay must never give a worker more than its owner could see or do i
 The relay host is trusted with what passes through it: every Slack message it routes, and, with the
 private-value form on, values people type into that form (in memory, briefly; see "Private values").
 
+Workers don't trust the relay with their disk or their owner:
+
+- **Paths:** a Slack file id must look like one (`F` then capitals and digits) and a private
+  value's id like the relay's UUID before either becomes part of a file name, and the finished path
+  must stay inside its folder (`src/shared/safe-path.ts`). Anything else is logged and not written.
+- **Owner pin:** the worker saves its owner's Slack ID next to its key (`owner`, mode 600) at the
+  first hello after pairing, and stops on a later hello that names someone else (see "Keys and
+  connections").
+
+This doesn't stop a relay from sending forged requests for the real owner: whoever runs the relay
+host (and its tunnel) is still trusted with that.
+
 ## Personal details (PII)
 
 Always on in relay mode, with no switch (`src/relay/redact.ts`).
@@ -406,6 +418,11 @@ worker reconnects it writes its status lines again on the next poll.
 - The relay's hello message gives the worker the bot user ID and the owner's Slack ID and name.
   In relay mode these replace `auth.test` and the `ADMIN_SLACK_ID` / `ALLOWED_SLACK_USER_IDS`
   settings: the owner is the only person the worker serves.
+- The worker pins that owner: the first hello after pairing saves the owner's Slack ID in
+  `~/.cookiebot/owner` (next to the key, mode 600). A later hello naming someone else is refused: the
+  worker logs both IDs and stops, so the relay can't hand a machine to another person. A hello with
+  no valid owner ID is refused too. Pairing on purpose (`--pair`, which the installer runs) replaces
+  the pin. Installs from before the pin save it at their next hello.
 
 ## Protocol (JSON over one WebSocket)
 
@@ -429,6 +446,18 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 - **Close codes:** 4001 code expired (reconnect for a new one), 4002 replaced by a newer
   connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's protocol is too old
   (the worker stops and says to update it).
+- **A refused worker** (4002, 4003, 4004, a relay too old for it, or a hello naming someone else)
+  logs why and what to do, and exits with code 3, not 0, so its service counts it as failed and
+  starts it again (launchd: `KeepAlive` `SuccessfulExit=false`, after `ThrottleInterval` 30 s;
+  systemd: `Restart=on-failure`, `RestartSec=30`; Windows: the task's `RestartOnFailure`, which
+  hasn't been checked on a real Windows machine and may not count an exit code as a failure). So it
+  doesn't knock on the relay every 30 s, it saves the refusal in `~/.cookiebot/refused.json`, and
+  the next start waits before connecting: 5 minutes, doubling with each refusal in a row to 6 hours
+  (`src/worker/refusal.ts`). A refusal a day after the last starts from 5 minutes again; a new
+  version doesn't wait (updating fixes 4004), and `--pair` clears the file; a waiting worker looks
+  again every 30 s, so either ends the wait. A service run that was refused for its pairing and is
+  then offered a pairing code stops the same way instead of waiting for a code nobody sees. `--pair`
+  itself exits with 1 and saves nothing.
 - **Protocol revisions** (`PROTOCOL` in `src/shared/protocol.ts`): one integer, separate from the
   release version, since most releases change nothing on the wire. `speaks` is the newest
   revision the code implements, `accepts` the oldest a peer may speak. The worker sends its
@@ -465,7 +494,7 @@ connection drops (their 2 minutes start then), so a reconnect doesn't lose messa
 - **Older relays** start the 2 minutes when the request was first queued, so a request picked up
   for longer than that, then cut off by a dropped connection, gets a false "wasn't delivered"
   notice there (the worker still handles it).
-- **Shutting down (or unpaired):** a worker stops its polls (waiting up to 15 s for one in
+- **Shutting down (or refused):** a worker stops its polls (waiting up to 15 s for one in
   progress), finishes picking up the requests it has taken (up to 75 s), and stops taking new ones,
   which the relay resends to its next run.
 
