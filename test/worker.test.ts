@@ -1774,6 +1774,31 @@ describe("other people's words", () => {
     expect((calls[0] as unknown as FollowUp).args[4].map((c) => c.text.replace(/^\[\d\d:\d\d\] /, ""))).toEqual(["still small"]);
   });
 
+  it("knows its own replies by the relay's label with its member ID, whatever name the label shows", async () => {
+    const thread = [
+      { ts: T(1), user: OWNER, text: "make the button bigger" },
+      // The relay's label carries the real name, which needn't be the name this worker knows.
+      { ts: T(2), user: "U0BOT001", bot_id: "B0OWN", text: "done", ...footed(`claude-opus-5-5 · for Priya Rao (${OWNER})`) },
+      { ts: T(3), user: "U0000002", text: "still small" },
+      // A teammate called Priya too: their worker's reply is context, not this worker's.
+      { ts: T(4), user: "U0BOT001", bot_id: "B0OWN", text: "try 52px", ...footed("for Priya (U0000009)") },
+    ];
+    const whoSince = async (extra: typeof thread, record: string[]) => {
+      const t = new ScriptedTransport({ names: { U0000002: "Bhanu" }, thread: [...thread, ...extra] });
+      const { worker, store, calls } = setup({ t });
+      openThread(store);
+      for (const ts of record) store.recordOwnPost("C0000001", ts);
+      await worker.handle({ id: "a", trigger: "mention", messages: [ownerSays("again please")] });
+      return (calls[0] as unknown as FollowUp).args[4].map((c) => c.who);
+    };
+    // A thread answered before the worker recorded its posts: its last reply is found by the label.
+    // Before: no label matched "Slacko (for Priya)", so the whole thread, own reply and all, was "since".
+    expect(await whoSince([], [])).toEqual(["Bhanu (U0000002)", "Slacko (for Priya (U0000009))"]);
+    // With its posts recorded, a later unrecorded post of its own (labelled for its ID) is left out.
+    const mine = { ts: T(5), user: "U0BOT001", bot_id: "B0OWN", text: "here's the chart", ...footed(`for Priya Rao (${OWNER})`) };
+    expect(await whoSince([mine], [T(2)])).toEqual(["Bhanu (U0000002)", "Slacko (for Priya (U0000009))"]);
+  });
+
   it("leaves its own uploads out of what others posted since, files and all", async () => {
     const t = new ScriptedTransport({
       names: { U0000002: "Bhanu" },
@@ -1875,6 +1900,9 @@ describe("botAuthor", () => {
     expect(botAuthor(ctx("for Bhanu"), "Slacko")).toBe("Slacko (for Bhanu)");
     // Newer relays add the member ID after the real name.
     expect(botAuthor(ctx("claude-opus-5-5 · for Priya Rao (U0000001)"), "Slacko")).toBe("Slacko (for Priya Rao (U0000001))");
+    // The relay keeps a real name to 80 characters: the member ID after it is never cut off.
+    const long = "P".repeat(80);
+    expect(botAuthor(ctx(`for ${long} (U0000001)`), "Slacko")).toBe(`Slacko (for ${long} (U0000001))`);
     expect(botAuthor(ctx("claude-opus-5-5"), "Slacko")).toBe("Slacko");
     expect(botAuthor({}, "Slacko")).toBe("Slacko");
   });

@@ -134,7 +134,9 @@ Use the 'slack-reply' skill to come up with the final response.
   <owner>" label; any other app or webhook is shown as `[bot] <its name>`, whatever name it posts
   under. "Since your last reply" in a follow-up counts from the last message this worker recorded
   posting (its `own_posts` table, kept 90 days), not from a name. A thread answered before the
-  worker kept that record falls back to this app's posts labelled for this owner.
+  worker kept that record falls back to this app's posts labelled for this owner, known by the
+  member ID at the end of the relay's label ("for <real name> (<ID>)"; older relays' "for <name>"
+  still counts).
 - **Missing history is said, not hidden.** The transcript is "(no earlier messages)" only when
   there were none. If Slack couldn't be read, it says so instead; if there were more messages than
   were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the

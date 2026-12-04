@@ -69,7 +69,8 @@ export function botAuthor(m: RawMessage, botName: string): string {
     .map((e) => e.text ?? "")
     .at(-1);
   const owner = footer?.match(/(?:^|· )for ([^·]+)$/)?.[1]?.trim();
-  return owner ? `${botName} (for ${oneLine(owner)})` : botName;
+  // Room for the relay's label in full: a real name of up to 80 characters, then the member ID.
+  return owner ? `${botName} (for ${oneLine(owner, 120)})` : botName;
 }
 
 /**

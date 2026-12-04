@@ -82,7 +82,7 @@ describe("SlackQuota", () => {
     const refused = new Map([
       ["U11", 3], // the busiest
       ["U00", 2], // the quietest, outside the top 10
-      ["U99", 5], // refused every call: none counted as made
+      ["U99", 5], // refused an hour ago, no calls in the last 10 minutes
       ["U05", 0], // nothing refused
     ]);
     const top = q.view(noEdits, refused).topOwners;

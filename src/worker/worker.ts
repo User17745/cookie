@@ -290,7 +290,7 @@ export class Worker {
       // What others posted in the thread since the bot's last reply (e.g. a teammate's feedback with
       // screenshots) only reaches the agent this way: fold it in, files included.
       const convo = await slack.conversation(first.channel, first.ts, anchor, this.#me());
-      const since = this.#sinceMyReply(first.channel, convo.chat, requester.name);
+      const since = this.#sinceMyReply(first.channel, convo.chat, requester);
       const sinceTs = new Set(since.map((c) => c.ts));
       const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs) && (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
       attachments.push(...(await slack.downloadFiles(sinceFiles, inbox("-thread"))));
@@ -471,15 +471,19 @@ export class Worker {
    * bot's own posts labelled for this owner. After it, this bot's posts unlabelled or labelled for
    * this owner (uploads, DM replies, the relay's own notes) are left out; another owner's worker's
    * replies are context like anyone else's.
+   * The relay labels "for <real name> (<member ID>)" (older relays "for <name>"), so a label is this
+   * owner's by its trailing member ID, which the relay alone writes: the name in it may not be the
+   * one this worker knows, and a teammate can have the same name.
    */
-  #sinceMyReply<T extends { who: string; ts: string; ownBot: boolean }>(channel: string, chat: T[], ownerName: string): T[] {
+  #sinceMyReply<T extends { who: string; ts: string; ownBot: boolean }>(channel: string, chat: T[], owner: { id: string; name: string }): T[] {
     const { botName } = this.#d;
     const recorded = this.#d.store.ownPosts(
       channel,
       chat.map((c) => c.ts),
     );
-    const forMe = `${botName} (for ${oneLine(ownerName)})`;
-    const labelledMine = (c: T) => c.ownBot && (c.who === botName || c.who === forMe);
+    const oldLabel = `${botName} (for ${oneLine(owner.name)})`;
+    const forMe = (who: string) => who === oldLabel || (who.startsWith(`${botName} (for `) && who.endsWith(` (${owner.id}))`));
+    const labelledMine = (c: T) => c.ownBot && (c.who === botName || forMe(c.who));
     const last = recorded.size ? chat.findLastIndex((c) => recorded.has(c.ts)) : chat.findLastIndex(labelledMine);
     return chat.slice(last + 1).filter((c) => !recorded.has(c.ts) && !labelledMine(c));
   }
