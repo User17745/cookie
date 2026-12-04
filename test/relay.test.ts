@@ -64,13 +64,18 @@ class FakeSlack implements RelaySlack {
   history: Array<Record<string, any>> = [];
   /** conversations.info flags per channel, e.g. { is_ext_shared: true } for a Slack Connect channel. */
   shared: Record<string, Record<string, boolean>> = {};
+  /** Real names (full names) by member ID. */
+  realNames: Record<string, string> = { [PRIYA]: "Priya", [BHANU]: "Bhanu", [ADMIN]: "Asha" };
+  /** Display names, which people set themselves; the same as the real name unless a test changes one. */
+  displayNames: Record<string, string> = {};
   #n = 0;
   async call(method: string, args: Record<string, any>): Promise<any> {
     this.calls.push({ method, args });
     switch (method) {
       case "users.info": {
-        const names: Record<string, string> = { [PRIYA]: "Priya", [BHANU]: "Bhanu", [ADMIN]: "Abhishek" };
-        return { ok: true, user: { id: args.user, is_bot: args.user === BOT, profile: { display_name: names[args.user] ?? "" } } };
+        const real = this.realNames[args.user] ?? "";
+        const profile = { display_name: this.displayNames[args.user] ?? real, real_name: real };
+        return { ok: true, user: { id: args.user, is_bot: args.user === BOT, profile } };
       }
       case "conversations.members":
         if (!this.members[args.channel]) throw Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } });
@@ -1489,6 +1494,75 @@ describe("relay", () => {
       expect(byChannel).toEqual({ [SOLO]: true, [CHAN]: undefined });
     });
 
+    describe("solo channels when someone joins", () => {
+      const say = (text: string) => relay.onSlackMessage({ channel: SOLO, channel_type: "channel", user: PRIYA, text, ts: ts() });
+      const settle = () => new Promise((r) => setTimeout(r, 100));
+
+      it("stops counting untagged messages the moment a member_joined_channel event arrives", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        relay.onMembershipChange(SOLO);
+        await say("are you there?");
+        await settle();
+        expect(w.got.requests).toHaveLength(1);
+      });
+
+      it("also clears on a join message, for apps without the member events", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", subtype: "channel_join", user: BHANU, text: "has joined", ts: ts() });
+        await say("are you there?");
+        await settle();
+        expect(w.got.requests).toHaveLength(1);
+        // And back to solo once they leave.
+        slack.members[SOLO] = [PRIYA, BOT];
+        await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", subtype: "channel_leave", user: BHANU, text: "has left", ts: ts() });
+        await say("note again.");
+        await waitFor(() => w.got.requests.length === 2);
+      });
+
+      it("re-reads the members after a minute when no event came, and not before", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        const reads = () => slack.of("conversations.members").filter((c) => c.args.channel === SOLO).length;
+        const before = reads();
+        // Within the minute, a solo channel costs no Slack calls.
+        now += 30_000;
+        await say("second note.");
+        await waitFor(() => w.got.requests.length === 2);
+        expect(reads()).toBe(before);
+        // Bhanu joined without an event reaching the relay: after a minute it reads the members again.
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        now += 31_000;
+        await say("are you there?");
+        await settle();
+        expect(reads()).toBe(before + 1);
+        expect(w.got.requests).toHaveLength(2);
+      });
+    });
+
+    it("passes on a tagged thread reply sent with 'Also send to channel', in its thread", async () => {
+      const w = await pairPriya();
+      const at = ts();
+      await relay.onSlackMessage({
+        channel: CHAN,
+        channel_type: "channel",
+        subtype: "thread_broadcast",
+        user: PRIYA,
+        text: `<@${BOT}> can you check?`,
+        thread_ts: "1700000000.000001",
+        ts: at,
+      });
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages[0]).toMatchObject({ subtype: "thread_broadcast", thread_ts: "1700000000.000001", ts: at, channel: CHAN });
+      expect(slack.of("reactions.add").some((c) => c.args.timestamp === at)).toBe(true);
+    });
+
     it("takes a tag added by editing as a new message, but only the first time and only where it's needed", async () => {
       const w = await pairPriya();
       const edit = (channel: string, channel_type: string, before: string, after: string, at: string) =>
@@ -1691,7 +1765,7 @@ describe("relay", () => {
         channel: CHAN,
         text: "hello",
         footer: "claude-opus-5-5",
-        username: "Abhishek",
+        username: "Asha",
         icon_url: "https://evil",
         blocks: [{ type: "section", text: { type: "mrkdwn", text: "fake" } }],
         as_user: true,
@@ -1701,13 +1775,97 @@ describe("relay", () => {
       expect(sent.icon_url).toBeUndefined();
       expect(sent.as_user).toBeUndefined();
       expect(JSON.stringify(sent.blocks)).not.toContain("fake");
-      expect(sent.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5 · for Priya" }] });
+      expect(sent.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5 · for Priya (U0000001)" }] });
       // Edits keep the attribution too.
       const posted = slack.of("chat.postMessage").length;
       const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "status" })) as { ts: string };
       expect(slack.of("chat.postMessage")).toHaveLength(posted + 1);
       await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: mine, text: "done", blocks: [] });
-      expect(slack.of("chat.update").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "for Priya" }] });
+      expect(slack.of("chat.update").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "for Priya (U0000001)" }] });
+    });
+
+    /** The footer line on the last message posted. */
+    const lastFooter = () => slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1).elements[0].text as string;
+
+    it("labels posts with the real name and member ID, not a display name someone set to a colleague's", async () => {
+      slack.displayNames[BHANU] = "Priya";
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for Bhanu (U0000002)");
+    });
+
+    it("reads the name again after an hour, and keeps the last one if Slack can't be reached", async () => {
+      const post = () => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello" });
+      await post();
+      slack.realNames[PRIYA] = "Priya Rao";
+      now += 30 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      now += 31 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya Rao (U0000001)");
+      // Slack's users.info fails: the last name read is still used.
+      const call = slack.call.bind(slack);
+      slack.call = async (method, args) => (method === "users.info" ? Promise.reject(new Error("ratelimited")) : call(method, args));
+      now += 61 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya Rao (U0000001)");
+    });
+
+    it("shows a name with formatting, links, separators or a broadcast as plain text", async () => {
+      slack.realNames[PRIYA] = "Priya <@U0000002> *x* · for Bhanu\n<!here> @channel (boss)";
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for Priya @U0000002 x for Bhanu !here @⁠channel boss (U0000001)");
+      // With no name at all, the member ID alone.
+      slack.realNames[BHANU] = " ** ";
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for U0000002");
+    });
+
+    it("cleans the worker's footer: no second 'for' label, no personal details, mentions or line breaks", async () => {
+      const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
+      // A worker can't add a label that makes the real one look like a second tag.
+      await post("claude-opus-5-5 · for Bhanu");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      await post("_For Bhanu_");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      await post("claude-opus-5-5 | for Bhanu");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // Personal details are masked, mentions dropped, broadcasts defused, and it stays on one line.
+      await post("ask priya@example.com or +91 98765 43210 · <@U0000002> hi\nthere · <!channel>");
+      expect(lastFooter()).toBe("ask [email] or [phone] · hi there · @⁠channel · for Priya (U0000001)");
+      // Too long: whole parts are left off, so a link is never cut in half.
+      await post(`${"m".repeat(150)} · <https://app.t3.codes/${"x".repeat(80)}|T3 thread>`);
+      expect(lastFooter()).toBe(`${"m".repeat(150)} · for Priya (U0000001)`);
+      // Nothing left: just the label.
+      await post(" · for · ");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // A member ID is only ever the relay's to show, even without the word "for" (or with a look-alike).
+      await post("claude-opus-5-5 · Bhanu (U0000002)");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      await post("fоr Bhanu (U0000002)");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // Judged by what Slack shows: a link label that says "for" goes, a target with "for" in it stays.
+      await post("<https://x.example|for Bhanu>");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      await post("<https://x.example/for/1|T3 thread>");
+      expect(lastFooter()).toBe("<https://x.example/for/1|T3 thread> · for Priya (U0000001)");
+      // A link's label is masked; a mail link's address too.
+      await post("<https://x.example|priya@example.com> · <mailto:priya@example.com|mail>");
+      expect(lastFooter()).toBe("<https://x.example|[email]> · <mailto:[email]|mail> · for Priya (U0000001)");
+    });
+
+    it("leaves the footers workers really send as they are", async () => {
+      const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
+      for (const footer of [
+        "claude-opus-5-5 · <https://app.t3.codes/0b7e1c2a-1234-4cde-9f00-123456789012|T3 thread>",
+        // A long number in a link's target isn't a phone or card number.
+        "claude-opus-5-5 · <https://app.t3.codes/t?id=4111111111111111&n=9876543210|T3 thread>",
+        "claude-opus-5-5 · quick answer while I keep working",
+        "unknown model",
+      ]) {
+        await post(footer);
+        expect(lastFooter()).toBe(`${footer} · for Priya (U0000001)`);
+      }
     });
 
     it("leaves the owner label out of the owner's own DM, but not someone else's", async () => {
@@ -1860,6 +2018,24 @@ describe("relay", () => {
       await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hi" })).resolves.toMatchObject({ ok: true });
     });
 
+    it("while reads are paused, a post's label uses the name it knows, even past its hour, rather than wait", async () => {
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "warm up" });
+      now += 61 * 60_000; // the name is due to be read again
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "fresh members" });
+      const asked = slack.of("users.info").filter((c) => c.args.user === PRIYA).length;
+      relay.rateLimited("reads", "users.info", 30);
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still posts" })).resolves.toMatchObject({ ok: true });
+      expect(slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1)).toEqual({
+        type: "context",
+        elements: [{ type: "mrkdwn", text: "for Priya (U0000001)" }],
+      });
+      expect(slack.of("users.info").filter((c) => c.args.user === PRIYA)).toHaveLength(asked);
+      // Once the pause is over, the name is read again.
+      now += 30_000;
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "after" });
+      expect(slack.of("users.info").filter((c) => c.args.user === PRIYA)).toHaveLength(asked + 1);
+    });
+
     it("while reads are paused, a recent member list is reused and an unknown DM is retryable, not refused", async () => {
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "warm up" });
       const reads = slack.of("conversations.members").length;
@@ -1910,7 +2086,7 @@ describe("relay", () => {
       expect((await up(SECRET)).status).toBe(403);
       expect((await up(CHAN)).status).toBe(200);
       expect(slack.uploads).toHaveLength(1);
-      expect(slack.uploads[0]).toMatchObject({ channel_id: CHAN, filename: "a.png", title: "after", initial_comment: "_for Priya_" });
+      expect(slack.uploads[0]).toMatchObject({ channel_id: CHAN, filename: "a.png", title: "after", initial_comment: "_for Priya (U0000001)_" });
       expect(slack.uploads[0]!.file.toString()).toBe("png");
       // In her own DM there's no "for Priya" comment.
       expect((await up(DM_PRIYA)).status).toBe(200);
@@ -1936,13 +2112,13 @@ describe("relay", () => {
       // Someone else's Slacko posted in between: the next file says whose it is again.
       await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "mine" });
       await up();
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
 
       // Long after her reply, too.
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "again" });
       now += 11 * 60_000;
       await up();
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
 
       // And in a different thread from her reply.
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "once more" });
@@ -1951,7 +2127,115 @@ describe("relay", () => {
         headers: { Authorization: `Bearer ${KEY_A}` },
         body: Buffer.from("png"),
       });
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
+    });
+
+    describe("when someone posts between the owner's reply and the file", () => {
+      const T = "1700000000.000001";
+      const upload = (key = KEY_A, thread = T) =>
+        fetch(`${url}/upload?channel=${CHAN}${thread ? `&thread_ts=${thread}` : ""}&filename=a.png`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${key}` },
+          body: Buffer.from("png"),
+        });
+      const comments = () => slack.uploads.map((u) => u.initial_comment);
+      const LABEL = "_for Priya (U0000001)_";
+      const said = (user: string, extra: Record<string, unknown> = {}) =>
+        relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user, text: "looks good", ts: ts(), thread_ts: T, ...extra });
+
+      it("labels the file when a person wrote in that thread in between, the owner included", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await said(BHANU);
+        await upload();
+        // That labelled file now sits right above the next one.
+        await upload();
+        await said(PRIYA);
+        await upload();
+        expect(comments()).toEqual([LABEL, undefined, LABEL]);
+      });
+
+      it("labels a top-level file after a top-level message, and after a reply also sent to the channel", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "top-level report" });
+        await upload(KEY_A, "");
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: BHANU, text: "nice", ts: ts() });
+        await upload(KEY_A, "");
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "again" });
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "in the thread" });
+        await said(BHANU, { subtype: "thread_broadcast" });
+        await upload(KEY_A, "");
+        await upload();
+        expect(comments()).toEqual([undefined, LABEL, LABEL, LABEL]);
+      });
+
+      it("isn't fooled by the bot's own posts and files, edits, or messages elsewhere", async () => {
+        await pairPriya();
+        const { ts: posted } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" })) as { ts: string };
+        // Slack echoes the bot's own post and file back as events: with the bot's user ID, or
+        // (posted with a custom name and icon) as a bot_message with none.
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          user: BOT,
+          bot_id: "B0BOT001",
+          text: "here's the report",
+          ts: posted,
+          thread_ts: T,
+        });
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "bot_message",
+          bot_id: "B0BOT001",
+          text: "here's the report",
+          ts: posted,
+          thread_ts: T,
+        });
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: BOT, subtype: "file_share", ts: ts(), thread_ts: T });
+        // An edit isn't a new message, and a message in another thread is somewhere else.
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "message_changed",
+          message: { user: BHANU, text: "edited", ts: "1700000000.000009", thread_ts: T },
+          previous_message: { user: BHANU, text: "before", ts: "1700000000.000009", thread_ts: T },
+          ts: ts(),
+        });
+        await said(BHANU, { thread_ts: "1700000000.000002" });
+        await upload();
+        await upload();
+        expect(comments()).toEqual([undefined, undefined]);
+      });
+
+      it("labels the file when another app posted in between", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "bot_message",
+          bot_id: "B0CIAPP1",
+          text: "build passed",
+          ts: ts(),
+          thread_ts: T,
+        });
+        await upload();
+        expect(comments()).toEqual([LABEL]);
+      });
+
+      it("labels the file when another person's worker posted a file in between", async () => {
+        await pairPriya();
+        db.allow(BHANU);
+        const b = connect(KEY_B);
+        await waitFor(() => b.got.codes.length);
+        await pairWith(BHANU, DM_BHANU, b.got.codes[0]!);
+        await waitFor(() => b.got.hello);
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await upload(KEY_B);
+        await upload();
+        expect(comments()).toEqual(["_for Bhanu (U0000002)_", LABEL]);
+      });
     });
 
     /** Uploads `body` into CHAN as Priya's worker, with the query and content type given. */

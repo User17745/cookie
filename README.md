@@ -56,7 +56,7 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 - **DM conversations:** messages in a DM, or a channel where you and the bot are the only members, within 30 minutes of each other share one agent thread
   (`DM_SESSION_MIN`). When a long thread compacts its context, the status line says so.
 - **Replies:** short answers inline in DMs and in channels where you and the bot are the only members, everything else in a thread, with a small grey footer:
-  model · T3 thread · *for <owner>* (the relay adds the owner's name; workers can't change it).
+  model · T3 thread · *for <owner> (<member ID>)* (the relay adds the owner's real name and Slack ID; workers can't change it).
   The name is left out in the owner's own DM with the bot, where only they see it.
   Screenshots and videos from the agent are attached. A new PR is announced once; merges and
   closes are reported; an unfinalized draft gets one reminder after 4 hours.

@@ -136,6 +136,9 @@ async function start(): Promise<void> {
     },
   });
   app.event("message", async ({ event, body }) => relay.onSlackMessage(event as unknown as Record<string, unknown>, (body as { event_id?: string }).event_id));
+  // A join or leave changes whether a channel is solo (where untagged messages count as requests).
+  app.event("member_joined_channel", async ({ event }) => relay.onMembershipChange(event.channel));
+  app.event("member_left_channel", async ({ event }) => relay.onMembershipChange(event.channel));
   // Yes / No on a follow-up ask. Always acknowledged, so Slack never shows an error on the button.
   app.action(new RegExp(`^(${FOLLOW_UP_ACTIONS.yes}|${FOLLOW_UP_ACTIONS.no})$`), async ({ ack, action, body, respond }) => {
     await ack();

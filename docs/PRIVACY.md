@@ -62,7 +62,7 @@ permalinks, so keep that place as private as the relay host.
 | Button tokens: owner, action, ref, form fields | Form values masked when submitted | 14 days, at most 20,000 |
 | A worker waiting to pair: its IP address and version, shown to whoever DMs its code | No content | While its code is live (10 minutes) |
 | Pairing confirmations waiting for Confirm or Cancel: who, the code, where the DM is | No content | 10 minutes |
-| Display names, channel membership, bot flags | Names only | Minutes |
+| Real names, channel membership, bot flags | Names only | Names an hour, membership minutes |
 | What each worker may read: channel, thread or message ts, from the requests sent to it | No content | 30 minutes; up to a day while the worker reports that request still going |
 | Whether a channel is shared with another organisation | No content | 10 minutes |
 | Each person's call budget: tokens left, times of refused calls | No content | Until the bucket is full again and an hour has passed with no refusal |

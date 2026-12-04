@@ -37,7 +37,7 @@ Deterministic rules, checked by the relay:
 | --- | --- | --- |
 | DM with `@<bot>` | Every message | The sender's worker |
 | Channel, private channel, group DM | Messages that **@mention `@<bot>`** | The sender's worker |
-| Thread | Messages that @mention `@<bot>`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
+| Thread (a reply sent with "Also send to channel" too) | Messages that @mention `@<bot>`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
 | Channel where the sender is the **only human member** | Every message, like a DM | The sender's worker |
 
 - A message only ever goes to **the sender's own worker**. Nobody else's worker sees it, and no
@@ -57,7 +57,9 @@ Deterministic rules, checked by the relay:
   | anything else | 15 s |
 
 - **Solo channels** are found by counting human members (`conversations.members` plus
-  `users.info`, bots excluded), cached for 10 minutes.
+  `users.info`, bots excluded). "Not solo" is cached for 10 minutes, "solo" for one minute. A join
+  or leave (`member_joined_channel` / `member_left_channel`, or a join or leave message) clears it
+  at once, so untagged messages stop counting as requests as soon as a second person joins.
 - **Two developers in one thread** each get their own agent. If A and B both tag `@<bot>` in the
   same thread, A's request runs on A's machine and B's on B's, and each reply says whose it is.
   B's agent can't see A's local work (worktrees, drafts), only what's in Slack.
@@ -358,10 +360,18 @@ workspace. Each refusal is logged (`security request_refused … reason=…`). F
 channels and posts by a worker aren't refused (see BACKLOG.md). To take requests in shared channels
 anyway, set `RELAY_ALLOW_EXTERNAL=on` in the relay's `.env`.
 
-- Every message the bot posts carries the owner's name ("for Abhishek"), since all replies come
-  from the one bot identity. The relay builds the message blocks itself, with the name in
-  the footer; the worker can't change it. Uploads carry it as their comment, unless the owner's labelled reply
-  was posted just before them in the same thread (within 10 minutes, nobody else's in between). The one
+- Every message the bot posts carries the owner's name and Slack member ID ("for Priya Rao
+  (U0123ABCD)"), since all replies come from the one bot identity. The name is the real (full) name
+  from `users.info`, read again every hour, not the display name. Both can be edited, so the
+  member ID is what can't be copied. It's plain text, not a mention, so nobody is notified. The relay
+  builds the message blocks itself, with the label at the end of the footer; the worker can't change
+  it. The worker's own footer text comes before it, on one line and at most 200 characters, with
+  its text and link labels masked like message text (link targets are left as they are). A part
+  that shows "for …" or a member ID is dropped, so it can't pass for a second label.
+  Uploads carry the label as their comment, unless the owner's labelled reply or file was posted
+  just before them in the same thread (within 10 minutes). A message there in between from any
+  person (the owner too) or another app, or another worker's post or file, means the next file is
+  labelled again. The one
   exception is the owner's own 1:1 DM with the bot, where only they can see the message, so the
   name is left out (otherwise every short inline bubble would carry it).
 - **No broadcasts.** Slack turns a typed `@here`, `@channel` or `@everyone` in a block's text into a

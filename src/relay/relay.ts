@@ -140,6 +140,7 @@ const STALE_MEMBERS_MS = 10 * 60_000;
 const ratelimitedError = () => Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
 /** How long a worker is offline before its runs' status lines are marked on hold. */
 export const OFFLINE_HOLD_MS = 15 * 60_000;
+/** How long a channel's "not solo" is remembered. */
 const SOLO_TTL_MS = 10 * 60_000;
 /** How long the relay remembers whether a channel is shared with another organisation. */
 const EXTERNAL_TTL_MS = 10 * 60_000;
@@ -156,6 +157,20 @@ const GRANT_CAP = { history: 150, thread: 2400, linkedThread: 400, message: 120 
 const MAX_LINKS = 10;
 /** Most read grants kept per owner; the oldest go first. */
 const MAX_GRANTS = 200;
+/** How long a channel's "solo" is trusted before the members are read again. */
+const SOLO_RECHECK_MS = 60_000;
+/** How long a person's name is used before it's read from Slack again (they can change it). */
+const NAME_TTL_MS = 60 * 60_000;
+/** The most of a worker's own footer text shown before the relay's label. */
+const FOOTER_MAX = 200;
+/** A footer part that says "for …", which could pass for the relay's label: dropped. */
+const LOOKS_LIKE_LABEL = /(?:^|[^\p{L}\p{N}])for(?![\p{L}\p{N}])/iu;
+/** Something shaped like a Slack member ID, which only the relay's label may show. */
+const MEMBER_ID = /(?<![A-Za-z0-9])[UW][A-Z0-9]{6,}(?![A-Za-z0-9])/;
+/** Message subtypes that are a new post (not an edit, deletion or join), from a person or an app. */
+const NEW_POST_SUBTYPES = new Set([undefined, "bot_message", "file_share", "me_message", "thread_broadcast"]);
+/** Message subtypes Slack posts when someone joins or leaves a conversation. */
+const MEMBERSHIP_SUBTYPES = new Set(["channel_join", "channel_leave", "group_join", "group_leave"]);
 const PING_MS = 30_000;
 /** On shutdown, how long to wait for batches still being sent before closing worker connections. */
 const STOP_WAIT_MS = 10_000;
@@ -204,6 +219,50 @@ function closeReason(code: number): string {
   if (code === 1000 || code === 1001) return "the worker stopped";
   if (code === 1006) return "the connection dropped (network or sleep)";
   return `closed (code ${code})`;
+}
+
+/**
+ * A Slack name made safe for the label: no formatting, links, separators or line breaks, and no
+ * @here-style broadcast. Empty when nothing is left.
+ */
+function plainName(name: string): string {
+  return defuseBroadcasts(
+    name
+      .replace(/[<>&*_~`|·()\p{Cc}]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80),
+  );
+}
+
+/**
+ * A worker's own footer text (model, T3 thread link), made safe to show before the relay's label.
+ * Each " · " part is kept on one line, with mentions removed, and its text and link labels masked
+ * like message text (link targets are left alone: a long number in a URL isn't a phone number).
+ * A part whose visible text says "for …" or shows a member ID is dropped, so it can't pass for a
+ * second owner label. Parts past FOOTER_MAX characters are left off whole (cutting one could
+ * break a link).
+ */
+function cleanFooter(footer: string): string {
+  let out = "";
+  for (const raw of footer.split("·")) {
+    const one = raw
+      .replace(/<@[UW][A-Z0-9]+(?:\|[^>]*)?>/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    // What Slack shows: a link's label, or its target when it has none.
+    const visible = one.replace(/<[^|>]*\|([^>]*)>/g, "$1").replace(/<([^>]*)>/g, "$1");
+    if (!visible || LOOKS_LIKE_LABEL.test(visible) || MEMBER_ID.test(visible)) continue;
+    const part = defuseBroadcasts(
+      one.replace(/<(?!mailto:|tel:)([^|>]+)\|([^>]*)>|[^<]+|</gi, (m, target?: string, label?: string) =>
+        target === undefined ? redactText(m) : `<${target}|${redactText(label ?? "")}>`,
+      ),
+    );
+    const next = out ? `${out} · ${part}` : part;
+    if (next.length > FOOTER_MAX) break;
+    out = next;
+  }
+  return out;
 }
 
 /** A private value a worker asked its owner for. Holds no value: only where the ask is. */
@@ -276,7 +335,8 @@ export class Relay {
   readonly #members = new Map<string, { ids: Set<string>; at: number }>();
   readonly #solo = new Map<string, { value: boolean; at: number }>();
   readonly #isBot = new Map<string, boolean>();
-  readonly #names = new Map<string, string>();
+  /** People's real names from users.info, and when each was read (see #name). */
+  readonly #names = new Map<string, { name: string; at: number }>();
   /** The last labelled message per thread (`${channel}:${thread_ts}`): whose it was, and when. */
   readonly #lastLabel = new Map<string, { owner: string; at: number }>();
   /** "Not set up" / "offline" notices already sent today: `${user}:${kind}:${day}`. */
@@ -468,7 +528,7 @@ export class Relay {
     this.#quota.rateLimited(client, method, retrySec);
   }
 
-  /** A person's display name (cached), for the admin page. Their ID while Slack has reads paused, so the page doesn't hang. */
+  /** A person's real name from Slack (cached for an hour), for the admin page. Their ID while Slack has reads paused, so the page doesn't hang. */
   async nameOf(user: string): Promise<string> {
     if (!this.#names.has(user) && this.#quota.paused("reads")) return user;
     return this.#name(user);
@@ -770,10 +830,10 @@ export class Relay {
       // once: the worker's call doesn't wait 30 s, and its text will be shown, or replaced by a newer one.
       const { widget } = vetted.args;
       const key = `${vetted.args.channel}:${vetted.args.ts}`;
-      const res = await this.#edits.submit(key, owner, widget ? JSON.stringify(widget) : null, () => this.#postFor(owner, name, vetted));
+      const res = await this.#edits.submit(key, owner, widget ? JSON.stringify(widget) : null, () => this.#postFor(owner, vetted));
       return res ?? { ok: true, channel: vetted.args.channel, ts: vetted.args.ts };
     }
-    if (vetted.method === "chat.postMessage") return this.#postFor(owner, name, vetted);
+    if (vetted.method === "chat.postMessage") return this.#postFor(owner, vetted);
     let res;
     try {
       res = await this.#o.slack.call(vetted.method, vetted.args);
@@ -794,10 +854,10 @@ export class Relay {
   }
 
   /**
-   * Sends a worker's vetted chat.postMessage or chat.update: buttons, the "for <name>" label and
+   * Sends a worker's vetted chat.postMessage or chat.update: buttons, the "for <name> (<ID>)" label and
    * masking are added here, at send time, so an edit merged into a later one mints no button tokens.
    */
-  async #postFor(owner: string, name: string, vetted: { method: string; args: Record<string, unknown>; recordPost?: boolean }) {
+  async #postFor(owner: string, vetted: { method: string; args: Record<string, unknown>; recordPost?: boolean }) {
     const { footer, widget, ...rest } = vetted.args;
     // Buttons only when they're on; tokens are made fresh for each post or edit. An edit without a
     // widget removes the buttons (that's how a worker retires them).
@@ -807,8 +867,9 @@ export class Relay {
     rest.text = defuseBroadcasts(redactText(String(rest.text)));
     // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
     // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
-    const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
-    const foot = footerOf(typeof footer === "string" ? defuseBroadcasts(footer) : undefined, label);
+    // The worker's own footer comes first, cleaned so it can't hold personal details or a fake label.
+    const label = ownDm(String(rest.channel)) ? undefined : await this.#label(owner);
+    const foot = footerOf(typeof footer === "string" ? cleanFooter(footer) : undefined, label);
     let res;
     let shown = controls;
     try {
@@ -985,9 +1046,16 @@ export class Relay {
     return shared ? "channel shared with another organisation" : null;
   }
 
+  /**
+   * True when the channel has exactly one human member. "Not solo" is kept for 10 minutes; "solo"
+   * only for a minute, since a wrong "solo" turns everyone's untagged chatter into requests. A
+   * join or leave clears both at once (see onMembershipChange).
+   */
   async #isSolo(channel: string): Promise<boolean> {
     const hit = this.#solo.get(channel);
-    if (hit && this.#o.now() - hit.at < SOLO_TTL_MS) return hit.value;
+    if (hit && this.#o.now() - hit.at < (hit.value ? SOLO_RECHECK_MS : SOLO_TTL_MS)) return hit.value;
+    // Count from a fresh member list, not one cached for the membership checks.
+    this.#members.delete(channel);
     let humans = 0;
     // Members unreadable: not solo (a tag is needed), as before.
     for (const id of await this.#memberIds(channel).catch(() => new Set<string>())) {
@@ -1004,21 +1072,58 @@ export class Relay {
     return value;
   }
 
+  /**
+   * A person's real name from Slack, not their display name (which anyone can set to a colleague's).
+   * Read again after an hour; if Slack can't be reached, the last name known, then their member ID.
+   */
   async #name(user: string): Promise<string> {
     const hit = this.#names.get(user);
-    if (hit) return hit;
+    // While Slack has the reads client paused, a known name is used even past its hour, so a post
+    // doesn't wait behind the pause for a label.
+    if (hit && (this.#o.now() - hit.at < NAME_TTL_MS || this.#quota.paused("reads"))) return hit.name;
     try {
       const res = await this.#o.slack.call("users.info", { user });
-      const p = res?.user?.profile;
-      const name = p?.display_name || p?.real_name || res?.user?.name || user;
-      this.#names.set(user, name);
+      const u = res?.user;
+      const name = plainName(u?.profile?.real_name || u?.real_name || u?.name || "") || user;
+      this.#names.set(user, { name, at: this.#o.now() });
       return name;
     } catch {
-      return user;
+      return hit?.name ?? user;
     }
   }
 
+  /** "for <real name> (<member ID>)": the label on everything a worker posts outside its owner's DM. */
+  async #label(user: string): Promise<string> {
+    return relayLines.forOwner(await this.#name(user), user);
+  }
+
   // ---- Slack events -----------------------------------------------------------------------------
+
+  /**
+   * Someone joined or left a conversation (Slack's member_joined_channel / member_left_channel
+   * events, or a join or leave message): forget its members and whether it's solo, so a second
+   * person's arrival stops untagged messages counting as requests at once.
+   */
+  onMembershipChange(channel: string): void {
+    this.#solo.delete(channel);
+    this.#members.delete(channel);
+  }
+
+  /**
+   * A person or another app posted (not an edit, and not this bot's own post): the last labelled
+   * post in that place is no longer right above the next upload, so the upload needs its own label.
+   * A reply also sent to the channel lands in both the thread and the channel. Workers' posts and
+   * uploads go through the relay and update #lastLabel themselves.
+   */
+  #forgetLabelAbove(m: SlackMessage): void {
+    // A post this relay made can echo back without the bot's user ID (with a custom name and
+    // icon); it's known by its recorded ts. One whose echo beats the record only adds a label.
+    const otherApp = !!m.bot_id && m.user !== this.#o.botUserId && NEW_POST_SUBTYPES.has(m.subtype) && !this.#o.db.postOwner(m.channel, m.ts);
+    if (!otherApp && !isFromPerson(m, this.#o.botUserId)) return;
+    const inThread = !!m.thread_ts && m.thread_ts !== m.ts;
+    this.#lastLabel.delete(`${m.channel}:${inThread ? m.thread_ts : ""}`);
+    if (m.subtype === "thread_broadcast") this.#lastLabel.delete(`${m.channel}:`);
+  }
 
   /**
    * Every message event from Slack comes through here. `eventId` is Slack's `event_id` from the
@@ -1026,6 +1131,9 @@ export class Relay {
    */
   async onSlackMessage(event: Record<string, unknown>, eventId?: string): Promise<void> {
     if (!this.#events.first(eventId)) return this.#o.log("duplicate Slack event dropped", eventId);
+    // Slack apps made before the member_joined_channel subscription still get these.
+    if (MEMBERSHIP_SUBTYPES.has(String(event.subtype)) && typeof event.channel === "string") this.onMembershipChange(event.channel);
+    this.#forgetLabelAbove(pickMessage(event));
     // A tag added by editing counts as sent now, except where every message already reached
     // the bot when first sent (DMs and channels where the sender is the only human).
     const edited = mentionAddedByEdit(event, this.#o.botUserId);
@@ -1579,7 +1687,7 @@ export class Relay {
       this.#o.db.markHeld(r.owner, r.id);
       if (this.#conns.has(r.owner) || this.#o.db.postOwner(r.channel, r.statusTs) !== r.owner) continue;
       try {
-        const label = ownDm(r.channel) ? "" : `for ${await this.#name(r.owner)}`;
+        const label = ownDm(r.channel) ? "" : await this.#label(r.owner);
         // An edit still waiting would put the old line back over "on hold".
         this.#edits.drop(`${r.channel}:${r.statusTs}`);
         await this.#o.slack.call("chat.update", { channel: r.channel, ts: r.statusTs, text: relayLines.onHold, blocks: withFooter(relayLines.onHold, label) });
@@ -1875,8 +1983,10 @@ export class Relay {
     const raw = Buffer.concat(chunks);
     const file = isTextFile({ name: asked, mimetype: req.headers["content-type"] }) ? redactFileBody(raw) : raw;
     // Files carry the owner's name too, unless the message right above them already does: the
-    // owner's own labelled reply, posted moments ago in this thread with nobody else's in between.
-    const last = this.#lastLabel.get(`${channel}:${threadTs ?? ""}`);
+    // owner's own labelled reply or file, posted moments ago in this thread with nobody's message
+    // in between (a person's message clears it: see #forgetLabelAbove).
+    const place = `${channel}:${threadTs ?? ""}`;
+    const last = this.#lastLabel.get(place);
     const covered = ownDm(channel) || (last?.owner === owner && this.#o.now() - last.at < LABEL_COVERS_MS);
     await this.#o.slack.upload({
       channel_id: channel,
@@ -1884,8 +1994,10 @@ export class Relay {
       file,
       filename,
       title,
-      ...(covered ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }),
+      ...(covered ? {} : { initial_comment: `_${await this.#label(owner)}_` }),
     });
+    // A labelled file is now the labelled post right above the next one.
+    if (!covered) this.#lastLabel.set(place, { owner, at: this.#o.now() });
     res.writeHead(200).end("ok");
   }
 }

@@ -413,15 +413,18 @@ async function runStandalone(cfg: Config): Promise<void> {
   // Buttons, forms and the Home tab come from the relay; a standalone worker uses typed replies.
   const { store, slack, supervisor, worker, github, jira } = buildWorker(cfg, transport, () => identity, await watchedJiraProfiles(cfg));
 
-  // Channels where the owner is the only human count as DMs (re-checked every 10 minutes).
+  // Channels where the owner is the only human count as DMs. "Solo" is re-checked after a minute,
+  // "not solo" after 10, and a join or leave clears it at once (as the relay does).
   const solo = new Map<string, { value: boolean; at: number }>();
   const isSolo = async (channel: string) => {
     const hit = solo.get(channel);
-    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.value;
+    if (hit && Date.now() - hit.at < (hit.value ? 60_000 : 10 * 60_000)) return hit.value;
     const value = (await slack.humanMemberCount(channel)) === 1;
     solo.set(channel, { value, at: Date.now() });
     return value;
   };
+  app.event("member_joined_channel", async ({ event }) => void solo.delete(event.channel));
+  app.event("member_left_channel", async ({ event }) => void solo.delete(event.channel));
   let n = 0;
   const batcher = new Batcher(cfg.burstQuietMs, (_owner, trigger, messages) => void worker.handle({ id: `local-${++n}`, trigger, messages }));
 
@@ -430,6 +433,8 @@ async function runStandalone(cfg: Config): Promise<void> {
     // Slack can deliver one event twice (a retry, a reconnect); a repeat is dropped.
     if (!events.first((body as { event_id?: string }).event_id)) return;
     const raw = event as unknown as Record<string, unknown>;
+    // Apps made before the member_joined_channel subscription still get join and leave messages.
+    if (/^(channel|group)_(join|leave)$/.test(String(raw.subtype))) solo.delete(String(raw.channel));
     // A tag added by editing counts as sent now (see the relay for the same rule).
     const edited = mentionAddedByEdit(raw, identity.botUserId);
     const m = edited ?? pickMessage(raw);

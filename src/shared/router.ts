@@ -5,9 +5,9 @@ import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
 import { pickOpening } from "../copy/lines.ts";
 import { pickMessage, type SlackMessage, type Trigger } from "./protocol.ts";
 
-// Edits, deletions, joins and bot posts never trigger anything. Plain messages, file shares and
-// /me messages do.
-const ACTED_ON_SUBTYPES = new Set([undefined, "file_share", "me_message"]);
+// Edits, deletions, joins and bot posts never trigger anything. Plain messages, file shares, /me
+// messages and thread replies sent with "Also send to channel" (thread_broadcast) do.
+const ACTED_ON_SUBTYPES = new Set([undefined, "file_share", "me_message", "thread_broadcast"]);
 
 export type Decision =
   | { kind: "ignore" }
