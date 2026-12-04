@@ -1,5 +1,5 @@
 // When the bot acts, and how a person's messages are batched into one request. Used by the relay
-// (for everyone) and by a standalone worker (for its one owner), so both behave the same.
+// (for everyone).
 // The rules are in docs/RELAY.md, "When the bot acts".
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
 import { pickOpening } from "../copy/lines.ts";

@@ -727,7 +727,7 @@ code.copied { animation: copied-flash 1.4s ease-out; border-radius: 3px; }
 
   <div class="get" role="region" aria-labelledby="get-title">
     <div class="get-head">
-      <h2 id="get-title" class="get-title">Install your worker</h2>
+      <h2 id="get-title" class="get-title">Set it up on your machine</h2>
       <div class="tabs" aria-label="Your system" hidden>
         <span class="tab-pill" aria-hidden="true"></span>
         <button class="tab" type="button" role="tab" id="tab-unix" aria-controls="os-unix"><span class="tab-long">macOS and Linux</span><span class="tab-short">Mac, Linux</span></button>
@@ -737,13 +737,13 @@ code.copied { animation: copied-flash 1.4s ease-out; border-radius: 3px; }
     </div>
     <div class="os" id="os-unix">
       <p class="os-name">macOS and Linux</p>
-      <div class="term" data-copy><pre><code>curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh</code><span class="caret" aria-hidden="true"></span></pre><button class="copy" type="button" hidden>Copy</button></div>
-      <p class="os-note">Installs git, Node and Claude Code if they're missing. On Linux it sets up T3 Code too.</p>
+      <div class="term" data-copy><pre><code>curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --own-relay</code><span class="caret" aria-hidden="true"></span></pre><button class="copy" type="button" hidden>Copy</button></div>
+      <p class="os-note">Sets up your own relay and worker. It shows a link that makes your Slack app in a few clicks. Installs git, Node and Claude Code if they're missing; on Linux, T3 Code too.</p>
     </div>
     <div class="os" id="os-win">
       <p class="os-name">Windows (PowerShell)</p>
-      <div class="term" data-copy><pre><code>irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code><span class="caret" aria-hidden="true"></span></pre><button class="copy" type="button" hidden>Copy</button></div>
-      <p class="os-note">In PowerShell. Missing git and Node come from winget.</p>
+      <div class="term" data-copy><pre><code>$env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code><span class="caret" aria-hidden="true"></span></pre><button class="copy" type="button" hidden>Copy</button></div>
+      <p class="os-note">In PowerShell. Sets up your own relay and worker, with a link for your Slack app. Missing git and Node come from winget.</p>
     </div>
     <div class="os" id="os-agent">
       <p class="os-name">Or ask your coding agent</p>
@@ -752,17 +752,17 @@ code.copied { animation: copied-flash 1.4s ease-out; border-radius: 3px; }
 Follow the "Installing with a coding agent" section of this guide:
 https://raw.githubusercontent.com/User17745/cookie/main/docs/INSTALL.md
 
-My invite command (from Cookie's DM; leave empty if I don't have one):
+My invite command (from Cookie's DM, if my team already runs Cookie; leave empty to set up my own relay):
 &lt;paste here&gt;
 
 My workspace folder (where my repos are; leave empty for the default):
 &lt;e.g. ~/code&gt;
 
-Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack and confirming it.</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-      <p class="os-note">Paste it into Claude Code, Codex or another agent on the machine, with your invite and folder filled in. The invite's token goes to your agent's provider; leave it out to pair with a code.</p>
+Ask me before anything only I can do: installing T3 Code, signing in, making the Slack app and filling in its tokens, or sending the pairing code in Slack and confirming it.</code></pre><button class="copy" type="button" hidden>Copy</button></div>
+      <p class="os-note">Paste it into Claude Code, Codex or another agent on the machine, with your invite (if any) and folder filled in. You put your Slack app's tokens in a file yourself, so you don't paste them to your agent. An invite's token does go to your agent's provider.</p>
     </div>
-    <p class="get-invite"><b>Got an invite from the bot?</b> Run the command in that DM instead. It pairs you by itself.</p>
-    <p class="get-more">No invite? Ask your admin to allow you, then DM the bot the code the installer shows and confirm it. <a href="#install">All the steps</a></p>
+    <p class="get-invite"><b>Joining a team that already runs Cookie?</b> Run the command from the bot's invite DM instead. It pairs you with the team's relay, no Slack app needed.</p>
+    <p class="get-more">Want teammates on your relay? <a href="https://github.com/User17745/cookie/blob/main/docs/HOSTING.md">Give it a public address</a>, then invite them. <a href="#install">All the steps</a></p>
   </div>
 </section>
 
@@ -1059,44 +1059,43 @@ Personal details in Slack text (email addresses, phone numbers, card, Aadhaar an
 <section id="install" class="band" aria-labelledby="install-title">
   <div class="wrap install-grid">
     <div class="band-head rv">
-      <h2 id="install-title">Set up your worker</h2>
-      <p>Your worker is a small program on your own machine. It hands requests to your agent through T3 Code, with your own Claude seat. It runs on macOS, Linux and Windows.</p>
+      <h2 id="install-title">Set it up</h2>
+      <p>Two small programs on your own machine: a relay, which talks to Slack through a Slack app of your own, and a worker, which hands requests to your agent through T3 Code, with your own Claude seat. One installer sets up both. It runs on macOS, Linux and Windows.</p>
     </div>
     <div>
       <ol class="steps">
         <li class="rv" style="--d: 0">
           <div>
-            <h3>Ask your admin for an invite</h3>
-            <p>They allow you on the admin page, and the bot DMs you an install command for your system. It carries a one-use token and expires after 24 hours. Don't share it: anyone who runs it gets paired as you.</p>
-            <p>No invites on your team? The admin runs <code>pnpm relay allow</code> with your Slack member ID instead. In Slack, open your profile, then ⋮, then Copy member ID.</p>
-          </div>
-        </li>
-        <li class="rv" style="--d: 1">
-          <div>
             <h3>Run the installer</h3>
-            <p>Run the command from your invite as it is. Without an invite, run:</p>
             <div class="cmd" data-copy>
               <div class="cmd-head"><span>macOS and Linux</span><button class="copy" type="button" hidden>Copy</button></div>
-              <pre><code>curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh</code></pre>
+              <pre><code>curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --own-relay</code></pre>
             </div>
             <div class="cmd" data-copy>
               <div class="cmd-head"><span>Windows (PowerShell)</span><button class="copy" type="button" hidden>Copy</button></div>
-              <pre><code>irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code></pre>
+              <pre><code>$env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code></pre>
             </div>
             <p>It installs what's missing, such as git, Node and Claude Code, and leaves the rest alone. On macOS and Windows it opens <a href="https://t3.codes">t3.codes</a> so you can install T3 Code, and waits. On Linux it sets T3 up for you. When it asks, sign in to Claude with your own seat by running <code>claude</code> once.</p>
             <p>Or let your coding agent run it: paste it the prompt from the <a href="#get-title" data-show-tab="tab-agent">agent tab</a> in the install card (more in the <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#installing-with-a-coding-agent">install guide</a>).</p>
           </div>
         </li>
+        <li class="rv" style="--d: 1">
+          <div>
+            <h3>Make your Slack app</h3>
+            <p>The installer shows a link that opens Slack's “create an app” page with every setting filled in. Pick your workspace, click Create and install it, then copy two tokens and your member ID: the installer says where each one is. It asks for them without showing what you type, and checks them with Slack before it installs anything. It takes about two minutes.</p>
+            <p>If your workspace needs an admin to approve new apps, Slack asks them first. More in the <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#your-own-relay">install guide</a>.</p>
+          </div>
+        </li>
         <li class="rv" style="--d: 2">
           <div>
             <h3>Pair with Slack</h3>
-            <p>The installer asks for your workspace folder. With an invite, it pairs you by itself, and the bot DMs you “Paired”. Without one, it shows a code like <code>pair 4829-1137</code>: send that as a DM to the bot, then press Confirm on its reply.</p>
+            <p>The installer starts your relay, then shows a code like <code>pair 4829-1137</code>: send that as a DM to the bot, then press Confirm on its reply.</p>
             <p>Your worker starts in the background, and you can tag <code>@cook</code> in Slack or on a Jira ticket, or start a GitHub comment with <code>/cook</code>.</p>
             <p>Signed in to <code>gh</code> or <code>jira</code>? GitHub and Jira work too.</p>
           </div>
         </li>
       </ol>
-      <p class="install-aside rv">Setting it up for a new team? Start with <a href="https://github.com/User17745/cookie#running-the-relay-admin">the relay and the Slack app</a>, then point the installer at your relay with <code>--relay &lt;url&gt;</code> (see the <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md">install guide</a>).</p>
+      <p class="install-aside rv">Joining a team that already runs Cookie? Ask your admin for an invite. The bot DMs you an install command that pairs you with the team's relay, and you don't need a Slack app. Want teammates on your own relay? See <a href="https://github.com/User17745/cookie/blob/main/docs/HOSTING.md">hosting a relay for a team</a>.</p>
     </div>
   </div>
 </section>

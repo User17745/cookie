@@ -79,7 +79,6 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
   workers together can still go over it for the whole app.
 - **Admin page:** the session cookie isn't scoped to the port, assets are read per request, and the
   recent log isn't masked.
-- **Standalone mode** has no tests for the solo re-check and member events.
 
 ## Known gaps (low severity)
 
@@ -124,7 +123,6 @@ changes when every own-PR `/cook` enrols.
 **Long replies split across messages** (#46):
 
 - A split can land inside a Markdown table. Code blocks are safe since #45.
-- In standalone mode (no relay), a table in any part but the last shows as raw `|` text.
 
 **Admin page and commands** (the admin page review fixes):
 

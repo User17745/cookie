@@ -24,8 +24,8 @@ Setting Cookie up for yourself, with no team relay to join? See
    you're set up shows it too.
 
 2. **What you need.** At least 2 GB of memory: T3 Code and the agent together don't fit in 1 GB
-   (T3 Code gets killed and the agent never answers). The installer installs what's missing and
-   leaves what's there:
+   (the system kills the agent or T3 Code, and the installer's agent check says it's probably
+   memory). The installer installs what's missing and leaves what's there:
    - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
      `~/.cookiebot/node`, just for this app. Missing git comes from apt or dnf on Linux (with
      sudo), and from winget on Windows (`Git.Git`, with Node as `OpenJS.NodeJS.LTS`). On macOS,
@@ -96,7 +96,7 @@ time it starts) it looks for a newer release of the same repo and, when there is
 for that version, with the repo, a link to its release notes and an **Install update** button.
 Pressing it installs exactly that version (never a later one you haven't seen), the same way the
 installer does, and says in the DM's thread how it went. Until your relay is updated (it needs
-protocol revision 5), and with a standalone worker, the DM has no button and names the command to run
+protocol revision 5), the DM has no button and names the command to run
 instead: the installer again (`node ~/.cookiebot/app/scripts/install.mjs`; the DM gives the full path),
 which installs the latest release, keeps your settings and restarts the worker. If `node` isn't
 found, use the installer's own Node as in [doctor](#somethings-not-working-doctor). After a relay
@@ -179,7 +179,7 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 - A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
   and says so, and `--uninstall` doesn't touch it. To move a hand-run relay over to the
   installer, keeping its pairings, see
-  [RELAY.md](RELAY.md#run-the-relay-from-a-release-not-a-dev-checkout).
+  [HOSTING.md](HOSTING.md#move-a-hand-run-relay-to-a-release).
 
 ### Adding teammates
 
@@ -190,7 +190,8 @@ run the install again (until then, invites, including those sent from the admin 
 machine's own address, which teammates can't use). Then invite each teammate: Allow on the admin
 page DMs them their install command (if the DM fails, the page shows it for you to send), or the
 admin command's `invite <member ID>` prints it for you to send them. Your own worker keeps using the
-relay on this machine. See [RELAY.md](RELAY.md) for how the relay works.
+relay on this machine. [HOSTING.md](HOSTING.md) has the tunnel steps and how to check it from
+outside; [RELAY.md](RELAY.md) says how the relay works.
 
 ## Installing with a coding agent
 
@@ -199,7 +200,7 @@ end once, with Claude Code and an invite on a fresh Linux machine; on macOS and 
 needs you to install T3 Code first. The install goes on the machine where the agent runs its
 commands, which for a remote session isn't your laptop.
 
-Paste this to your agent, with your invite command and folder filled in:
+Paste this to your agent, with your invite command (if you have one) and folder filled in:
 
 ```
 Please set up Cookie on this machine for me, so I can ask my coding agent from Slack, Jira and GitHub.
@@ -207,24 +208,25 @@ Please set up Cookie on this machine for me, so I can ask my coding agent from S
 Follow the "Installing with a coding agent" section of this guide:
 https://raw.githubusercontent.com/User17745/cookie/main/docs/INSTALL.md
 
-My invite command (from Cookie's DM; leave empty if I don't have one):
+My invite command (from Cookie's DM, if my team already runs Cookie; leave empty to set up my own relay):
 <paste here>
 
 My workspace folder (where my repos are; leave empty for the default):
 <e.g. ~/code>
 
-Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack and confirming it.
+Ask me before anything only I can do: installing T3 Code, signing in, making the Slack app and filling in its tokens, or sending the pairing code in Slack and confirming it.
 ```
 
 The invite's token goes to your agent's model provider with the prompt. It works once and the
-agent uses it straight away, but if you'd rather not, leave it out and pair with a code.
+agent uses it straight away, but if you'd rather not, leave it out and pair with a code. With your
+own relay, you put the Slack app's tokens in a file yourself, so you don't paste them to the agent.
 
 **For the agent:**
 
 1. **Check what only the person can do, first, and ask them for what's missing:**
    - An invite command from the bot's DM, or confirmation that the admin has allowed them (then
-     they pair with a code in step 4). Don't print or share the invite's token. If they have no
-     team relay and are setting it up for themselves, use `--own-relay` in step 3 instead.
+     they pair with a code in step 4). Don't print or share the invite's token. If they left the
+     invite empty to set up their own relay, use `--own-relay` in step 3 instead.
    - On macOS and Windows, the T3 Code app: `~/.t3/bin/t3` (`t3.cmd` on Windows) exists once
      it's installed and opened. If it's missing, ask them to install it from https://t3.codes and
      open it; the installer can't do this for them without a terminal.

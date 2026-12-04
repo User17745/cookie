@@ -96,7 +96,7 @@ Activity). No message text.
 
 | Table | Holds | Masked? | Kept |
 | --- | --- | --- | --- |
-| `requests` | Each conversation: channel, thread, who asked, T3 thread, status, PR link, the first messages (`requestText`), the prompts sent (`lastPrompt`, `pendingPrompt`), a short reply summary, progress notes | Relay mode: Slack text masked. Standalone: not masked. Agent replies are as written | Not cleaned up |
+| `requests` | Each conversation: channel, thread, who asked, T3 thread, status, PR link, the first messages (`requestText`), the prompts sent (`lastPrompt`, `pendingPrompt`), a short reply summary, progress notes | Slack text masked. Agent replies are as written | Not cleaned up |
 | `turn_metrics` | Per turn: model, tokens, duration, PR link | No content | Not cleaned up |
 | `own_posts` | Channel and timestamp of each message the worker posted, so a follow-up counts from its own last reply | No content | 90 days |
 | `jira_profile_seen`, `jira_profile_state` | Per `jira` CLI profile (site): Jira event IDs handled; ticket statuses, sign-off state, question rounds, jobs held back for a teammate (the note and any messages linked or forwarded with it, masked in relay mode, until a job starts on the ticket), which round of questions is open and reports Cookie posted. (Before v0.30.0, `jira_seen` and `jira_state`, moved over on first start) | Relay mode: text Cookie copied from Jira is masked; reports are the agent's | Not cleaned up |
@@ -106,14 +106,14 @@ Activity). No message text.
 
 | Folder | Holds | Masked? | Kept |
 | --- | --- | --- | --- |
-| `inbox/` | Files downloaded from Slack for the agent (attachments, recent files in the conversation) | Relay mode: file names, snippets and text files masked; images, PDFs and other binary files **not masked**. Standalone: not masked | Until `--cleanup` (see INSTALL.md) |
+| `inbox/` | Files downloaded from Slack for the agent (attachments, recent files in the conversation) | File names, snippets and text files masked; images, PDFs and other binary files **not masked** | Until `--cleanup` (see INSTALL.md) |
 | `runs/<request>/` | What the agent made: screenshots, reports | As the agent wrote them (masked only in the copy posted to Slack, see below) | Until `--cleanup` |
 | `secrets/` | Values entered in the private form, one file each, readable only by the owner | Real values, by design | Deleted after a day |
 
 **Other files** in the worker's home: `key` (the relay key, mode 600), `owner` (the owner's Slack ID,
 saved at pairing, mode 600), `refused.json` (when and why the relay last refused this worker, no
 message text), `pairing.json` (only while `--pair` runs: when it last got a code), `t3-read.json` (a read-only
-T3 token, 30 days, renewed), `.env` (settings; tokens only in standalone mode), and `github-app.pem`
+T3 token, 30 days, renewed), `.env` (settings; no Slack tokens: the relay holds them), and `github-app.pem`
 when the GitHub App is set up.
 
 **Logs** (`~/Library/Logs/cookiebot.log`): request IDs, statuses, errors; T3 thread IDs. Error text
@@ -148,6 +148,5 @@ aren't. Tokens and keys are masked as `[token]` too (docs/RELAY.md, "Personal de
   `take KEY` and link prompts). Only the owner's own label or comment starts anything, and other
   comments only reach Slack for a ticket that already has a job. `JIRA_PROFILE` and `JIRA_PROJECTS`
   narrow this; `JIRA=off` stops it.
-- **Standalone mode.** No relay, so Slack and Jira text and files aren't masked. What Cookie posts
-  to GitHub (replies, questions, answers) is masked in both modes.
+- **What Cookie posts to GitHub** (replies, questions, answers) is masked too.
 - **The relay host** sees every message it routes, in memory, before masking.

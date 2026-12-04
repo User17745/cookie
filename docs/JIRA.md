@@ -238,8 +238,8 @@ While the agent waits on its questions (the job is `needs_input`):
 - **A plain reply in the job's thread** goes to the agent as an ordinary message and isn't copied
   to the ticket. Nor is the agent's chat reply to it (`answered`); finished work, new questions and
   failures still go on the ticket, as for any turn. You can't always tell a reply meant as the
-  answer from one that wasn't, so only the form crosses over. Without buttons (an older relay, or a
-  standalone worker), nothing from Slack is copied: answer on the ticket instead.
+  answer from one that wasn't, so only the form crosses over. Without buttons (an older relay), nothing from
+  Slack is copied: answer on the ticket instead.
 - **An answer on the ticket** is copied to the Slack thread and sent to the agent, but only when it's
   from the **reporter or you** (not the assignee: anyone who can assign can make themselves it). Anyone else's comment is copied to Slack only, with a
   note that it wasn't passed on; you can pass it on by replying. So is a comment that starts with the
@@ -374,8 +374,6 @@ message, with a short note of what happened.
   question) to its reply-result block.
 - **The card and the GitHub card:** the Jira card shows the GitHub card's CI and review line, taken
   when the Jira card is next updated. The GitHub card is still its own message.
-- **Standalone workers** have no buttons (typed replies only): buttons need the relay. So nothing
-  from Slack is copied to the ticket there; answer the agent's questions on the ticket.
 
 ## Not in this version (and why)
 - **Pinging the reporter in Slack** when the agent has a question: needs the relay to DM someone other
