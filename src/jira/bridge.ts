@@ -87,6 +87,8 @@ const APPROVE = /^approve\W*$/i;
 const SEND_BACK = /^send\s+back\b(?:\s*[:,-]\s*|\s+(?:because\s+)?)?([\s\S]*)$/i;
 const TEST = /^(?:test|test it|qa)\W*$/i;
 const REMIND_MS = 3600_000;
+/** A Jira error saying what was asked for isn't there (already deleted, say). */
+const GONE = /\b404\b|not found|can ?not find|does not exist/i;
 /** How often the worker tells the relay which Jira links to prompt about (it forgets on restart). */
 const LINKS_EVERY_MS = 10 * 60_000;
 /** How long the list of projects the login can see is kept (with no JIRA_PROJECTS). */
@@ -349,6 +351,8 @@ export class JiraBridge {
       }
       case "untrigger": {
         const row = this.#j.findByJira(ev.key);
+        // Before it's unwatched: nothing can go on the ticket after that.
+        await this.#closeQuestions(ev.key);
         this.#j.setJiraState(`unwatched:${ev.key}`, "1");
         if (!row) return;
         // Nobody works on it now: no receipt says otherwise.
@@ -996,6 +1000,8 @@ export class JiraBridge {
         if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };
       }
       await this.#comment(key, doc, row.requesterName, row.prUrl);
+      // Questions on the ticket wait for answers until the next reply (see #closeQuestions).
+      this.#j.setJiraState(`questions:${row.id}`, status === "needs_input" ? "1" : "");
       await this.#dropReceipt(row, key);
       // Never a file holding this machine's relay key: whoever has it can connect as the owner.
       const media = info.media.filter((f) => !fileHoldsOwnSecret(f));
@@ -1287,6 +1293,7 @@ export class JiraBridge {
         const key = this.#rowOf(ev.ref)?.jiraKey;
         if (!key) return;
         const row = this.#j.findByJira(key);
+        await this.#closeQuestions(key);
         this.#j.setJiraState(`unwatched:${key}`, "1");
         await this.#stopAll(key);
         if (row) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unfollowedByYou(key));
@@ -1463,6 +1470,22 @@ export class JiraBridge {
     return { waiting, running, recent };
   }
 
+  /**
+   * The owner stopped following a ticket while a job of theirs waits on its questions there: says on
+   * the ticket that nobody waits for answers now. Otherwise those questions would read as a live job,
+   * and hold back a teammate's `take` for a week (see otherLiveJob). Best effort: a failure is logged.
+   */
+  async #closeQuestions(key: string): Promise<void> {
+    const waiting = this.#j.jiraJobs(key).find((r) => r.status === "needs_input" && this.#j.jiraState(`questions:${r.id}`) === "1");
+    if (!waiting || this.#unwatched(key)) return;
+    try {
+      await this.#comment(key, toAdf(jiraLines.questionsClosed), waiting.requesterName);
+      this.#j.setJiraState(`questions:${waiting.id}`, "");
+    } catch (err) {
+      this.#d.log(`couldn't close the questions on ${key}`, err);
+    }
+  }
+
   /** Stops every running or queued job on a ticket. */
   async #stopAll(key: string): Promise<void> {
     for (const r of this.#j.jiraJobs(key)) if (r.status === "running" || r.status === "queued") await this.#d.supervisor.stop(r);
@@ -1489,13 +1512,20 @@ export class JiraBridge {
 
   /**
    * Deletes the job's "Picked up…" receipt once something more useful (questions or the result) is
-   * on the ticket. Tried once: a receipt that can't be deleted just stays.
+   * on the ticket, or the job ends without one. Forgotten once it's deleted, or found already gone;
+   * any other failure (Jira down) keeps it, for the next turn's end or reply to try again. Until
+   * then teammates are told the ticket is still with this agent (see otherLiveJob).
    */
   async #dropReceipt(row: RequestRow, key: string): Promise<void> {
     const id = this.#j.jiraState(`receipt:${row.id}`);
     if (!id) return;
+    try {
+      await this.#d.jira.deleteComment(key, id);
+    } catch (err) {
+      this.#d.log(`couldn't delete the receipt on ${key}`, err);
+      if (!GONE.test(errText(err))) return;
+    }
     this.#j.setJiraState(`receipt:${row.id}`, "");
-    await this.#d.jira.deleteComment(key, id).catch((err) => this.#d.log(`couldn't delete the receipt on ${key}`, err));
   }
 
   /** Makes a move by transition or status name. Returns a short line saying what happened (never throws for a refused move). */

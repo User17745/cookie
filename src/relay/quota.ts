@@ -218,7 +218,7 @@ export const STATUS_EDIT_GAP_MS = 30_000;
  */
 export const UPDATE_BUDGET_PER_MINUTE = 40;
 /** A message not edited for this long is forgotten; its next edit counts as a first edit. */
-const FORGET_EDITS_MS = 15 * 60_000;
+export const FORGET_EDITS_MS = 15 * 60_000;
 
 /** How status-line merging has gone since the relay started. */
 export interface EditStats {

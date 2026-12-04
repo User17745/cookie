@@ -3,7 +3,17 @@
 // edits through the relay is tested end to end in relay.test.ts.
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { OWNER_WINDOW_MS, READ_METHODS, SlackQuota, StatusEdits, clientFor, splitCalls } from "../src/relay/quota.ts";
+import {
+  FORGET_EDITS_MS,
+  OWNER_WINDOW_MS,
+  READ_METHODS,
+  STATUS_EDIT_GAP_MS,
+  SlackQuota,
+  StatusEdits,
+  UPDATE_BUDGET_PER_MINUTE,
+  clientFor,
+  splitCalls,
+} from "../src/relay/quota.ts";
 import { logRateLimits } from "../src/slack/transport.ts";
 
 const noEdits = { waiting: 0, saved: 0, delayed: 0 };
@@ -125,6 +135,25 @@ describe("StatusEdits", () => {
     await edits.submit("C1:1", "U1", null, async () => sent.push("final"));
     await edits.submit("C1:1", "U1", null, async () => sent.push("final again"));
     expect(sent).toEqual(["first", "final", "final again"]);
+  });
+
+  it("forgets a message left alone for 15 minutes: its next edit counts as a first one, even over the budget", async () => {
+    let now = 1_000_000;
+    let updates = 0;
+    const sent: string[] = [];
+    const edits = new StatusEdits({ now: () => now, updatesLastMinute: () => updates, onError: () => {} });
+    await edits.submit("C1:1", "U1", "w", async () => sent.push("one"));
+    now += FORGET_EDITS_MS;
+    await edits.flush();
+    // Over the minute's budget, a status-line edit would wait; a forgotten message's edit doesn't.
+    // Before (without the forgetting), this one was kept, and #last grew with every message edited.
+    updates = UPDATE_BUDGET_PER_MINUTE;
+    await expect(edits.submit("C1:1", "U1", "w", async () => sent.push("two"))).resolves.toBe(2);
+    expect(sent).toEqual(["one", "two"]);
+    // A message edited within the 15 minutes is still a status line: kept while over the budget.
+    now += STATUS_EDIT_GAP_MS;
+    await edits.flush();
+    await expect(edits.submit("C1:1", "U1", "w", async () => sent.push("three"))).resolves.toBeUndefined();
   });
 
   it("a failed merged send is reported, not thrown, and the next edit still goes", async () => {

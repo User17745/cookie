@@ -156,6 +156,8 @@ export const jiraLines = {
   receipt: (m: string | undefined) =>
     m === "test" ? "Picked up for testing. The results will be posted here." : "Picked up. Questions, if any, and the result will be posted here.",
   questionsIntro: "has a few questions before going ahead:",
+  /** Ends a round of questions nobody will pick up: the owner stopped following the ticket. */
+  questionsClosed: "No longer waiting for answers to the questions above: this ticket isn't being worked on now.",
   slackAnswer: (who: string, text: string) => `Answer from ${who} (in Slack):\n\n${text}`,
   slackNote: (who: string, text: string) => `From ${who} (in Slack):\n\n${text}`,
   prComment: (state: "MERGED" | "CLOSED", url: string) => (state === "MERGED" ? `PR merged: ${url}` : `PR closed without merging: ${url}`),

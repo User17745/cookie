@@ -562,6 +562,34 @@ describe("JiraBridge", () => {
       expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
     });
 
+    it("questions left waiting are closed on the ticket when the owner takes the label off or stops following", async () => {
+      // How a teammate's worker sees this ticket: is it still with this agent?
+      const live = async () => otherLiveJob(await jira.comments("BUG-1"), OTHER.accountId, now);
+      await handOver();
+      await agentSays("t1", "run:1", `Which page?${result({ status: "needs_input", questions: ["Which page?"] })}`);
+      expect(await live()).toMatchObject({ accountId: OWNER.accountId });
+      now += 60_000;
+      jira.label("BUG-1", OWNER, false);
+      await bridge.poll();
+      // Before: the questions stayed "live" for 7 days, holding back everyone else's `take`.
+      expect(jira.text()).toContain(jiraLines.questionsClosed);
+      expect(await live()).toBeUndefined();
+    });
+
+    it("Stop following closes waiting questions too; nothing is posted when none wait", async () => {
+      widgetsOn = true;
+      await handOver();
+      await agentSays("t1", "run:1", `Which page?${result({ status: "needs_input", questions: ["Which page?"] })}`);
+      await bridge.onAction({ action: "jira_unfollow", ref: "BUG-1" });
+      expect(otherLiveJob(await jira.comments("BUG-1"), OTHER.accountId, now)).toBeUndefined();
+      // A ticket whose job isn't waiting on questions: nothing more on the ticket.
+      jira.issues.set("BUG-2", { ...jira.issues.get("BUG-1")!, key: "BUG-2" });
+      expect(await bridge.startFromSlack("take BUG-2", { channel: "D0OWNER1", threadTs: "1.0" })).toBe(true);
+      const posted = jira.posted.length;
+      await bridge.onAction({ action: "jira_unfollow", ref: "BUG-2" });
+      expect(jira.posted.length).toBe(posted);
+    });
+
     it("goes when a finished result with a token in it is posted, the token masked", async () => {
       await handOver();
       const [receipt] = receiptIds();
@@ -592,6 +620,34 @@ describe("JiraBridge", () => {
       expect(onTicket().some((t) => t.includes("Fixed it."))).toBe(true);
       expect(store.get(row.id)!.status).not.toBe("failed");
       expect(jira.moves).toEqual([{ key: "BUG-1", to: "In Progress" }]);
+    });
+
+    it("a receipt whose delete failed is tried again at the next turn's end, so it can't say 'still with me' for a week", async () => {
+      const row = await handOver();
+      const [receipt] = receiptIds();
+      jira.failDelete = true;
+      await sup.stop(store.get(row.id)!);
+      expect(jira.deleted).toEqual([]);
+      // Jira is back. Before: the id was already forgotten, so the receipt stayed for good.
+      jira.failDelete = false;
+      await sup.retry(store.get(row.id)!);
+      await sup.stop(store.get(row.id)!);
+      expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
+    });
+
+    it("a receipt someone already deleted is forgotten, not tried for ever", async () => {
+      const row = await handOver();
+      const deleteComment = jira.deleteComment.bind(jira);
+      let tries = 0;
+      jira.deleteComment = async () => {
+        tries++;
+        throw new Error("jira api /rest/api/3/issue/BUG-1/comment/9 failed: 404 Not Found");
+      };
+      await sup.stop(store.get(row.id)!);
+      await sup.retry(store.get(row.id)!);
+      await sup.stop(store.get(row.id)!);
+      expect(tries).toBe(1);
+      jira.deleteComment = deleteComment;
     });
 
     it("ordinary Slack chat that stays off the ticket leaves it alone", async () => {

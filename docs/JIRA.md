@@ -99,7 +99,10 @@ them working on one ticket. Before starting a job, the worker reads the ticket's
 another teammate's live job: a "Picked up" receipt or a round of questions posted by their worker
 (their name as the comment's author, with the footer line), with no report from that worker after it
 and less than 7 days old. Their copies of Slack notes, answers, PR and sign-off notes don't end a job;
-anything else their worker posts (the agent's reply) does.
+anything else their worker posts (the agent's reply) does. When someone takes the label off or
+presses **Stop following** while their job waits on questions on the ticket, their worker says on
+the ticket that it's no longer waiting for answers, which ends it too. If the receipt can't be deleted
+(Jira down), the worker tries again at the job's next reply or turn end.
 
 If there is one, nothing starts and you're told "BUG-123 is already with <name>'s agent", in your DM
 (or the thread where you typed `take`), with a **Start anyway** button. Without buttons, say
@@ -198,7 +201,7 @@ announced or watched again.
 
 | What | The job's Slack thread (your DM) | The ticket |
 | --- | --- | --- |
-| Job starts | "📋 BUG-123 · summary · build job" (🧪 for test), then "📌 Picked up BUG-123: noted on the ticket" | Receipt comment ("Picked up…"), deleted once the questions or the result are posted, or once the job ends without them (a stopped or failed turn, the label taken off, a result held back because it looked like it held a secret) |
+| Job starts | "📋 BUG-123 · summary · build job" (🧪 for test), then "📌 Picked up BUG-123: noted on the ticket" | Receipt comment ("Picked up…"), deleted once the questions or the result are posted, or once the job ends without them (a stopped or failed turn, the label taken off) |
 | Progress | ⏳ status line, as today | — |
 | Agent asks questions (`needs_input`) | The reply | Comment with the questions, @mentioning the reporter |
 | Agent finishes or fails (`done` / `failed`) | The reply, media attached, then "📝 Copied to BUG-123 · moved to …" | Comment with the reply and PR link; media attached; the PR move |
