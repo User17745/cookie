@@ -4,7 +4,7 @@
 import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Config } from "../config.ts";
+import { noRelayMessage, type Config } from "../config.ts";
 import { SLUG, brand, workspaceData } from "../brand.ts";
 import { VERSION } from "../version.ts";
 import { relayAddresses } from "./relay-client.ts";
@@ -73,7 +73,7 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
     });
   }
 
-  // Relay mode: the key, the relay, and this key's pairing.
+  // The key, the relay, and this key's pairing.
   if (config.relayUrl) {
     if (!d.key) {
       add({ name: "Key", status: "fail", detail: `no key at ${config.keyFile}`, fix: "Run `node src/index.ts --pair` to make one and pair it" });
@@ -142,7 +142,12 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
       }
     }
   } else {
-    add({ name: "Mode", status: "ok", detail: "standalone (no RELAY_URL): your own Slack app" });
+    add({
+      name: "Relay",
+      status: "fail",
+      detail: "no RELAY_URL: a worker reaches Slack only through a relay",
+      fix: noRelayMessage(path.join(home, `.${SLUG}`, ".env")),
+    });
   }
 
   // The background service the installer sets up.

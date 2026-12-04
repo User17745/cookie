@@ -1,5 +1,5 @@
 // What a worker does with one request (a closed batch of its owner's messages), wherever it came
-// from: the relay, or the worker's own Slack app in standalone mode. It reads forwarded messages,
+// from (the relay). It reads forwarded messages,
 // pasted links and attachments, gathers the conversation, and hands the request to the supervisor.
 import path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -132,7 +132,7 @@ export class Worker {
    *
    * Relay requests (the ones with `saved`) are remembered by id once saved or handled, so one the
    * relay resends because its acknowledgement was lost (e.g. this process restarted) is only
-   * acknowledged. A standalone worker's ids (local-1, …) start again each run, so aren't remembered.
+   * acknowledged. A request handled without `saved` isn't remembered.
    */
   handle(req: WorkerRequest, saved?: () => void): Promise<void> {
     const { store } = this.#d;
@@ -210,7 +210,7 @@ export class Worker {
     const { slack, store, supervisor } = this.#d;
     const { botUserId, ownerId } = this.#d.identity();
     // Only the owner's own messages are requests. The relay already guarantees this; checking
-    // again keeps a standalone worker, or a relay bug, from acting for anyone else.
+    // again keeps a relay bug from making it act for anyone else.
     const messages = req.messages.filter((m) => m.user === ownerId);
     if (!messages.length) return;
     const first = messages[0]!;

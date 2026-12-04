@@ -18,7 +18,7 @@ import { fileInside, logSafe } from "../src/shared/safe-path.ts";
 import { type WebSocket, WebSocketServer } from "ws";
 import { CLOSE, PROTOCOL, PROTOCOL_HEADER } from "../src/shared/protocol.ts";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
-import { loadConfig, defaultT3Bin } from "../src/config.ts";
+import { loadConfig, defaultT3Bin, noRelayMessage } from "../src/config.ts";
 import { winQuote } from "../src/agent/t3.ts";
 
 const OWNER = "U0000001";
@@ -875,7 +875,7 @@ describe("Worker", () => {
     expect(acked).toEqual(["burst", "reply", "dm"]);
     expect(calls).toEqual(["new", "new", "followUp"]);
     expect(t.calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
-    // A standalone worker's ids (local-1, …) start again each run: never treated as seen.
+    // A request handled without `saved` isn't remembered: never treated as seen.
     const local = {
       id: "local-1",
       trigger: "dm" as const,
@@ -1104,18 +1104,21 @@ describe("relay client helpers", () => {
 });
 
 describe("config", () => {
-  it("relay mode needs no Slack tokens and defaults to Opus 5.5", () => {
+  it("needs no Slack tokens (the relay holds them) and defaults to Opus 5.5", () => {
     const c = loadConfig({ RELAY_URL: "https://relay" });
     expect(c.relayUrl).toBe("https://relay");
-    expect(c.slackBotToken).toBeUndefined();
+    expect(c).not.toHaveProperty("slackBotToken");
     expect(c.agent).toEqual({ provider: "claudeAgent", model: "claude-opus-5-5" });
     expect(c.workspace).toBe(path.join(os.homedir(), ".cookiebot", "workspace"));
   });
 
-  it("standalone needs its own Slack app and owner", () => {
-    expect(() => loadConfig({})).toThrow(/SLACK_BOT_TOKEN/);
-    expect(() => loadConfig({ SLACK_BOT_TOKEN: "x", SLACK_APP_TOKEN: "y" })).toThrow(/OWNER_SLACK_ID/);
-    expect(loadConfig({ SLACK_BOT_TOKEN: "x", SLACK_APP_TOKEN: "y", OWNER_SLACK_ID: OWNER }).ownerSlackId).toBe(OWNER);
+  it("has no standalone mode: Slack tokens don't stand in for a relay, and the no-relay message says how to get one", () => {
+    // --doctor and --cleanup still load without a relay; running the worker is what needs one.
+    expect(loadConfig({ SLACK_BOT_TOKEN: "x", SLACK_APP_TOKEN: "y", OWNER_SLACK_ID: OWNER }).relayUrl).toBeUndefined();
+    const msg = noRelayMessage("/home/me/.cookiebot/.env");
+    expect(msg).toContain("RELAY_URL in /home/me/.cookiebot/.env");
+    expect(msg).toContain("--relay <address>");
+    expect(msg).toContain("--own-relay");
   });
 
   it("continues DM conversations for 30 minutes by default; 0 turns it off", () => {

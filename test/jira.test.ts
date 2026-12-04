@@ -1117,7 +1117,7 @@ describe("JiraBridge", () => {
   it("without buttons, a plain Slack reply to its questions isn't copied to the ticket, and nor is a chat reply to it", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Which colour?${result({ status: "needs_input", questions: ["Which colour?"] })}`);
-    // Widgets are off here (an older relay, or a standalone worker): no form, so nothing from Slack crosses over.
+    // Widgets are off here (an older relay): no form, so nothing from Slack crosses over.
     expect(slack.withWidget()).toBeUndefined();
     const before = jira.posted.length;
     // What the worker does with a plain reply in the job's thread: an ordinary follow-up, nothing copied.

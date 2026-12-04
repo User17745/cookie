@@ -50,8 +50,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      Each comes with **Open on GitHub**. A merged, closed or someone else's PR has no buttons, and a
      button on an older message does nothing once its PR is merged, closed or no longer watched.
    - **The grey line under the card** names the reply commands, so they're known from the first
-     card. Replying works everywhere, including where the buttons don't (a standalone worker, an
-     older relay, or after a relay restart, when old buttons have expired until the card changes).
+     card. Replying works everywhere, including where the buttons don't (an older relay, or after a
+     relay restart, when old buttons have expired until the card changes).
    - **Only you can press them.** They're the relay's widgets (`docs/RELAY.md`, "Widgets"): the
      relay checks who pressed and hands your worker a `gh_*` action. A press runs the same command
      as replying the word, the card is redrawn at once, and the confirmation is posted in the thread
@@ -129,8 +129,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
        questions, is refused.
      - A plain reply in the Slack thread goes to the agent but isn't copied, and the agent's reply
        stays in Slack: GitHub only gets "Answered in Slack", so the question doesn't look ignored.
-       The form is closed then. Without the button (a standalone worker, or a relay from before
-       protocol revision 3), nothing you write in Slack is copied; answer with `/cook` on GitHub.
+       The form is closed then. Without the button (a relay from before protocol revision 3), nothing you write in Slack is copied; answer with `/cook` on GitHub.
      - If the answer looks like it holds a token, the comment says it stayed in Slack.
      - If you joined in Slack, the comment says "Answered in Slack". For a requested review, it
        says the review continues in Slack instead.

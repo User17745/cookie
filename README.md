@@ -129,8 +129,8 @@ pnpm pair      # prints "DM @<bot>: pair 1234-5678"; send that DM, then press Co
 pnpm start
 ```
 
-Without `RELAY_URL`, a worker runs **standalone** with its own Slack app (`SLACK_BOT_TOKEN`,
-`SLACK_APP_TOKEN`, `OWNER_SLACK_ID`), serving its owner only, with the same rules.
+A worker needs `RELAY_URL`: it reaches Slack only through a relay, which holds the Slack tokens.
+Without one it stops and says how to get one (an invite, `--relay`, or `--own-relay`).
 
 ## Skills
 
@@ -165,13 +165,13 @@ Node 24+ runs the TypeScript directly, so there's no build step. CI ([.github/wo
 | Path | What it does |
 | --- | --- |
 | `src/brand.ts` | The product's name, @-handle and on-disk names, in one place |
-| `src/shared/router.ts` | When the bot acts and how messages are batched (used by the relay and standalone) |
+| `src/shared/router.ts` | When the bot acts and how messages are batched (used by the relay) |
 | `src/shared/protocol.ts` | Relay ⇄ worker messages |
 | `src/relay/relay.ts` | The relay: pairing, routing, the reconnect queue, notices, file proxy |
 | `src/relay/policy.ts` | The allow-list of Slack calls a worker may make |
 | `src/relay/db.ts` | Relay state: allowed people, key hashes, pairing codes, who posted what |
 | `src/relay/main.ts` | `pnpm relay start / allow / revoke / list` |
-| `src/index.ts` | Worker entry: relay mode or standalone; `--pair` |
+| `src/index.ts` | Worker entry: runs through the relay; `--pair`, `--doctor`, `--cleanup` |
 | `src/worker/relay-client.ts` | The worker's relay connection (key, pairing, reconnects, calls, files) |
 | `src/worker/worker.ts` | What a worker does with a request: links, files, conversation, then the supervisor |
 | `src/slack/transport.ts` | The seam: Slack calls through the worker's own app, or through the relay |
