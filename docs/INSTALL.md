@@ -134,6 +134,9 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 
 - **Settings and data:** `~/.cookiebot-relay/` (`.env`, readable only by you, and `relay.db`).
   The port is 8787; if something else uses it, set `RELAY_PORT` there and run the install again.
+- **Channels shared with another organisation** (Slack Connect): the relay doesn't take requests
+  there; whoever tags the bot is told privately. To allow them, add `RELAY_ALLOW_EXTERNAL=on` to
+  that `.env` and restart the relay (see RELAY.md, "The read window").
 - **Logs:** `~/Library/Logs/cookiebot-relay.log` (macOS), `journalctl --user -u cookiebot-relay -f`
   (Linux), `%USERPROFILE%\.cookiebot-relay\relay.log` (Windows).
 - **Updating:** the same one-line install, without `--own-relay`: it remembers, and restarts the

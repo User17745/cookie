@@ -34,7 +34,17 @@ Cookie sends nothing to any service of its own: no telemetry, no analytics. It t
 | A value typed into the private-value form | Plain text for a moment, then sealed to the worker | Not kept |
 | Button tokens: owner, action, ref, form fields | Form values masked when submitted | 14 days, at most 20,000 |
 | Display names, channel membership, bot flags | Names only | Minutes |
+| What each worker may read: channel, thread or message ts, from the requests sent to it | No content | 30 minutes; up to a day while the worker reports that request still going |
+| Whether a channel is shared with another organisation | No content | 10 minutes |
+| Each person's call budget: tokens left, times of refused calls | No content | Until the bucket is full again and an hour has passed with no refusal |
 | Slack event IDs (to drop repeats) | No content | 1 hour |
+
+**What a worker can read from Slack.** Only the conversation it was called into (a thread, or a
+channel's last 24 hours, at most 50 messages) and the messages its owner linked to, while that
+request is open. The relay refuses anything else, so a worker can't page through a channel's
+history on its own. Channels shared with another organisation (Slack Connect) are off by default:
+nothing from them reaches a worker unless the admin sets `RELAY_ALLOW_EXTERNAL=on`. See
+docs/RELAY.md, "The read window".
 
 **Logs** (`~/Library/Logs/cookiebot-relay.log`): Slack member IDs, request and event IDs, error
 codes. No message text.
