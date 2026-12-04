@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { request as httpRequest } from "node:http";
-import { adminServer, ADMIN_HEADER, LOCK_MS, MAX_TRIES } from "../src/relay/admin.ts";
+import { adminServer, ADMIN_HEADER, GLOBAL_MAX_TRIES, LOCK_MS, MAX_LOCK_MS, MAX_TRIES, TRIES_FORGET_MS } from "../src/relay/admin.ts";
 import { relayLines } from "../src/copy/lines.ts";
 import {
   Relay,
@@ -462,7 +462,8 @@ describe("relay", () => {
 
     it("needs the password: signed out, it shows only the sign-in page", async () => {
       expect(cookie).toMatch(/^relay_admin=[\w-]{40,}$/);
-      expect(security).toEqual(["security admin_login"]);
+      // Sign-ins say where they came from.
+      expect(security).toEqual([`security admin_login from=127.0.0.1 host=127.0.0.1:${port}`]);
       const out = await get("/", "");
       expect(await out.text()).toContain('id="login-form"');
       expect((await get("/api/state", "")).status).toBe(401);
@@ -484,12 +485,111 @@ describe("relay", () => {
       expect((await signIn(PASSWORD)).status).toBe(429);
       now += LOCK_MS + 1;
       expect((await signIn(PASSWORD)).status).toBe(200);
-      expect(security.filter((l) => l.includes("locked"))).toEqual(["security admin_login_locked forSeconds=60"]);
+      expect(security.filter((l) => l.includes("locked"))).toEqual([`security admin_login_locked from=127.0.0.1 host=127.0.0.1:${port} forSeconds=60`]);
+      expect(security).toContain(`security admin_login_refused from=127.0.0.1 host=127.0.0.1:${port} tries=1`);
       // A sign-in from another page is refused like any change.
       expect(
         (await fetch(`${base}/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: PASSWORD }) }))
           .status,
       ).toBe(403);
+    });
+
+    /** A sign-in with chosen headers (a proxy's Host and X-Forwarded-For), which fetch can't set. */
+    const signInWith = (password: string, headers: Record<string, string>) =>
+      new Promise<{ status: number; body: any }>((resolve, reject) => {
+        const req = httpRequest(
+          { host: "127.0.0.1", port, path: "/login", method: "POST", headers: { "content-type": "application/json", [ADMIN_HEADER]: "1", ...headers } },
+          (res) => {
+            let text = "";
+            res.on("data", (c) => (text += c));
+            res.on("end", () => resolve({ status: res.statusCode!, body: JSON.parse(text || "{}") }));
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify({ password }));
+      });
+    const PROXY = "office-mac.tail1234.ts.net:8446";
+
+    it("counts tries sent all at once before reading any of them, so a burst can't get past the limit", async () => {
+      // Every sign-in's headers arrive first, bodies held back: the old check-then-await let all of them through.
+      const n = MAX_TRIES + 2;
+      const reqs = Array.from({ length: n }, (_, i) => {
+        const req = httpRequest({
+          host: "127.0.0.1",
+          port,
+          path: "/login",
+          method: "POST",
+          headers: { "content-type": "application/json", [ADMIN_HEADER]: "1" },
+        });
+        const status = new Promise<number>((resolve, reject) => {
+          req.on("response", (res) => {
+            res.resume();
+            resolve(res.statusCode!);
+          });
+          req.on("error", reject);
+        });
+        req.flushHeaders();
+        // The last one has the right password.
+        return { req, status, password: i === n - 1 ? PASSWORD : `guess${i}` };
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      for (const r of reqs) r.req.end(JSON.stringify({ password: r.password }));
+      const statuses = await Promise.all(reqs.map((r) => r.status));
+      expect(statuses.filter((s) => s === 401)).toHaveLength(MAX_TRIES - 1);
+      expect(statuses.at(-1)).toBe(429);
+      expect(security.filter((l) => l.startsWith("security admin_login "))).toHaveLength(1); // only beforeEach's
+    });
+
+    it("locks each address on its own, believing X-Forwarded-For only from a listed proxy", async () => {
+      // Through the proxy: one address guesses and is locked; another, and this machine, still sign in.
+      for (let i = 0; i < MAX_TRIES; i++) await signInWith(`guess${i}`, { host: PROXY, "x-forwarded-for": "100.64.0.1" });
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.0.1" })).status).toBe(429);
+      expect(security).toContain(`security admin_login_locked from=100.64.0.1 host=${PROXY} forSeconds=60`);
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "203.0.113.9, 100.64.0.2" })).status).toBe(200);
+      // The proxy's own entry is the last one: a client's made-up first entry doesn't pick the address.
+      expect(security).toContain(`security admin_login from=100.64.0.2 host=${PROXY}`);
+      expect((await signIn(PASSWORD)).status).toBe(200);
+      // Straight to the page, the header is ignored: a new made-up address each try is still one address.
+      for (let i = 0; i < MAX_TRIES; i++) await signInWith(`guess${i}`, { "x-forwarded-for": `198.51.100.${i}` });
+      expect((await signIn(PASSWORD)).status).toBe(429);
+    });
+
+    it("doubles the lock each time an address is locked again, up to a ceiling", async () => {
+      const lockOnce = async () => {
+        for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
+        return (await (await signIn("last guess")).json()) as { retryInMs: number };
+      };
+      expect((await lockOnce()).retryInMs).toBe(LOCK_MS);
+      now += LOCK_MS + 1;
+      expect((await lockOnce()).retryInMs).toBe(2 * LOCK_MS);
+      now += 2 * LOCK_MS + 1;
+      expect((await lockOnce()).retryInMs).toBe(4 * LOCK_MS);
+      for (let k = 0; k < 5; k++) {
+        now += MAX_LOCK_MS + 1;
+        expect((await lockOnce()).retryInMs).toBeLessThanOrEqual(MAX_LOCK_MS);
+      }
+      expect(security.at(-1)).toContain(`forSeconds=${MAX_LOCK_MS / 1000}`);
+      // The right password clears it all: the next lock is a minute again.
+      now += MAX_LOCK_MS + 1;
+      expect((await signIn(PASSWORD)).status).toBe(200);
+      expect((await lockOnce()).retryInMs).toBe(LOCK_MS);
+    });
+
+    it("locks everyone once guesses from many addresses add up", async () => {
+      const per = MAX_TRIES - 1;
+      for (let a = 0; a * per < GLOBAL_MAX_TRIES; a++)
+        for (let i = 0; i < per; i++) await signInWith(`guess${i}`, { host: PROXY, "x-forwarded-for": `100.64.1.${a}` });
+      expect(security).toContain(`security admin_login_locked scope=everyone forSeconds=${LOCK_MS / 1000}`);
+      // A fresh address with the right password waits too.
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.9.9" })).status).toBe(429);
+      now += LOCK_MS + 1;
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.9.9" })).status).toBe(200);
+    });
+
+    it("forgets wrong tries after a quiet spell", async () => {
+      for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
+      now += TRIES_FORGET_MS + 1;
+      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1 });
     });
 
     it("signs out, and sessions end after 12 hours", async () => {

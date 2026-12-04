@@ -367,9 +367,26 @@ tailscale serve --bg --https=8446 http://127.0.0.1:8788    # tailnet only, not p
 There the session cookie is marked `Secure`. It needs a password,
 `RELAY_ADMIN_PASSWORD` in the relay's `.env`, at least 12 characters; without one the page stays
 off and the relay logs why. Signing in gives a random session cookie (HttpOnly, SameSite=Strict),
-kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords in a row, sign-in
-is locked for a minute. Sign-ins, wrong passwords and locks are logged as security lines. On a server, open it through an
-SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds and shows:
+kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords from one address,
+sign-in from there is locked for a minute; each later lock on that address doubles, up to 15
+minutes, and the right password clears it. After 20 wrong passwords from all addresses together,
+sign-in is locked for everyone the same way. Each try is counted the moment it arrives, so tries
+sent all at once can't get past the limit. Sign-ins, wrong passwords and locks are logged as
+security lines with where they came from: `security admin_login_locked from=127.0.0.1
+host=127.0.0.1:8788 forSeconds=60`.
+
+The address is the connection's. Through a proxy in `RELAY_ADMIN_HOSTS`, it's the last address in
+`X-Forwarded-For`, if the proxy sets one (not checked for `tailscale serve`); a header sent straight
+to the page is ignored. Through an SSH tunnel every sign-in comes from `127.0.0.1`, so they share
+one count, as before. On a server, open it through an SSH tunnel with the same port on both ends
+(`ssh -L 8788:127.0.0.1:8788 <server>`): the page answers only to its own port. Never list the
+tunnel's public host name in `RELAY_ADMIN_HOSTS`; that would put the page on the internet.
+
+**Shell access is admin access.** The `pnpm relay` commands (`allow`, `invite`, `revoke`, `pause`,
+`backup` …) open `relay.db` directly and ask for no password. Anyone who can run commands as the
+relay's user on its host is an admin, whatever the page's password.
+
+It refreshes every 5 seconds and shows:
 
 - **People:** everyone allowed, whether their machine is paired and online, its version and protocol,
   their live and waiting requests. Allow someone, or revoke them (which disconnects their worker at
