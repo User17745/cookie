@@ -1316,6 +1316,8 @@ describe("relay", () => {
       // Other messages' first edits always go at once; they use up the minute's budget.
       for (let i = 0; i < UPDATE_BUDGET_PER_MINUTE; i++) await update(await statusLine(), `other ${i}`);
       now += STATUS_EDIT_GAP_MS;
+      // The relay's regular passes in between don't make it forget the line (and its budget).
+      await relay.sweep();
       await update(line, "⏳ two");
       expect(slack.texts("chat.update")).not.toContain("⏳ two");
       await relay.sweep();
@@ -1365,6 +1367,12 @@ describe("relay", () => {
       relay.rateLimited("reads", "conversations.replies", 20);
       await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still posts" })).resolves.toMatchObject({ ok: true });
       expect(slack.of("conversations.members")).toHaveLength(reads);
+      // A read gains nothing from the old list: it checks membership afresh (and waits its turn).
+      await relay.callFor(PRIYA, "conversations.history", { channel: CHAN });
+      expect(slack.of("conversations.members")).toHaveLength(reads + 1);
+      // The admin page shows an unknown person's ID rather than wait for their name.
+      expect(await relay.nameOf(BHANU)).toBe(BHANU);
+      expect(slack.of("users.info").some((c) => c.args.user === BHANU)).toBe(false);
       const err = await relay.callFor(PRIYA, "chat.postMessage", { channel: DM_PRIYA, text: "hi" }).catch((e) => e);
       expect(slackErrorCode(err)).toBe("ratelimited");
       expect(retryable(err)).toBe(true);

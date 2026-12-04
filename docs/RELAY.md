@@ -489,11 +489,12 @@ for everyone (`src/relay/quota.ts`):
   reactions, uploads, forms, the Home tab), picked by method. So someone's agent paging a long
   channel can't pause replies. The log says when a wait starts (which call, which client, how long)
   and when it ends (`logRateLimits` in `src/slack/transport.ts`).
-  - A post still needs to know the owner is in the channel. While the reads client is paused, the
-    relay uses a member list up to 10 minutes old (2 minutes otherwise), rather than wait. With no
-    list, or the owner's name not yet known, the call is refused as `ratelimited`, which a worker
-    tries again later. So during a pause, someone who just left a channel can still post there for
-    up to 10 minutes.
+  - A post still needs to know the owner is in the channel. While the reads client is paused, a
+    post (or edit, delete, reaction) uses a member list up to 10 minutes old (2 minutes otherwise),
+    rather than wait. With no list, or the owner's name not yet known, it's refused as
+    `ratelimited`, which a worker tries again later. So during a pause, someone who just left a
+    channel can still post there for up to 10 minutes. Reads don't use the older list: they wait.
+    The admin page shows a person's member ID while their name can't be looked up.
 - **Merged status-line edits.** A `chat.update` with the same buttons as the last edit the relay
   sent to that message is a status-line edit: only its text changes (a run's ⏳ timeline, a Jira or
   PR card). It goes at most once every 30 s per message. Edits in between wait, and a newer one

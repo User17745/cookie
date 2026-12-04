@@ -48,7 +48,8 @@ export function splitCalls(clients: Record<SlackClientName, ApiCaller>): (method
 export const TIER_PER_MINUTE: Readonly<Record<1 | 2 | 3 | 4, number>> = { 1: 1, 2: 20, 3: 50, 4: 100 };
 
 /**
- * The tier of each method the relay calls, from Slack's method pages. A method not listed (such as
+ * The tier of each method the relay calls, as Slack's method pages gave them when this was written;
+ * Slack can change them, so check there before relying on one. A method not listed (such as
  * chat.postMessage, which Slack limits to about one message a second per channel instead) is shown
  * without a bar rather than against a guessed limit.
  */
@@ -209,6 +210,8 @@ export const STATUS_EDIT_GAP_MS = 30_000;
  * edits that go at once. Past it, status-line edits wait even when their 30 s are up.
  */
 export const UPDATE_BUDGET_PER_MINUTE = 40;
+/** A message not edited for this long is forgotten; its next edit counts as a first edit. */
+const FORGET_EDITS_MS = 15 * 60_000;
 
 /** How status-line merging has gone since the relay started. */
 export interface EditStats {
@@ -287,13 +290,16 @@ export class StatusEdits {
       this.#delayed++;
       sends.push(this.#send(key, last?.widget ?? null, edit.send).catch((err) => this.#onError(key, err)));
     }
-    for (const [key, last] of this.#last) if (now - last.at >= STATUS_EDIT_GAP_MS && !this.#waiting.has(key)) this.#last.delete(key);
+    // Kept well past the 30 s gap: a run editing every 30 s or more must still count as a status
+    // line (and so keep to the budget), not as a message's first edit.
+    for (const [key, last] of this.#last) if (now - last.at >= FORGET_EDITS_MS && !this.#waiting.has(key)) this.#last.delete(key);
     await Promise.all(sends);
   }
 
-  /** Forgets a waiting edit (its message was deleted, or the relay edited it itself). */
+  /** Forgets a message (it was deleted, or the relay edited it itself). */
   drop(key: string): void {
     this.#waiting.delete(key);
+    this.#last.delete(key);
   }
 
   /** Forgets an owner's waiting edits (they were revoked or unpaired). */

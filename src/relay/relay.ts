@@ -31,7 +31,7 @@ import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type 
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
-import { SlackQuota, StatusEdits, type QuotaView, type SlackClientName } from "./quota.ts";
+import { SlackQuota, StatusEdits, clientFor, type QuotaView, type SlackClientName } from "./quota.ts";
 
 /** The relay's Slack connection (Bolt's client in production, a fake in tests). */
 export interface RelaySlack {
@@ -371,8 +371,9 @@ export class Relay {
     this.#quota.rateLimited(client, method, retrySec);
   }
 
-  /** A person's display name (cached), for the admin page. */
-  nameOf(user: string): Promise<string> {
+  /** A person's display name (cached), for the admin page. Their ID while Slack has reads paused, so the page doesn't hang. */
+  async nameOf(user: string): Promise<string> {
+    if (!this.#names.has(user) && this.#quota.paused("reads")) return user;
     return this.#name(user);
   }
 
@@ -617,11 +618,11 @@ export class Relay {
     if (method === "relay.publishHome") return this.#publishHome(owner, args);
     if (method === "relay.watchLinks") return this.#watchLinks(owner, args);
     // A post must not queue behind the reads client while Slack has it paused: the worker tries again.
-    if (!this.#names.has(owner) && this.#quota.paused("reads")) throw new PolicyError("ratelimited");
+    if (clientFor(method) === "posts" && !this.#names.has(owner) && this.#quota.paused("reads")) throw new PolicyError("ratelimited");
     const name = await this.#name(owner);
     const vetted = await vetCall(method, args, {
       owner: { id: owner, name },
-      isMember: (channel) => this.isMember(owner, channel),
+      isMember: (channel) => this.isMember(owner, channel, clientFor(method) === "posts"),
       postOwner: (channel, ts) => this.#o.db.postOwner(channel, ts),
     });
     if (vetted.method === "chat.update") {
@@ -699,14 +700,15 @@ export class Relay {
 
   /**
    * True when `user` is a member of the conversation. Throws (see #memberIds) when Slack won't say
-   * who's in a channel, so the call is refused with an error the worker can retry.
+   * who's in a channel, so the call is refused with an error the worker can retry. `forPost`: the
+   * check is for a call through the posts client, which mustn't wait while Slack has reads paused.
    */
-  async isMember(user: string, channel: string): Promise<boolean> {
+  async isMember(user: string, channel: string, forPost = false): Promise<boolean> {
     if (!CONVERSATION.test(channel)) return false;
     if (channel.startsWith("D")) {
       const known = this.#o.db.dmUser(channel);
       if (known) return known === user;
-      if (this.#quota.paused("reads")) throw ratelimitedError();
+      if (forPost && this.#quota.paused("reads")) throw ratelimitedError();
       try {
         const info = await this.#o.slack.call("conversations.info", { channel });
         const other = info?.channel?.user as string | undefined;
@@ -716,15 +718,15 @@ export class Relay {
         return false;
       }
     }
-    return (await this.#memberIds(channel)).has(user);
+    return (await this.#memberIds(channel, forPost)).has(user);
   }
 
-  async #memberIds(channel: string): Promise<Set<string>> {
+  async #memberIds(channel: string, forPost = false): Promise<Set<string>> {
     const hit = this.#members.get(channel);
     if (hit && this.#o.now() - hit.at < MEMBERS_TTL_MS) return hit.ids;
-    // While Slack has the reads client paused, a list up to STALE_MEMBERS_MS old is used rather than
-    // making posts wait behind it; with none, the worker is told to try again (ratelimited).
-    if (this.#quota.paused("reads")) {
+    // While Slack has the reads client paused, a post uses a list up to STALE_MEMBERS_MS old rather
+    // than wait behind it; with none, the worker is told to try again (ratelimited). Reads just wait.
+    if (forPost && this.#quota.paused("reads")) {
       if (hit && this.#o.now() - hit.at < STALE_MEMBERS_MS) return hit.ids;
       throw ratelimitedError();
     }
