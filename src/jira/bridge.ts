@@ -12,8 +12,8 @@ import { redactText } from "../relay/redact.ts";
 import { retryable } from "../slack/transport.ts";
 import { brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
-import { fileHoldsOwnSecret, maskSecrets } from "../shared/secrets.ts";
-import { mapAdfText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
+import { fileHoldsOwnSecret, looksSecret, maskSecrets } from "../shared/secrets.ts";
+import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, otherLiveJob, type JiraEvent, type JobMode } from "./events.ts";
 import { buildJiraFollowUp, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
@@ -87,8 +87,10 @@ const APPROVE = /^approve\W*$/i;
 const SEND_BACK = /^send\s+back\b(?:\s*[:,-]\s*|\s+(?:because\s+)?)?([\s\S]*)$/i;
 const TEST = /^(?:test|test it|qa)\W*$/i;
 const REMIND_MS = 3600_000;
-/** A Jira error saying what was asked for isn't there (already deleted, say). */
-const GONE = /\b404\b|not found|can ?not find|does not exist/i;
+/** A Jira error saying what was asked for isn't there (HTTP 404: already deleted, say). */
+const GONE = /\b404\b/;
+/** The start of a private key block, which masking per piece of a comment can't cover. */
+const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 /** How often the worker tells the relay which Jira links to prompt about (it forgets on restart). */
 const LINKS_EVERY_MS = 10 * 60_000;
 /** How long the list of projects the login can see is kept (with no JIRA_PROJECTS). */
@@ -1471,12 +1473,14 @@ export class JiraBridge {
   }
 
   /**
-   * The owner stopped following a ticket while a job of theirs waits on its questions there: says on
+   * The owner stopped following a ticket while a job's questions are its last word there: says on
    * the ticket that nobody waits for answers now. Otherwise those questions would read as a live job,
    * and hold back a teammate's `take` for a week (see otherLiveJob). Best effort: a failure is logged.
    */
   async #closeQuestions(key: string): Promise<void> {
-    const waiting = this.#j.jiraJobs(key).find((r) => r.status === "needs_input" && this.#j.jiraState(`questions:${r.id}`) === "1");
+    // Its questions are still the job's last word on the ticket, answered or not (an answered job
+    // that's stopped now posts nothing more).
+    const waiting = this.#j.jiraJobs(key).find((r) => this.#j.jiraState(`questions:${r.id}`) === "1");
     if (!waiting || this.#unwatched(key)) return;
     try {
       await this.#comment(key, toAdf(jiraLines.questionsClosed), waiting.requesterName);
@@ -1499,13 +1503,12 @@ export class JiraBridge {
     if (this.#unwatched(key)) throw new Error("you stopped following this ticket");
     // Tokens and keys (this machine's relay key among them) are masked: everyone who can see the
     // ticket would read them. Masked, not refused, so a false match can't hold back a whole result.
-    const id = await this.#d.jira.comment(
-      key,
-      withAdfFooter(
-        mapAdfText(doc, (t) => maskSecrets(t)),
-        jiraLines.footer(owner, prUrl),
-      ),
-    );
+    // Masked piece by piece, keeping the formatting; when a token or key spans pieces (a private key
+    // block is a line per piece), the whole comment is masked as plain text instead.
+    const text = adfToText(doc);
+    const masked = mapAdfText(doc, (t) => maskSecrets(t));
+    const safe = looksSecret(adfToText(masked)) || PRIVATE_KEY.test(text) ? toAdf(maskSecrets(text)) : masked;
+    const id = await this.#d.jira.comment(key, withAdfFooter(safe, jiraLines.footer(owner, prUrl)));
     this.#j.markJiraSeen(`comment:${id}`);
     return id;
   }

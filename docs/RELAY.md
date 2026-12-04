@@ -661,7 +661,7 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 - **Close codes:** 4001 code expired or its pairing cancelled (reconnect for a new one), 4002
   replaced by a newer connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's
   protocol is too old (the worker stops and says to update it). For 4003 and 4004, and for 4002
-  from a different IP address, the relay also DMs the paired person why (see "Telling people what
+  from a different IP address while the old connection was still alive, the relay also DMs the paired person why (see "Telling people what
   happened to their machine").
 - **A refused worker** (4002, 4003, 4004, a relay too old for it, or a hello naming someone else)
   logs why and what to do, and exits with code 3, not 0, so its service counts it as failed and

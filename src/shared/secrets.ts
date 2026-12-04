@@ -11,10 +11,11 @@ export const TOKEN_MASK = "[token]";
 /**
  * Tokens and keys with a known shape: GitHub, Slack, Anthropic and OpenAI, AWS, and private key blocks.
  * An `sk-` key is caught by its known prefixes (`sk-ant-`, `sk-proj-`, …) or as one unbroken run, so
- * a branch name such as `sk-bug-722-fix-login-redirect` isn't one.
+ * a branch name such as `sk-bug-722-fix-login-redirect` isn't one. A private key block goes whole, up
+ * to its END line; cut off before one, the header and the base64 lines after it.
  */
 const SECRET =
-  /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+  /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|(?:\s*[A-Za-z0-9+/=]{16,})*)/g;
 
 /** Secrets of this machine's own (its relay key), masked wherever they appear. */
 const own = new Set<string>();

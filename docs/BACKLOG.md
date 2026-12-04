@@ -70,8 +70,9 @@ From the rollout hardening (v0.44.0), left out on purpose or not checked live:
 - **Not checked against live Slack or GitHub:** `num_connections` in Socket Mode's hello (a dead
   socket may raise a false "second relay" alert), `user_team` and the shared-channel flags, Slack's
   method tiers on the quota page, whether this bot's posts carry its `user`, the GraphQL fields
-  and `user-review-requested:@me` behind automatic reviews, and how Windows' Task Scheduler treats
-  exit code 3.
+  and `user-review-requested:@me` behind automatic reviews, how Windows' Task Scheduler treats
+  exit code 3, and whether a worker's answer to the relay's close (which decides the "another machine
+  connected with your key" DM) gets through the Cloudflare tunnel.
 - **Not run:** the runbooks for moving the relay and for the release layout.
 - **Budgets are per person:** each person's Tier 3 refill is under Slack's limit, but several busy
   workers together can still go over it for the whole app.

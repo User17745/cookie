@@ -24,8 +24,14 @@ describe("secrets", () => {
   it("masks a private key block whole, not only its first line", () => {
     const block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nAAAA\n-----END RSA PRIVATE KEY-----";
     expect(maskSecrets(`key:\n${block}\ndone`)).toBe("key:\n[token]\ndone");
-    // Cut off before its end: everything after the start goes.
-    expect(maskSecrets("x -----BEGIN PRIVATE KEY-----\nMIIE")).toBe("x [token]");
+    // Cut off before its end: the header and the base64 lines after it go, and nothing more.
+    expect(maskSecrets(`x -----BEGIN PRIVATE KEY-----\n${"MIIEvQIBADANBgkq".repeat(4)}\n${"hkiG9w0BAQEFAASC".repeat(4)}\nThat was it.`)).toBe(
+      "x [token]\nThat was it.",
+    );
+    // A mention of the header alone doesn't take the rest of the text with it.
+    expect(maskSecrets("Files that start with -----BEGIN PRIVATE KEY----- are keys. Never post them.")).toBe(
+      "Files that start with [token] are keys. Never post them.",
+    );
   });
 
   it("leaves ordinary words alone: branch names, packages and words ending in sk", () => {

@@ -576,6 +576,18 @@ describe("JiraBridge", () => {
       expect(await live()).toBeUndefined();
     });
 
+    it("questions answered, then the label taken off while the job works on: closed too", async () => {
+      const row = await handOver();
+      await agentSays("t1", "run:1", `Which page?${result({ status: "needs_input", questions: ["Which page?"] })}`);
+      await bridge.fromSlack(store.get(row.id)!, owner, ["the login page"]);
+      // The answer went to the agent, which is working on it again.
+      store.update(row.id, { status: "running" });
+      now += 60_000;
+      jira.label("BUG-1", OWNER, false);
+      await bridge.poll();
+      expect(otherLiveJob(await jira.comments("BUG-1"), OTHER.accountId, now)).toBeUndefined();
+    });
+
     it("Stop following closes waiting questions too; nothing is posted when none wait", async () => {
       widgetsOn = true;
       await handOver();
@@ -852,6 +864,20 @@ describe("JiraBridge", () => {
       expect(jira.posted.length).toBe(before + 1);
       expect(adfToText(jira.posted.at(-1)!.body)).toContain("use [token]");
       expect(adfToText(jira.posted.at(-1)!.body)).not.toContain(token);
+    });
+
+    it("a private key pasted as plain lines goes on the ticket with none of its lines", async () => {
+      await handOver();
+      const body = ["MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "BKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"];
+      await agentSays(
+        "t1",
+        "run:1",
+        `Found it:\n-----BEGIN PRIVATE KEY-----\n${body.join("\n")}\n-----END PRIVATE KEY-----\nRotated.${result({ status: "done", job: "build" })}`,
+      );
+      const posted = JSON.stringify(jira.posted.at(-1)!.body);
+      for (const line of body) expect(posted).not.toContain(line);
+      expect(posted).not.toContain("PRIVATE KEY");
+      expect(adfToText(jira.posted.at(-1)!.body)).toContain("Rotated.");
     });
 
     it("this machine's relay key never goes on the ticket, in a comment or a file", async () => {
