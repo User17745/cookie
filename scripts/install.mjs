@@ -1659,7 +1659,7 @@ export async function pairedOwner(relayUrl, keyFile, fetch) {
  * --keep-existing (a skill of theirs with the same name stays, and that one isn't installed).
  * @param {{ repo: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
  */
-async function installSkills({ repo, dry, act, log, yes, nodePath, fetch }) {
+export async function installSkills({ repo, dry, act, log, yes, nodePath, fetch }) {
   const flags = [...SKILLS_FLAGS, ...(yes ? ["--yes"] : [])];
   if (dry) {
     const tmp = path.join(os.tmpdir(), `${SLUG}-skills-XXXXXX`);
@@ -1702,7 +1702,7 @@ async function installSkills({ repo, dry, act, log, yes, nodePath, fetch }) {
  * @param {typeof globalThis.fetch} fetch
  * @returns {Promise<{ asset?: { name: string, browser_download_url: string }, why: string }>}
  */
-async function latestSkillsAsset(repo, fetch) {
+export async function latestSkillsAsset(repo, fetch) {
   const api = skillsReleaseApi(repo);
   const page = skillsReleasePage(repo);
   let why = "";

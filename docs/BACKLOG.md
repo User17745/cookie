@@ -34,7 +34,8 @@ From the install work (v0.37.0), on the back burner:
   `scripts/install.mjs`, and `DEFAULT_SCRIPT_BASE` for invites). That arguably breaks the "no
   owner-specific names" rule. Kept for now. One way out: a placeholder default, with invites
   always carrying `--relay` (set `RELAY_PUBLIC_URL`).
-- **Automatic updates.** Releases exist now (`v0.36.0` on). What's missing is an updater the
+- **Automatic updates** (of the app; the team skills update themselves daily since v0.43.0,
+  `src/worker/skills-update.ts`). Releases exist now (`v0.36.0` on). What's missing is an updater the
   restart doesn't kill: on Linux `systemctl restart` ends every process in the worker's cgroup, so
   it needs its own unit (`systemd-run --user`), and an equivalent on macOS and Windows.
 

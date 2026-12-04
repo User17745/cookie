@@ -90,6 +90,14 @@ says so). `--skills <owner/repo>` installs another repo's latest release instead
 way (e.g. your team's fork of skill-issue); invites carry it when the relay sets `RELAY_SKILLS`.
 `--no-skills` skips the step.
 
+The worker then keeps them current: once a day (and each time it starts) it looks for a newer
+release of the same repo and, when there is one, installs it the same way, with no questions, and
+DMs you which version went in. Agent threads already open keep the old copy of a skill; new ones get
+the update. A skill the installer put in is replaced as it is, so a change you made to one by hand is
+lost; your own skills (same name, installed by you) stay as they are. It only runs where the
+installer installed the skills (not after `--no-skills`), and `SKILLS_AUTO_UPDATE=off` in
+`~/.cookiebot/.env` turns it off.
+
 ## Your own relay
 
 The relay is what holds the Slack app's tokens and passes each person's messages to their own
