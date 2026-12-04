@@ -15,6 +15,9 @@ const PROFILES = JSON.stringify({
   ],
 });
 
+/** Some of what `t3 policy settings` prints, with this default runtime mode. */
+const SETTINGS = (mode: string) => `defaultModelSelection = null\ndefaultRuntimeMode = "${mode}"\ndefaultTheme = ""\n`;
+
 function setup(
   over: {
     relay?: Record<string, { status: number; body: unknown }>;
@@ -60,7 +63,9 @@ function setup(
           ? PROFILES
           : k.startsWith("jira auth status")
             ? '{"authenticated": true}'
-            : "";
+            : k.startsWith("t3 policy settings")
+              ? SETTINGS("approval-required")
+              : "";
     return { code: hit?.code ?? 0, stdout: hit?.stdout ?? fallback, stderr: hit?.stderr ?? "" };
   };
   const relay = {
@@ -189,5 +194,46 @@ describe("doctor", () => {
     });
     const win = setup();
     expect((await runDoctor({ ...win.deps, platform: "win32" })).find((c) => c.name === "Service")).toMatchObject({ status: "ok" });
+  });
+
+  it("warns when T3 Code gives new threads full access, read-only and without failing", async () => {
+    const access = async (exec: Parameters<typeof setup>[0]) => {
+      const { deps, calls } = setup(exec);
+      const checks = await runDoctor(deps);
+      // Read with `policy settings`; never anything that changes T3's settings.
+      expect(calls.filter((c) => c.startsWith("t3 policy"))).toEqual(["t3 policy settings"]);
+      return checks.find((c) => c.name === "Agent access")!;
+    };
+    expect(await access({})).toMatchObject({ status: "ok", detail: "new T3 threads start as approval-required" });
+    const full = await access({ exec: { "t3 policy settings": { code: 0, stdout: SETTINGS("full-access") } } });
+    expect(full.status).toBe("warn");
+    expect(full.detail).toContain("Full access");
+    expect(full.fix).toContain("Supervised");
+    expect(full.fix).toContain('"Agent access" in docs/INSTALL.md');
+  });
+
+  it("says so when T3's settings can't be read: an old t3, a failure, or output it doesn't know", async () => {
+    for (const exec of [
+      { "t3 policy settings": { code: 1, stderr: "Unknown command: policy" } },
+      { "t3 policy settings": { code: 127, stderr: "spawn t3 ENOENT" } },
+      { "t3 policy settings": { code: 0, stdout: "something else entirely\n" } },
+      // A mode on a line of its own only: not one named inside another setting's value.
+      { "t3 policy settings": { code: 0, stdout: 'note = "defaultRuntimeMode = full-access"\n' } },
+    ]) {
+      const { deps } = setup({ exec });
+      const checks = await runDoctor(deps);
+      expect(checks.find((c) => c.name === "Agent access")).toMatchObject({
+        status: "warn",
+        detail: "couldn't read T3 Code's default permissions (`t3 policy settings`)",
+      });
+      expect(checks.filter((c) => c.status === "fail")).toEqual([]);
+    }
+  });
+
+  it("doesn't ask about T3's settings when there's no T3 CLI", async () => {
+    const { deps, calls } = setup();
+    const checks = await runDoctor({ ...deps, config: { ...deps.config, t3Bin: path.join(deps.home!, "missing", "t3") } });
+    expect(calls.some((c) => c.includes("policy"))).toBe(false);
+    expect(checks.find((c) => c.name === "Agent access")).toBeUndefined();
   });
 });

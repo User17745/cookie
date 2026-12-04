@@ -242,6 +242,24 @@ an `AGENTS.md` saying which repo is which, where worktrees go, and which test ac
 to use. Your existing projects folder is usually the right choice. You can change it later in
 `~/.cookiebot/.env` (`WORKER_WORKSPACE`) and restart the worker.
 
+## Agent access
+
+Your agent runs with the permissions T3 Code gives new threads: **Settings > Default permissions**
+in T3 Code (`defaultRuntimeMode` in `t3 policy settings`; a project can override it). Cookie doesn't
+change it, and the `t3` CLI can't set it per thread.
+
+- **Full access** (`full-access`, T3's usual default): the agent runs commands and edits files
+  without asking, as you, with your `gh`, `jira`, SSH and cloud logins. Requests carry other
+  people's text: the Slack conversation, messages you link, files, tickets and PRs. Cookie quotes
+  that text and keeps it apart from your request, but a model can still be talked into something
+  by text written to trick it. With full access, nothing stops it before it acts.
+- **Supervised** (`approval-required`): the agent asks before it runs a command. The run waits,
+  and Cookie posts "✋ I need something from you…" in the Slack thread with a link to approve it in
+  T3 Code. You can't approve from Slack itself. Slower, but you see each command first.
+
+Pick the one you're comfortable with. `doctor` warns while it's Full access, and says so if it
+can't read the setting.
+
 ## Pairing
 
 With an invite, there's nothing to do: the install pairs you, and the bot DMs you "Paired".
@@ -321,7 +339,7 @@ PATH="$HOME/.cookiebot/node/bin:$PATH" node ~/.cookiebot/app/src/index.ts --doct
 It checks this machine's worker and changes nothing: the version, the workspace folder, the key
 (and that only you can read it), the relay (up, and connected to Slack), whether this key is paired
 and a worker is connected with it now, the background service, T3 Code (running, and the workspace is
-a project), the team skills, which `jira` profiles and projects Jira is watching, and the `gh` and
+a project), the permissions new T3 threads get (see [Agent access](#agent-access)), the team skills, which `jira` profiles and projects Jira is watching, and the `gh` and
 `jira` logins it uses. Anything that isn't right comes
 with the one thing to do next:
 

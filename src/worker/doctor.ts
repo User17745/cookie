@@ -171,6 +171,7 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
           : "The first request adds the workspace as a project; if it keeps failing, add it in T3 Code",
       });
     }
+    add(await agentAccessCheck(exec, config.t3Bin));
   }
 
   // Jira: which profiles (sites) and projects it's watching, as the worker works it out at start.
@@ -251,6 +252,34 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
     );
   }
   return checks;
+}
+
+/**
+ * The permissions T3 Code gives new threads (Settings > Default permissions; `defaultRuntimeMode`
+ * in `t3 policy settings`). The worker's agent threads get it: the t3 CLI can't set a mode per
+ * thread. Full access is warned about, not failed: it's the person's choice (docs/INSTALL.md,
+ * "Agent access"). Output that can't be read is said, and isn't a failure either.
+ */
+async function agentAccessCheck(exec: DoctorExec, t3Bin: string): Promise<Check> {
+  const name = "Agent access";
+  const r = await exec(t3Bin, ["policy", "settings"]);
+  const mode = r.code === 0 ? r.stdout.match(/^\s*defaultRuntimeMode\s*=\s*"?([\w-]+)"?\s*$/m)?.[1] : undefined;
+  if (!mode)
+    return {
+      name,
+      status: "warn",
+      detail: "couldn't read T3 Code's default permissions (`t3 policy settings`)",
+      fix: 'Check Settings > Default permissions in T3 Code yourself. See "Agent access" in docs/INSTALL.md',
+    };
+  if (mode === "full-access")
+    return {
+      name,
+      status: "warn",
+      detail:
+        "T3 Code's default permissions are Full access: your agent runs commands with your logins without asking, on requests that include other people's text",
+      fix: 'To approve commands first, set Settings > Default permissions to Supervised in T3 Code. See "Agent access" in docs/INSTALL.md',
+    };
+  return { name, status: "ok", detail: `new T3 threads start as ${mode}` };
 }
 
 async function serviceCheck(exec: DoctorExec, platform: NodeJS.Platform, uid: number): Promise<Check> {
