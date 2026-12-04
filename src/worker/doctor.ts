@@ -158,8 +158,10 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
     });
   } else {
     const list = await exec(config.t3Bin, ["thread", "list", "--project", config.workspace, "--json"]);
-    if (list.code === 0) add({ name: "T3 Code", status: "ok", detail: `running, and ${config.workspace} is a project` });
-    else {
+    if (list.code === 0) {
+      add({ name: "T3 Code", status: "ok", detail: `running, and ${config.workspace} is a project` });
+      add(agentAccessCheck(list.stdout));
+    } else {
       const why = `${list.stderr || list.stdout}`.trim().split("\n")[0]?.slice(0, 160) ?? "";
       const notRunning = /ECONNREFUSED|not running|connect/i.test(why);
       add({
@@ -171,7 +173,6 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
           : "The first request adds the workspace as a project; if it keeps failing, add it in T3 Code",
       });
     }
-    add(await agentAccessCheck(exec, config.t3Bin));
   }
 
   // Jira: which profiles (sites) and projects it's watching, as the worker works it out at start.
@@ -255,31 +256,35 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
 }
 
 /**
- * The permissions T3 Code gives new threads (Settings > Default permissions; `defaultRuntimeMode`
- * in `t3 policy settings`). The worker's agent threads get it: the t3 CLI can't set a mode per
- * thread. Full access is warned about, not failed: it's the person's choice (docs/INSTALL.md,
- * "Agent access"). Output that can't be read is said, and isn't a failure either.
+ * The permissions the agent's threads run with, from the workspace's newest T3 thread (the JSON
+ * `t3 thread list` printed). New threads get T3's Settings > Default permissions, or the project's
+ * own, and the t3 CLI can't set a mode per thread. (`t3 policy settings` would only show T3's
+ * built-in default, not what the person chose.) Full access is warned about, not failed: it's the
+ * person's choice (docs/INSTALL.md, "Agent access"). Output that can't be read is said, and isn't a
+ * failure either.
  */
-async function agentAccessCheck(exec: DoctorExec, t3Bin: string): Promise<Check> {
+export function agentAccessCheck(threadListJson: string): Check {
   const name = "Agent access";
-  const r = await exec(t3Bin, ["policy", "settings"]);
-  const mode = r.code === 0 ? r.stdout.match(/^\s*defaultRuntimeMode\s*=\s*"?([\w-]+)"?\s*$/m)?.[1] : undefined;
-  if (!mode)
-    return {
-      name,
-      status: "warn",
-      detail: "couldn't read T3 Code's default permissions (`t3 policy settings`)",
-      fix: 'Check Settings > Default permissions in T3 Code yourself. See "Agent access" in docs/INSTALL.md',
-    };
+  const fix = 'To approve commands first, set Settings > Default permissions to Supervised in T3 Code. See "Agent access" in docs/INSTALL.md';
+  let threads: Array<{ runtimeMode?: unknown; createdAt?: unknown }> = [];
+  try {
+    const parsed: unknown = JSON.parse(threadListJson);
+    if (Array.isArray(parsed)) threads = parsed.filter((t) => t && typeof t === "object");
+  } catch {
+    return { name, status: "warn", detail: "couldn't read the workspace's T3 threads to check", fix };
+  }
+  const time = (t: { createdAt?: unknown }) => (typeof t.createdAt === "string" ? Date.parse(t.createdAt) || 0 : 0);
+  const newest = threads.filter((t) => typeof t.runtimeMode === "string").sort((a, b) => time(b) - time(a))[0];
+  if (!newest) return { name, status: "warn", detail: "no agent threads in the workspace yet, so it can't tell", fix };
+  const mode = newest.runtimeMode as string;
   if (mode === "full-access")
     return {
       name,
       status: "warn",
-      detail:
-        "T3 Code's default permissions are Full access: your agent runs commands with your logins without asking, on requests that include other people's text",
-      fix: 'To approve commands first, set Settings > Default permissions to Supervised in T3 Code. See "Agent access" in docs/INSTALL.md',
+      detail: "your agent's threads run with Full access: it runs commands with your logins without asking, on requests that include other people's text",
+      fix,
     };
-  return { name, status: "ok", detail: `new T3 threads start as ${mode}` };
+  return { name, status: "ok", detail: `your agent's newest thread runs as ${mode}` };
 }
 
 async function serviceCheck(exec: DoctorExec, platform: NodeJS.Platform, uid: number): Promise<Check> {
