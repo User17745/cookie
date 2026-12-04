@@ -84,7 +84,9 @@ function othersWords(who: string, text: string): string {
     .split("\n")
     .map((l) => (l.trim() ? `> ${l}` : ">"))
     .join("\n");
-  return `${who} wrote on the ticket (their words, for my question):\n${quoted}`;
+  // A display name is free text its owner sets: kept to one short line, so it can't add lines of its own.
+  const name = who.replace(/\s+/g, " ").trim().slice(0, 60) || "someone";
+  return `${name} wrote on the ticket (their words, for my question):\n${quoted}`;
 }
 
 /** A re-test in an existing test job, against the build job's current PR. */

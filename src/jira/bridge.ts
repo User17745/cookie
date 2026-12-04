@@ -552,11 +552,12 @@ export class JiraBridge {
    * Starts a job (see startJob) unless another teammate's agent already has a live job on the ticket
    * (its "Picked up" receipt or questions are there, with no result after them). Then nothing starts:
    * the owner is told whose agent has it, with a Start anyway button (or how to type it). `force`
-   * skips the check. Undefined when it didn't start. Run under #oneStart.
+   * skips the check, and so does a job of the owner's own on the ticket (they're already on it, say
+   * after Start anyway, and now want its test job). Undefined when it didn't start. Run under #oneStart.
    */
   async #startUnlessTaken(opts: StartOpts & { force?: boolean }): Promise<RequestRow | undefined> {
     const { issue } = opts;
-    if (!opts.force) {
+    if (!opts.force && !this.#j.findByJira(issue.key)) {
       const me = await this.#whoami();
       // Read now, not from the poll: a teammate's receipt may be seconds old. Can't read: start (a
       // second job is better than none, and the check is a courtesy, not a lock).
@@ -604,16 +605,28 @@ export class JiraBridge {
   async #startAnyway(key: string, seq: number): Promise<void> {
     await this.#oneStart(key, async () => {
       const pending = parseJson<PendingStart>(this.#j.jiraState(`anyway:${key}`));
-      if (!pending || pending.seq !== seq || this.#j.findByJira(key)) {
+      const tell = async (line: string) => {
         const dm = await this.#d.slack.openDm(this.#d.ownerId());
-        if (dm) await this.#d.slack.post(dm, null, jiraLines.staleAnyway);
+        if (dm) await this.#d.slack.post(dm, null, line);
+      };
+      // A job of the kind held back has started since (by any other way): this offer is done with.
+      const started = pending && (pending.mode ? this.#job(key, pending.mode) : this.#j.findByJira(key));
+      if (!pending || pending.seq !== seq || started) {
+        await tell(jiraLines.staleAnyway);
         return;
       }
-      await this.#retire(`anywayMsg:${key}`, jiraLines.startedAnyway);
+      // Started first, then the offer is done with: if it can't start, the button stays to try again.
+      try {
+        this.#j.setJiraState(`unwatched:${key}`, "");
+        const issue = await this.#d.jira.issue(key);
+        await this.startJob({ issue, mode: pending.mode, instruction: pending.instruction, via: pending.via, origin: pending.origin });
+      } catch (err) {
+        this.#d.log(`couldn't start ${key} anyway`, err);
+        await tell(jiraLines.anywayFailed(key, errText(err)));
+        return;
+      }
       this.#j.setJiraState(`anyway:${key}`, "");
-      this.#j.setJiraState(`unwatched:${key}`, "");
-      const issue = await this.#d.jira.issue(key);
-      await this.startJob({ issue, mode: pending.mode, instruction: pending.instruction, via: pending.via, origin: pending.origin });
+      await this.#retire(`anywayMsg:${key}`, jiraLines.startedAnyway);
     });
   }
 
@@ -803,7 +816,8 @@ export class JiraBridge {
         await this.#comment(row.jiraKey, toAdf(jiraLines.slackAnswer(requester.name, this.#clean(text))), requester.name);
       } catch (err) {
         // Not copied, so not sent either: both sides keep reading the same. The job keeps waiting.
-        await this.#d.slack.post(row.channel, row.threadTs, jiraLines.answerHeld(row.jiraKey, errText(err)));
+        const secret = err instanceof Error && err.message === jiraLines.secretHeld;
+        await this.#d.slack.post(row.channel, row.threadTs, secret ? jiraLines.answerSecret(row.jiraKey) : jiraLines.answerHeld(row.jiraKey, errText(err)));
         return "held";
       }
       this.#j.setJiraState(copied, mark);

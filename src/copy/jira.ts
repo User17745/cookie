@@ -44,6 +44,10 @@ export const jiraLines = {
   startAnyway: "Start anyway",
   startedAnyway: "_Started anyway._",
   staleAnyway: "That offer is out of date: the ticket was started since, or a newer offer replaced it.",
+  anywayFailed: (key: string, why: string) => `⚠️ I couldn't start ${key}: ${why}. Click Start anyway again to retry.`,
+  /** The ✍️ Answer form's answer looked like it held a token: sending it again as it is can't work. */
+  answerSecret: (key: string) =>
+    `⚠️ I didn't copy your answer to ${key} or send it to the agent: it looked like it held a token or key. Send it again without it.`,
   /** Why nothing went on the ticket (no comment, no files): the text looked like it held a token or key. */
   secretHeld: "it looked like it held a token or key, so nothing went on the ticket",
   moved: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}.`,
