@@ -126,6 +126,21 @@ changes when every own-PR `/cook` enrols.
 - A split can land inside a Markdown table. Code blocks are safe since #45.
 - In standalone mode (no relay), a table in any part but the last shows as raw `|` text.
 
+**Admin page and commands** (the admin page review fixes):
+
+- The 421 for a wrong host lists the `RELAY_ADMIN_HOSTS` names to any caller, including a
+  DNS-rebinding page that can read the answer.
+- A revoked person whose worker is still connected shows with no roster details (since, last seen,
+  version): `relay.db` has no read of the `workers` row for someone not allowed.
+- Names aren't looked up for the member IDs in the events history (up to 200 `users.info` calls).
+- The quota's per-person calls still count a call later refused on the `lookup` budget (it shows
+  under `refusedBy.lookup` too).
+- `resume` on the command line for something not paused exits 0 ("weren't paused"); the page answers 404.
+- A used invite's row is kept (marked used), so a second use of the same link is refused as "used".
+- No automated test covers the clean stop, the security-line and backup wiring in `main.ts`: they
+  need a live Slack start.
+- An installer dry run with no relay `.env` yet still says the admin password is in that file.
+
 ## Rejected
 
 - **SM-5b:** tagging the owner again for a second approval in the same turn. The tests say once per

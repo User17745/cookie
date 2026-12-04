@@ -42,13 +42,14 @@ their messages go to someone's agent; tell your team before you add the bot to s
 | `allowed` | Slack member IDs allowed to pair, and when | Until `relay revoke` |
 | `keys` | One SHA-256 hash of each person's worker key (never the key) | Until revoke, `unpair` or re-pairing |
 | `codes` | Pairing codes and the key hash each is for | Replaced on the next code; 10-minute life |
-| `invites` | A SHA-256 hash of each invite token, who it's for, who issued it, when it expires | Replaced by the next invite; cancelled on pairing by code, `unpair` or revoke; 24-hour life |
+| `invites` | A SHA-256 hash of each invite token, who it's for, who issued it, when it expires | Each stays valid until it expires (24 hours) or the person pairs (any invite or a code), unpairs or is revoked; a new invite doesn't cancel an earlier one |
 | `posts` | Which person's worker posted which message (channel, ts) | Not cleaned up |
 | `dms` | Each DM channel with the bot, and whose it is | Not cleaned up |
 | `workers` | Each person's connection: online, since, last seen, worker version, protocol, why it closed | Overwritten on each connect |
-| `audit` | Admin changes: allow, revoke, invite, pair, unpair, replaced connections, pause, resume; who, when, a short note. A pair's or replacement's note holds the worker machine's IP address | Not cleaned up |
+| `audit` | Admin changes: allow, revoke, invite, pair, unpair, replaced connections, pause, resume, drop (a waiting request's ID); who, when, a short note. A pair's or replacement's note holds the worker machine's IP address | Not cleaned up |
 | `pauses` | Channels where new requests are held back, the admin's reason | Until `relay resume` |
-| `runs` | Each worker's requests as it reports them: request ID, state, Slack channel and permalink, status-line ts, times, turn count. No text | Replaced on each report; a finished request is reported for a day; deleted on revoke or `unpair` |
+| `runs` | Each worker's requests as it reports them: request ID, state, Slack channel and permalink, status-line ts, times, turn count. No text | Replaced on each report; a finished request is reported for a day; deleted on revoke or `unpair`, and when not reported again for a day (unless its worker is connected) |
+| `events` | Request outcomes (delivered, queued, paused, dropped …), security lines and Slack 429s: member ID, channel ID, request ID, outcome or a short key=value note, when. No message text, and no IP addresses: a security line's `ip=`, `previous_ip=` and `from=` stay in the log only. An admin page sign-in keeps the host name used (successful sign-ins only; wrong passwords are only logged) | The newest 1000 rows |
 
 **Backups of `relay.db`** (`~/.cookiebot-relay/backups`, `RELAY_BACKUP_DIR`): whole copies of the
 tables above, one a day, the newest 14 kept, owner-only. Anything copied off the host (as
@@ -73,6 +74,7 @@ permalinks, so keep that place as private as the relay host.
 | Slack event IDs (to drop repeats) | No content | 1 hour |
 | A status-line edit waiting to be merged into the next one (its text and buttons) | Masked when sent | Up to about 30 s, or until it's replaced |
 | Slack quota counts: calls per method, calls per person's worker, 429s (method, wait, when). Shown on the admin page | No content | 1 minute per method, 10 minutes per person, the latest 20 429s |
+| Each person's worker disconnections: when and why. Shown on the admin page | No content | The latest 5, and a count for the last day |
 
 **What a worker can read from Slack.** Only the conversation it was called into (a thread, or up
 to 150 messages from a channel's last 24 hours, read 50 at a time, plus the threads under the
