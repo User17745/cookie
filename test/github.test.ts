@@ -706,7 +706,7 @@ class FakeRuns implements GithubRuns {
     row: RequestRow,
     _r: Requester,
     messages: string[],
-    _a?: string[],
+    _a?: unknown[],
     _s?: unknown,
     source = "slack",
     custom?: (ctx: PromptContext) => string,

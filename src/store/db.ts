@@ -4,6 +4,9 @@ import { DatabaseSync } from "node:sqlite";
 import type { ChannelKind } from "../agent/prompt.ts";
 import { MAX_RUN_REPORTS, type RunReport } from "../shared/protocol.ts";
 
+/** How long the worker remembers its own posts (Store.recordOwnPost). */
+const OWN_POST_DAYS = 90;
+
 export type RequestStatus = "queued" | "running" | "done" | "needs_input" | "failed";
 
 /**
@@ -216,6 +219,24 @@ export class Store {
     // Relay requests already saved or handled, by the relay's request id: one resent because its
     // acknowledgement was lost (e.g. the worker restarted) is acknowledged, not handled again.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS relay_requests (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
+    // Messages this worker posted itself, so "my last reply" in a thread is found by ts, not by a
+    // name anyone's webhook could show.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS own_posts (channel TEXT NOT NULL, ts TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (channel, ts));`);
+  }
+
+  /** Remembers a message this worker posted, for 90 days. */
+  recordOwnPost(channel: string, ts: string): void {
+    const now = this.#now();
+    this.#db.prepare(`INSERT OR IGNORE INTO own_posts (channel, ts, at) VALUES (?, ?, ?)`).run(channel, ts, now);
+    this.#db.prepare(`DELETE FROM own_posts WHERE at < ?`).run(now - OWN_POST_DAYS * 24 * 3600_000);
+  }
+
+  /** Which of these messages in `channel` this worker posted itself. */
+  ownPosts(channel: string, ts: string[]): Set<string> {
+    const found = new Set<string>();
+    const q = this.#db.prepare(`SELECT 1 FROM own_posts WHERE channel = ? AND ts = ?`);
+    for (const t of ts) if (q.get(channel, t)) found.add(t);
+    return found;
   }
 
   relayRequestSeen(id: string): boolean {

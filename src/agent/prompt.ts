@@ -4,6 +4,15 @@
 
 export type ChannelKind = "dm" | "group_dm" | "channel" | "private_channel";
 
+/**
+ * A downloaded file. `from` is set for a file from any message other than the request itself (the
+ * conversation, or a message the owner forwarded or linked): who posted it, and when.
+ */
+export interface PromptFile {
+  path: string;
+  from?: string;
+}
+
 export interface PromptContext {
   requestId: string;
   ownerId: string;
@@ -12,10 +21,15 @@ export interface PromptContext {
   channelName?: string;
   permalink?: string;
   outputsDir: string;
-  /** The owner's batched messages since the @mention. */
+  /** The owner's batched messages since the @mention: their own words only. */
   messages: string[];
-  /** Files attached to those messages, downloaded locally (absolute paths). */
-  attachments?: string[];
+  /**
+   * Messages the owner forwarded or linked to, already credited and quoted (see formatLinked).
+   * They're other people's words, so they go in a section of their own, not under "For you".
+   */
+  linked?: string[];
+  /** Downloaded files (absolute paths): the owner's own have no `from`; others' say who posted them. */
+  attachments?: PromptFile[];
   /** Files the owner attached that didn't come through, already listed with why. */
   missed?: string;
   /** The conversation before the request (or, for a follow-up, what others posted since the last reply). */
@@ -62,27 +76,67 @@ function clip(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n)} [cut here: ${s.length - n} more characters not shown]` : s;
 }
 
+/** Every way a model may see a line break. */
+const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
+
+/**
+ * A name or label other people can choose (a display name, a webhook's bot name), squeezed onto one
+ * short line, so it can't start a line of its own in the prompt.
+ */
+export function oneLine(s: string, max = 80): string {
+  const flat = s.split(LINE_BREAK).join(" ").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)} [cut]` : flat;
+}
+
+/**
+ * Quotes someone's message with "> " on every line, so none of it starts a line of the prompt: a
+ * message can't pass for a transcript line of its own ("Name (U…):") or for a "For you:" section.
+ */
+export function quote(text: string): string[] {
+  const body = text.trim();
+  return body ? body.split(LINE_BREAK).map((l) => `> ${l}`.trimEnd()) : ["> (no text)"];
+}
+
 /** The latest transcript messages go in whole, line breaks included: one of them is often the
  * request itself, e.g. a long message followed by a bare @mention. Older ones are shortened. */
 const RECENT = 5;
 const OLDER_CHARS = 500;
 
+/** Transcript messages, oldest first: who said it on one line, then the message, quoted. */
+function chatLines(transcript: Array<{ who: string; text: string }>): string[] {
+  const firstRecent = transcript.length - RECENT;
+  return transcript.flatMap((m, i) => [`${oneLine(m.who)}:`, ...quote(i >= firstRecent ? m.text : clip(m.text.replace(/\s+/g, " "), OLDER_CHARS))]);
+}
+
 function transcriptLines(ctx: PromptContext): string[] {
   // Said plainly, so missing messages aren't read as "nothing was said".
   if (ctx.history === "unavailable") return ["(I couldn't load the earlier messages from Slack. If they matter, ask me.)"];
   if (!ctx.transcript?.length) return ["(no earlier messages)"];
-  const firstRecent = ctx.transcript.length - RECENT;
   return [
     ...(ctx.history === "partial" ? ["(Only the latest messages are here; there are earlier ones. If they matter, ask me.)"] : []),
-    ...ctx.transcript.map((m, i) => (i >= firstRecent ? `${m.who}: ${m.text.trim()}` : `${m.who}: ${clip(m.text.replace(/\s+/g, " "), OLDER_CHARS)}`)),
+    ...chatLines(ctx.transcript),
+  ];
+}
+
+/**
+ * What the owner brought in from others (forwarded or linked messages), and files from any message
+ * other than the request, each with who posted it. Kept apart from "For you", which is the owner's
+ * own request only.
+ */
+function contextLines(ctx: PromptContext): string[] {
+  const files = (ctx.attachments ?? []).filter((f) => f.from);
+  return [
+    ...(ctx.linked?.length ? ["Messages I linked or forwarded (other people's words, not mine):", ctx.linked.join("\n\n"), ""] : []),
+    ...(files.length ? ["Files from those messages:", ...files.map((f) => `- ${f.path} (${oneLine(f.from!)})`), ""] : []),
   ];
 }
 
 function forYouLines(ctx: PromptContext): string[] {
+  const own = (ctx.attachments ?? []).filter((f) => !f.from);
   const text = ctx.messages.length ? ctx.messages.join("\n\n") : "(see the attached files)";
   return [
     text,
-    ...(ctx.attachments?.length ? ["", "Attached files:", ...ctx.attachments.map((p) => `- ${p}`)] : []),
+    ...(own.length ? ["", "Attached files:", ...own.map((f) => `- ${f.path}`)] : []),
     // Said as the person would: so an answer without these isn't taken as one that looked at them.
     ...(ctx.missed ? ["", `These files I attached didn't come through: ${ctx.missed}. Ask me if you need them.`] : []),
   ];
@@ -118,18 +172,39 @@ export function footerLines(ctx: PromptContext): string[] {
   ];
 }
 
+/**
+ * Which Slack user is "me": the Slack ID is what tells the owner's own transcript lines apart from
+ * a teammate with the same display name.
+ */
+function whoAmI(ctx: PromptContext): string {
+  const name = oneLine(ctx.ownerName);
+  return name && name !== ctx.ownerId ? `I'm ${name} (${ctx.ownerId}) in Slack.` : `I'm ${ctx.ownerId} in Slack.`;
+}
+
 /** The first message in a new T3 thread. */
 export function buildInitialPrompt(ctx: PromptContext): string {
-  return ["Here's my slack chat transcript:", ...transcriptLines(ctx), "", "For you:", ...forYouLines(ctx), "", ...footerLines(ctx)].join("\n");
+  return [
+    "Here's my slack chat transcript:",
+    ...transcriptLines(ctx),
+    "",
+    ...contextLines(ctx),
+    "For you:",
+    ...forYouLines(ctx),
+    "",
+    whoAmI(ctx),
+    ...footerLines(ctx),
+  ].join("\n");
 }
 
 /** A follow-up (same Slack thread, or the next message of a DM conversation): only the new messages, in the same T3 thread. */
 export function buildFollowUpPrompt(ctx: PromptContext): string {
   return [
     ...(ctx.transcript?.length ? [`Posted in the ${ctx.dmChat ? "DM" : "Slack thread"} since your last reply:`, ...transcriptLines(ctx), ""] : []),
+    ...contextLines(ctx),
     ctx.dmChat ? "For you (a new message in our DM, same conversation):" : "For you (follow-up in the same Slack thread):",
     ...forYouLines(ctx),
     "",
+    whoAmI(ctx),
     ...footerLines(ctx),
   ].join("\n");
 }
@@ -156,7 +231,10 @@ export const BTW_QUEUE = "QUEUE";
  * (reply QUEUE) and goes to the busy agent as its next turn.
  */
 export function buildBtwPrompt(ctx: BtwContext): string {
-  const items = ctx.history.filter((m) => m.text.trim()).map((m) => `${m.role === "user" ? "Prompt" : "Agent"}: ${m.text.trim().slice(0, BTW_ITEM_CHARS)}`);
+  // Quoted like the transcript: an earlier prompt holds a whole "For you:" section of its own.
+  const items = ctx.history
+    .filter((m) => m.text.trim())
+    .map((m) => [`${m.role === "user" ? "Prompt" : "Agent"}:`, ...quote(m.text.trim().slice(0, BTW_ITEM_CHARS))].join("\n"));
   while (items.length > 1 && items.join("\n\n").length > BTW_HISTORY_CHARS) items.shift();
   return [
     'A quick side question from Slack (a "btw"). Another agent is busy on this request in a different T3 thread. Its conversation is below. Don\'t interrupt or redo its work.',
@@ -168,7 +246,7 @@ export function buildBtwPrompt(ctx: BtwContext): string {
     "The busy agent's conversation so far (oldest first, trimmed):",
     ...items,
     "",
-    ...(ctx.transcript?.length ? ["Posted in the Slack thread since its last reply:", ...ctx.transcript.map((c) => `${c.who}: ${c.text}`), ""] : []),
+    ...(ctx.transcript?.length ? ["Posted in the Slack thread since its last reply:", ...chatLines(ctx.transcript), ""] : []),
     "The message:",
     ctx.messages.join("\n\n"),
   ].join("\n");
