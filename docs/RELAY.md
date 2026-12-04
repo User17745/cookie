@@ -127,10 +127,12 @@ Use the 'slack-reply' skill to come up with the final response.
   Messages the owner forwarded or linked go under their own heading, not under "For you", and so do
   files from anyone's messages but the request itself, each with who posted it and when. "For you"
   holds only the owner's own words and files, and only their own files are named as ones that
-  didn't come through. A word like `stop` inside a forwarded message is never a command. A command
-  that takes words after it (`take BUG-1 …`, `test BUG-1 …`, `send back …`) still works with a
-  pasted link or a forward: it's read from the owner's own words, and the linked message is added
-  after them as the note or the reason. A one-word command (`stop`, `retry`, `approve`, `test`) with
+  didn't come through. Files from a forwarded or linked message that didn't come through are named
+  with those messages, under their heading. A word like `stop` inside a forwarded message is never
+  a command. A command that takes words after it (`take BUG-1 …`, `test BUG-1 …`, `send back …`)
+  still works with a pasted link or a forward: it's read from the owner's own words, and the linked
+  message goes to the agent under its own heading, never as the note or the reason, nor on the
+  ticket (see docs/JIRA.md). A one-word command (`stop`, `retry`, `approve`, `test`) with
   something linked isn't one.
 - **Who's who.** "I'm <name> (<ID>)" says which transcript lines are the owner's: the Slack ID
   tells them apart from a teammate with the same name. Posts from this bot's Slack app (its user,

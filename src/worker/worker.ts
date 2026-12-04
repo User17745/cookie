@@ -13,7 +13,7 @@ import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
-import { channelKindOf, oneLine } from "../agent/prompt.ts";
+import { channelKindOf, oneLine, othersMissedLine } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks, type FileFrom } from "../slack/forwarded.ts";
 import { lines, missedList, usageReport } from "../copy/lines.ts";
 import { brand, workspaceData } from "../brand.ts";
@@ -247,10 +247,15 @@ export class Worker {
     // (PromptContext.missed), not added to the owner's words, which Jira and GitHub copy onward.
     const ownMissed = missed.filter((m) => !m.from);
     const missedText = ownMissed.length ? missedList(ownMissed) : undefined;
+    // Files from forwarded or linked messages that didn't come through: said with those messages
+    // (in their section of the prompt, never "For you" or a ticket), so the agent doesn't take
+    // "[1 attached file]" with no file for "nothing there".
+    const othersMissed = missed.filter((m) => m.from);
+    if (othersMissed.length) linked.push(othersMissedLine(othersMissed));
+    // The Slack note names only the owner's own: a teammate's file name is their text, not posted again.
     if (missedText) {
-      const list = missedText;
       await slack
-        .post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(list))
+        .post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(missedText))
         .catch((err) => this.#d.log("couldn't post the missed-files note", err));
     }
     let existing = store.findByThread(first.channel, anchor);

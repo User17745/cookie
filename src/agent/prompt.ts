@@ -2,6 +2,8 @@
 // lives in the `slack-reply` skill (installed with the team skills); this only passes on what the
 // agent can't work out by itself. See docs/RELAY.md, "What the agent receives".
 
+import { missedList } from "../copy/lines.ts";
+
 export type ChannelKind = "dm" | "group_dm" | "channel" | "private_channel";
 
 /**
@@ -136,6 +138,18 @@ function transcriptLines(ctx: PromptContext): string[] {
 function contextLines(ctx: PromptContext): string[] {
   const files = (ctx.attachments ?? []).filter((f) => f.from);
   return [...linkedLines(ctx), ...(files.length ? ["Files from the messages above:", ...files.map((f) => `- ${f.path} (${flatLine(f.from!)})`), ""] : [])];
+}
+
+/**
+ * Files from forwarded or linked messages that didn't come through, each with why and who posted
+ * it: "Files from the messages above that didn't come through: `rec.mov` (over 50 MB) from Priya
+ * (U2) at 10:02." Goes with those messages (see linkedLines). Names and posters are someone
+ * else's text, kept to one line each.
+ */
+export function othersMissedLine(missed: ReadonlyArray<{ name: string; reason: string; from?: string }>): string {
+  const shown = missed.slice(0, 8).map((m) => `${missedList([{ name: oneLine(m.name), reason: m.reason }])} from ${flatLine(m.from ?? "someone")}`);
+  const more = missed.length > 8 ? [`${missed.length - 8} more`] : [];
+  return `Files from the messages above that didn't come through: ${[...shown, ...more].join(", ")}. Ask me if you need them.`;
 }
 
 /** The messages the owner forwarded or linked, in a section of their own (never under "For you"). */
