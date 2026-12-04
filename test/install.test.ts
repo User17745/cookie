@@ -1170,6 +1170,64 @@ describe("Claude Code, gh and the agent check", () => {
     });
   }
 
+  describe("out of memory", () => {
+    const GB = 1024 ** 3;
+    // What T3 said on a 1 GB Linux VM, where the kernel's OOM killer killed `claude`.
+    const KILLED = "Claude Code process terminated by signal SIGKILL before it started. Check the server logs for the provider's output, then retry the turn.";
+
+    it("names memory when the agent was killed, or the machine has under 2 GB, and stays quiet otherwise", () => {
+      expect(installer.outOfMemoryHint(KILLED, 0.93 * GB)).toBe(
+        "The system stopped the agent, most likely for lack of memory: this machine has 0.9 GB, and T3 Code with the agent needs at least 2 GB.",
+      );
+      expect(installer.outOfMemoryHint(KILLED, 16 * GB)).toMatch(/^The system stopped the agent outright \(SIGKILL\)/);
+      expect(installer.outOfMemoryHint("exited with code 137", 16 * GB)).toBeDefined();
+      // The other way T3 said it on that VM, on a second run.
+      expect(installer.outOfMemoryHint("Killed: out of memory.", 0.93 * GB)).toMatch(/most likely for lack of memory: this machine has 0\.9 GB/);
+      expect(installer.outOfMemoryHint("no reply within 3 minutes", 0.93 * GB)).toMatch(/only 0\.9 GB of memory/);
+      // A "2 GB" machine reports a little under 2 GiB: that's enough.
+      expect(installer.outOfMemoryHint("no reply within 3 minutes", 1.9 * GB)).toBeUndefined();
+      // Words that merely contain "oom", and other numbers, aren't a kill.
+      for (const detail of ["not logged in; run /login", "no room in the zoom call", "port 1370 refused", "exit 1"])
+        expect(installer.outOfMemoryHint(detail, 16 * GB), detail).toBeUndefined();
+    });
+
+    it("the failed agent check puts memory first, then the usual steps", async () => {
+      const fake = fakeRunner();
+      const run = fake.run;
+      fake.run = async (cmd, args, opts) =>
+        args.some((a) => a.replace(/"/g, "") === "start") && args.some((a) => a.replace(/"/g, "") === "thread")
+          ? { code: 1, stdout: JSON.stringify({ error: KILLED }), stderr: "" }
+          : run(cmd, args, opts);
+      const low = await runInstall("linux", tempHome("linux"), ["--yes", "--no-skills", "--no-service"], fake, undefined, undefined, undefined, {
+        totalMem: 0.93 * GB,
+      });
+      expect(low.code).toBe(1);
+      expect(low.output).toContain(`The agent didn't answer through T3 Code: ${KILLED}`);
+      expect(low.output).toContain("  1. The system stopped the agent, most likely for lack of memory: this machine has 0.9 GB");
+      expect(low.output).toContain("  2. Check Claude Code is signed in");
+      expect(low.output).toContain("  4. Run the installer again.");
+      expect(low.calls.some((c) => c.args.includes("--pair"))).toBe(false);
+    });
+
+    it("a failure with nothing pointing to memory keeps the usual three steps", async () => {
+      const { output } = await runInstall(
+        "darwin",
+        tempHome("darwin"),
+        ["--yes", "--no-skills", "--no-service"],
+        fakeRunner({ t3Code: 1 }),
+        undefined,
+        undefined,
+        undefined,
+        {
+          totalMem: 16 * GB,
+        },
+      );
+      expect(output).not.toContain("memory");
+      expect(output).toContain("  1. Check Claude Code is signed in");
+      expect(output).toContain("  3. Run the installer again.");
+    });
+  });
+
   it("leaves an installed Claude Code alone", async () => {
     const { calls } = await runInstall("darwin", tempHome("darwin"), ["--yes", "--no-skills", "--no-service"]);
     expect(calls.some((c) => c.cmd === "sh" || c.cmd === "powershell")).toBe(false);

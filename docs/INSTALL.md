@@ -23,8 +23,8 @@ Setting Cookie up for yourself, with no team relay to join? See
    you're set up shows it too.
 
 2. **What you need.** At least 2 GB of memory: T3 Code and the agent together don't fit in 1 GB
-   (T3 Code gets killed and the agent never answers). The installer installs what's missing and
-   leaves what's there:
+   (the system kills the agent or T3 Code, and the installer's agent check says it's probably
+   memory). The installer installs what's missing and leaves what's there:
    - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
      `~/.cookiebot/node`, just for this app. Missing git comes from apt or dnf on Linux (with
      sudo), and from winget on Windows (`Git.Git`, with Node as `OpenJS.NodeJS.LTS`). On macOS,
@@ -166,7 +166,7 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 - A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
   and says so, and `--uninstall` doesn't touch it. To move a hand-run relay over to the
   installer, keeping its pairings, see
-  [RELAY.md](RELAY.md#run-the-relay-from-a-release-not-a-dev-checkout).
+  [HOSTING.md](HOSTING.md#move-a-hand-run-relay-to-a-release).
 
 ### Adding teammates
 
@@ -176,7 +176,8 @@ it a public HTTPS address with a tunnel to `localhost:8787` (for example Cloudfl
 run the install again (until then, invites carry this machine's own address, which teammates
 can't use). Then invite each teammate with the admin command's `invite <member ID>`:
 it prints a message with their install command to send them. Your own worker keeps using the
-relay on this machine. See [RELAY.md](RELAY.md) for how the relay works.
+relay on this machine. [HOSTING.md](HOSTING.md) has the tunnel steps and how to check it from
+outside; [RELAY.md](RELAY.md) says how the relay works.
 
 ## Installing with a coding agent
 
