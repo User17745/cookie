@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import type { SlackPort } from "../runs/supervisor.ts";
-import type { SlackFileRef } from "../shared/protocol.ts";
+import { BOT_ID, type SlackFileRef } from "../shared/protocol.ts";
 import { SIGNATURE_REACTION } from "../copy/lines.ts";
 import { slackErrorCode, type SlackTransport } from "./transport.ts";
 import { brand } from "../brand.ts";
@@ -25,6 +25,8 @@ export const MAX_DOWNLOAD = 50 * 1024 * 1024;
 export interface MissedFile {
   name: string;
   reason: "too_large" | "limit" | "failed";
+  /** Who posted it, for a file from someone else's message (as given to downloadFiles). */
+  from?: string;
 }
 
 export interface ChatLine {
@@ -107,6 +109,15 @@ export class SlackAdapter implements SlackPort {
     this.#signatureEmoji = opts.signatureEmoji;
     this.#reactionDelayMs = opts.reactionDelayMs ?? (() => 0);
     this.#onPosted = opts.onPosted ?? (() => {});
+  }
+
+  /**
+   * Learns this bot's own bot ID without posting first (the relay's hello, or auth.test in
+   * standalone mode): its posts under a custom name can come back with only a bot_id, and after a
+   * restart nothing has been posted yet to learn it from. Anything not shaped like a bot ID is ignored.
+   */
+  knowOwnBot(botId: string | undefined): void {
+    if (botId && BOT_ID.test(botId)) this.#ownBotIds.add(botId);
   }
 
   /** `widget`: buttons, a menu or links under the message (only when the transport offers widgets). */
@@ -196,7 +207,7 @@ export class SlackAdapter implements SlackPort {
   /**
    * Downloads files into `destDir` and returns their local paths, each with the `from` (who posted
    * it) it came with, if any. Skips anything over `maxBytes` and stops after 10 files. Each file left
-   * out is added to `missed`, when given, with the reason, so the person and the agent can be told
+   * out is added to `missed`, when given, with the reason (and its `from`), so the person and the agent can be told
    * (see "attachment receipts" in docs/RELAY.md).
    * A file whose id isn't a Slack file id (in relay mode the relay sends them) is refused, logged
    * and counted as failed, never written: the id becomes part of the path, and `../` in it could
@@ -208,30 +219,31 @@ export class SlackAdapter implements SlackPort {
     const saved: PromptFile[] = [];
     for (const [i, f] of files.entries()) {
       const name = String(f.name ?? f.id);
+      const skip = (reason: MissedFile["reason"]) => missed?.push(f.from ? { name, reason, from: f.from } : { name, reason });
       if (i >= MAX_DOWNLOADS) {
-        missed?.push({ name, reason: "limit" });
+        skip("limit");
         continue;
       }
       if ((f.size ?? 0) > maxBytes) {
-        missed?.push({ name, reason: "too_large" });
+        skip("too_large");
         continue;
       }
       const safe = name.replace(/[^\w.\- ]+/g, "_").slice(0, 120);
       const file = typeof f.id === "string" && SLACK_FILE_ID.test(f.id) ? fileInside(destDir, `${f.id}-${safe}`) : null;
       if (!file) {
         console.warn(`${brand.tag} refused a file with an unexpected id ${logSafe(f.id)}; not saved`);
-        missed?.push({ name, reason: "failed" });
+        skip("failed");
         continue;
       }
       try {
         if (await this.#t.download(f, file)) saved.push(f.from ? { path: file, from: f.from } : { path: file });
         else {
           console.warn(`${brand.tag} couldn't download ${name}`);
-          missed?.push({ name, reason: "failed" });
+          skip("failed");
         }
       } catch (err) {
         console.warn(`${brand.tag} download failed for ${name}`, (err as Error).message);
-        missed?.push({ name, reason: "failed" });
+        skip("failed");
       }
     }
     return saved;

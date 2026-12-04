@@ -142,6 +142,11 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
    * reserved now, in the same step as the check, so reads sent all at once can't overrun the grant.
    * The relay corrects it to what Slack returned (`reserved`).
    */
+  /**
+   * A read's page size, at most `most`. 0 counts as not given (Slack may read it as its own default
+   * page), so every read reserves the page it can really return.
+   */
+  const pageSize = (most: number): number => int("limit", most) || most;
   const spend = (grant: ReadGrant, call: { method: string; args: Record<string, unknown> }): VettedCall => {
     if (grant.served >= grant.cap) throw new PolicyError("read_limit");
     const reserved = Number(call.args.limit);
@@ -216,7 +221,7 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
           latest: latest === undefined ? window.ts : str("latest"),
           oldest: oldest !== undefined && oldest >= start(window) ? str("oldest") : start(window).toFixed(6),
           inclusive: a.inclusive === true ? true : undefined,
-          limit: int("limit", HISTORY_LIMIT) ?? HISTORY_LIMIT,
+          limit: pageSize(HISTORY_LIMIT),
         }),
       });
     }
@@ -230,7 +235,7 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
       const cursor = str("cursor");
       if (cursor && !grant.paging) throw new PolicyError("invalid_arguments: cursor");
       const most = grant.kind === "message" ? LINKED_LIMIT : REPLIES_LIMIT;
-      return spend(grant, { method, args: clean({ channel, ts, limit: int("limit", most) ?? most, cursor }) });
+      return spend(grant, { method, args: clean({ channel, ts, limit: pageSize(most), cursor }) });
     }
     case "conversations.info":
       return { method, args: { channel: await member() } };

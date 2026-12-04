@@ -6,14 +6,18 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   REFUSED_EXIT_CODE,
+  clearPairing,
   clearRefusal,
   formatWait,
+  markPairing,
   pairCodeEndsRun,
+  pairingInProgress,
   pendingWait,
   readRefusal,
   recordRefusal,
   refusalExit,
   refusalWaitMs,
+  waitOutPairing,
   waitOutRefusal,
 } from "../src/worker/refusal.ts";
 
@@ -36,7 +40,7 @@ describe("refusals", () => {
     const now = 1_000_000_000_000;
     expect(pendingWait(f, "1.0.0", now)).toBeNull();
     const r = recordRefusal(f, "this worker was unpaired or revoked", true, "1.0.0", now);
-    expect(r).toEqual({ at: now, count: 1, reason: "this worker was unpaired or revoked", pairAgain: true, version: "1.0.0" });
+    expect(r).toEqual({ at: now, count: 1, reason: "this worker was unpaired or revoked", pairAgain: true, replaced: false, version: "1.0.0" });
     if (process.platform !== "win32") expect(statSync(f).mode & 0o777).toBe(0o600);
     // launchd and systemd restart it 30 s later: it waits the other 4.5 minutes.
     expect(pendingWait(f, "1.0.0", now + 30_000)).toEqual({ ms: 4.5 * MIN, refusal: r });
@@ -124,6 +128,60 @@ describe("refusals", () => {
     expect(second.line).toBe(
       "stopping: this worker is too old for the relay. Exiting with code 3. When the service starts it again, it waits 10 min before reconnecting.",
     );
+  });
+
+  it("a run replaced by another machine twice in a row stays down, so two machines with one key don't take turns for ever", () => {
+    const f = file();
+    const now = 1_000_000_000_000;
+    const why = "another worker connected with the same key";
+    const replaced = (at: number) => refusalExit({ file: f, why, pairAgain: true, replaced: true, pairOnly: false, version: "1.0.0", now: at });
+    // The first time may be this machine reconnecting: the service starts it again, after a wait.
+    const first = replaced(now);
+    expect(first.code).toBe(REFUSED_EXIT_CODE);
+    // `--pair` wouldn't help (it would only knock the other machine off again).
+    expect(first.line).not.toContain("--pair");
+    expect(first.line).toContain("If another machine uses this key, stop the worker on one of them.");
+    // Replaced again after its wait: another machine holds the key. Before: exit 3, and the two took
+    // turns knocking each other off (5, 10, 20, 30, 50, 70 … minutes) with no end.
+    const second = replaced(now + 6 * MIN);
+    expect(second.code).toBe(0);
+    expect(second.line).toBe(
+      "stopping: another worker connected with the same key. It happened twice in a row, so another machine is using this key: this one stays stopped. Stop the worker on one of them, then start this one again if it's the one to keep.",
+    );
+    // A replacement after some other refusal, or a day later, is a first one again.
+    const g = file();
+    recordRefusal(g, "this worker was unpaired or revoked", true, "1.0.0", now);
+    expect(refusalExit({ file: g, why, pairAgain: true, replaced: true, pairOnly: false, version: "1.0.0", now: now + MIN }).code).toBe(REFUSED_EXIT_CODE);
+    expect(refusalExit({ file: g, why, pairAgain: true, replaced: true, pairOnly: false, version: "1.0.0", now: now + 25 * HOUR }).code).toBe(
+      REFUSED_EXIT_CODE,
+    );
+    // Still a pairing refusal for pairCodeEndsRun.
+    expect(pairCodeEndsRun(f, false)).toBe(true);
+  });
+
+  it("a service start waits while --pair runs on this machine, so it doesn't take over the pairing", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "slacko-pairing-"));
+    const f = path.join(dir, "pairing.json");
+    const now = 1_000_000_000_000;
+    expect(pairingInProgress(f, now)).toBe(false);
+    markPairing(f, now);
+    if (process.platform !== "win32") expect(statSync(f).mode & 0o777).toBe(0o600);
+    expect(pairingInProgress(f, now + 14 * MIN)).toBe(true);
+    // A --pair that was killed without cleaning up stops counting after 15 minutes.
+    expect(pairingInProgress(f, now + 16 * MIN)).toBe(false);
+    // Waits in slices until --pair is done (it removes the marker), and says so once.
+    markPairing(f);
+    const told: number[] = [];
+    const started = Date.now();
+    setTimeout(() => clearPairing(f), 60);
+    await waitOutPairing(f, () => told.push(1), 20);
+    expect(told).toHaveLength(1);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(existsSync(f)).toBe(false);
+    // Nothing running: no wait, nothing said.
+    await waitOutPairing(f, () => told.push(2), 20);
+    expect(told).toHaveLength(1);
+    clearPairing(f); // nothing to clear: fine
   });
 
   it("--pair exits with 1 and saves nothing, so a failed pairing never delays the service", () => {

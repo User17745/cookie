@@ -9,6 +9,11 @@
 // refusal more than a day after the last one starts again from 5 minutes, and a new version (an
 // update is how `outdated` is fixed) doesn't wait. Pairing again (`--pair`) clears it, and a waiting
 // worker looks again every 30 s, so it connects soon after.
+//
+// Two exceptions. A run replaced by another connection with the same key twice in a row exits 0
+// and stays stopped: another machine is using the key, and restarting would only knock it off in
+// turn. And while `--pair` runs on this machine (a `pairing.json` marker next to the key), a service
+// start waits for it, so it doesn't connect with the same key and take over the pairing.
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 
 /** The exit code for "the relay refused this worker". Not 0, so services restart it. */
@@ -18,12 +23,19 @@ const MAX_WAIT_MS = 6 * 3600_000;
 /** A refusal this long after the previous one counts as the first again. */
 const FORGET_AFTER_MS = 24 * 3600_000;
 
-/** One saved refusal: when, how many in a row, why, whether pairing again fixes it, and by which version. */
+/** How long a `--pair` marker counts after it was last written (a code lasts 10 minutes). */
+const PAIRING_FRESH_MS = 15 * 60_000;
+
+/**
+ * One saved refusal: when, how many in a row, why, whether pairing again fixes it, whether it was a
+ * replacement by another connection with the same key (4002), and by which version.
+ */
 export interface Refusal {
   at: number;
   count: number;
   reason: string;
   pairAgain: boolean;
+  replaced: boolean;
   version: string;
 }
 
@@ -37,7 +49,7 @@ export function readRefusal(file: string): Refusal | null {
   try {
     const r = JSON.parse(readFileSync(file, "utf8")) as Partial<Refusal>;
     if (typeof r.at !== "number" || typeof r.count !== "number" || typeof r.reason !== "string" || typeof r.version !== "string") return null;
-    return { at: r.at, count: r.count, reason: r.reason, pairAgain: r.pairAgain === true, version: r.version };
+    return { at: r.at, count: r.count, reason: r.reason, pairAgain: r.pairAgain === true, replaced: r.replaced === true, version: r.version };
   } catch {
     return null;
   }
@@ -47,12 +59,17 @@ export function readRefusal(file: string): Refusal | null {
  * Saves a refusal (synchronously: the process exits right after) and returns it. Counts up from the
  * last one when that was by this version and less than a day ago.
  */
-export function recordRefusal(file: string, reason: string, pairAgain: boolean, version: string, now = Date.now()): Refusal {
+export function recordRefusal(file: string, reason: string, pairAgain: boolean, version: string, now = Date.now(), replaced = false): Refusal {
   const last = readRefusal(file);
-  const counts = last && last.version === version && now - last.at < FORGET_AFTER_MS;
-  const refusal: Refusal = { at: now, count: counts ? last.count + 1 : 1, reason, pairAgain, version };
+  const counts = last && inARow(last, version, now);
+  const refusal: Refusal = { at: now, count: counts ? last.count + 1 : 1, reason, pairAgain, replaced, version };
   writeFileSync(file, `${JSON.stringify(refusal)}\n`, { mode: 0o600 });
   return refusal;
+}
+
+/** Whether a new refusal follows `last` in a row: by the same version, less than a day later. */
+function inARow(last: Refusal, version: string, now: number): boolean {
+  return last.version === version && now - last.at < FORGET_AFTER_MS;
 }
 
 /**
@@ -87,25 +104,44 @@ export async function waitOutRefusal(
   }
 }
 
-/** What to do after a refusal, when pairing again is the fix. */
-export function refusedFix(pairAgain: boolean): string {
+/**
+ * What to do after a refusal: pair again, or for a replacement, make sure only one machine uses the
+ * key (`--pair` there would only knock the other machine off again).
+ */
+export function refusedFix(pairAgain: boolean, replaced = false): string {
+  if (replaced) return " If another machine uses this key, stop the worker on one of them.";
   return pairAgain ? " Run `node src/index.ts --pair` to pair again." : "";
 }
 
 /**
  * What a run does once the relay refuses it: the exit code and the line to log. `--pair` exits
  * with 1 and saves nothing (the installer says what to do). A service run saves the refusal, so
- * its next start waits, and exits with REFUSED_EXIT_CODE.
+ * its next start waits, and exits with REFUSED_EXIT_CODE; except that a run `replaced` (4002) right
+ * after being replaced before exits 0, which services leave stopped: another machine has the key.
  */
-export function refusalExit(o: { file: string; why: string; pairAgain: boolean; pairOnly: boolean; version: string; now?: number }): {
+export function refusalExit(o: { file: string; why: string; pairAgain: boolean; replaced?: boolean; pairOnly: boolean; version: string; now?: number }): {
   code: number;
   line: string;
 } {
-  const stopping = `stopping: ${o.why}.${refusedFix(o.pairAgain)}`;
-  if (o.pairOnly) return { code: 1, line: stopping };
+  const replaced = o.replaced === true;
+  if (o.pairOnly) return { code: 1, line: `stopping: ${o.why}.${refusedFix(o.pairAgain, replaced)}` };
+  const now = o.now ?? Date.now();
+  const last = readRefusal(o.file);
+  if (replaced && last?.replaced && inARow(last, o.version, now)) {
+    try {
+      recordRefusal(o.file, o.why, o.pairAgain, o.version, now, true);
+    } catch {
+      // Exiting 0 doesn't depend on it: the service leaves this run stopped either way.
+    }
+    return {
+      code: 0,
+      line: `stopping: ${o.why}. It happened twice in a row, so another machine is using this key: this one stays stopped. Stop the worker on one of them, then start this one again if it's the one to keep.`,
+    };
+  }
+  const stopping = `stopping: ${o.why}.${refusedFix(o.pairAgain, replaced)}`;
   let next: string;
   try {
-    const r = recordRefusal(o.file, o.why, o.pairAgain, o.version, o.now);
+    const r = recordRefusal(o.file, o.why, o.pairAgain, o.version, now, replaced);
     next = `When the service starts it again, it waits ${formatWait(refusalWaitMs(r.count))} before reconnecting.`;
   } catch (err) {
     next = `(Couldn't save the refusal in ${o.file}: ${(err as Error).message}.)`;
@@ -133,4 +169,38 @@ export function formatWait(ms: number): string {
   const mins = Math.max(1, Math.round(ms / 60_000));
   const h = Math.floor(mins / 60);
   return h ? `${h} h${mins % 60 ? ` ${mins % 60} min` : ""}` : `${mins} min`;
+}
+
+/** Marks `--pair` as running on this machine (written again with each new code). Owner-only. */
+export function markPairing(file: string, now = Date.now()): void {
+  writeFileSync(file, `${JSON.stringify({ at: now })}\n`, { mode: 0o600 });
+}
+
+/** Removes the `--pair` marker (when `--pair` ends, however it ends). */
+export function clearPairing(file: string): void {
+  rmSync(file, { force: true });
+}
+
+/** Whether `--pair` is running on this machine: its marker was written in the last 15 minutes. */
+export function pairingInProgress(file: string, now = Date.now()): boolean {
+  try {
+    const at = (JSON.parse(readFileSync(file, "utf8")) as { at?: unknown }).at;
+    return typeof at === "number" && now - at < PAIRING_FRESH_MS && at - now < PAIRING_FRESH_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Waits while `--pair` runs on this machine, looking again every `sliceMs`. A service run that
+ * connected meanwhile with the same, still unpaired key would take over the pairing socket, and
+ * the person's Confirm would pair a machine with no worker connected. `onWait` is told once.
+ */
+export async function waitOutPairing(file: string, onWait: () => void, sliceMs = 30_000, now: () => number = Date.now): Promise<void> {
+  let told = false;
+  while (pairingInProgress(file, now())) {
+    if (!told) onWait();
+    told = true;
+    await new Promise((r) => setTimeout(r, sliceMs));
+  }
 }

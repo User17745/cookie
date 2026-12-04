@@ -237,7 +237,8 @@ interface WaitingEdit {
 
 /**
  * Merges status-line edits. An edit is a status-line edit when it carries the same buttons as the
- * last edit sent to that message: only its text changes (a run's ⏳ timeline, a card's progress).
+ * last edit sent to that message: only its text changes (a run's ⏳ timeline). The relay passes the
+ * buttons only for a run's status line (it has Stop), so other edits, such as cards, go at once.
  * Such an edit waits until 30 s after the last one, and a newer one replaces it, so only the latest
  * text is sent. Anything else goes at once: an edit with no buttons (a finished run's line), one
  * that adds, removes or changes buttons, and the first edit the relay sees for a message. A waiting
@@ -295,7 +296,14 @@ export class StatusEdits {
       room--;
       this.#waiting.delete(key);
       this.#delayed++;
-      sends.push(this.#send(key, last?.widget ?? null, edit.send).catch((err) => this.#onError(key, err)));
+      sends.push(
+        this.#send(key, last?.widget ?? null, edit.send).catch((err) => {
+          // Its worker was told ok long ago: forget the message, so its next edit goes at once and
+          // that answer, ok or not, reaches the worker.
+          this.#last.delete(key);
+          this.#onError(key, err);
+        }),
+      );
     }
     // Kept well past the 30 s gap: a run editing every 30 s or more must still count as a status
     // line (and so keep to the budget), not as a message's first edit.

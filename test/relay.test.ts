@@ -162,6 +162,7 @@ describe("relay", () => {
       db,
       slack,
       botUserId: BOT,
+      botId: "B0BOT01",
       adminId: ADMIN,
       quietMs: 20,
       guideUrl: "https://guide",
@@ -208,6 +209,18 @@ describe("relay", () => {
     clients.push(client);
     client.start();
     return { client, got };
+  }
+
+  /** A raw worker socket, so the address and version headers can be anything. */
+  function rawWorker(key: string, headers: Record<string, string> = {}) {
+    const got = { messages: [] as Array<{ type: string; code?: string }>, closed: null as null | { code: number; reason: string } };
+    const ws = new WebSocket(`${url.replace("http", "ws")}/worker`, {
+      headers: { Authorization: `Bearer ${key}`, [PROTOCOL_HEADER]: String(PROTOCOL.speaks), ...headers },
+    });
+    ws.on("message", (d) => got.messages.push(JSON.parse(String(d))));
+    ws.on("close", (code, reason) => (got.closed = { code, reason: String(reason) }));
+    ws.on("error", () => {});
+    return { ws, got };
   }
 
   const dm = (user: string, channel: string, text: string) => relay.onSlackMessage({ channel, channel_type: "im", user, text, ts: ts() });
@@ -854,6 +867,8 @@ describe("relay", () => {
     it("links a key to the person who DMs its code, and says hello", async () => {
       const w = await pairPriya();
       expect(w.got.hello!.owner).toEqual({ id: PRIYA, name: "Priya" });
+      // Revision 6: the bot's own bot ID, so the worker knows its posts after a restart.
+      expect((w.got.hello as { botId?: string }).botId).toBe("B0BOT01");
       expect(slack.texts().at(-1)).toContain("Paired");
       expect(db.ownerOf((await import("../src/relay/db.ts")).hashKey(KEY_A))).toBe(PRIYA);
     });
@@ -1105,18 +1120,6 @@ describe("relay", () => {
 
     /** DMs the bot sent straight to a person (by their member ID). */
     const dmsTo = (user: string) => slack.texts().filter((_, i) => slack.of("chat.postMessage")[i]!.args.channel === user);
-
-    /** A raw worker socket, so the address and version headers can be anything. */
-    function rawWorker(key: string, headers: Record<string, string> = {}) {
-      const got = { messages: [] as Array<{ type: string; code?: string }>, closed: null as null | { code: number; reason: string } };
-      const ws = new WebSocket(`${url.replace("http", "ws")}/worker`, {
-        headers: { Authorization: `Bearer ${key}`, [PROTOCOL_HEADER]: String(PROTOCOL.speaks), ...headers },
-      });
-      ws.on("message", (d) => got.messages.push(JSON.parse(String(d))));
-      ws.on("close", (code, reason) => (got.closed = { code, reason: String(reason) }));
-      ws.on("error", () => {});
-      return { ws, got };
-    }
 
     describe("confirming a code", () => {
       it("pairs nothing until Confirm, and shows the machine's address, version and when its code was made", async () => {
@@ -1785,6 +1788,67 @@ describe("relay", () => {
       expect(slack.of("chat.update").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "for Priya (U0000001)" }] });
     });
 
+    it("gives a worker older than revision 6 its own replies back labelled as that worker reads them", async () => {
+      // main's worker (revision 5 and older) knows its last reply only by exactly "<bot> (for <name>)",
+      // with the name its users.info gives: the display name first. Its matcher, as it was:
+      const mainBotAuthor = (m: { blocks?: Array<{ type?: string; elements?: Array<{ text?: string }> }> }, botName: string) => {
+        const footer = m.blocks
+          ?.filter((b) => b.type === "context")
+          .flatMap((b) => b.elements ?? [])
+          .map((e) => e.text ?? "")
+          .at(-1);
+        const owner = footer?.match(/(?:^|· )for ([^·]+)$/)?.[1]?.trim();
+        return owner ? `${botName} (for ${owner})` : botName;
+      };
+      const T = "1700000000.000001";
+      slack.displayNames[PRIYA] = "Pri";
+      const first = await pairPriya();
+      const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "done", footer: "claude-opus-5-5" })) as {
+        ts: string;
+      };
+      const mineBlocks = slack.of("chat.postMessage").at(-1)!.args.blocks;
+      const { ts: theirs } = (await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "mine" })) as { ts: string };
+      const theirBlocks = slack.of("chat.postMessage").at(-1)!.args.blocks;
+      slack.history = [
+        { ts: T, user: PRIYA, text: "make it bigger" },
+        { ts: mine, user: BOT, bot_id: "B0BOT01", text: "done", blocks: mineBlocks },
+        { ts: theirs, user: BOT, bot_id: "B0BOT01", text: "mine", blocks: theirBlocks },
+        // Anyone's webhook can write a footer: only posts the relay recorded are touched.
+        {
+          ts: "1700000000.000009",
+          bot_id: "B0HOOK1",
+          text: "hook",
+          blocks: [{ type: "context", elements: [{ type: "mrkdwn", text: `for Fake (${PRIYA})` }] }],
+        },
+      ];
+      first.client.stop();
+      // An old worker: revision 5 in its header.
+      const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: "5" });
+      await waitFor(() => old.got.messages.some((m) => m.type === "hello"));
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> again`, ts: ts(), thread_ts: T });
+      await waitFor(() => old.got.messages.some((m) => m.type === "request"));
+      old.ws.send(JSON.stringify({ type: "call", id: "c1", method: "conversations.replies", args: { channel: CHAN, ts: T } }));
+      await waitFor(() => old.got.messages.some((m) => m.type === "result"));
+      const res = old.got.messages.find((m) => m.type === "result") as unknown as { ok: boolean; data: { messages: Array<{ blocks?: any }> } };
+      expect(res.ok).toBe(true);
+      const who = res.data.messages.map((m) => mainBotAuthor(m, "Cookie"));
+      // Before: "Cookie (for Priya (U0000001))", which main's worker never takes for its own.
+      expect(who[1]).toBe("Cookie (for Pri)");
+      expect(res.data.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5 · for Pri");
+      expect(who[2]).toBe("Cookie (for Bhanu)");
+      expect(who[3]).toBe(`Cookie (for Fake (${PRIYA}))`);
+      // What Slack shows, and what a current worker reads, is unchanged.
+      expect(mineBlocks.at(-1).elements[0].text).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      old.ws.close();
+      await waitFor(() => old.got.closed);
+      const now6 = connect(KEY_A);
+      await waitFor(() => now6.got.hello);
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> and again`, ts: ts(), thread_ts: T });
+      await waitFor(() => now6.got.requests.length === 1);
+      const fresh = (await now6.client.call("conversations.replies", { channel: CHAN, ts: T })) as { messages: Array<{ blocks?: any }> };
+      expect(fresh.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5 · for Priya (U0000001)");
+    });
+
     /** The footer line on the last message posted. */
     const lastFooter = () => slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1).elements[0].text as string;
 
@@ -1919,6 +1983,20 @@ describe("relay", () => {
       await relay.sweep();
       expect(slack.texts("chat.update").at(-1)).toBe("Done in 3 min.");
       expect(relay.quotaView().edits).toMatchObject({ waiting: 0, saved: 1 });
+    });
+
+    it("sends a card's edits (buttons with no Stop) at once, so a failed one reaches the worker", async () => {
+      const card = { buttons: [{ action: "gh_pause", label: "Pause", ref: "gh:1" }] };
+      const { ts: posted } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "PR #1: open", widget: card })) as { ts: string };
+      await update(posted, "PR #1: checks running", card);
+      // Before: kept for 30 s and answered ok, so the worker recorded the card as current.
+      await update(posted, "PR #1: checks passed", card);
+      expect(slack.texts("chat.update")).toEqual(["PR #1: checks running", "PR #1: checks passed"]);
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "chat.update" ? Promise.reject(Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } })) : realCall(method, args);
+      await expect(update(posted, "PR #1: approved", card)).rejects.toThrow("ratelimited");
+      expect(relay.quotaView().edits).toMatchObject({ waiting: 0, saved: 0, delayed: 0 });
     });
 
     it("sends an edit that changes the buttons at once", async () => {
@@ -2267,7 +2345,7 @@ describe("relay", () => {
       expect(slack.uploads.at(-1)!.title).toBe(`${"x".repeat(190)} [email]`);
     });
 
-    it("masks the contents of text uploads, by extension or content type", async () => {
+    it("masks the contents of text uploads", async () => {
       await pairPriya();
       const csv = "name,email,phone\nJane,jane@acme.com,(415) 555-0100\n";
       await upload({ filename: "contacts.csv" }, Buffer.from(csv));
@@ -2276,12 +2354,21 @@ describe("relay", () => {
         await upload({ filename: `out.${ext}` }, Buffer.from("mail jane@acme.com"));
         expect(slack.uploads.at(-1)!.file.toString()).toBe("mail [email]");
       }
-      // No extension, but a text content type.
-      await upload({ filename: "notes" }, Buffer.from("ring +1 415 555 0100"), "text/plain; charset=utf-8");
+      // No extension, sent as the worker sends every upload.
+      await upload({ filename: "notes" }, Buffer.from("ring +1 415 555 0100"));
       expect(slack.uploads.at(-1)!.file.toString()).toBe("ring [phone]");
       // A long name cut to 120 characters is still known by its full name to be a CSV.
       await upload({ filename: `${"r".repeat(130)}.csv` }, Buffer.from("jane@acme.com"));
       expect(slack.uploads.at(-1)!.file.toString()).toBe("[email]");
+    });
+
+    it("masks any upload whose contents are UTF-8 text, whatever its name (the worker always sends octet-stream)", async () => {
+      await pairPriya();
+      // Before: only a listed extension or a text content type was masked, so a rename skipped it.
+      for (const filename of ["dump", "x.sql", "data.jsonl", "contacts.vcf", "people.env", "notes.ts", "change.patch", "Dockerfile"]) {
+        await upload({ filename }, Buffer.from("Jane <jane@acme.com>, +1 415 555 0100\n"));
+        expect(slack.uploads.at(-1)!.file.toString()).toBe("Jane <[email]>, [phone]\n");
+      }
     });
 
     it("leaves binary uploads and text that isn't UTF-8 exactly as they are", async () => {
@@ -2289,12 +2376,17 @@ describe("relay", () => {
       const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from("jane@acme.com")]);
       await upload({ filename: "shot.png" }, png, "image/png");
       expect(Buffer.compare(slack.uploads.at(-1)!.file, png)).toBe(0);
-      const pdf = Buffer.from("%PDF-1.7 jane@acme.com");
+      // A real PDF has binary bytes (its second line says so, and streams are compressed).
+      const pdf = Buffer.concat([Buffer.from("%PDF-1.7\n%"), Buffer.from([0xe2, 0xe3, 0xcf, 0xd3]), Buffer.from("\njane@acme.com")]);
       await upload({ filename: "report.pdf" }, pdf);
       expect(Buffer.compare(slack.uploads.at(-1)!.file, pdf)).toBe(0);
       const latin1 = Buffer.concat([Buffer.from("caf"), Buffer.from([0xe9]), Buffer.from(" jane@acme.com")]);
       await upload({ filename: "old.txt" }, latin1);
       expect(Buffer.compare(slack.uploads.at(-1)!.file, latin1)).toBe(0);
+      // Valid UTF-8 with NUL bytes is a binary format (a database, an archive), not text.
+      const db = Buffer.concat([Buffer.from("SQLite format 3"), Buffer.from([0]), Buffer.from("jane@acme.com")]);
+      await upload({ filename: "app.db" }, db);
+      expect(Buffer.compare(slack.uploads.at(-1)!.file, db)).toBe(0);
     });
 
     it("masks text files and snippets on the way to a worker, and leaves images alone", async () => {
@@ -2633,6 +2725,23 @@ describe("relay", () => {
       expect(results.filter((r) => r === "read_limit")).toHaveLength(7);
     });
 
+    it("a read asking for limit 0 reserves the full page, so it can't slip past the cap", async () => {
+      await asked({ thread: THREAD });
+      const realCall = slack.call.bind(slack);
+      // Slack may treat 0 as "its default page".
+      slack.call = async (method, args) => {
+        if (method !== "conversations.replies") return realCall(method, args);
+        slack.calls.push({ method, args });
+        return { ok: true, messages: Array.from({ length: 200 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) };
+      };
+      // Before: limit 0 reserved nothing, so all of these passed the cap check.
+      const results = await Promise.all(
+        Array.from({ length: 20 }, () => code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, limit: 0 }))),
+      );
+      expect(results.filter((r) => r === "ok")).toHaveLength(12);
+      expect(slack.of("conversations.replies").map((c) => c.args.limit)).toEqual(Array(12).fill(200));
+    });
+
     it("a DM, and a follow-up under a top-level message, read as before", async () => {
       const { w, msg, adapter } = await asked();
       expect((await adapter.conversation(CHAN, msg.ts, msg.ts, { botName: "Cookie", botUserId: BOT })).history).toBeUndefined();
@@ -2832,6 +2941,25 @@ describe("relay", () => {
       // An hour on, the refusals have aged out and the bucket is full.
       now += 3600_000;
       expect(relay.rateStats()).toContainEqual({ owner: PRIYA, family: "post", tokens: capacity, capacity, refusedLastHour: 0 });
+    });
+
+    it("still deletes a finished run's status line when the post budget is spent", async () => {
+      const code = (p: Promise<unknown>) =>
+        p.then(
+          () => "ok",
+          (err) => slackErrorCode(err) ?? (err as Error).message,
+        );
+      db.allow(PRIYA);
+      const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
+      const { ts: line } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working", widget: stop })) as { ts: string };
+      // The reply's parts take the last tokens, right before the line is removed.
+      for (let i = 1; i < DEFAULT_BUDGETS.post.capacity; i++) await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: `part ${i}` });
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "one more" }))).toBe("ratelimited");
+      // Before: refused too, and the line kept saying it was working, with its Stop button.
+      await expect(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: line })).resolves.toBeTruthy();
+      expect(slack.of("chat.delete").at(-1)!.args).toEqual({ channel: CHAN, ts: line });
+      // Only the owner's own posts: anything else is still refused.
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: "1700000000.000009" }))).toBe("not_your_message");
     });
 
     it("shows each person's refused calls on the admin page's Slack quota, by person across kinds of call", async () => {

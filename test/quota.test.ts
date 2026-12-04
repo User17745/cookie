@@ -138,6 +138,18 @@ describe("StatusEdits", () => {
     expect(errors).toEqual(["C1:1"]);
     await expect(edits.submit("C1:1", "U1", null, async () => "final")).resolves.toBe("final");
   });
+
+  it("after a failed merged send, the next edit to that message goes at once and its answer reaches the worker", async () => {
+    let now = 1_000_000;
+    const edits = new StatusEdits({ now: () => now, updatesLastMinute: () => 0, onError: () => {} });
+    await edits.submit("C1:1", "U1", "w", async () => "ok");
+    await edits.submit("C1:1", "U1", "w", async () => Promise.reject(new Error("ratelimited")));
+    now += 30_000;
+    await edits.flush();
+    now += 1_000;
+    // Before: kept another 30 s and answered ok, though the last text never showed.
+    await expect(edits.submit("C1:1", "U1", "w", async () => "sent")).resolves.toBe("sent");
+  });
 });
 
 describe("logRateLimits with a scope (the relay's two clients)", () => {

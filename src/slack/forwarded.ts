@@ -3,7 +3,7 @@
 // They're other people's words the owner brought in: the prompt shows them, credited and quoted, in
 // a section of their own, apart from the owner's request (see "What the agent receives" in
 // docs/RELAY.md).
-import { oneLine, quote } from "../agent/prompt.ts";
+import { flatLine, oneLine, quote } from "../agent/prompt.ts";
 
 export interface SlackFileRef {
   id: string;
@@ -82,9 +82,10 @@ export function parseMessageLinks(text: string): MessageLink[] {
 
 /**
  * Formats a linked (or forwarded) message: a one-line credit, then its text quoted with "> " on
- * every line, so nothing in it can start a line of the prompt.
+ * every line, so nothing in it can start a line of the prompt. `who` is already clipped where it was
+ * built ("<name> (<member ID>)"), so it's only flattened here: cutting it again could drop the ID.
  */
 export function formatLinked(who: string, text: string, fileCount: number, label = "Linked message"): string {
   const fileNote = fileCount ? [`> [${fileCount} attached file${fileCount > 1 ? "s" : ""}]`] : [];
-  return [`${label} from ${oneLine(who)}:`, ...quote(text), ...fileNote].join("\n");
+  return [`${label} from ${flatLine(who)}:`, ...quote(text), ...fileNote].join("\n");
 }

@@ -40,7 +40,17 @@ import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
 import { otherWork, plainHome } from "./worker/home.ts";
 import { SKILLS_CHECK_MS, SkillsUpdater, skillsAutoUpdateOn } from "./worker/skills-update.ts";
 import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
-import { clearRefusal, formatWait, pairCodeEndsRun, refusalExit, refusedFix, waitOutRefusal } from "./worker/refusal.ts";
+import {
+  clearPairing,
+  clearRefusal,
+  formatWait,
+  markPairing,
+  pairCodeEndsRun,
+  refusalExit,
+  refusedFix,
+  waitOutPairing,
+  waitOutRefusal,
+} from "./worker/refusal.ts";
 import { VERSION } from "./version.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -292,12 +302,21 @@ async function runRelayMode(cfg: Config): Promise<void> {
   // The last time the relay refused this worker (src/worker/refusal.ts). The service restarts a
   // refused worker within a minute, so a run started soon after waits before connecting again.
   const refusedFile = path.join(path.dirname(cfg.keyFile), "refused.json");
-  if (!pairOnly)
+  // `--pair` running on this machine (src/worker/refusal.ts): a service start waits for it, so it
+  // doesn't connect with the same key and take the pairing over.
+  const pairingFile = path.join(path.dirname(cfg.keyFile), "pairing.json");
+  if (pairOnly) {
+    markPairing(pairingFile);
+    // However --pair ends (paired, failed, Ctrl-C), the service stops waiting for it.
+    process.on("exit", () => clearPairing(pairingFile));
+  } else {
     await waitOutRefusal(refusedFile, VERSION, (w) =>
       log(
-        `waiting ${formatWait(w.ms)} before connecting: the relay refused this worker ${formatWait(Date.now() - w.refusal.at)} ago (${w.refusal.reason}).${refusedFix(w.refusal.pairAgain)}`,
+        `waiting ${formatWait(w.ms)} before connecting: the relay refused this worker ${formatWait(Date.now() - w.refusal.at)} ago (${w.refusal.reason}).${refusedFix(w.refusal.pairAgain, w.refusal.replaced)}`,
       ),
     );
+    await waitOutPairing(pairingFile, () => log("waiting before connecting: `--pair` is running on this machine"));
+  }
   const jiraOn = pairOnly ? { profiles: [], found: [] } : await watchedJiraProfiles(cfg);
   let identity = { botUserId: "", ownerId: "" };
   let parts: ReturnType<typeof buildWorker> | null = null;
@@ -319,9 +338,9 @@ async function runRelayMode(cfg: Config): Promise<void> {
    * service run also saves the refusal and exits with REFUSED_EXIT_CODE, so the service starts it
    * again and that run waits first; `--pair` exits with 1 and saves nothing.
    */
-  const refused = (why: string, pairAgain: boolean) => {
+  const refused = (why: string, pairAgain: boolean, replaced = false) => {
     if (stopping) return;
-    const { code, line } = refusalExit({ file: refusedFile, why, pairAgain, pairOnly, version: VERSION });
+    const { code, line } = refusalExit({ file: refusedFile, why, pairAgain, replaced, pairOnly, version: VERSION });
     console.error(`${brand.tag} ${line}`);
     // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
     // (saved) before the process ends.
@@ -344,6 +363,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
         client.stop();
         return refused("this machine isn't paired any more (the relay offered a new pairing code)", true);
       }
+      // Each new code keeps the marker fresh, so a long --pair isn't mistaken for a dead one.
+      if (pairOnly) markPairing(pairingFile);
       const mins = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
       // The relay knows the app's real handle; BOT_HANDLE here still wins.
       if (botHandle && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = botHandle;
@@ -363,6 +384,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
       // Every hello, not only the first: the relay may have been updated while the worker ran.
       relayProtocol = hello.protocol;
       reported = "";
+      // This bot's posts are known as its own from the start, not only once it has posted (revision 6).
+      parts?.slack.knowOwnBot(hello.botId);
       if (started) {
         // The relay may have put a status line on hold while this worker was away: write them again.
         parts?.store.forgetStatusText();
@@ -373,6 +396,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       if (relayProtocol < PROTOCOL.speaks)
         log(`the relay speaks protocol ${relayProtocol} (this worker ${PROTOCOL.speaks}): newer buttons are left off until it's updated`);
       parts = buildWorker(cfg, client, () => identity, jiraOn, !!hello.features.secretForm, widgetsOn, relayProtocol);
+      parts.slack.knowOwnBot(hello.botId);
       await parts.supervisor.recover();
       startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
@@ -433,6 +457,8 @@ async function runStandalone(cfg: Config): Promise<void> {
   if (auth.user && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = auth.user;
   // Buttons, forms and the Home tab come from the relay; a standalone worker uses typed replies.
   const { store, slack, supervisor, worker, github, jira } = buildWorker(cfg, transport, () => identity, await watchedJiraProfiles(cfg));
+  // Its posts under the custom name can come back with only a bot_id: known as its own from the start.
+  slack.knowOwnBot(auth.bot_id);
 
   // Channels where the owner is the only human count as DMs. "Solo" is re-checked after a minute,
   // "not solo" after 10, and a join or leave clears it at once (as the relay does).

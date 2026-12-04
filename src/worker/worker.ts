@@ -228,6 +228,11 @@ export class Worker {
     // One message of the owner's own and nothing linked: it may be a command (`stop`, `retry`,
     // `usage`, a Jira or GitHub word). Words in a linked message never are.
     const word = texts.length === 1 && !linked.length ? texts[0]! : null;
+    // A Jira command that takes words after it (`take BUG-1 …`, `send back: …`) is still one with a
+    // link or forward: it's read from the owner's own words, and what they linked is added after
+    // them, as the note or the reason. A one-word command (`approve`, `test`) with something linked
+    // isn't one, as before.
+    const jiraWord = texts.length === 1 ? [texts[0]!, ...linked].join("\n\n") : null;
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
     const inbox = (suffix = "") =>
       path.join(workspaceData(this.#d.workspace), "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
@@ -237,9 +242,11 @@ export class Worker {
     const missed: MissedFile[] = [];
     // Files from linked or forwarded messages keep who posted them, so the prompt lists them apart.
     const attachments = await slack.downloadFiles([...expanded.flatMap((e) => e.files), ...expanded.flatMap((e) => e.linkedFiles)], inbox(), undefined, missed);
-    // Said in the prompt (PromptContext.missed), not added to the owner's words, which Jira and
-    // GitHub copy onward.
-    const missedText = missed.length ? missedList(missed) : undefined;
+    // Only the owner's own (no `from`): the prompt says these in the owner's voice ("files I
+    // attached"), so a teammate's file name mustn't be among them. Said in the prompt
+    // (PromptContext.missed), not added to the owner's words, which Jira and GitHub copy onward.
+    const ownMissed = missed.filter((m) => !m.from);
+    const missedText = ownMissed.length ? missedList(ownMissed) : undefined;
     if (missedText) {
       const list = missedText;
       await slack
@@ -267,8 +274,8 @@ export class Worker {
     }
 
     // `approve`, `send back` or `test` in a Jira job's thread.
-    if (existing?.jiraKey && this.#d.jira && word !== null) {
-      const done = await this.#d.jira.slackCommand(existing, word);
+    if (existing?.jiraKey && this.#d.jira && jiraWord !== null) {
+      const done = await this.#d.jira.slackCommand(existing, jiraWord);
       if (done === "done") await slack.react(last.channel, last.ts, "white_check_mark");
       if (done) return;
     }
@@ -305,7 +312,7 @@ export class Worker {
     const threadTs = inThread ? anchor : last.ts;
 
     // `take BUG-123` / `test BUG-123`: a Jira job, worked on in the owner's DM.
-    if (this.#d.jira && word !== null && (await this.#d.jira.startFromSlack(word, { channel: first.channel, threadTs }))) return;
+    if (this.#d.jira && jiraWord !== null && (await this.#d.jira.startFromSlack(jiraWord, { channel: first.channel, threadTs }))) return;
 
     // "Are you on it?" at the top level while their work is running: answer with progress
     // instead of starting a new request.

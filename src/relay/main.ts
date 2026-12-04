@@ -117,6 +117,7 @@ async function start(): Promise<void> {
     build: { version: VERSION, commit },
     db,
     botUserId: auth.user_id ?? "",
+    botId: auth.bot_id ?? undefined,
     teamId: auth.team_id ?? undefined,
     allowExternal: allowExternal(),
     adminId,

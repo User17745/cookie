@@ -10,7 +10,7 @@ import { type RelayDb, securityLine, hashKey, INVITE_TTL_MS } from "./db.ts";
 import { PolicyError, sharedOutside, vetCall, type ReadGrant } from "./policy.ts";
 import { CallBudget, type BucketSpec, type BucketStats, type CallFamily } from "./budget.ts";
 import { parseMessageLinks } from "../slack/forwarded.ts";
-import { isTextFile, redactDeep, redactFileBody, redactFileName, redactText, slimUser } from "./redact.ts";
+import { isTextFile, redactDeep, redactFileBody, redactFileName, redactText, redactUploadBody, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
@@ -21,6 +21,7 @@ import {
   pickMessage,
   PROTOCOL,
   PROTOCOL_HEADER,
+  REVISION,
   VERSION_HEADER,
   INVITE_HEADER,
   type RelayToWorker,
@@ -50,6 +51,8 @@ export interface RelayOptions {
   db: RelayDb;
   slack: RelaySlack;
   botUserId: string;
+  /** This bot's bot ID (auth.test's bot_id), told to workers in hello so they know their own posts. */
+  botId?: string;
   /** Always allowed; named in "ask … to add you". */
   adminId: string;
   /** Base wait for a person's next message (adapted per message; see quietWindowFor). */
@@ -202,6 +205,8 @@ interface Conn {
   publicKey?: string;
   /** Why the relay is closing this connection, when it's the relay's doing (for the roster). */
   closeWhy?: string;
+  /** The protocol revision the worker speaks (its header), so what's new is only sent to workers that read it. */
+  protocol: number;
 }
 
 /** What a worker said about itself when it connected (headers), for the admin's roster. */
@@ -265,6 +270,12 @@ function cleanFooter(footer: string): string {
   return out;
 }
 
+/** Whether a worker's widget has a run's Stop button: only a run's status line does. */
+function hasStopButton(widget: unknown): boolean {
+  const buttons = (widget as { buttons?: unknown } | undefined)?.buttons;
+  return Array.isArray(buttons) && buttons.some((b) => (b as { action?: unknown } | null)?.action === "run_stop");
+}
+
 /** A private value a worker asked its owner for. Holds no value: only where the ask is. */
 interface SecretAsk {
   owner: string;
@@ -314,8 +325,8 @@ interface HeldGrant {
 }
 
 export class Relay {
-  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs" | "teamId" | "budgets">> &
-    Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs" | "teamId" | "budgets">;
+  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs" | "teamId" | "budgets" | "botId">> &
+    Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs" | "teamId" | "budgets" | "botId">;
   readonly #wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   /** Live worker connections, by owner's Slack ID. */
   readonly #conns = new Map<string, Conn>();
@@ -336,7 +347,8 @@ export class Relay {
   readonly #solo = new Map<string, { value: boolean; at: number }>();
   readonly #isBot = new Map<string, boolean>();
   /** People's real names from users.info, and when each was read (see #name). */
-  readonly #names = new Map<string, { name: string; at: number }>();
+  /** Per person: their real name (for labels), the name as relays before revision 6 labelled with (`shown`), and when it was read. */
+  readonly #names = new Map<string, { name: string; shown: string; at: number }>();
   /** The last labelled message per thread (`${channel}:${thread_ts}`): whose it was, and when. */
   readonly #lastLabel = new Map<string, { owner: string; at: number }>();
   /** "Not set up" / "offline" notices already sent today: `${user}:${kind}:${day}`. */
@@ -683,11 +695,12 @@ export class Relay {
     if (ws.readyState !== WebSocket.OPEN) return;
     // One live connection per key: a second one replaces the first.
     const old = this.#conns.get(owner);
-    const conn: Conn = { ws, keyHash, owner, ip: peer?.ip ?? "unknown", alive: true, unacked: new Map() };
+    const conn: Conn = { ws, keyHash, owner, ip: peer?.ip ?? "unknown", alive: true, unacked: new Map(), protocol: peer?.protocol ?? 1 };
     this.#send(ws, {
       type: "hello",
       botUserId: this.#o.botUserId,
       botHandle: brand.handle,
+      ...(this.#o.botId ? { botId: this.#o.botId } : {}),
       owner: { id: owner, name },
       features: { secretForm: !!this.#o.secretForm, widgets: !!this.#o.widgets },
       protocol: PROTOCOL.speaks,
@@ -814,8 +827,10 @@ export class Relay {
   /** Checks a worker's call against its owner, then makes it. Public for tests. */
   async callFor(owner: string, method: string, args: unknown): Promise<unknown> {
     this.#quota.calledFor(owner);
-    // Over budget: refused as Slack would, so the worker tries again later (see budget.ts).
-    if (!this.#budget.take(owner, method)) throw new PolicyError("ratelimited");
+    // Over budget: refused as Slack would, so the worker tries again later (see budget.ts). A delete
+    // isn't charged: it can only remove a message the owner's worker posted (vetCall checks), so it
+    // was paid for then, and a finished run's status line must go even after a reply spent the budget.
+    if (method !== "chat.delete" && !this.#budget.take(owner, method)) throw new PolicyError("ratelimited");
     if (method === "relay.askSecret") return this.#askSecret(owner, args);
     if (method === "relay.publishHome") return this.#publishHome(owner, args);
     if (method === "relay.watchLinks") return this.#watchLinks(owner, args);
@@ -830,12 +845,14 @@ export class Relay {
       isExternal: (channel) => this.#isExternal(channel),
     });
     if (vetted.method === "chat.update") {
-      // A status-line edit (same buttons as the last one, new text) may wait and be merged into the
-      // next one; anything else goes at once (see StatusEdits). A kept edit is answered with ok at
-      // once: the worker's call doesn't wait 30 s, and its text will be shown, or replaced by a newer one.
+      // A run's status-line edit (same buttons as the last one, Stop among them, new text) may wait
+      // and be merged into the next one; anything else goes at once (see StatusEdits). A kept edit
+      // is answered with ok at once: the worker's call doesn't wait 30 s, and its text will be
+      // shown, or replaced by a newer one. Cards (Jira, GitHub) are never kept: their workers record
+      // a card as current once the edit succeeds, so a failed send has to reach them.
       const { widget } = vetted.args;
       const key = `${vetted.args.channel}:${vetted.args.ts}`;
-      const res = await this.#edits.submit(key, owner, widget ? JSON.stringify(widget) : null, () => this.#postFor(owner, vetted));
+      const res = await this.#edits.submit(key, owner, hasStopButton(widget) ? JSON.stringify(widget) : null, () => this.#postFor(owner, vetted));
       return res ?? { ok: true, channel: vetted.args.channel, ts: vetted.args.ts };
     }
     if (vetted.method === "chat.postMessage") return this.#postFor(owner, vetted);
@@ -855,7 +872,10 @@ export class Relay {
     }
     // What a worker reads from Slack has personal details masked; profiles are cut to name and bot flag.
     if (vetted.method === "users.info") return slimUser(res);
-    return redactDeep(res);
+    const out = redactDeep(res);
+    if (vetted.method === "conversations.history" || vetted.method === "conversations.replies")
+      await this.#labelForOldWorker(owner, String(vetted.args.channel), out);
+    return out;
   }
 
   /**
@@ -1090,7 +1110,8 @@ export class Relay {
       const res = await this.#o.slack.call("users.info", { user });
       const u = res?.user;
       const name = plainName(u?.profile?.real_name || u?.real_name || u?.name || "") || user;
-      this.#names.set(user, { name, at: this.#o.now() });
+      const shown = u?.profile?.display_name || u?.profile?.real_name || u?.name || user;
+      this.#names.set(user, { name, shown, at: this.#o.now() });
       return name;
     } catch {
       return hit?.name ?? user;
@@ -1100,6 +1121,33 @@ export class Relay {
   /** "for <real name> (<member ID>)": the label on everything a worker posts outside its owner's DM. */
   async #label(user: string): Promise<string> {
     return relayLines.forOwner(await this.#name(user), user);
+  }
+
+  /**
+   * For a worker older than revision 6, puts the label on worker posts in a conversation it read
+   * back the way relays before it wrote it: "for <display name>", as that worker's users.info gives
+   * it. Such a worker finds its own last reply only by that exact label; with the new one it would
+   * take a whole thread, its own replies included, for "what others posted since". Only posts the
+   * relay recorded as a worker's are changed (anyone's webhook can write a footer); what Slack shows
+   * stays as it is. `res` is the result about to go to the worker, changed in place.
+   */
+  async #labelForOldWorker(owner: string, channel: string, res: unknown): Promise<void> {
+    const conn = this.#conns.get(owner);
+    const messages = (res as { messages?: unknown } | null)?.messages;
+    if (!conn || conn.protocol >= REVISION.ownerIdLabel || !Array.isArray(messages)) return;
+    for (const m of messages as Array<{ ts?: unknown; blocks?: unknown }>) {
+      if (typeof m?.ts !== "string" || !Array.isArray(m.blocks)) continue;
+      const poster = this.#o.db.postOwner(channel, m.ts);
+      // The footer an older worker reads: the last element of the last context block.
+      const footer = (m.blocks as Array<{ type?: string; elements?: Array<{ text?: unknown }> }>)
+        .filter((b) => b?.type === "context")
+        .at(-1)
+        ?.elements?.at(-1);
+      if (!poster || typeof footer?.text !== "string" || !footer.text.endsWith(` (${poster})`)) continue;
+      await this.#name(poster);
+      const shown = this.#names.get(poster)?.shown ?? poster;
+      footer.text = footer.text.replace(/(^|· )for [^·]*$/, (_m, lead: string) => `${lead}for ${shown}`);
+    }
   }
 
   // ---- Slack events -----------------------------------------------------------------------------
@@ -1976,17 +2024,17 @@ export class Relay {
       chunks.push(chunk as Buffer);
     }
     // Personal details are masked on the way out, as in chat.postMessage: in the file's name and
-    // title always, and in its contents when it's a text file (by extension or content type).
+    // title always, and in its contents when they're text (see redactUploadBody), whatever the
+    // file is called: the name is the worker's choice, so it can't decide whether masking runs.
     // Masked before anything is cut or cleaned up: cleaning turns an "@" into "_" and would hide an
-    // address, and cutting could leave half of one. Whether it's text is read from the full name.
+    // address, and cutting could leave half of one.
     const asked = url.searchParams.get("filename") ?? "file";
     const filename =
       redactFileName(asked)
         .replace(/[^\w.\- [\]]+/g, "_")
         .slice(0, 120) || "file";
     const title = defuseBroadcasts(redactText(url.searchParams.get("title") ?? filename)).slice(0, 200);
-    const raw = Buffer.concat(chunks);
-    const file = isTextFile({ name: asked, mimetype: req.headers["content-type"] }) ? redactFileBody(raw) : raw;
+    const file = redactUploadBody(Buffer.concat(chunks));
     // Files carry the owner's name too, unless the message right above them already does: the
     // owner's own labelled reply or file, posted moments ago in this thread with nobody's message
     // in between (a person's message clears it: see #forgetLabelAbove).

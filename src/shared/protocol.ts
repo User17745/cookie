@@ -43,7 +43,16 @@ export type RelayToWorker =
   | { type: "pairCode"; code: string; expiresAt: number; botHandle?: string }
   /** botHandle: the Slack app's bot username (what people type after @), so the worker's messages name it right. */
   /** protocol: the relay's `speaks` revision (absent from relays before revisions). */
-  | { type: "hello"; botUserId: string; botHandle?: string; owner: { id: string; name: string }; features?: RelayFeatures; protocol?: number }
+  | {
+      type: "hello";
+      botUserId: string;
+      botHandle?: string;
+      /** The bot's bot ID (revision 6): its posts under a custom name can come back without `user`. */
+      botId?: string;
+      owner: { id: string; name: string };
+      features?: RelayFeatures;
+      protocol?: number;
+    }
   /** A private value the owner typed into the bot's Slack form, sealed to this worker's key. */
   | { type: "secret"; id: string; requestId: string; label: string; sealed: Sealed }
   | ({ type: "request" } & WorkerRequest)
@@ -138,7 +147,7 @@ export interface RelayFeatures {
  * peer may speak and still work with this code. Bump `speaks` when a message is added or changed;
  * raise `accepts` only when support for older peers is dropped.
  */
-export const PROTOCOL = { speaks: 5, accepts: 1 } as const;
+export const PROTOCOL = { speaks: 6, accepts: 1 } as const;
 
 /**
  * What each revision added, for a worker deciding what an older relay can take:
@@ -148,8 +157,14 @@ export const PROTOCOL = { speaks: 5, accepts: 1 } as const;
  *    can mark a status line on hold when the worker goes offline). An older relay ignores it.
  * 5: the `skills_install` widget action, the Install update button on a new team skills release.
  *    On an older relay (which would refuse the post) the DM says which command installs it instead.
+ * 6: the relay labels posts "for <real name> (<member ID>)" and says its bot ID (`botId`) in hello.
+ *    A worker on 5 or older finds its own replies by "for <display name>", so in the conversations
+ *    it reads, the relay puts that older label back on its posts. An older relay sends no `botId`.
  */
-export const REVISION = { retryButton: 2, answerForm: 3, runReports: 4, skillsButton: 5 } as const;
+export const REVISION = { retryButton: 2, answerForm: 3, runReports: 4, skillsButton: 5, ownerIdLabel: 6 } as const;
+
+/** A Slack bot ID ("B…"), as hello's `botId` carries it. */
+export const BOT_ID = /^B[A-Z0-9]{6,}$/;
 
 /** The header a worker sends its `speaks` revision in when it connects. */
 export const PROTOCOL_HEADER = "x-relay-protocol";

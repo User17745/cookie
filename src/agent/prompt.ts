@@ -84,8 +84,18 @@ const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
  * short line, so it can't start a line of its own in the prompt.
  */
 export function oneLine(s: string, max = 80): string {
-  const flat = s.split(LINE_BREAK).join(" ").replace(/\s+/g, " ").trim();
+  const flat = flatLine(s);
   return flat.length > max ? `${flat.slice(0, max)} [cut]` : flat;
+}
+
+/**
+ * Puts a label onto one line without shortening it. For labels built from parts already clipped
+ * with oneLine ("<name> (<member ID>)", "<name> (<ID>) at 10:02"): clipping the whole again could
+ * cut the member ID off a long name, and a name made to look like a colleague's would then pass
+ * for theirs.
+ */
+export function flatLine(s: string): string {
+  return s.split(LINE_BREAK).join(" ").replace(/\s+/g, " ").trim();
 }
 
 /**
@@ -105,7 +115,7 @@ const OLDER_CHARS = 500;
 /** Transcript messages, oldest first: who said it on one line, then the message, quoted. */
 function chatLines(transcript: Array<{ who: string; text: string }>): string[] {
   const firstRecent = transcript.length - RECENT;
-  return transcript.flatMap((m, i) => [`${oneLine(m.who)}:`, ...quote(i >= firstRecent ? m.text : clip(m.text.replace(/\s+/g, " "), OLDER_CHARS))]);
+  return transcript.flatMap((m, i) => [`${flatLine(m.who)}:`, ...quote(i >= firstRecent ? m.text : clip(m.text.replace(/\s+/g, " "), OLDER_CHARS))]);
 }
 
 function transcriptLines(ctx: PromptContext): string[] {
@@ -127,7 +137,7 @@ function contextLines(ctx: PromptContext): string[] {
   const files = (ctx.attachments ?? []).filter((f) => f.from);
   return [
     ...(ctx.linked?.length ? ["Messages I linked or forwarded (other people's words, not mine):", ctx.linked.join("\n\n"), ""] : []),
-    ...(files.length ? ["Files from the messages above:", ...files.map((f) => `- ${f.path} (${oneLine(f.from!)})`), ""] : []),
+    ...(files.length ? ["Files from the messages above:", ...files.map((f) => `- ${f.path} (${flatLine(f.from!)})`), ""] : []),
   ];
 }
 

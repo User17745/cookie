@@ -10,6 +10,7 @@ import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
 import { VERSION } from "../version.ts";
 import {
+  BOT_ID,
   CLOSE,
   peerRevision,
   PROTOCOL,
@@ -106,8 +107,18 @@ export interface RelayClientOptions {
   ownerFile?: string;
   /** Pairing on purpose (`--pair`): the hello's owner replaces the saved one instead of being refused. */
   repinOwner?: boolean;
-  /** `protocol`: the relay's revision (1 for relays from before revisions). */
-  onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures; protocol: number }) => void;
+  /**
+   * `protocol`: the relay's revision (1 for relays from before revisions). `botId`: the bot's own
+   * bot ID, from a relay on revision 6 or newer.
+   */
+  onHello: (hello: {
+    botUserId: string;
+    botHandle?: string;
+    botId?: string;
+    owner: { id: string; name: string };
+    features: RelayFeatures;
+    protocol: number;
+  }) => void;
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
   onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
   /** botHandle: the Slack app's bot username, from relays that send it. */
@@ -122,8 +133,11 @@ export interface RelayClientOptions {
   /** The owner opened the bot's Home tab. */
   onHomeOpened?: () => void;
   /** The relay closed for good (key revoked or unpaired); the worker should stop. */
-  /** The relay won't take this worker. `pairAgain`: pairing again would fix it (false for a version mismatch). */
-  onFatal?: (reason: string, pairAgain: boolean) => void;
+  /**
+   * The relay won't take this worker. `pairAgain`: pairing again would fix it (false for a version
+   * mismatch). `replaced`: another connection with the same key took over (4002).
+   */
+  onFatal?: (reason: string, pairAgain: boolean, replaced?: boolean) => void;
   log?: (msg: string) => void;
   /** For tests: how long without any traffic from the relay before reconnecting. */
   deadAfterMs?: number;
@@ -242,7 +256,7 @@ export class RelayClient implements SlackTransport {
               ? `this worker is too old for the relay (${reason.toString() || "protocol too old"}); run the install command again to update it`
               : "another worker connected with the same key";
         this.#o.log(`relay closed the connection: ${why}`);
-        this.#o.onFatal(why, code !== CLOSE.outdated);
+        this.#o.onFatal(why, code !== CLOSE.outdated, code === CLOSE.replaced);
         return;
       }
       const wait = backoffMs(this.#attempt++);
@@ -275,7 +289,15 @@ export class RelayClient implements SlackTransport {
         if (!this.#ownerAllowed(msg.owner)) return;
         this.#ready = true;
         this.#send({ type: "publicKey", key: this.#keys.publicKey });
-        this.#o.onHello({ botUserId: msg.botUserId, botHandle: msg.botHandle, owner: msg.owner, features: msg.features ?? {}, protocol: relaySpeaks });
+        const botId = typeof msg.botId === "string" && BOT_ID.test(msg.botId) ? msg.botId : undefined;
+        this.#o.onHello({
+          botUserId: msg.botUserId,
+          botHandle: msg.botHandle,
+          ...(botId ? { botId } : {}),
+          owner: msg.owner,
+          features: msg.features ?? {},
+          protocol: relaySpeaks,
+        });
         return;
       }
       case "secret":

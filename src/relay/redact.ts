@@ -222,6 +222,16 @@ export function redactFileBody(body: Buffer): Buffer {
 }
 
 /**
+ * Masks an upload's contents when they're text, decided by the bytes alone: valid UTF-8 with no NUL
+ * byte. Anything else (an image, a PDF, an archive, text in another encoding) comes back as it is.
+ * The name and content type a worker sends aren't used: it always sends octet-stream, and a name
+ * like `dump` or `x.sql` would otherwise skip masking.
+ */
+export function redactUploadBody(body: Buffer): Buffer {
+  return body.includes(0) ? body : redactFileBody(body);
+}
+
+/**
  * users.info for a worker: only what it uses (name, bot or not). Profiles carry email addresses
  * and phone numbers, which never leave the relay.
  */

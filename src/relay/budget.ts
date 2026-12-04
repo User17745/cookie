@@ -16,8 +16,9 @@ export interface BucketSpec {
 
 /**
  * The default budgets, sized from what a worker really does:
- * - post: messages, edits, deletes, reactions, private-value asks and the Home tab. About one a
- *   second, with room for a reply split into several parts plus its status edits.
+ * - post: messages, edits, reactions, private-value asks and the Home tab. About one a second,
+ *   with room for a reply split into several parts plus its status edits. Deletes count here but
+ *   the relay doesn't charge them (Relay.callFor): each removes a post that was already charged.
  * - read: channel history and thread replies. A pickup reads one conversation (a thread is up to
  *   five pages) and up to three calls per pasted message link, so the burst covers a busy pickup;
  *   refilled at 12 a minute, well under Slack's own limit for the whole app.
