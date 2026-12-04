@@ -163,6 +163,13 @@ export class RelayDb {
     this.#db.prepare(`UPDATE runs SET heldAt = ? WHERE owner = ? AND id = ?`).run(this.#now(), owner, id);
   }
 
+  /** True when the owner's worker last reported a request still going (queued, running or waiting) in this conversation. */
+  hasLiveRun(owner: string, channel: string): boolean {
+    return !!this.#db
+      .prepare(`SELECT 1 FROM runs WHERE owner = ? AND channel = ? AND status IN ('queued','running','needs_input') LIMIT 1`)
+      .get(owner, channel);
+  }
+
   /** `actor`: who did it ("admin" for the command line, else a Slack ID). */
   allow(user: string, actor?: string): void {
     const added = Number(this.#db.prepare(`INSERT OR IGNORE INTO allowed (user, addedAt) VALUES (?, ?)`).run(user, this.#now()).changes) > 0;

@@ -58,7 +58,19 @@ their messages go to someone's agent; tell your team before you add the bot to s
 | A worker waiting to pair: its IP address and version, shown to whoever DMs its code | No content | While its code is live (10 minutes) |
 | Pairing confirmations waiting for Confirm or Cancel: who, the code, where the DM is | No content | 10 minutes |
 | Display names, channel membership, bot flags | Names only | Minutes |
+| What each worker may read: channel, thread or message ts, from the requests sent to it | No content | 30 minutes; up to a day while the worker reports that request still going |
+| Whether a channel is shared with another organisation | No content | 10 minutes |
+| Each person's call budget: tokens left, times of refused calls | No content | Until the bucket is full again and an hour has passed with no refusal |
 | Slack event IDs (to drop repeats) | No content | 1 hour |
+
+**What a worker can read from Slack.** Only the conversation it was called into (a thread, or a
+channel's last 24 hours, at most 50 messages) and the messages its owner linked to, while that
+request is open. The relay refuses anything else, so a worker can't page through a channel's
+history on its own. Channels shared with another organisation (Slack Connect) are off by default:
+their messages aren't passed on to a worker or readable by one, unless the admin sets
+`RELAY_ALLOW_EXTERNAL=on`. Files shared there can still be downloaded by a worker whose owner is in
+the channel, and a worker can still post there. See docs/RELAY.md, "The read window" and "Channels
+shared with another organisation".
 
 **Logs** (`~/Library/Logs/cookiebot-relay.log`): Slack member IDs, request and event IDs, error
 codes, and worker machines' IP addresses on pairing and connection security lines. No message text.

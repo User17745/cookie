@@ -63,6 +63,16 @@ These are left until one of them causes a real problem.
 own PR, the PR isn't enrolled for watching. The fix is to enrol before the origin is saved, but that
 changes when every own-PR `/cook` enrols.
 
+**Relay read window and budget**:
+
+- Channels shared with another organisation are refused for requests and reads, not for posts or
+  files: a worker can still post, react, upload, or download a file shared there, in one its owner
+  is in.
+- The "another Slack team" check compares the sender's team with the relay's own, so on Enterprise
+  Grid it may refuse colleagues from a sibling workspace (`RELAY_ALLOW_EXTERNAL=on` lifts it).
+- Budgets and read grants live in memory: a relay restart fills buckets and forgets grants, so a worker
+  picking up a request across the restart gets an "unavailable" transcript for it.
+
 **Long replies split across messages** (#46):
 
 - A split can land inside a Markdown table. Code blocks are safe since #45.

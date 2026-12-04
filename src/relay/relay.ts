@@ -7,7 +7,9 @@ import { isIP } from "node:net";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { type RelayDb, securityLine, hashKey, INVITE_TTL_MS } from "./db.ts";
-import { PolicyError, vetCall } from "./policy.ts";
+import { PolicyError, sharedOutside, vetCall, type ReadGrant } from "./policy.ts";
+import { CallBudget, type BucketSpec, type BucketStats, type CallFamily } from "./budget.ts";
+import { parseMessageLinks } from "../slack/forwarded.ts";
 import { isTextFile, redactDeep, redactFileBody, redactFileName, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
@@ -74,6 +76,16 @@ export interface RelayOptions {
    * On by default; needs interactivity on (and, for the Home tab, the app_home_opened event).
    */
   widgets?: boolean;
+  /**
+   * Take requests in channels shared with another organisation (Slack Connect). Off by default:
+   * a tag there gets a private note instead, and workers can't read those channels.
+   * RELAY_ALLOW_EXTERNAL=on in the relay's .env turns it on.
+   */
+  allowExternal?: boolean;
+  /** This workspace's team ID (auth.test): a message from someone in another team counts as external. */
+  teamId?: string;
+  /** Per-owner budgets for worker calls (src/relay/budget.ts). Defaults to DEFAULT_BUDGETS. */
+  budgets?: Record<CallFamily, BucketSpec>;
   /** True while the Slack Socket Mode connection is up (for /ready). Defaults to always up. */
   slackConnected?: () => boolean;
   now?: () => number;
@@ -111,6 +123,21 @@ const MEMBERS_TTL_MS = 2 * 60_000;
 /** How long a worker is offline before its runs' status lines are marked on hold. */
 export const OFFLINE_HOLD_MS = 15 * 60_000;
 const SOLO_TTL_MS = 10 * 60_000;
+/** How long the relay remembers whether a channel is shared with another organisation. */
+const EXTERNAL_TTL_MS = 10 * 60_000;
+/**
+ * A request opens its conversation (and the messages it links to) for its worker to read for this
+ * long. Workers read when they pick a request up, which is usually at once.
+ */
+export const READ_GRANT_MS = 30 * 60_000;
+/** While the worker reports the request still going (`runs`, revision 4), up to this long. */
+export const READ_GRANT_MAX_MS = 24 * 3600_000;
+/** Most messages one grant lets a worker read: a channel window (3 reads of 50), a thread (two reads of 1000+), a link. */
+const GRANT_CAP = { history: 150, thread: 2400, linkedThread: 400, message: 120 } as const;
+/** Most pasted links per message that open a read (the worker reads up to 10). */
+const MAX_LINKS = 10;
+/** Most read grants kept per owner; the oldest go first. */
+const MAX_GRANTS = 200;
 const PING_MS = 30_000;
 /** On shutdown, how long to wait for batches still being sent before closing worker connections. */
 const STOP_WAIT_MS = 10_000;
@@ -202,9 +229,16 @@ interface PendingAsk {
   expiresAt: number;
 }
 
+/** What a worker may read, and when the relay allowed it (see ReadGrant in policy.ts). */
+interface HeldGrant {
+  channel: string;
+  grant: ReadGrant;
+  at: number;
+}
+
 export class Relay {
-  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">> &
-    Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">;
+  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs" | "teamId" | "budgets">> &
+    Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs" | "teamId" | "budgets">;
   readonly #wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   /** Live worker connections, by owner's Slack ID. */
   readonly #conns = new Map<string, Conn>();
@@ -252,6 +286,12 @@ export class Relay {
   readonly #linkPrompted = new Set<string>();
   /** Slack event IDs already handled (Slack can deliver one event more than once). */
   readonly #events: SeenEvents;
+  /** What each owner's worker may read, by owner: opened by the requests sent to it. */
+  readonly #grants = new Map<string, HeldGrant[]>();
+  /** Whether a channel is shared with another organisation, as Slack last said. */
+  readonly #external = new Map<string, { value: boolean; at: number }>();
+  /** Each owner's budget for worker calls. */
+  readonly #budget: CallBudget;
   #timers: NodeJS.Timeout[] = [];
   #persona: { username?: string; icon_url?: string } | null;
   /** The bot's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
@@ -264,11 +304,13 @@ export class Relay {
       followUpAsk: true,
       secretForm: true,
       widgets: true,
+      allowExternal: false,
       slackConnected: () => true,
       invite: { scriptBase: DEFAULT_SCRIPT_BASE },
       ...opts,
     };
     this.#kit = new WidgetKit(this.#o.now);
+    this.#budget = new CallBudget(this.#o.now, opts.budgets);
     this.#events = new SeenEvents(this.#o.now);
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
     this.#signatureEmoji = opts.signatureEmoji;
@@ -351,6 +393,15 @@ export class Relay {
       delivering: this.#delivering.size,
       pairingWaiting: this.#pairing.size,
     };
+  }
+
+  /**
+   * Each owner's budget for worker calls, per kind of call (post, read, other): tokens left now and
+   * calls refused in the last hour. Read-only, for the admin page. Owners with full buckets and no
+   * recent refusals may be left out.
+   */
+  rateStats(): BucketStats[] {
+    return this.#budget.stats();
   }
 
   /** A person's display name (cached), for the admin page. */
@@ -631,6 +682,8 @@ export class Relay {
 
   /** Checks a worker's call against its owner, then makes it. Public for tests. */
   async callFor(owner: string, method: string, args: unknown): Promise<unknown> {
+    // Over budget: refused as Slack would, so the worker tries again later (see budget.ts).
+    if (!this.#budget.take(owner, method)) throw new PolicyError("ratelimited");
     if (method === "relay.askSecret") return this.#askSecret(owner, args);
     if (method === "relay.publishHome") return this.#publishHome(owner, args);
     if (method === "relay.watchLinks") return this.#watchLinks(owner, args);
@@ -639,6 +692,8 @@ export class Relay {
       owner: { id: owner, name },
       isMember: (channel) => this.isMember(owner, channel),
       postOwner: (channel, ts) => this.#o.db.postOwner(channel, ts),
+      reads: (channel) => this.#reads(owner, channel),
+      isExternal: (channel) => this.#isExternal(channel),
     });
     if (vetted.method === "chat.postMessage" || vetted.method === "chat.update") {
       const { footer, widget, ...rest } = vetted.args;
@@ -671,7 +726,13 @@ export class Relay {
       if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
       return res;
     }
-    const res = await this.#o.slack.call(vetted.method, vetted.args);
+    let res;
+    try {
+      res = await this.#o.slack.call(vetted.method, vetted.args);
+    } finally {
+      // A read was charged its limit up front (vetCall): now it counts what Slack returned (none on an error).
+      if (vetted.grant) vetted.grant.served += (Array.isArray(res?.messages) ? res.messages.length : 0) - (vetted.reserved ?? 0);
+    }
     if (vetted.method === "conversations.open" && res?.channel?.id) this.#o.db.recordDm(res.channel.id, owner);
     // A deleted message (a finished run's status line) shows no buttons any more.
     if (vetted.method === "chat.delete") this.#kit.shown(`${vetted.args.channel}:${vetted.args.ts}`, []);
@@ -737,6 +798,97 @@ export class Relay {
     return ids;
   }
 
+  // ---- What a worker may read ------------------------------------------------------------------
+  // A worker reads only what a request sent to it opened: the conversation it was called into, and
+  // the messages its owner linked to. See docs/RELAY.md, "Slack calls: the allow-list".
+
+  /**
+   * Opens what the worker reads to pick this request up, mirroring src/worker/worker.ts and
+   * src/slack/adapter.ts: a request in a thread opens that thread; one at the top level opens the
+   * last 24 hours of the channel before it, and the thread under each of its messages (a follow-up
+   * to a request answered there). Each pasted message link opens that message (or its thread).
+   * Sending a request again opens them again, from the start.
+   */
+  #grantReads(owner: string, messages: SlackMessage[]): void {
+    const first = messages[0];
+    const last = messages.at(-1);
+    if (!first || !last) return;
+    const add: Array<{ channel: string; grant: ReadGrant }> = [];
+    const open = (kind: ReadGrant["kind"], ts: string, cap: number, more: Partial<ReadGrant> = {}) => ({ kind, ts, served: 0, cap, ...more });
+    const inThread = !!first.thread_ts && first.thread_ts !== first.ts;
+    if (inThread) add.push({ channel: first.channel, grant: open("thread", first.thread_ts!, GRANT_CAP.thread, { paging: true }) });
+    else {
+      add.push({ channel: first.channel, grant: open("history", last.ts, GRANT_CAP.history, { from: first.ts }) });
+      for (const m of messages) add.push({ channel: m.channel, grant: open("thread", m.ts, GRANT_CAP.thread, { paging: true }) });
+    }
+    for (const m of messages) {
+      for (const link of parseMessageLinks(m.text ?? "").slice(0, MAX_LINKS)) {
+        add.push({
+          channel: link.channel,
+          grant: link.threadTs ? open("thread", link.threadTs, GRANT_CAP.linkedThread) : open("message", link.ts, GRANT_CAP.message),
+        });
+      }
+    }
+    const at = this.#o.now();
+    const same = (a: HeldGrant, b: { channel: string; grant: ReadGrant }) =>
+      a.channel === b.channel && a.grant.kind === b.grant.kind && a.grant.ts === b.grant.ts && !!a.grant.paging === !!b.grant.paging;
+    const kept = (this.#grants.get(owner) ?? []).filter((h) => !add.some((n) => same(h, n)));
+    this.#grants.set(owner, [...kept, ...add.map((n) => ({ ...n, at }))].slice(-MAX_GRANTS));
+  }
+
+  /**
+   * What the owner's worker may read in a conversation now: grants from the last READ_GRANT_MS, or
+   * up to READ_GRANT_MAX_MS while the worker reports a request there still going. A report alone
+   * never opens anything: it only keeps open what a request sent to the worker opened.
+   */
+  #reads(owner: string, channel: string): ReadGrant[] {
+    const now = this.#o.now();
+    const here = (this.#grants.get(owner) ?? []).filter((h) => h.channel === channel && now - h.at < READ_GRANT_MAX_MS);
+    if (!here.length) return [];
+    const live = here.some((h) => now - h.at >= READ_GRANT_MS) && this.#o.db.hasLiveRun(owner, channel);
+    return here.filter((h) => now - h.at < READ_GRANT_MS || live).map((h) => h.grant);
+  }
+
+  /**
+   * True when a conversation is shared with another organisation and the relay doesn't take those
+   * (RELAY_ALLOW_EXTERNAL). A 1:1 DM with the bot is never external here. Throws (a code the worker
+   * retries) when Slack won't say, so a worker's read fails closed.
+   */
+  async #isExternal(channel: string): Promise<boolean> {
+    if (this.#o.allowExternal || channel.startsWith("D")) return false;
+    const hit = this.#external.get(channel);
+    if (hit && this.#o.now() - hit.at < EXTERNAL_TTL_MS) return hit.value;
+    let info;
+    try {
+      info = await this.#o.slack.call("conversations.info", { channel });
+    } catch (err) {
+      const code = slackErrorCode(err) ?? "service_unavailable";
+      throw Object.assign(new Error(code), { data: { error: code } });
+    }
+    const value = sharedOutside(info?.channel);
+    this.#external.set(channel, { value, at: this.#o.now() });
+    return value;
+  }
+
+  /**
+   * Why a message comes from outside this workspace, or null when it doesn't (or the relay takes
+   * those): its sender is in another Slack team (`user_team`), or its channel is shared with another
+   * organisation. When Slack won't say what the channel is, the message counts as from inside
+   * (logged): a worker still can't read that channel until Slack answers.
+   */
+  async #fromOutside(event: Record<string, unknown>, m: SlackMessage): Promise<string | null> {
+    if (this.#o.allowExternal) return null;
+    const raw = (event.subtype === "message_changed" && event.message && typeof event.message === "object" ? event.message : event) as Record<string, unknown>;
+    const team = raw.user_team;
+    if (this.#o.teamId && typeof team === "string" && team && team !== this.#o.teamId) return "sender from another Slack team";
+    if (m.channel_type === "im") return null;
+    const shared = await this.#isExternal(m.channel).catch((err) => {
+      this.#o.log("couldn't tell whether a channel is shared outside the workspace", slackErrorCode(err) ?? err);
+      return false;
+    });
+    return shared ? "channel shared with another organisation" : null;
+  }
+
   async #isSolo(channel: string): Promise<boolean> {
     const hit = this.#solo.get(channel);
     if (hit && this.#o.now() - hit.at < SOLO_TTL_MS) return hit.value;
@@ -793,9 +945,18 @@ export class Relay {
     }
     const d = await decide(m, { botUserId: this.#o.botUserId, hasOpenBatch: (k) => this.#batcher.has(k), isSolo: (c) => this.#isSolo(c) });
     if (d.kind === "ignore") {
+      // Only someone set up gets a link prompt or a follow-up ask, and not from outside the workspace.
+      if (!this.#o.db.isAllowed(m.user!) || !this.#o.db.hasKey(m.user!) || (await this.#fromOutside(event, m))) return;
       // A pasted Jira link gets a private prompt instead of the follow-up ask, not both.
       if (await this.#linkPrompt(m)) return;
       return this.#maybeFollowUp(m);
+    }
+    // A channel shared with another organisation (or a sender from one): not passed on, said privately.
+    const outside = await this.#fromOutside(event, m);
+    if (outside) {
+      this.#o.log(securityLine("request_refused", { user: m.user ?? "", channel: m.channel, reason: outside }));
+      if (d.kind === "collect") await this.#noticeOnce(m.user!, "external", m, relayLines.external);
+      return;
     }
     // A tag settles it: untagged messages waiting to be asked about, or an open ask, are dropped.
     // The worker reads the whole thread anyway, so nothing the person wrote is lost.
@@ -1239,6 +1400,8 @@ export class Relay {
   }
 
   #sendRequest(conn: Conn, held: Held): boolean {
+    // Opened first: the worker reads the conversation as soon as the request arrives.
+    this.#grantReads(conn.owner, held.req.messages);
     if (!this.#send(conn.ws, { type: "request", ...held.req })) return false;
     conn.unacked.set(held.req.id, held);
     return true;
@@ -1288,6 +1451,13 @@ export class Relay {
     // Post → thread entries only matter while a run may still update its posts. A hard cap keeps
     // the map small; losing an entry only means one status update doesn't extend the window.
     if (this.#postThread.size > 10_000) this.#postThread.clear();
+    for (const [owner, held] of this.#grants) {
+      const keep = held.filter((h) => now - h.at < READ_GRANT_MAX_MS);
+      if (keep.length) this.#grants.set(owner, keep);
+      else this.#grants.delete(owner);
+    }
+    for (const [channel, hit] of this.#external) if (now - hit.at >= EXTERNAL_TTL_MS) this.#external.delete(channel);
+    this.#budget.sweep();
     await this.#holdOfflineRuns(now);
     // The queue is changed before any notice is sent: a request queued while a notice is on its way
     // must not be overwritten by this pass's older copy of the queue.

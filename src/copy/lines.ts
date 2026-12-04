@@ -240,6 +240,7 @@ export interface MachineInfo {
 export const relayLines = {
   paused: (reason?: string) =>
     `New requests are paused here for now${reason ? ` (${reason})` : ""}, so I haven't passed this on. Work already running carries on, and \`stop\` still works. Try again later.`,
+  external: `This channel is shared with another organisation, so I haven't passed this on. Ask me in one of this workspace's own channels, or in a DM.`,
   homeOffline: `Your agent's machine is offline, so there's nothing to show yet. This tab fills in once it's back.`,
   linkPrompt: (key: string) => `You linked *${key}*. Hand it to your agent?`,
   linkBuild: "Build it",

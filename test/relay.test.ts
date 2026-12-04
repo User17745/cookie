@@ -20,8 +20,12 @@ import {
   FOLLOW_UP_ACTIONS,
   FOLLOW_UP_TTL_MS,
   FOLLOW_UP_WINDOW_MS,
+  READ_GRANT_MAX_MS,
+  READ_GRANT_MS,
   type RelaySlack,
 } from "../src/relay/relay.ts";
+import { sharedOutside } from "../src/relay/policy.ts";
+import { DEFAULT_BUDGETS } from "../src/relay/budget.ts";
 import { RelayDb, CODE_TTL_MS, INVITE_TTL_MS, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
@@ -56,6 +60,8 @@ class FakeSlack implements RelaySlack {
   files: Record<string, Record<string, any>> = {};
   /** Messages conversations.history and conversations.replies return. */
   history: Array<Record<string, any>> = [];
+  /** conversations.info flags per channel, e.g. { is_ext_shared: true } for a Slack Connect channel. */
+  shared: Record<string, Record<string, boolean>> = {};
   #n = 0;
   async call(method: string, args: Record<string, any>): Promise<any> {
     this.calls.push({ method, args });
@@ -70,7 +76,12 @@ class FakeSlack implements RelaySlack {
       case "conversations.info":
         return {
           ok: true,
-          channel: { id: args.channel, name: "general", ...(args.channel.startsWith("D") ? { user: args.channel === DM_PRIYA ? PRIYA : BHANU } : {}) },
+          channel: {
+            id: args.channel,
+            name: "general",
+            ...(args.channel.startsWith("D") ? { user: args.channel === DM_PRIYA ? PRIYA : BHANU } : {}),
+            ...this.shared[args.channel],
+          },
         };
       case "conversations.open":
         return { ok: true, channel: { id: args.users === PRIYA ? DM_PRIYA : DM_BHANU } };
@@ -1447,6 +1458,11 @@ describe("relay", () => {
       await expect(relay.callFor(PRIYA, "conversations.replies", { channel: SECRET, ts: ts() })).rejects.toThrow("not_in_channel");
       await expect(relay.callFor(PRIYA, "chat.getPermalink", { channel: SECRET, message_ts: ts() })).rejects.toThrow("not_in_channel");
       await expect(relay.callFor(PRIYA, "conversations.history", { channel: DM_BHANU })).rejects.toThrow("not_in_channel");
+      // A member, but no request there yet: refused too (see "the read window").
+      await expect(relay.callFor(PRIYA, "conversations.history", { channel: CHAN })).rejects.toThrow("no_open_request");
+      const w = await pairPriya();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> what changed?`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
       await expect(relay.callFor(PRIYA, "conversations.history", { channel: CHAN })).resolves.toMatchObject({ ok: true });
     });
 
@@ -1875,12 +1891,360 @@ describe("relay", () => {
     });
   });
 
+  describe("the read window", () => {
+    const THREAD = "1700000000.000100";
+    const code = (p: Promise<unknown>) =>
+      p.then(
+        () => "ok",
+        (err) => slackErrorCode(err) ?? (err as Error).message,
+      );
+    /** Priya's worker with one request delivered: a tag in `channel`, in `thread` when given. */
+    async function asked(where: { channel?: string; thread?: string; text?: string } = {}) {
+      const w = await pairPriya();
+      const msg = {
+        channel: where.channel ?? CHAN,
+        channel_type: "channel",
+        user: PRIYA,
+        text: `<@${BOT}> ${where.text ?? "what changed?"}`,
+        ts: ts(),
+        ...(where.thread ? { thread_ts: where.thread } : {}),
+      };
+      await relay.onSlackMessage(msg);
+      await waitFor(() => w.got.requests.length === 1);
+      return { w, msg, adapter: new SlackAdapter(w.client) };
+    }
+    /** Replies come back `per` at a time, `total` in all, with a cursor while there are more. */
+    function pagedThread(per: number, total: number) {
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method !== "conversations.replies") return realCall(method, args);
+        slack.calls.push({ method, args });
+        const from = Number(args.cursor ?? 0);
+        const n = Math.min(per, total - from);
+        const messages = Array.from({ length: n }, (_, i) => ({ ts: `${1600000000 + from + i}.000100`, user: BHANU, text: `m${from + i}` }));
+        return { ok: true, messages, ...(from + n < total ? { response_metadata: { next_cursor: String(from + n) } } : {}) };
+      };
+    }
+
+    it("a top-level tag opens the channel's last 24 hours, read exactly as the worker reads it", async () => {
+      const { msg, adapter } = await asked();
+      const convo = await adapter.conversation(CHAN, msg.ts, null, { botName: "Cookie", botUserId: BOT });
+      expect(convo.history).toBeUndefined();
+      expect(slack.of("conversations.history").at(-1)!.args).toEqual({
+        channel: CHAN,
+        latest: msg.ts,
+        oldest: String(Number(msg.ts) - 24 * 3600),
+        limit: 50,
+      });
+    });
+
+    it("cuts every history read down to the window: older, longer, paged or missing bounds", async () => {
+      const { msg } = await asked();
+      const start = (Number(msg.ts) - 24 * 3600).toFixed(6);
+      await relay.callFor(PRIYA, "conversations.history", { channel: CHAN, oldest: "1000000000.000000", limit: 1000, cursor: "next" });
+      expect(slack.of("conversations.history").at(-1)!.args).toEqual({ channel: CHAN, latest: msg.ts, oldest: start, limit: 50 });
+      // Nothing given: Slack's defaults (100, all of history) would apply, so the relay sets them.
+      await relay.callFor(PRIYA, "conversations.history", { channel: CHAN });
+      expect(slack.of("conversations.history").at(-1)!.args).toEqual({ channel: CHAN, latest: msg.ts, oldest: start, limit: 50 });
+      // After the request, or before the window: not open.
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: `${Math.floor(Number(msg.ts)) + 60}.000100` }))).toBe(
+        "no_open_request",
+      );
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: "1600000000.000100" }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: "yesterday" }))).toBe("invalid_arguments: latest");
+    });
+
+    it("refuses reads with no request: another channel, another thread, another owner, or a forged run report", async () => {
+      const { w } = await asked();
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SOLO }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD }))).toBe("no_open_request");
+      // Bhanu is in the channel too, but nothing was sent to his worker.
+      expect(await code(relay.callFor(BHANU, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+      // A worker's own report of a run somewhere opens nothing there.
+      w.client.report([{ id: "r1", status: "running", source: "slack", channel: SOLO, updatedAt: now, turns: 0 }]);
+      await waitFor(() => db.runs().length === 1);
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SOLO }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: THREAD, cursor: "x" }))).toBe("no_open_request");
+    });
+
+    it("a tag in a thread opens that thread, page by page as far as the worker reads, and no history", async () => {
+      const { msg, adapter } = await asked({ thread: THREAD });
+      // Short pages: the worker stops once it has 1000, as it always has.
+      pagedThread(150, 1100);
+      const convo = await adapter.conversation(CHAN, msg.ts, THREAD, { botName: "Cookie", botUserId: BOT });
+      expect(convo.history).toBe("partial");
+      const pages = slack.of("conversations.replies");
+      expect(pages).toHaveLength(7);
+      expect(pages.every((p) => p.args.limit === 200 && p.args.ts === THREAD)).toBe(true);
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+      // A bigger page than the worker asks for is cut to 200.
+      await relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, limit: 1000 });
+      expect(slack.of("conversations.replies").at(-1)!.args.limit).toBe(200);
+    });
+
+    it("stops paging through a thread past what a pickup reads, until a new request there", async () => {
+      const { w } = await asked({ thread: THREAD });
+      pagedThread(200, 100_000);
+      let cursor: string | undefined;
+      let refused = "";
+      for (let i = 0; i < 20 && !refused; i++) {
+        try {
+          const page = (await relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, cursor })) as any;
+          cursor = page.response_metadata?.next_cursor;
+        } catch (err) {
+          refused = (err as Error).message;
+        }
+      }
+      expect(refused).toBe("read_limit");
+      expect(slack.of("conversations.replies")).toHaveLength(12);
+      // Another tag in the thread opens it again.
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> and now?`, ts: ts(), thread_ts: THREAD });
+      await waitFor(() => w.got.requests.length === 2);
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, cursor }))).toBe("ok");
+    });
+
+    it("reads sent all at once can't overrun a grant's cap", async () => {
+      const { msg } = await asked();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.history"
+          ? { ok: true, messages: Array.from({ length: 50 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) }
+          : realCall(method, args);
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts }))),
+      );
+      // 150 messages for a channel window: three reads of 50.
+      expect(results.filter((r) => r === "ok")).toHaveLength(3);
+      expect(results.filter((r) => r === "read_limit")).toHaveLength(7);
+    });
+
+    it("a DM, and a follow-up under a top-level message, read as before", async () => {
+      const { w, msg, adapter } = await asked();
+      expect((await adapter.conversation(CHAN, msg.ts, msg.ts, { botName: "Cookie", botUserId: BOT })).history).toBeUndefined();
+      expect(slack.of("conversations.replies").at(-1)!.args).toMatchObject({ channel: CHAN, ts: msg.ts });
+      const at = ts();
+      await relay.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "and the docs?", ts: at });
+      await waitFor(() => w.got.requests.length === 2);
+      expect((await adapter.conversation(DM_PRIYA, at, null, { botName: "Cookie", botUserId: BOT })).history).toBeUndefined();
+      expect(slack.of("conversations.history").at(-1)!.args).toMatchObject({ channel: DM_PRIYA, latest: at, limit: 50 });
+    });
+
+    it("a pasted message link opens just that message and the replies under it", async () => {
+      const LINKED = "1700000500.000100";
+      const REPLY = "1700000600.000100";
+      const IN_THREAD = "1700000650.000100";
+      const PARENT = "1700000550.000100";
+      const links = [
+        `https://x.slack.com/archives/${SOLO}/p${LINKED.replace(".", "")}`,
+        `<https://x.slack.com/archives/${SOLO}/p${IN_THREAD.replace(".", "")}?thread_ts=${PARENT}&amp;cid=${SOLO}|a reply>`,
+        `https://x.slack.com/archives/${SOLO}/p${REPLY.replace(".", "")}`,
+      ];
+      const { adapter } = await asked({ text: `look at ${links.join(" and ")}` });
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        slack.calls.push({ method, args });
+        if (method === "conversations.history")
+          return { ok: true, messages: args.latest === LINKED ? [{ ts: LINKED, user: BHANU, text: "the bug", reply_count: 2 }] : [] };
+        if (method === "conversations.replies") {
+          if (args.ts === PARENT)
+            return {
+              ok: true,
+              messages: [
+                { ts: PARENT, text: "q" },
+                { ts: IN_THREAD, user: BHANU, text: "in a thread" },
+              ],
+            };
+          if (args.ts === REPLY) return { ok: true, messages: [{ ts: REPLY, user: BHANU, text: "a reply linked alone" }] };
+          return {
+            ok: true,
+            messages: [
+              { ts: LINKED, text: "the bug" },
+              { ts: "1700000501.000100", user: BHANU, text: "me too" },
+            ],
+          };
+        }
+        return realCall(method, args);
+      };
+      expect(await adapter.linkedMessage({ channel: SOLO, ts: LINKED })).toMatchObject({ text: "the bug", replies: [{ text: "me too" }] });
+      expect(await adapter.linkedMessage({ channel: SOLO, ts: IN_THREAD, threadTs: PARENT })).toMatchObject({ text: "in a thread" });
+      expect(await adapter.linkedMessage({ channel: SOLO, ts: REPLY })).toMatchObject({ text: "a reply linked alone" });
+      expect(slack.of("conversations.history")[0]!.args).toEqual({ channel: SOLO, latest: LINKED, oldest: LINKED, inclusive: true, limit: 1 });
+      // Nothing else in that channel, no more than the worker reads, and no paging.
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SOLO }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: THREAD }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: LINKED, cursor: "x" }))).toBe("invalid_arguments: cursor");
+      await relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: LINKED, limit: 200 });
+      expect(slack.of("conversations.replies").at(-1)!.args.limit).toBe(51);
+      // A link to a channel Priya isn't in stays refused as before.
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SECRET, latest: LINKED }))).toBe("not_in_channel");
+    });
+
+    it("lapses after 30 minutes, unless the worker reports the request still going there (up to a day)", async () => {
+      const { w, msg } = await asked();
+      now += READ_GRANT_MS;
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+      now -= READ_GRANT_MS;
+      w.client.report([{ id: "r1", status: "running", source: "slack", channel: CHAN, updatedAt: now, turns: 0 }]);
+      await waitFor(() => db.runs().length === 1);
+      now += READ_GRANT_MS;
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts }))).toBe("ok");
+      now += READ_GRANT_MAX_MS;
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+      // A finished run doesn't keep it open.
+      now -= READ_GRANT_MAX_MS;
+      w.client.report([{ id: "r1", status: "done", source: "slack", channel: CHAN, updatedAt: now, turns: 1 }]);
+      await waitFor(() => db.runs()[0]?.status === "done");
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+    });
+  });
+
+  describe("channels shared with another organisation", () => {
+    it("knows a shared channel from Slack's flags, erring toward shared", () => {
+      expect(sharedOutside({ is_ext_shared: true })).toBe(true);
+      expect(sharedOutside({ is_pending_ext_shared: true })).toBe(true);
+      expect(sharedOutside({ is_shared: true })).toBe(true);
+      expect(sharedOutside({ is_shared: true, is_org_shared: true })).toBe(false);
+      expect(sharedOutside({ is_channel: true })).toBe(false);
+      expect(sharedOutside(undefined)).toBe(false);
+    });
+
+    it("a tag there isn't passed on: the sender is told privately, once a day, with no reaction", async () => {
+      slack.shared[CHAN] = { is_ext_shared: true };
+      const w = await pairPriya();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> fix it`, ts: ts() });
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> please`, ts: ts() });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(w.got.requests).toHaveLength(0);
+      expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.external]);
+      expect(slack.of("reactions.add")).toHaveLength(0);
+      // A channel of this workspace's own still works.
+      await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+    });
+
+    it("refuses a sender from another Slack team, even in a DM", async () => {
+      const logs: string[] = [];
+      const other = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "g",
+        now: () => now,
+        log: (m) => logs.push(m),
+        teamId: "T0HOME01",
+      });
+      try {
+        db.allow(PRIYA);
+        await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0OTHER1", text: "hi", ts: ts() });
+        expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.external]);
+        // Logged, so a refusal never looks like a dead bot.
+        expect(logs).toContain(`security request_refused user=${PRIYA} channel=${DM_PRIYA} reason="sender from another Slack team"`);
+        // Their own team: on as usual (here, "not set up", since Priya has no worker).
+        await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0HOME01", text: "hi", ts: ts() });
+        await waitFor(() => slack.texts("chat.postEphemeral").length === 2);
+        expect(slack.texts("chat.postEphemeral")[1]).not.toBe(relayLines.external);
+      } finally {
+        await other.stop();
+      }
+    });
+
+    it("workers can't read a shared channel, even through a pasted link", async () => {
+      slack.shared[SOLO] = { is_ext_shared: true };
+      const w = await pairPriya();
+      const link = `https://x.slack.com/archives/${SOLO}/p1700000500000100`;
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> see ${link}`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+      expect(await new SlackAdapter(w.client).linkedMessage({ channel: SOLO, ts: "1700000500.000100" })).toBeNull();
+      await expect(relay.callFor(PRIYA, "conversations.history", { channel: SOLO, latest: "1700000500.000100" })).rejects.toThrow("external_channel");
+    });
+
+    it("when Slack won't say whether a channel is shared, a read fails with an error the worker retries", async () => {
+      const w = await pairPriya();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.info" ? Promise.reject(Object.assign(new Error("fatal_error"), { data: { error: "fatal_error" } })) : realCall(method, args);
+      // The tag still goes through (logged): what fails closed is the read.
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+      const err = await w.client.call("conversations.history", { channel: CHAN }).catch((e) => e);
+      expect(retryable(err)).toBe(true);
+    });
+
+    it("RELAY_ALLOW_EXTERNAL on: shared channels work like any other", async () => {
+      slack.shared[CHAN] = { is_ext_shared: true };
+      const open = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "g",
+        now: () => now,
+        log: () => {},
+        allowExternal: true,
+        teamId: "T0HOME01",
+      });
+      try {
+        await open.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, user_team: "T0OTHER1", text: `<@${BOT}> hi`, ts: ts() });
+        await waitFor(() => slack.texts("chat.postEphemeral").length === 1);
+        expect(slack.texts("chat.postEphemeral")[0]).not.toBe(relayLines.external);
+        expect(slack.of("conversations.info")).toHaveLength(0);
+        expect(await open.callFor(PRIYA, "conversations.history", { channel: CHAN }).catch((e) => (e as Error).message)).toBe("no_open_request");
+      } finally {
+        await open.stop();
+      }
+    });
+  });
+
+  describe("call budget", () => {
+    it("refuses a worker's posts past its budget with ratelimited, which the worker retries, and refills", async () => {
+      const w = await pairPriya();
+      const { capacity } = DEFAULT_BUDGETS.post;
+      for (let i = 0; i < capacity; i++) await w.client.call("chat.postMessage", { channel: CHAN, text: `${i}` });
+      const err = await w.client.call("chat.postMessage", { channel: CHAN, text: "one too many" }).catch((e) => e);
+      expect(slackErrorCode(err)).toBe("ratelimited");
+      expect(retryable(err)).toBe(true);
+      expect(relay.rateStats()).toContainEqual({ owner: PRIYA, family: "post", tokens: 0, capacity, refusedLastHour: 1 });
+      // Someone else's worker isn't held up, and reads have a budget of their own.
+      await expect(relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "mine" })).resolves.toBeTruthy();
+      await expect(relay.callFor(PRIYA, "users.info", { user: BHANU })).resolves.toBeTruthy();
+      // A second later there's room for one more.
+      now += 1000;
+      await expect(w.client.call("chat.postMessage", { channel: CHAN, text: "later" })).resolves.toBeTruthy();
+      await expect(w.client.call("chat.postMessage", { channel: CHAN, text: "too soon" })).rejects.toMatchObject({ data: { error: "ratelimited" } });
+      // An hour on, the refusals have aged out and the bucket is full.
+      now += 3600_000;
+      expect(relay.rateStats()).toContainEqual({ owner: PRIYA, family: "post", tokens: capacity, capacity, refusedLastHour: 0 });
+    });
+
+    it("gives history and thread reads a tighter budget than posts", async () => {
+      db.allow(PRIYA);
+      expect(DEFAULT_BUDGETS.read.perSecond).toBeLessThan(DEFAULT_BUDGETS.post.perSecond);
+      // Refused reads still cost a token: a loop of them can't hammer Slack's member lookups.
+      for (let i = 0; i < DEFAULT_BUDGETS.read.capacity; i++) await relay.callFor(PRIYA, "conversations.history", { channel: CHAN }).catch(() => {});
+      await expect(relay.callFor(PRIYA, "conversations.history", { channel: CHAN })).rejects.toThrow("ratelimited");
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still fine" })).resolves.toBeTruthy();
+    });
+  });
+
   describe("personal details", () => {
     it("are masked in requests, in what a worker reads, and in what it posts", async () => {
       const w = await pairPriya();
       await dm(PRIYA, DM_PRIYA, "email jane@example.com and call 9876543210");
       await waitFor(() => w.got.requests.length === 1);
       expect(w.got.requests[0]!.messages[0]!.text).toBe("email [email] and call [phone]");
+      // A request in the thread, so the worker may read it.
+      await relay.onSlackMessage({
+        channel: CHAN,
+        channel_type: "channel",
+        user: PRIYA,
+        text: `<@${BOT}> see above`,
+        ts: ts(),
+        thread_ts: "1700000000.000100",
+      });
+      await waitFor(() => w.got.requests.length === 2);
 
       const realCall = slack.call.bind(slack);
       slack.call = async (method, args) =>
@@ -2104,6 +2468,11 @@ describe("relay", () => {
     expect(started[0].split(PRIYA)).toHaveLength(2);
     expect(started[0]).toContain(`I'm Priya (${PRIYA}) in Slack.`);
     expect(started[0]).toContain("Use the 'slack-reply' skill");
+    // The worker read the DM's recent history through the relay's read window.
+    expect(started[0]).not.toContain("couldn't load the earlier messages");
+    const read = slack.of("conversations.history").at(-1)!.args;
+    expect(read).toMatchObject({ channel: DM_PRIYA, limit: 50 });
+    expect(Number(read.latest) - Number(read.oldest)).toBe(24 * 3600);
 
     Object.assign(view, {
       status: "completed",
@@ -2294,8 +2663,11 @@ describe("relay", () => {
       const [approve] = elements();
       const status = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working" })) as { ts: string };
       const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
-      // Each update makes new tokens; 20,000 of them fill the map.
-      for (let i = 0; i < 20_000; i++) await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: status.ts, text: `⏳ step ${i}`, widget: stop });
+      // Each update makes new tokens; 20,000 of them fill the map. One a second, within the post budget.
+      for (let i = 0; i < 20_000; i++) {
+        now += 1000;
+        await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: status.ts, text: `⏳ step ${i}`, widget: stop });
+      }
       await relay.onWidgetClick({ actionId: approve!.action_id, value: approve!.value, userId: PRIYA, channel: CHAN, ts: "1.1" });
       await waitFor(() => w.got.actions.length === 1);
       expect(w.got.actions[0]).toMatchObject({ action: "jira_approve", ref: "r1:1" });
