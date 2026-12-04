@@ -28,7 +28,7 @@ import {
   type WorkerToRelay,
 } from "../shared/protocol.ts";
 import { defuseBroadcasts, footerOf, withFooter, withWidget } from "../slack/blocks.ts";
-import { WIDGET_EXPIRED, WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, type Widget, type WidgetEvent } from "../slack/widgets.ts";
+import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
@@ -415,7 +415,7 @@ export class Relay {
         this.#o.log(securityLine("worker_refused", { reason: `protocol ${speaks} is older than ${PROTOCOL.accepts}` }));
         // A paired person's worker stops for good on this, so they're told what to do about it.
         const owner = this.#o.db.ownerOf(hashKey(key));
-        if (owner) void this.#dmOnce(owner, "closed-outdated", relayLines.closedOutdated);
+        if (owner) void this.#dmOnce(owner, "closed-outdated", relayLines.closedOutdated(this.#o.guideUrl));
         return void ws.close(CLOSE.outdated, `protocol ${speaks} is too old; this relay accepts ${PROTOCOL.accepts} and up`);
       }
       const v = req.headers[VERSION_HEADER];
@@ -1403,7 +1403,7 @@ export class Relay {
   /** Confirm or Cancel on a pairing confirmation. The kit has checked the click is its owner's. */
   async #onPairAnswer(action: RelayAction, id: string, user: string, c: { userId: string; channel?: string; triggerId?: string }): Promise<void> {
     const ask = this.#pairAsks.get(id);
-    if (!ask || ask.user !== user) return this.#widgetNotice(c.userId, c.channel, c.triggerId, WIDGET_EXPIRED);
+    if (!ask || ask.user !== user) return this.#widgetNotice(c.userId, c.channel, c.triggerId, relayLines.pairAskExpired);
     // Taken before anything is awaited, so a double click can't act twice.
     this.#pairAsks.delete(id);
     if (ask.expiresAt < this.#o.now()) return this.#settlePairAsk(ask, relayLines.pairAskExpired);

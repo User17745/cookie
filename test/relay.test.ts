@@ -126,9 +126,12 @@ describe("relay", () => {
   let server: Server;
   let url: string;
   const clients: RelayClient[] = [];
+  /** The relay's `security …` log lines in this test. */
+  let securityLog: string[] = [];
 
   beforeEach(async () => {
     now = 1_000_000_000_000;
+    securityLog = [];
     slack = new FakeSlack();
     db = new RelayDb(":memory:", () => now);
     relay = new Relay({
@@ -139,7 +142,7 @@ describe("relay", () => {
       quietMs: 20,
       guideUrl: "https://guide",
       now: () => now,
-      log: () => {},
+      log: (m) => void (m.startsWith("security") && securityLog.push(m)),
       reactionDelayMs: () => 0,
     });
     server = createServer();
@@ -947,6 +950,7 @@ describe("relay", () => {
         expect(slack.of("chat.update").at(-1)!.args).toMatchObject({ channel: DM_PRIYA, text: relayLines.pairAskConfirmed });
         expect(slack.texts().at(-1)).toBe(relayLines.paired);
         expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: PRIYA, actor: PRIYA, detail: "by code; from 203.0.113.7" });
+        expect(securityLog).toContain(`security pair_asked user=${PRIYA} ip=203.0.113.7`);
         w.ws.close();
       });
 
@@ -977,6 +981,7 @@ describe("relay", () => {
         expect(db.peekCode(code)).toEqual({ ok: false, reason: "unknown" });
         expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.pairAskCancelled(ADMIN));
         expect(slack.of("chat.update").at(-1)!.args.blocks).toHaveLength(1);
+        expect(securityLog.some((l) => /^security pair_cancelled user=U0000001 ip=(::ffff:)?127\.0\.0\.1$/.test(l))).toBe(true);
         await waitFor(() => w.got.codes.length === 2, 5000);
         expect(w.got.codes[1]).not.toBe(code);
         // The old code doesn't work in a new DM either, and a second click does nothing.
@@ -1003,7 +1008,7 @@ describe("relay", () => {
         expect(slack.of("chat.update")).toHaveLength(updates + 1);
         expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.pairAskExpired);
         await answerPair(DM_PRIYA, PRIYA);
-        expect(slack.of("chat.postEphemeral").at(-1)!.args.text).toBe(WIDGET_EXPIRED);
+        expect(slack.of("chat.postEphemeral").at(-1)!.args.text).toBe(relayLines.pairAskExpired);
         expect(db.hasKey(PRIYA)).toBe(false);
       });
 
@@ -1094,6 +1099,8 @@ describe("relay", () => {
         await waitFor(() => first.got.closed && again.got.messages.length);
         expect(first.got.closed!.code).toBe(CLOSE.replaced);
         expect(db.auditLog()).toHaveLength(audits);
+        // Still logged, as the only record of a takeover from the same address.
+        expect(securityLog).toContain(`security connection_replaced user=${PRIYA} ip=203.0.113.1 previous_ip=203.0.113.1`);
         // Another address: audited and told.
         const other = rawWorker(KEY_A, { "cf-connecting-ip": "198.51.100.2" });
         await waitFor(() => again.got.closed && other.got.messages.length);
@@ -1124,11 +1131,11 @@ describe("relay", () => {
         const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
         await waitFor(() => old.got.closed);
         expect(old.got.closed!.code).toBe(CLOSE.outdated);
-        await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedOutdated));
+        await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedOutdated("https://guide")));
         const again = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
         await waitFor(() => again.got.closed);
         await new Promise((r) => setTimeout(r, 30));
-        expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedOutdated)).toHaveLength(1);
+        expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedOutdated("https://guide"))).toHaveLength(1);
         // An unpaired key has nobody to tell.
         const stranger = rawWorker(KEY_B, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
         await waitFor(() => stranger.got.closed);
@@ -1145,6 +1152,17 @@ describe("relay", () => {
         relay.revoke(PRIYA, "admin page");
         await waitFor(() => again.got.fatal);
         await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedRevoked(ADMIN)));
+      });
+
+      it("pairing removed outside the running relay while still allowed: told it was unpaired, not removed", async () => {
+        const w = await pairPriya();
+        // The command line's revoke, then allow again: the key is gone but they're on the list.
+        db.revoke(PRIYA);
+        db.allow(PRIYA);
+        await expect(w.client.call("users.info", { user: PRIYA })).rejects.toThrow();
+        await waitFor(() => w.got.fatal);
+        await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedUnpaired(ADMIN)));
+        expect(dmsTo(PRIYA)).not.toContain(relayLines.closedRevoked(ADMIN));
       });
     });
 
