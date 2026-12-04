@@ -145,7 +145,9 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`
   (also `allow`, `invite`, `revoke` with a member ID).
 - A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
-  and says so, and `--uninstall` doesn't touch it.
+  and says so, and `--uninstall` doesn't touch it. To move a hand-run relay over to the
+  installer, keeping its pairings, see
+  [RELAY.md](RELAY.md#run-the-relay-from-a-release-not-a-dev-checkout).
 
 ### Adding teammates
 

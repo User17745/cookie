@@ -79,7 +79,7 @@ export interface RelayOptions {
   slackConnected?: () => boolean;
   /** How many Socket Mode connections Slack reports for the app, and a warning when that's too many (connections.ts). */
   slackConnections?: () => ConnectionsStatus;
-  /** What's running, for /ready and the admin page: the release version and, from a checkout, its git commit. */
+  /** What's running, for /ready and the admin page: the release version and, when its folder is a git clone, the commit. */
   build?: { version: string; commit?: string };
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
@@ -91,7 +91,7 @@ export interface Readiness {
   checks: { slack: boolean; db: boolean };
   /** Not part of `ready`: one person's machine being asleep doesn't make the relay unready. */
   workersConnected: number;
-  /** The relay's release version, and its git commit when it runs from a checkout. */
+  /** The relay's release version, and the git commit of the folder it runs from, when known. */
   version: string;
   commit?: string;
   /** Socket Mode connections Slack reported for the app in its latest hello (1 is this relay alone). */

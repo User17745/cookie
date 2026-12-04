@@ -18,8 +18,9 @@ export const VERSION = read();
 
 /**
  * The git commit a checkout is on (its first 12 characters), read from `<root>/.git` without
- * running git, so the relay can show exactly what's live. Undefined for a release folder (no
- * .git), a git worktree (where .git is a file) or anything unreadable. Read once, at startup.
+ * running git, so the relay can show exactly what's live. The installer's app folder is a clone
+ * at a release tag, so it has one too. Undefined for a folder with no .git (a copied tarball), a
+ * git worktree (where .git is a file) or anything unreadable. Read once, at startup.
  */
 export function gitCommit(root: string): string | undefined {
   const sha = /^[0-9a-f]{40}$/;
