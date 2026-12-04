@@ -270,6 +270,11 @@ $env:WORKER_ENV_FILE="$env:USERPROFILE\.cookiebot\.env"; node "$env:USERPROFILE\
 Then run the installer again to set up the service. Running it again is always safe; it backs up
 your old `.env` first and keeps the settings you added.
 
+The worker remembers whose it is (`~/.cookiebot/owner`, saved at pairing). If the relay ever says
+it belongs to someone else, the worker stops and its log says `the relay says this machine belongs
+to …, but it was paired to …`. If that's right (you're handing the machine over), pair again as
+above; if not, tell whoever runs the relay.
+
 ## Updating
 
 Run the same one-line install again: it pulls the latest release (each version merged to `main`

@@ -162,6 +162,18 @@ change. The relay must never give a worker more than its owner could see or do i
 The relay host is trusted with what passes through it: every Slack message it routes, and, with the
 private-value form on, values people type into that form (in memory, briefly; see "Private values").
 
+Workers don't trust the relay with their disk or their owner:
+
+- **Paths:** a Slack file id must look like one (`F` then capitals and digits) and a private
+  value's id like the relay's UUID before either becomes part of a file name, and the finished path
+  must stay inside its folder (`src/shared/safe-path.ts`). Anything else is logged and not written.
+- **Owner pin:** the worker saves its owner's Slack ID next to its key (`owner`, mode 600) at the
+  first hello after pairing, and stops on a later hello that names someone else (see "Keys and
+  connections").
+
+This doesn't stop a relay from sending forged requests for the real owner: whoever runs the relay
+host (and its tunnel) is still trusted with that.
+
 ## Personal details (PII)
 
 Always on in relay mode, with no switch (`src/relay/redact.ts`).
@@ -406,6 +418,11 @@ worker reconnects it writes its status lines again on the next poll.
 - The relay's hello message gives the worker the bot user ID and the owner's Slack ID and name.
   In relay mode these replace `auth.test` and the `ADMIN_SLACK_ID` / `ALLOWED_SLACK_USER_IDS`
   settings: the owner is the only person the worker serves.
+- The worker pins that owner: the first hello after pairing saves the owner's Slack ID in
+  `~/.cookiebot/owner` (next to the key, mode 600). A later hello naming someone else is refused: the
+  worker logs both IDs and stops, so the relay can't hand a machine to another person. A hello with
+  no valid owner ID is refused too. Pairing on purpose (`--pair`, which the installer runs) replaces
+  the pin. Installs from before the pin save it at their next hello.
 
 ## Protocol (JSON over one WebSocket)
 

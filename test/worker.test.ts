@@ -10,7 +10,7 @@ import { Store } from "../src/store/db.ts";
 import { workspaceData } from "../src/brand.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
 import type { JiraBridge } from "../src/jira/bridge.ts";
-import { RelayClient, backoffMs, loadOrCreateKey, relayAddresses } from "../src/worker/relay-client.ts";
+import { RelayClient, backoffMs, loadOrCreateKey, readOwnerPin, relayAddresses, writeOwnerPin } from "../src/worker/relay-client.ts";
 import { botAuthor, type MissedFile } from "../src/slack/adapter.ts";
 import { fileInside, logSafe } from "../src/shared/safe-path.ts";
 import { type WebSocket, WebSocketServer } from "ws";
@@ -1297,6 +1297,118 @@ describe("relay client protocol revision", () => {
     } finally {
       client.stop();
       await new Promise((r) => relay.wss.close(r));
+    }
+  });
+});
+
+describe("relay client owner pin", () => {
+  const OTHER = "U0000009";
+  /** A fake relay: each connection gets the hello `helloFor(n)` (n from 0); records each connection's messages. */
+  async function fakeRelay(helloFor: (n: number) => unknown, after?: (ws: WebSocket, n: number) => void) {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => wss.once("listening", r));
+    const received: string[][] = [];
+    wss.on("connection", (ws) => {
+      const n = received.length;
+      const mine: string[] = [];
+      received.push(mine);
+      ws.on("message", (data) => void mine.push(JSON.parse(String(data)).type));
+      ws.send(JSON.stringify(helloFor(n)));
+      after?.(ws, n);
+    });
+    return { wss, received, url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}` };
+  }
+  const hello = (id: unknown) => ({ type: "hello", botUserId: "U0BOT001", owner: { id, name: "Someone" } });
+  const pinFile = () => path.join(mkdtempSync(path.join(os.tmpdir(), "slacko-pin-")), "owner");
+
+  /** Starts a client, waits until `done()` or 4 s, and returns what it saw. */
+  async function run(relayUrl: string, ownerFile: string, done: (seen: { hellos: string[]; fatal: Array<[string, boolean]> }) => boolean, repinOwner = false) {
+    const seen = { hellos: [] as string[], fatal: [] as Array<[string, boolean]>, logs: [] as string[] };
+    const client = new RelayClient({
+      url: relayUrl,
+      key: "k".repeat(43),
+      ownerFile,
+      repinOwner,
+      onHello: (h) => void seen.hellos.push(h.owner.id),
+      onPairCode: () => {},
+      onRequest: () => {},
+      onFatal: (why, pairAgain) => void seen.fatal.push([why, pairAgain]),
+      log: (m) => void seen.logs.push(m),
+    });
+    client.start();
+    const end = Date.now() + 4000;
+    while (!done(seen) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    return { ...seen, client };
+  }
+
+  it("saves the owner at the first hello (an install from before the pin too), readable only by this user", async () => {
+    const relay = await fakeRelay(() => hello(OWNER));
+    const file = pinFile();
+    const seen = await run(relay.url, file, (s) => s.hellos.length > 0);
+    try {
+      expect(seen.hellos).toEqual([OWNER]);
+      expect(readOwnerPin(file)).toBe(OWNER);
+      if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(seen.logs).toContain(`saved this machine's owner (${OWNER}) in ${file}`);
+    } finally {
+      seen.client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("refuses a later hello that names someone else, and stops without reconnecting", async () => {
+    // The first connection names the owner, then drops; the reconnect names someone else.
+    const relay = await fakeRelay(
+      (n) => hello(n === 0 ? OWNER : OTHER),
+      (ws, n) => void (n === 0 && setTimeout(() => ws.close(1011, "restarting"), 100)),
+    );
+    const file = pinFile();
+    const seen = await run(relay.url, file, (s) => s.fatal.length > 0);
+    try {
+      expect(seen.hellos).toEqual([OWNER]);
+      expect(seen.fatal).toHaveLength(1);
+      expect(seen.fatal[0]![0]).toContain(`the relay says this machine belongs to ${OTHER}, but it was paired to ${OWNER}`);
+      expect(seen.fatal[0]![1]).toBe(true);
+      // Nothing was sent on the refused connection: no public key for private values, no reports.
+      expect(relay.received[0]).toContain("publicKey");
+      expect(relay.received[1]).toEqual([]);
+      expect(readOwnerPin(file)).toBe(OWNER);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(relay.received).toHaveLength(2);
+    } finally {
+      seen.client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("takes the new owner when pairing again on purpose (--pair)", async () => {
+    const relay = await fakeRelay(() => hello(OTHER));
+    const file = pinFile();
+    writeOwnerPin(file, OWNER);
+    const seen = await run(relay.url, file, (s) => s.hellos.length > 0, true);
+    try {
+      expect(seen.fatal).toEqual([]);
+      expect(seen.hellos).toEqual([OTHER]);
+      expect(readOwnerPin(file)).toBe(OTHER);
+    } finally {
+      seen.client.stop();
+      await new Promise((r) => relay.wss.close(r));
+    }
+  });
+
+  it("refuses a hello with no valid owner id, without a pairing hint", async () => {
+    for (const id of [undefined, "", "../x", 42, "u0000001"]) {
+      const relay = await fakeRelay(() => hello(id));
+      const file = pinFile();
+      const seen = await run(relay.url, file, (s) => s.fatal.length > 0);
+      try {
+        expect(seen.hellos).toEqual([]);
+        expect(seen.fatal).toEqual([[expect.stringContaining("named no valid owner"), false]]);
+        expect(existsSync(file)).toBe(false);
+      } finally {
+        seen.client.stop();
+        await new Promise((r) => relay.wss.close(r));
+      }
     }
   });
 });

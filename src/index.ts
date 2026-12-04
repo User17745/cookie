@@ -290,6 +290,10 @@ async function runRelayMode(cfg: Config): Promise<void> {
     key,
     // The installer passes the token from an invite DM (--invite) for `--pair` only; it isn't saved.
     invite: pairOnly ? process.env.WORKER_INVITE?.trim() || undefined : undefined,
+    // The owner's Slack id, saved next to the key at the first hello: a later hello naming someone
+    // else is refused. Pairing on purpose (`--pair`) replaces it.
+    ownerFile: path.join(path.dirname(cfg.keyFile), "owner"),
+    repinOwner: pairOnly,
     onPairCode: (code, expiresAt, botHandle) => {
       const mins = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
       // The relay knows the app's real handle; BOT_HANDLE here still wins.
