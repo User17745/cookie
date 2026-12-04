@@ -135,6 +135,8 @@ export interface GithubConfig {
   account?: string;
   /** Review PRs where the owner's review is requested, and post the review on them (off by default). */
   autoReview: boolean;
+  /** Public repos (owner/repo, lower case) where automatic reviews may still start (GITHUB_AUTO_REVIEW_PUBLIC). */
+  autoReviewPublic: Set<string>;
   /** Cookie's GitHub App, to post as "Cookie [bot]" (GITHUB_APP_ID + GITHUB_APP_KEY_FILE). */
   app?: { id: string; keyFile: string };
   /** AI reviewers whose findings are handled automatically (logins without "[bot]"). */
@@ -219,6 +221,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       enabled: !/^(off|false|0|no)$/i.test(env.GITHUB?.trim() ?? ""),
       account: githubAccount(env.GITHUB_ACCOUNT),
       autoReview: /^(on|true|1|yes)$/i.test(env.GITHUB_AUTO_REVIEW?.trim() ?? ""),
+      autoReviewPublic: autoReviewPublic(env.GITHUB_AUTO_REVIEW_PUBLIC),
       app: githubApp(env),
       bots: new Set((env.GITHUB_REVIEW_BOTS?.trim() ? list(env.GITHUB_REVIEW_BOTS) : DEFAULT_REVIEW_BOTS).map((b) => b.replace(/\[bot\]$/i, "").toLowerCase())),
       pollMs: intEnv(env, "GITHUB_POLL_MS", 60_000),
@@ -228,6 +231,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dbPath: path.resolve(expandHome(setting(env, "WORKER_DB") || path.join(workspace, `${SLUG}.db`))),
     jira: loadJira(env),
   };
+}
+
+/** GITHUB_AUTO_REVIEW_PUBLIC: owner/repo names, separated by commas or spaces. Empty: no public repo. */
+function autoReviewPublic(raw: string | undefined): Set<string> {
+  const repos = list(raw);
+  const bad = repos.find((r) => !/^[\w.-]+\/[\w.-]+$/.test(r));
+  if (bad) throw new Error(`GITHUB_AUTO_REVIEW_PUBLIC must list owner/repo names, got "${bad}"`);
+  return new Set(repos.map((r) => r.toLowerCase()));
 }
 
 /** GITHUB_ACCOUNT: a GitHub login, or unset. */

@@ -315,6 +315,8 @@ export function openList(snap: PrSnapshot, outcomes: FindingOutcome[]): { text: 
 /** The "working on it" comment on GitHub: GitHub Markdown, before githubBody adds the signature. */
 export const progressLines = {
   start: "🍪 **Working on it.** My steps show here as I go, and the answer replaces this comment.",
+  /** `start` on a public repo, where the steps aren't shown. */
+  startPublic: "🍪 **Working on it.** The answer replaces this comment.",
   /** `timeline`: the Slack status line's text (current step on top, then the finished ones). */
   update: (timeline: string) => `🍪 **Working on it**\n\n${timeline}\n\nThe answer replaces this comment.`,
   failed: "⚠️ I couldn't finish this. Its owner can reply `retry` in Slack, or write a new `/cook` here.",
