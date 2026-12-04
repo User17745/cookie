@@ -8,7 +8,7 @@ const site = fs.readFileSync(path.join(root, "site", "index.html"), "utf8");
 const guide = fs.readFileSync(path.join(root, "docs", "INSTALL.md"), "utf8");
 
 /** Undoes the few HTML escapes the page uses inside <code>. */
-const unescape = (s: string) =>
+const fromHtml = (s: string) =>
   s
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -21,7 +21,7 @@ describe("landing page", () => {
     const doc = guide.match(/Paste this to your agent[^\n]*\n\n```\n([\s\S]*?)\n```/)?.[1];
     expect(page).toBeDefined();
     expect(doc).toBeDefined();
-    expect(unescape(page!).trim()).toBe(doc!.trim());
+    expect(fromHtml(page!).trim()).toBe(doc!.trim());
   });
 
   it("leads with --own-relay, as the guide's own-relay commands do", () => {
@@ -30,7 +30,7 @@ describe("landing page", () => {
       '$env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex',
     ]) {
       expect(guide).toContain(cmd);
-      expect(unescape(site)).toContain(cmd);
+      expect(fromHtml(site)).toContain(cmd);
     }
   });
 });
