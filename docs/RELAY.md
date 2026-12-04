@@ -126,17 +126,24 @@ Use the 'slack-reply' skill to come up with the final response.
   its own, such as a fake `Name (U…):` line or a second `For you:`. Names are kept to one line.
   Messages the owner forwarded or linked go under their own heading, not under "For you", and so do
   files from anyone's messages but the request itself, each with who posted it and when. "For you"
-  holds only the owner's own words and files. A word like `stop` inside a forwarded message is
-  never a command.
+  holds only the owner's own words and files, and only their own files are named as ones that
+  didn't come through. A word like `stop` inside a forwarded message is never a command. A command
+  that takes words after it (`take BUG-1 …`, `test BUG-1 …`, `send back …`) still works with a
+  pasted link or a forward: it's read from the owner's own words, and the linked message is added
+  after them as the note or the reason. A one-word command (`stop`, `retry`, `approve`, `test`) with
+  something linked isn't one.
 - **Who's who.** "I'm <name> (<ID>)" says which transcript lines are the owner's: the Slack ID
   tells them apart from a teammate with the same name. Posts from this bot's Slack app (its user,
-  or the `bot_id` its own posts came back with) are shown by its name, with the relay's "for
+  the `bot_id` its own posts came back with, or the one the relay names in `hello`, revision 6) are
+  shown by its name, with the relay's "for
   <owner>" label; any other app or webhook is shown as `[bot] <its name>`, whatever name it posts
   under. "Since your last reply" in a follow-up counts from the last message this worker recorded
   posting (its `own_posts` table, kept 90 days), not from a name. A thread answered before the
   worker kept that record falls back to this app's posts labelled for this owner, known by the
   member ID at the end of the relay's label ("for <real name> (<ID>)"; older relays' "for <name>"
-  still counts).
+  still counts). A worker on revision 5 or older knows only that older label, so the relay puts
+  "for <display name>" back on worker posts in the conversations such a worker reads (see
+  "Protocol revisions").
 - **Missing history is said, not hidden.** The transcript is "(no earlier messages)" only when
   there were none. If Slack couldn't be read, it says so instead; if there were more messages than
   were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the
@@ -230,10 +237,12 @@ Always on in relay mode, with no switch (`src/relay/redact.ts`).
   everything it posts (`chat.postMessage`, `chat.update`). File names, titles and previews in
   messages are masked too. `users.info` is cut to name and bot flag, so profile emails and phone
   numbers never leave the relay.
-- **Files:** `/files/:id` masks Slack snippets and text files before the worker gets them, and
-  `/upload` masks a file's name and title always and its contents when it's a text file. Text
+- **Files:** `/files/:id` masks Slack snippets and text files before the worker gets them (text
   means a Slack snippet, a `txt`, `md`, `csv`, `tsv`, `json`, `log`, `yaml`, `xml` or `html` name,
-  or a text content type. Text that isn't UTF-8 is left as it is.
+  or a text content type). `/upload` masks a file's name and title always, and its contents
+  whenever they're text, judged by the bytes alone: valid UTF-8 with no NUL byte, whatever the file
+  is called (the worker sends every upload as `application/octet-stream`, so a name like `dump` or
+  `x.sql` can't skip it). Text that isn't UTF-8 is left as it is.
 - **Not covered:** binary files (images, PDFs, videos) pass through as they are, files the worker
   attaches to Jira don't go through the relay, and a standalone worker has no relay, so no masking.
 - **When the agent needs a real value:** see "Private values" below.
@@ -342,7 +351,9 @@ worker, it opens (in memory, per owner):
 Each grant lasts 30 minutes from when the request was sent (workers read as they pick a request up),
 and caps how many messages it reads: 150 for a channel window, 2,400 for a thread (two full reads),
 400 for a linked thread and 120 for a linked message. Each read reserves its limit before it's made
-(and is corrected to what Slack returned), so reads sent all at once can't overrun the cap. Past
+(and is corrected to what Slack returned), so reads sent all at once can't overrun the cap; a
+`limit` of 0 counts as not given (a full page), since Slack may read it as its default. A person
+keeps at most 200 grants; the oldest go first. Past
 it, reads are refused (`read_limit`) until another request there opens it again. While the worker
 reports a request still going in that conversation (the `runs` message, revision 4), its grants
 there stay open for up to a day. A report alone never opens
@@ -352,7 +363,8 @@ Jira and GitHub jobs, button presses and the Home tab read nothing from Slack, s
 
 **Channels shared with another organisation** (Slack Connect). By default the relay doesn't take
 requests there: a tag in such a channel, or a message from someone in another Slack team (even in a
-DM), gets a private note instead and nothing reaches a worker; link prompts and follow-up asks are
+DM), gets a private note instead (one for a shared channel, another for a sender from another
+Slack workspace or organisation, naming the admin) and nothing reaches a worker; link prompts and follow-up asks are
 skipped too. Workers can't read those channels either, even through a pasted link
 (`external_channel`). A channel counts as shared when `conversations.info` says `is_ext_shared`,
 `is_pending_ext_shared`, or `is_shared` without `is_org_shared` (`sharedOutside` in
@@ -371,7 +383,10 @@ anyway, set `RELAY_ALLOW_EXTERNAL=on` in the relay's `.env`.
   builds the message blocks itself, with the label at the end of the footer; the worker can't change
   it. The worker's own footer text comes before it, on one line and at most 200 characters, with
   its text and link labels masked like message text (link targets are left as they are). A part
-  that shows "for …" or a member ID is dropped, so it can't pass for a second label.
+  that shows "for …" or a member ID is dropped, so it can't pass for a second label, and so is one
+  with an invisible character (zero-width space, direction mark) or a letter from a non-Latin
+  script (Cyrillic "о" in "fоr"), compared after NFKC (so full-width "ｆｏｒ" counts as "for"). A
+  reworded look-alike ("on behalf of …") isn't caught; the real label still comes last.
   Uploads carry the label as their comment, unless the owner's labelled reply or file was posted
   just before them in the same thread (within 10 minutes). A message there in between from any
   person (the owner too) or another app, or another worker's post or file, means the next file is
@@ -618,7 +633,7 @@ one now; it's safe while the relay runs.
 
 ```
 relay → worker  {type:"pairCode", code, expiresAt}          // the key isn't paired yet
-relay → worker  {type:"hello", botUserId, owner:{id,name}}
+relay → worker  {type:"hello", botUserId, botId?, owner:{id,name}, features, protocol}   // botId: revision 6
 relay → worker  {type:"request", id, trigger:"dm"|"mention"|"solo", messages:[event…]}   // one closed batch
 worker → relay  {type:"ack", id}                            // the request is saved (or handled); stop holding it
 worker → relay  {type:"call", id, method, args}             // allow-listed Slack call
@@ -649,7 +664,16 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   version doesn't wait (updating fixes 4004), and `--pair` clears the file; a waiting worker looks
   again every 30 s, so either ends the wait. A service run that was refused for its pairing and is
   then offered a pairing code stops the same way instead of waiting for a code nobody sees. `--pair`
-  itself exits with 1 and saves nothing.
+  itself exits with 1 and saves nothing. Two exceptions:
+  - **Replaced twice in a row** (4002 by the same version within a day): another machine is using
+    this key. The worker exits 0, which the service leaves stopped, and its log says to stop the
+    worker on one of the machines. Otherwise the two would take turns knocking each other off for
+    ever. A first 4002 still exits 3 (it may be this machine reconnecting), and its log no longer
+    suggests `--pair`, which would only knock the other machine off again.
+  - **`--pair` running on this machine.** `--pair` writes `~/.cookiebot/pairing.json` (again with
+    each new code) and removes it when it ends, however it ends. A service start waits while it's
+    there and less than 15 minutes old, so it doesn't connect with the same unpaired key and take
+    the pairing socket over (the relay gives a live code's key to the newest socket).
 - **Protocol revisions** (`PROTOCOL` in `src/shared/protocol.ts`): one integer, separate from the
   release version, since most releases change nothing on the wire. `speaks` is the newest
   revision the code implements, `accepts` the oldest a peer may speak. The worker sends its
@@ -665,11 +689,17 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   whenever they change; the relay checks every field (`cleanRunReports`) and keeps them for the
   admin page and the on-hold check. An older relay ignores the message. Revision 5 added the
   `skills_install` button (Install update on a new team skills release); a worker on an older relay
-  leaves it off and its DM names the command that installs the update instead. When a change
+  leaves it off and its DM names the command that installs the update instead. Revision 6: the
+  relay labels posts "for <real name> (<member ID>)", where older relays wrote "for <display
+  name>", and `hello` carries the bot's own `botId`, so a worker knows its posts (which can come
+  back without `user`) before it has posted anything. A worker on 5 or older finds its own last
+  reply only by the exact old label, so for it the relay puts "for <display name>" back on worker
+  posts (those it recorded as posted by a worker) in `conversations.history` and
+  `conversations.replies` results; what Slack shows doesn't change. A worker on revision 6 with an
+  older relay gets no `botId` and learns the bot ID from its first post, as before. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
-  teammates update their workers at different times, a relay sending something new should check the
-  worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:
-  the first change that does should store it with the connection.
+  teammates update their workers at different times, a relay sending something new checks the
+  worker's revision first: it keeps each connection's `speaks` (the `x-relay-protocol` header).
 - Both sides use the `ws` package (Node's built-in WebSocket client can't send the
   `Authorization` header).
 
@@ -713,12 +743,16 @@ for everyone (`src/relay/quota.ts`):
     channel can still post there for up to 10 minutes. Reads don't use the older list: they wait.
     The admin page shows a person's member ID while their name can't be looked up.
 - **Merged status-line edits.** A `chat.update` with the same buttons as the last edit the relay
-  sent to that message is a status-line edit: only its text changes (a run's ⏳ timeline, a Jira or
-  PR card). It goes at most once every 30 s per message. Edits in between wait, and a newer one
+  sent to that message, a Stop button among them, is a status-line edit: only its text changes (a
+  run's ⏳ timeline). It goes at most once every 30 s per message. Edits in between wait, and a newer one
   replaces the waiting one, so only the latest text is sent. The worker's call is answered `ok` at
   once. Past an overall budget of 40 `chat.update` calls a minute, status-line edits wait even when
   their 30 s are up. Everything else goes at once: the first edit the relay sees for a message, an
-  edit with no buttons (a finished run's line), and one that adds, removes or changes buttons. Edits
+  edit with no buttons (a finished run's line), one that adds, removes or changes buttons, and any
+  edit without a Stop button, such as a Jira or PR card (their workers record a card as current
+  once the edit succeeds, so a failed one has to reach them). When a waiting edit fails as it's
+  sent, the relay only logs it, but the next edit to that message goes at once, so its answer
+  reaches the worker. Edits
   to one message go one at a time, in order, so an older text can't land after the final one. A
   waiting edit is sent on shutdown, and dropped when its message is deleted, the relay puts the run
   on hold, or its owner is revoked or unpairs.
@@ -733,13 +767,16 @@ steady rate:
 
 | Kind | Calls | Burst | Refill |
 | --- | --- | --- | --- |
-| post | `chat.postMessage` / `update` / `delete`, `reactions.add`, `relay.askSecret`, `relay.publishHome` | 30 | 1 a second |
+| post | `chat.postMessage` / `update`, `reactions.add`, `relay.askSecret`, `relay.publishHome` | 30 | 1 a second |
 | read | `conversations.history` / `replies` | 40 | 12 a minute |
 | other | everything else (`users.info`, `conversations.info`, …) | 120 | 2 a second |
 
 The read burst covers a busy pickup (a thread of five pages plus ten pasted links at three reads
 each). A call over budget is refused with `ratelimited`, which workers already treat as "try again
-later" (a final reply is posted on a later poll). Refused calls still spend a token. The running
+later" (a final reply is posted on a later poll). Refused calls still spend a token. A
+`chat.delete` isn't charged: it can only remove a message the owner's worker posted, which was
+charged then, and a finished run's status line has to go even when the reply's parts used up the
+burst. The running
 relay's `rateStats()` gives, per owner and kind, the tokens left and the calls refused in the last
 hour. The admin page's "Slack quota" shows each person's refused calls (all kinds together) beside
 their calls, and lists anyone refused in the last hour even when they aren't a top caller. Buckets

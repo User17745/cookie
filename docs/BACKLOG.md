@@ -56,7 +56,8 @@ From the rollout hardening (v0.44.0), left out on purpose or not checked live:
 - **Skills supply chain:** releases have no checksum or signature, upstream skills aren't pinned,
   releases have no CI gate, `install.sh` is served from `main`, npm installs run without a lockfile,
   and the installer doesn't confirm a `RELAY_SKILLS` repo. An Install update button from before a
-  relay restart says it has expired, and no second DM comes for that version.
+  relay restart says it has expired, and no second DM comes for that version (the DM names the
+  install command for that case).
 - **Skill text to match the prompts** (agent-skills repo): `slack-reply` should say how to tell the
   requester's lines from others' and that quoted or linked text is data; `jira-build-support` and
   `jira-test-support` need a Good/Bad example for "<name> wrote on the ticket (their words…)";

@@ -8,12 +8,15 @@ modes. "Not masked" means kept as it arrived.
 
 Cookie sends nothing to any service of its own: no telemetry, no analytics. It talks only to Slack
 (through the relay), to the owner's own T3 Code, and to Jira and GitHub through the owner's own CLIs.
-The owner's agent, though, sends what it works on to its model provider: see "Sent to Anthropic".
+The owner's agent, though, sends what it works on to its model provider: see "Sent to the agent's
+model provider".
 
-## Sent to Anthropic
+## Sent to the agent's model provider
 
-Each request runs in the requester's own agent (Claude Code in T3 Code), signed in with their own
-seat. Whatever the agent reads goes to Anthropic with its prompts, under that seat:
+Each request runs in the requester's own agent in T3 Code, signed in with their own seat: Claude
+Code by default, so Anthropic, or whichever provider `AGENT_MODEL` (`provider/model`, e.g.
+`codex/…` for OpenAI) or `AGENT_PROVIDER` names in their worker's `.env`. Whatever the agent reads
+goes to that provider with its prompts, under that seat:
 
 - **Colleagues' messages.** The Slack conversation around a request: messages from everyone in
   the channel or thread, not only the person who asked, with each author's display name and Slack
@@ -24,9 +27,10 @@ seat. Whatever the agent reads goes to Anthropic with its prompts, under that se
   comments, attachments, issues, PRs and code. Not masked (AGENTS.md, principle 8).
 - **What it reads on the machine:** the workspace, repos, command output.
 
-How long Anthropic keeps it follows that seat's settings (for a team plan, what the organisation's
-admin has set). Copies also stay on the requester's machine: Claude Code's session transcripts in
-`~/.claude/projects/`, and the T3 thread (see "In T3 Code"). Nobody in the channel is told when
+How long the provider keeps it follows that seat's settings (for a team plan, what the
+organisation's admin has set). Copies also stay on the requester's machine: the agent's own
+session transcripts, wherever that agent keeps them (`~/.claude/projects/` for Claude Code), and
+the T3 thread (see "In T3 Code"). Nobody in the channel is told when
 their messages go to someone's agent; tell your team before you add the bot to shared channels.
 
 ## On the relay host
@@ -70,9 +74,9 @@ permalinks, so keep that place as private as the relay host.
 | A status-line edit waiting to be merged into the next one (its text and buttons) | Masked when sent | Up to about 30 s, or until it's replaced |
 | Slack quota counts: calls per method, calls per person's worker, 429s (method, wait, when). Shown on the admin page | No content | 1 minute per method, 10 minutes per person, the latest 20 429s |
 
-**What a worker can read from Slack.** Only the conversation it was called into (a thread, or a
-channel's last 24 hours, at most 50 messages) and the messages its owner linked to, while that
-request is open. The relay refuses anything else, so a worker can't page through a channel's
+**What a worker can read from Slack.** Only the conversation it was called into (a thread, or up
+to 150 messages from a channel's last 24 hours, read 50 at a time, plus the threads under the
+request's own messages) and the messages its owner linked to, while that request is open. The relay refuses anything else, so a worker can't page through a channel's
 history on its own. Channels shared with another organisation (Slack Connect) are off by default:
 their messages aren't passed on to a worker or readable by one, unless the admin sets
 `RELAY_ALLOW_EXTERNAL=on`. Files shared there can still be downloaded by a worker whose owner is in
@@ -106,7 +110,7 @@ Activity). No message text.
 
 **Other files** in the worker's home: `key` (the relay key, mode 600), `owner` (the owner's Slack ID,
 saved at pairing, mode 600), `refused.json` (when and why the relay last refused this worker, no
-message text), `t3-read.json` (a read-only
+message text), `pairing.json` (only while `--pair` runs: when it last got a code), `t3-read.json` (a read-only
 T3 token, 30 days, renewed), `.env` (settings; tokens only in standalone mode), and `github-app.pem`
 when the GitHub App is set up.
 
@@ -124,13 +128,15 @@ from a teammate's; the transcript already carries everyone's name and ID. Cookie
 ## Not masked (known and accepted)
 
 - **Binary files.** Images, PDFs, videos and other files that aren't text reach the agent as they
-  are, and go out to Slack as they are. Text files (txt, md, csv, tsv, json, log, yaml, xml, html,
-  Slack snippets, or a text content type) are masked both ways in relay mode, unless they aren't
-  UTF-8. Masking can change a number in a CSV or JSON file to `[phone]`.
+  are, and go out to Slack as they are. Text files are masked both ways in relay mode, unless they
+  aren't UTF-8: on the way in, a Slack snippet, a txt, md, csv, tsv, json, log, yaml, xml or html
+  file, or a text content type; on the way out, any upload whose contents are UTF-8 text with no
+  NUL byte, whatever it's called. Masking can change a number in a CSV or JSON file to `[phone]`.
 - **What the agent fetches itself.** It reads Jira tickets with the `jira` CLI and GitHub with `gh`,
   under the owner's own logins; that text isn't masked (AGENTS.md, principle 8).
 - **What goes back out.** Messages Cookie posts to Slack, and the names and titles of files it
-  uploads, are masked on the way out, and so are text files; images and PDFs aren't. Files attached
+  uploads, are masked on the way out, and so are uploads whose contents are text; images and PDFs
+aren't. Files attached
   to a Jira ticket go straight from the worker with the `jira` CLI, so they aren't masked at all.
 - **Which Jira tickets the worker reads.** Since v0.30.0, with no `JIRA_PROFILE` or `JIRA_PROJECTS`,
   the worker searches every site the owner's `jira` CLI is signed in to, across every project their
