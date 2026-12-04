@@ -80,11 +80,21 @@ describe("a second relay on the same Slack app", () => {
     c.onFrame(`{"type":"hello", ${secret}`);
     c.onFrame(Buffer.from(hello(5)));
     c.onFrame(undefined);
+    expect(logs).toEqual([]);
     for (const bad of [hello(), JSON.stringify({ type: "hello", num_connections: "2" }), hello(0), JSON.stringify({ type: "hello", num_connections: 1.5 })])
       c.onFrame(bad);
+    // Unknown, not "one": no count on /ready, and one line (not one per hello) saying it can't tell.
     expect(c.status()).toEqual({});
-    expect(logs).toEqual([]);
+    expect(logs).toEqual(["Slack's hello gave no connection count: a second relay on this app can't be spotted"]);
+    expect(logs.join("\n")).not.toContain(secret);
     expect(dms).toEqual([]);
+  });
+
+  it("a hello with no count keeps the count it last knew", () => {
+    const { c } = watcher();
+    c.onFrame(hello(2));
+    c.onFrame(hello());
+    expect(c.status()).toMatchObject({ count: 2, warning: expect.any(String) });
   });
 
   it("a failed DM is logged, not thrown into the Slack client", async () => {

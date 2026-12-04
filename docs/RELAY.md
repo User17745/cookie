@@ -377,8 +377,9 @@ host=127.0.0.1:8788 forSeconds=60`.
 
 The address is the connection's. Through a proxy in `RELAY_ADMIN_HOSTS`, it's the last address in
 `X-Forwarded-For`, if the proxy sets one (not checked for `tailscale serve`); a header sent straight
-to the page is ignored. Through an SSH tunnel every sign-in comes from `127.0.0.1`, so they share
-one count, as before. On a server, open it through an SSH tunnel with the same port on both ends
+to the page is ignored. Through an SSH tunnel, and on the relay's own machine, every sign-in comes
+from `127.0.0.1`, so they share one count: guessing from anything local can keep the admin locked
+out there, now for up to 15 minutes at a time. The `pnpm relay` commands still work then. On a server, open it through an SSH tunnel with the same port on both ends
 (`ssh -L 8788:127.0.0.1:8788 <server>`): the page answers only to its own port. Never list the
 tunnel's public host name in `RELAY_ADMIN_HOSTS`; that would put the page on the internet.
 
@@ -444,8 +445,7 @@ one now; it's safe while the relay runs.
 
   ```bash
   cd ~/.cookiebot-relay
-  mv relay.db relay.db.broken                      # keep the old one until the restore checks out
-  rm -f relay.db-wal relay.db-shm                  # the old database's journal: it must not be applied to the copy
+  mkdir broken && mv relay.db* broken/             # the old database with its -wal and -shm, kept until the restore checks out
   cp backups/relay-<time>Z.db relay.db && chmod 600 relay.db
   ```
 
@@ -626,7 +626,10 @@ change), after stopping this Mac's relay and tunnel for good: see
 - **One relay per Slack app.** Slack gives each message to just one of an app's connections, so two
   relays on the same tokens (an old host left running after a move) each see some of the messages
   and some of the workers. Slack's `hello`, sent when the relay connects, says how many connections
-  the app has; the relay shows it as `slackConnections` on `/ready`. More than one (other than for
+  the app has (its `num_connections` field, per Slack's Socket Mode docs; not yet confirmed against
+  a live connection, and Slack's client library doesn't read it). The relay shows it as
+  `slackConnections` on `/ready`. No `slackConnections` means unknown, not one: the relay logs
+  "Slack's hello gave no connection count" once when that happens. More than one (other than for
   a moment while Slack refreshes the connection) logs `security slack_connections count=2`, adds a
   `warning` to `/ready` (still `200`: this relay works, it just misses messages), shows a red pill
   and the warning on the admin page, and DMs the admin once per relay run. The count is only as
@@ -678,7 +681,8 @@ steps 2 and 4.
    `~/.cookiebot/app`), starts it and waits for `/ready`. This machine's worker is already paired in
    that database, so there's no code to DM; its `RELAY_URL` becomes `ws://127.0.0.1:8787`.
 5. **Check:** `curl -s http://127.0.0.1:8787/ready` shows `"ready":true`, `"slackConnections":1`, no
-   `warning`, and the release's `version`; the start line in `~/Library/Logs/cookiebot-relay.log`
+   `warning` (no `slackConnections` at all means the count is unknown: check the old relay is
+   stopped by hand), and the release's `version`; the start line in `~/Library/Logs/cookiebot-relay.log`
    says the same. `pnpm relay list` from now on is
    `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`.
 6. **Take the tokens out of the repo:** delete `<checkout>/.env` once the new relay has run for a
@@ -738,7 +742,8 @@ one stops before the new one starts:
    service manager.
 5. **Check it's the only one:** `curl -s http://127.0.0.1:8787/ready` shows `"ready":true` and
    `"slackConnections":1`, with no `warning`. A `2` means the old relay is still running: back to
-   step 1.
+   step 1. No `slackConnections` at all means the count is unknown, not one: check by hand that
+   the old host's relay is stopped.
 6. **Point the tunnel at it.** Run `cloudflared tunnel run --token-file …` on the new host with the
    copied token; the route and DNS don't change. If the public address does change, set
    `RELAY_PUBLIC_URL`, and every worker needs the new address (the installer again, with `--relay`).

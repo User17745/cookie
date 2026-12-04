@@ -513,7 +513,12 @@ describe("relay", () => {
     it("counts tries sent all at once before reading any of them, so a burst can't get past the limit", async () => {
       // Every sign-in's headers arrive first, bodies held back: the old check-then-await let all of them through.
       const n = MAX_TRIES + 2;
-      const reqs = Array.from({ length: n }, (_, i) => {
+      // Headers are sent one request at a time, each once the server has taken the one before, so
+      // the right password (last) is always the last to arrive.
+      let seen = 0;
+      admin.on("request", () => seen++);
+      const reqs: Array<{ req: ReturnType<typeof httpRequest>; status: Promise<number>; password: string }> = [];
+      for (let i = 0; i < n; i++) {
         const req = httpRequest({
           host: "127.0.0.1",
           port,
@@ -529,10 +534,9 @@ describe("relay", () => {
           req.on("error", reject);
         });
         req.flushHeaders();
-        // The last one has the right password.
-        return { req, status, password: i === n - 1 ? PASSWORD : `guess${i}` };
-      });
-      await new Promise((r) => setTimeout(r, 100));
+        await waitFor(() => seen === i + 1);
+        reqs.push({ req, status, password: i === n - 1 ? PASSWORD : `guess${i}` });
+      }
       for (const r of reqs) r.req.end(JSON.stringify({ password: r.password }));
       const statuses = await Promise.all(reqs.map((r) => r.status));
       expect(statuses.filter((s) => s === 401)).toHaveLength(MAX_TRIES - 1);

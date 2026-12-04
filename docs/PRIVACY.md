@@ -42,7 +42,8 @@ permalinks, so keep that place as private as the relay host.
 | Slack event IDs (to drop repeats) | No content | 1 hour |
 
 **Logs** (`~/Library/Logs/cookiebot-relay.log`): Slack member IDs, request and event IDs, error
-codes. No message text.
+codes, and for admin page sign-ins the address they came from and the host name used (also shown
+in the admin page's Activity). No message text.
 
 ## On each worker's machine
 

@@ -2,10 +2,13 @@
 // Mode connections, so two relays running at once (an old host left on during a move, say) each
 // see a random share of messages and workers. Nothing fails loudly; it only looks like flakiness.
 //
-// Slack's `hello` frame, sent when a connection opens, says how many connections the app has:
+// Slack's `hello` frame, sent when a connection opens, is expected to say how many connections the
+// app has, as in Slack's Socket Mode docs:
 //   {"type":"hello","num_connections":2,"debug_info":{…},"connection_info":{"app_id":"A…"}}
-// (Slack's Socket Mode docs. The Socket Mode client reads `hello` but drops the rest of it, so the
-// relay reads the raw frame: main.ts passes each one in through the client's `ws_message` event.)
+// Not confirmed against a live connection: @slack/socket-mode (3.2) never reads that field. It
+// reads `hello` and drops the rest, so the relay reads the raw frame (main.ts passes each one in
+// through the client's `ws_message` event). A hello with no usable count is logged once, so a
+// change on Slack's side shows up as "unknown" rather than as one connection.
 //
 // While Slack refreshes a connection (a `disconnect` frame with reason `warning` or
 // `refresh_requested`), the client opens the new one before the old one closes, so a count of 2
@@ -30,6 +33,7 @@ export class SlackConnections {
   #warning: string | undefined;
   #refreshUntil = 0;
   #told = false;
+  #noCountLogged = false;
   readonly #o: {
     log: (line: string) => void;
     /** DMs the relay's admin (once per relay run). */
@@ -68,8 +72,12 @@ export class SlackConnections {
       }
       if (frame.type !== "hello") return;
       const n = frame.num_connections;
-      // A hello without the count says nothing either way: keep what's known.
-      if (typeof n !== "number" || !Number.isInteger(n) || n < 1) return;
+      // A hello without the count says nothing either way: keep what's known, and say so once.
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1) {
+        if (!this.#noCountLogged) this.#o.log("Slack's hello gave no connection count: a second relay on this app can't be spotted");
+        this.#noCountLogged = true;
+        return;
+      }
       this.#count = n;
       const expected = this.#o.now() < this.#refreshUntil ? 2 : 1;
       if (n <= expected) {
