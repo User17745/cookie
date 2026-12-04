@@ -1,6 +1,6 @@
 // Masking personal details in Slack text. All numbers here are well-known dummy test values.
 import { describe, expect, it } from "vitest";
-import { MASK, redactDeep, redactText, slimUser } from "../src/relay/redact.ts";
+import { isTextFile, MASK, redactDeep, redactFileBody, redactFileName, redactText, slimUser } from "../src/relay/redact.ts";
 
 describe("redactText", () => {
   it("masks email addresses, including Slack mailto links", () => {
@@ -39,6 +39,122 @@ describe("redactText", () => {
     ];
     for (const t of keep) expect(redactText(t)).toBe(t);
   });
+
+  // 555-01xx numbers are reserved for fiction; +44 20 7946 0xxx is Ofcom's drama range.
+  it.each([
+    ["(415) 555-0100"],
+    ["(415)555-0100"],
+    ["415-555-0100"],
+    ["415.555.0100"],
+    ["1 (415) 555-0100"],
+    ["+1 (415) 555-0100"],
+    ["+1 415 555 0100"],
+    ["+1-415-555-0100"],
+    ["+1.415.555.0100"],
+    ["+1 415.555.0100"],
+    ["+14155550100"],
+    ["+44 20 7946 0958"],
+    ["+44 (0)20 7946 0958"],
+    ["+44 7700 900123"],
+    ["+49 30 901820"],
+    ["+61 2 9876 5432"],
+    ["+33 1 23 45 67 89"],
+    ["+91 98765 43210"],
+  ])("masks the phone number %s", (phone) => {
+    expect(redactText(`call ${phone} today`)).toBe(`call ${MASK.phone} today`);
+  });
+
+  it("masks a phone number at the end of a sentence, in brackets or after a label with no space", () => {
+    expect(redactText("Call 415-555-0100.")).toBe(`Call ${MASK.phone}.`);
+    expect(redactText("Ring me (+44 20 7946 0958)")).toBe(`Ring me (${MASK.phone})`);
+    expect(redactText("Phone:9876543210")).toBe(`Phone:${MASK.phone}`);
+    expect(redactText("tel: 415.555.0100, or email")).toBe(`tel: ${MASK.phone}, or email`);
+    expect(redactText("a,415-555-0100,b")).toBe(`a,${MASK.phone},b`);
+  });
+
+  it.each([
+    ["an order ID", "order 1234567890"],
+    ["a build number", "build 20261122"],
+    ["a Slack ts", "1700000000.000100"],
+    ["a Slack permalink id", "https://x.slack.com/archives/C01/p1700000000000100"],
+    ["a Jira key", "BUG-4155550100"],
+    ["a short Jira key", "fixed in BUG-123 and RTR-1234"],
+    ["a git SHA", "e07595714a467e18c750107137d2c2e50f0c3530"],
+    ["a short SHA with digits", "commit 4155550100abc"],
+    ["a version", "v4.155.550100"],
+    ["a dotted version", "release 2026.12.04"],
+    ["semver", "1.2.3"],
+    ["an IP address", "192.168.1.100"],
+    ["a date", "2026-12-04"],
+    ["an ISO timestamp", "2026-12-04T10:15:30Z"],
+    ["a clock time", "12:30:45"],
+    ["epoch milliseconds", "at 1700000000123 ms"],
+    ["Luhn-valid epoch milliseconds", "at 1731571200004 ms"],
+    ["a compact timestamp", "20261204101530"],
+    ["a number with an invalid area code", "123-456-7890"],
+    ["a bracketed invalid area code", "(123) 456-7890"],
+    ["a 7-digit local number", "555-0100"],
+    ["a number with one digit too many", "id 415-555-01001"],
+    ["dotted digits with one too many", "415.555.01001"],
+    ["a number glued to letters", "x415-555-0100"],
+    ["a URL path", "/orders/4155550100/items"],
+    ["an issue number", "#4155550100"],
+    ["a reference after a colon", "ref:4155550100-a"],
+    ["an ISBN", "ISBN 978-3-16-148410-0"],
+    ["a decimal", "3.14159265358979"],
+    ["money", "$1,234,567.89"],
+    ["a signed small number", "+5 points"],
+    ["ports", "port 8080 and 443"],
+    ["a dashed list of digits", "1-2-3-4-5-6-7-8-9-0-1"],
+    ["a colon-separated list", "45:15:55:50:100"],
+  ])("leaves %s alone", (_what, text) => {
+    expect(redactText(text)).toBe(text);
+  });
+
+  it("stays fast on long text with no personal details (a large log file)", () => {
+    const started = Date.now();
+    for (const t of ["a".repeat(200_000), "1".repeat(200_000), "a.".repeat(100_000), "1-".repeat(100_000), "<mailto:".repeat(25_000)]) redactText(t);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
+describe("file names and text files", () => {
+  it("masks a file name and keeps its extension", () => {
+    expect(redactFileName("jane@acme.com.pdf")).toBe(`${MASK.email}.pdf`);
+    expect(redactFileName("jane@acme.com resume.pdf")).toBe(`${MASK.email} resume.pdf`);
+    expect(redactFileName("report 9876543210.csv")).toBe(`report ${MASK.phone}.csv`);
+    expect(redactFileName("screenshot.png")).toBe("screenshot.png");
+  });
+
+  it("doesn't leave part of a masked value behind as an extension", () => {
+    expect(redactFileName("call 415.555.0100")).toBe(`call ${MASK.phone}`);
+    expect(redactFileName("jane@acme.com")).toBe(MASK.email);
+  });
+
+  it("knows text files by Slack snippet, extension or content type", () => {
+    for (const name of ["a.txt", "a.md", "a.csv", "a.TSV", "a.json", "a.log", "a.yaml", "a.yml", "a.xml", "a.html"]) expect(isTextFile({ name })).toBe(true);
+    expect(isTextFile({ name: "Untitled", mode: "snippet" })).toBe(true);
+    expect(isTextFile({ name: "notes", mimetype: "text/plain; charset=utf-8" })).toBe(true);
+    expect(isTextFile({ name: "data", mimetype: "application/json" })).toBe(true);
+  });
+
+  it("leaves images, PDFs and other binary files alone", () => {
+    for (const name of ["a.png", "a.jpg", "a.pdf", "a.mp4", "a.zip", "a.docx", "noextension"]) expect(isTextFile({ name })).toBe(false);
+    expect(isTextFile({ name: "a.png", mimetype: "image/png" })).toBe(false);
+    expect(isTextFile({ name: "upload", mimetype: "application/octet-stream" })).toBe(false);
+  });
+
+  it("masks a text file's contents, and keeps the same bytes when there's nothing to mask", () => {
+    const csv = Buffer.from("name,email,phone\nJane,jane@acme.com,+1 415 555 0100\n");
+    expect(redactFileBody(csv).toString()).toBe(`name,email,phone\nJane,${MASK.email},${MASK.phone}\n`);
+    const plain = Buffer.from("﻿no details here\r\n");
+    expect(redactFileBody(plain)).toBe(plain);
+  });
+
+  it("passes bytes that aren't UTF-8 through as they are", () => {
+    const latin1 = Buffer.concat([Buffer.from("caf"), Buffer.from([0xe9]), Buffer.from(" jane@acme.com")]);
+    expect(redactFileBody(latin1)).toBe(latin1);
+  });
 });
 
 describe("redactDeep", () => {
@@ -58,6 +174,32 @@ describe("redactDeep", () => {
     expect(out.files).toEqual(msg.files);
     expect(out.user).toBe("U0000001");
     expect(msg.text).toBe("ping jane@example.com"); // the original isn't changed
+  });
+
+  it("masks file names, titles and previews in a message's files, and nothing else in them", () => {
+    const file = {
+      id: "F01",
+      name: "jane@acme.com resume.pdf",
+      title: "call 415-555-0100",
+      preview: "Jane: +44 20 7946 0958",
+      mimetype: "application/pdf",
+      url_private_download: "https://files.slack.com/files-pri/T1-F01/jane@acme.com.pdf",
+      size: 12,
+    };
+    const out = redactDeep({ text: "see file", files: [file], attachments: [{ files: [{ ...file }] }] });
+    const masked = {
+      ...file,
+      name: `${MASK.email} resume.pdf`,
+      title: `call ${MASK.phone}`,
+      preview: `Jane: ${MASK.phone}`,
+    };
+    expect(out.files[0]).toEqual(masked);
+    // A forwarded message's files too.
+    expect(out.attachments[0]!.files[0]).toEqual(masked);
+  });
+
+  it("leaves a field called name outside files alone (a channel name from conversations.info)", () => {
+    expect(redactDeep({ channel: { id: "C1", name: "9876543210" } })).toEqual({ channel: { id: "C1", name: "9876543210" } });
   });
 });
 

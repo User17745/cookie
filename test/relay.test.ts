@@ -54,6 +54,8 @@ class FakeSlack implements RelaySlack {
   uploads: Array<Record<string, any>> = [];
   members: Record<string, string[]> = { [CHAN]: [PRIYA, BHANU, BOT], [SOLO]: [PRIYA, BOT], [SECRET]: [BHANU, BOT] };
   files: Record<string, Record<string, any>> = {};
+  /** Messages conversations.history and conversations.replies return. */
+  history: Array<Record<string, any>> = [];
   #n = 0;
   async call(method: string, args: Record<string, any>): Promise<any> {
     this.calls.push({ method, args });
@@ -76,7 +78,7 @@ class FakeSlack implements RelaySlack {
         return { ok: true, ts: `${1800000000 + ++this.#n}.000100`, channel: args.channel };
       case "conversations.history":
       case "conversations.replies":
-        return { ok: true, messages: [] };
+        return { ok: true, messages: this.history };
       case "chat.getPermalink":
         return { ok: true, permalink: `https://x.slack.com/archives/${args.channel}/p1` };
       case "reactions.add":
@@ -93,7 +95,11 @@ class FakeSlack implements RelaySlack {
   async upload(args: Record<string, any>) {
     this.uploads.push(args);
   }
+  /** What Slack's file host returns for a URL; anything not listed is a small PNG. */
+  fileBodies: Record<string, { body: Buffer<ArrayBuffer>; type: string }> = {};
   async fetchFile(url: string) {
+    const set = this.fileBodies[url];
+    if (set) return new Response(set.body, { headers: { "content-type": set.type } });
     return new Response(Buffer.from(`bytes of ${url}`), { headers: { "content-type": "image/png" } });
   }
   of(method: string) {
@@ -1269,6 +1275,102 @@ describe("relay", () => {
         body: Buffer.from("png"),
       });
       expect(lastComment()).toBe("_for Priya_");
+    });
+
+    /** Uploads `body` into CHAN as Priya's worker, with the query and content type given. */
+    const upload = (query: Record<string, string>, body: Buffer<ArrayBuffer>, type = "application/octet-stream") =>
+      fetch(`${url}/upload?${new URLSearchParams({ channel: CHAN, thread_ts: "1700000000.000001", ...query })}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${KEY_A}`, "Content-Type": type },
+        body,
+      });
+
+    it("masks personal details in an upload's name and title, and defuses @channel in the title", async () => {
+      await pairPriya();
+      const res = await upload({ filename: "jane@acme.com 415-555-0100.png", title: "for jane@acme.com <!channel> @here" }, Buffer.from("png"));
+      expect(res.status).toBe(200);
+      const sent = slack.uploads.at(-1)!;
+      expect(sent.filename).toBe("[email] [phone].png");
+      expect(sent.title).not.toMatch(/jane|acme|<!channel>/);
+      expect(sent.title).toContain("[email]");
+      expect(sent.title).not.toMatch(/@here/); // a word joiner goes after the @
+      // With no title, the masked name is the title.
+      await upload({ filename: "call +44 20 7946 0958.pdf" }, Buffer.from("%PDF"));
+      expect(slack.uploads.at(-1)).toMatchObject({ filename: "call [phone].pdf", title: "call [phone].pdf" });
+    });
+
+    it("masks a long title before cutting it, so no half of an address is left", async () => {
+      await pairPriya();
+      await upload({ filename: "a.png", title: `${"x".repeat(190)} jane.doe@example.com` }, Buffer.from("png"));
+      expect(slack.uploads.at(-1)!.title).toBe(`${"x".repeat(190)} [email]`);
+    });
+
+    it("masks the contents of text uploads, by extension or content type", async () => {
+      await pairPriya();
+      const csv = "name,email,phone\nJane,jane@acme.com,(415) 555-0100\n";
+      await upload({ filename: "contacts.csv" }, Buffer.from(csv));
+      expect(slack.uploads.at(-1)!.file.toString()).toBe("name,email,phone\nJane,[email],[phone]\n");
+      for (const ext of ["txt", "md", "json", "log", "tsv", "yaml", "xml", "html"]) {
+        await upload({ filename: `out.${ext}` }, Buffer.from("mail jane@acme.com"));
+        expect(slack.uploads.at(-1)!.file.toString()).toBe("mail [email]");
+      }
+      // No extension, but a text content type.
+      await upload({ filename: "notes" }, Buffer.from("ring +1 415 555 0100"), "text/plain; charset=utf-8");
+      expect(slack.uploads.at(-1)!.file.toString()).toBe("ring [phone]");
+      // A long name cut to 120 characters is still known by its full name to be a CSV.
+      await upload({ filename: `${"r".repeat(130)}.csv` }, Buffer.from("jane@acme.com"));
+      expect(slack.uploads.at(-1)!.file.toString()).toBe("[email]");
+    });
+
+    it("leaves binary uploads and text that isn't UTF-8 exactly as they are", async () => {
+      await pairPriya();
+      const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from("jane@acme.com")]);
+      await upload({ filename: "shot.png" }, png, "image/png");
+      expect(Buffer.compare(slack.uploads.at(-1)!.file, png)).toBe(0);
+      const pdf = Buffer.from("%PDF-1.7 jane@acme.com");
+      await upload({ filename: "report.pdf" }, pdf);
+      expect(Buffer.compare(slack.uploads.at(-1)!.file, pdf)).toBe(0);
+      const latin1 = Buffer.concat([Buffer.from("caf"), Buffer.from([0xe9]), Buffer.from(" jane@acme.com")]);
+      await upload({ filename: "old.txt" }, latin1);
+      expect(Buffer.compare(slack.uploads.at(-1)!.file, latin1)).toBe(0);
+    });
+
+    it("masks text files and snippets on the way to a worker, and leaves images alone", async () => {
+      await pairPriya();
+      const get = (id: string) => fetch(`${url}/files/${id}`, { headers: { Authorization: `Bearer ${KEY_A}` } });
+      const text = "Jane: jane@acme.com, +44 20 7946 0958";
+      const add = (id: string, file: Record<string, unknown>, type: string, body = text) => {
+        const src = `https://files.slack.com/${id}`;
+        slack.files[id] = { id, channels: [CHAN], url_private_download: src, size: 40, ...file };
+        slack.fileBodies[src] = { body: Buffer.from(body), type };
+      };
+      add("F0000011", { name: "Untitled", mode: "snippet" }, "application/octet-stream");
+      add("F0000012", { name: "contacts.csv", mimetype: "text/csv" }, "text/csv");
+      add("F0000013", { name: "shot.png", mimetype: "image/png" }, "image/png");
+      add("F0000014", { name: "clean.txt" }, "text/plain", "nothing personal");
+
+      for (const id of ["F0000011", "F0000012"]) {
+        const res = await get(id);
+        const body = await res.text();
+        expect(body).toBe("Jane: [email], [phone]");
+        expect(res.headers.get("content-length")).toBe(String(Buffer.byteLength(body)));
+      }
+      expect(await (await get("F0000013")).text()).toBe(text);
+      expect(await (await get("F0000014")).text()).toBe("nothing personal");
+    });
+
+    it("masks file names in a request and in history a worker reads", async () => {
+      const w = await pairPriya();
+      const file = { id: "F0000021", name: "jane@acme.com cv.pdf", title: "cv for 9876543210", size: 3 };
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> look`, ts: ts(), files: [file] } as never);
+      await waitFor(() => w.got.requests.length === 1);
+      const sent = w.got.requests[0]!.messages[0]!.files![0]!;
+      expect(sent).toMatchObject({ id: "F0000021", name: "[email] cv.pdf" });
+      expect(JSON.stringify(w.got.requests[0])).not.toMatch(/jane|9876543210/);
+
+      slack.history = [{ ts: "1700000000.000001", user: BHANU, text: "here", files: [file] }];
+      const hist = (await relay.callFor(PRIYA, "conversations.history", { channel: CHAN })) as { messages: Array<{ files: Array<{ name: string }> }> };
+      expect(hist.messages[0]!.files[0]!.name).toBe("[email] cv.pdf");
     });
   });
 
