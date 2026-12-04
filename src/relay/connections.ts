@@ -1,0 +1,89 @@
+// Spots a second relay on the same Slack app. Slack hands each event to just one of an app's Socket
+// Mode connections, so two relays running at once (an old host left on during a move, say) each
+// see a random share of messages and workers. Nothing fails loudly; it only looks like flakiness.
+//
+// Slack's `hello` frame, sent when a connection opens, says how many connections the app has:
+//   {"type":"hello","num_connections":2,"debug_info":{…},"connection_info":{"app_id":"A…"}}
+// (Slack's Socket Mode docs. The Socket Mode client reads `hello` but drops the rest of it, so the
+// relay reads the raw frame: main.ts passes each one in through the client's `ws_message` event.)
+//
+// While Slack refreshes a connection (a `disconnect` frame with reason `warning` or
+// `refresh_requested`), the client opens the new one before the old one closes, so a count of 2
+// is expected for a moment then. Only a count above what's expected raises the warning.
+//
+// Every raw frame passes through here, message text included. Only `type`, `num_connections` and
+// a disconnect's `reason` are read; nothing else is kept or logged.
+import { securityLine } from "./db.ts";
+
+/** How long after a refresh notice a second connection is expected (the old one closing). */
+export const REFRESH_GRACE_MS = 60_000;
+
+export interface ConnectionsStatus {
+  /** Connections Slack reported in its latest hello, when it said. */
+  count?: number;
+  /** Set while that's more than this relay's own connection. */
+  warning?: string;
+}
+
+export class SlackConnections {
+  #count: number | undefined;
+  #warning: string | undefined;
+  #refreshUntil = 0;
+  #told = false;
+  readonly #o: {
+    log: (line: string) => void;
+    /** DMs the relay's admin (once per relay run). */
+    tellAdmin: (count: number) => Promise<unknown>;
+    /** The warning shown on /ready and the admin page. */
+    warningText: (count: number) => string;
+    now: () => number;
+  };
+
+  constructor(o: {
+    log: (line: string) => void;
+    tellAdmin: (count: number) => Promise<unknown>;
+    warningText: (count: number) => string;
+    now?: () => number;
+  }) {
+    this.#o = { now: Date.now, ...o };
+  }
+
+  /** What /ready and the admin page show. */
+  status(): ConnectionsStatus {
+    return {
+      ...(this.#count !== undefined ? { count: this.#count } : {}),
+      ...(this.#warning ? { warning: this.#warning } : {}),
+    };
+  }
+
+  /** Reads one raw Socket Mode frame. Never throws: it runs inside the Slack client's own event. */
+  onFrame(data: unknown): void {
+    try {
+      // Cheap filter first: most frames are events, and their text isn't parsed twice for nothing.
+      if (typeof data !== "string" || !/"type"\s*:\s*"(hello|disconnect)"/.test(data)) return;
+      const frame = JSON.parse(data) as { type?: unknown; num_connections?: unknown; reason?: unknown };
+      if (frame.type === "disconnect") {
+        if (frame.reason === "warning" || frame.reason === "refresh_requested") this.#refreshUntil = this.#o.now() + REFRESH_GRACE_MS;
+        return;
+      }
+      if (frame.type !== "hello") return;
+      const n = frame.num_connections;
+      // A hello without the count says nothing either way: keep what's known.
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1) return;
+      this.#count = n;
+      const expected = this.#o.now() < this.#refreshUntil ? 2 : 1;
+      if (n <= expected) {
+        if (this.#warning) this.#o.log(`Slack reports ${n} connection${n === 1 ? "" : "s"} for this app again`);
+        this.#warning = undefined;
+        return;
+      }
+      this.#warning = this.#o.warningText(n);
+      this.#o.log(securityLine("slack_connections", { count: String(n) }));
+      if (this.#told) return;
+      this.#told = true;
+      this.#o.tellAdmin(n).catch(() => this.#o.log("couldn't DM the admin about the extra Slack connection"));
+    } catch {
+      // Not JSON, or not a shape we know: ignore it (and never log the frame).
+    }
+  }
+}

@@ -31,6 +31,8 @@ import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type 
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
+import { VERSION } from "../version.ts";
+import type { ConnectionsStatus } from "./connections.ts";
 
 /** The relay's Slack connection (Bolt's client in production, a fake in tests). */
 export interface RelaySlack {
@@ -75,6 +77,10 @@ export interface RelayOptions {
   widgets?: boolean;
   /** True while the Slack Socket Mode connection is up (for /ready). Defaults to always up. */
   slackConnected?: () => boolean;
+  /** How many Socket Mode connections Slack reports for the app, and a warning when that's too many (connections.ts). */
+  slackConnections?: () => ConnectionsStatus;
+  /** What's running, for /ready and the admin page: the release version and, from a checkout, its git commit. */
+  build?: { version: string; commit?: string };
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -85,6 +91,13 @@ export interface Readiness {
   checks: { slack: boolean; db: boolean };
   /** Not part of `ready`: one person's machine being asleep doesn't make the relay unready. */
   workersConnected: number;
+  /** The relay's release version, and its git commit when it runs from a checkout. */
+  version: string;
+  commit?: string;
+  /** Socket Mode connections Slack reported for the app in its latest hello (1 is this relay alone). */
+  slackConnections?: number;
+  /** Something to look at that doesn't stop the relay working, e.g. a second relay on the same app. */
+  warning?: string;
 }
 
 /** A queued request waits this long for its worker to (re)connect. */
@@ -243,6 +256,8 @@ export class Relay {
       secretForm: true,
       widgets: true,
       slackConnected: () => true,
+      slackConnections: () => ({}),
+      build: { version: VERSION },
       invite: { scriptBase: DEFAULT_SCRIPT_BASE },
       ...opts,
     };
@@ -300,7 +315,16 @@ export class Relay {
   readiness(): Readiness {
     const slack = this.#o.slackConnected();
     const db = this.#o.db.ping();
-    return { ready: slack && db, checks: { slack, db }, workersConnected: this.#conns.size };
+    const { count, warning } = this.#o.slackConnections();
+    return {
+      ready: slack && db,
+      checks: { slack, db },
+      workersConnected: this.#conns.size,
+      version: this.#o.build.version,
+      ...(this.#o.build.commit ? { commit: this.#o.build.commit } : {}),
+      ...(count !== undefined ? { slackConnections: count } : {}),
+      ...(warning ? { warning } : {}),
+    };
   }
 
   // ---- Admin page (src/relay/admin.ts) --------------------------------------------------------

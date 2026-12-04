@@ -116,11 +116,14 @@ function showError(text) {
 
 function drawHealth(s) {
   const r = s.relay;
-  $("version").textContent = `v${r.version} · protocol ${r.protocol.speaks} (accepts ${r.protocol.accepts}+) · up ${span(s.now - r.startedAt)}`;
+  $("version").textContent =
+    `v${r.version}${r.commit ? ` (${r.commit})` : ""} · protocol ${r.protocol.speaks} (accepts ${r.protocol.accepts}+) · up ${span(s.now - r.startedAt)}`;
   const online = s.people.filter((p) => p.connected).length;
   const live = s.runs.filter((x) => ACTIVE.has(x.status)).length;
   const pills = [
     pill(r.checks.slack ? "Slack connected" : "Slack disconnected", r.checks.slack ? "ok" : "bad"),
+    // Slack reports more connections for the app than this relay's: another relay may be taking messages.
+    r.warning ? pill(`${r.slackConnections} Slack connections`, "bad") : null,
     pill(r.checks.db ? "Database OK" : "Database error", r.checks.db ? "ok" : "bad"),
     pill(`${online} of ${s.people.length} workers online`, online ? "ok" : ""),
     pill(`${live} live request${live === 1 ? "" : "s"}`, live ? "ok" : ""),
@@ -129,6 +132,8 @@ function drawHealth(s) {
     r.pairingWaiting ? pill(`${r.pairingWaiting} pairing`, "warn") : null,
   ];
   $("health").replaceChildren(...pills.filter(Boolean));
+  $("warning").textContent = r.warning ?? "";
+  $("warning").hidden = !r.warning;
 }
 
 function drawPeople(s) {

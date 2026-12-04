@@ -22,7 +22,6 @@ import { fileURLToPath } from "node:url";
 import type { Relay } from "./relay.ts";
 import { securityLine, type RelayDb } from "./db.ts";
 import { PROTOCOL } from "../shared/protocol.ts";
-import { VERSION } from "../version.ts";
 
 export const ADMIN_HEADER = "x-relay-admin";
 /** Who the audit log says made a change from the page. */
@@ -231,8 +230,8 @@ export async function state(o: AdminOptions) {
   const conns = new Map(view.connected.map((c) => [c.owner, c]));
   return {
     now,
+    // Readiness carries the version, the git commit, and any warning (a second relay on the app).
     relay: {
-      version: VERSION,
       protocol: PROTOCOL,
       startedAt: o.startedAt,
       ...view.readiness,

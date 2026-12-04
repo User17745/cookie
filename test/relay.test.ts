@@ -30,6 +30,7 @@ import { SlackAdapter } from "../src/slack/adapter.ts";
 import { Store } from "../src/store/db.ts";
 import type { T3Port, ThreadView } from "../src/agent/t3.ts";
 import { CLOSE, PROTOCOL, PROTOCOL_HEADER, type WorkerRequest } from "../src/shared/protocol.ts";
+import { VERSION } from "../src/version.ts";
 import { WebSocket } from "ws";
 import { retryable, slackErrorCode } from "../src/slack/transport.ts";
 import { blockProblems, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WIDGET_OFFLINE, type WidgetEvent } from "../src/slack/widgets.ts";
@@ -212,7 +213,7 @@ describe("relay", () => {
       expect(await (await fetch(`${url}/health`)).text()).toBe("ok");
       const res = await fetch(`${url}/ready`);
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ ready: true, checks: { slack: true, db: true }, workersConnected: 0 });
+      expect(await res.json()).toEqual({ ready: true, checks: { slack: true, db: true }, workersConnected: 0, version: VERSION });
       await pairPriya();
       expect(((await (await fetch(`${url}/ready`)).json()) as { workersConnected: number }).workersConnected).toBe(1);
     });
@@ -232,7 +233,7 @@ describe("relay", () => {
     it("isn't ready while Slack is disconnected or the database is gone, and names no one", async () => {
       let up = false;
       const r2 = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {}, slackConnected: () => up });
-      expect(r2.readiness()).toEqual({ ready: false, checks: { slack: false, db: true }, workersConnected: 0 });
+      expect(r2.readiness()).toEqual({ ready: false, checks: { slack: false, db: true }, workersConnected: 0, version: VERSION });
       up = true;
       expect(r2.readiness().ready).toBe(true);
       const gone = new RelayDb(":memory:");
@@ -241,6 +242,32 @@ describe("relay", () => {
       expect(r3.readiness()).toMatchObject({ ready: false, checks: { db: false } });
       await r2.stop();
       await r3.stop();
+    });
+
+    it("says which version and commit are live, and warns (still ready) about a second relay on the app", async () => {
+      let status: { count?: number; warning?: string } = { count: 1 };
+      const r2 = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        log: () => {},
+        build: { version: "9.9.9", commit: "0123456789ab" },
+        slackConnections: () => status,
+      });
+      expect(r2.readiness()).toEqual({
+        ready: true,
+        checks: { slack: true, db: true },
+        workersConnected: 0,
+        version: "9.9.9",
+        commit: "0123456789ab",
+        slackConnections: 1,
+      });
+      status = { count: 2, warning: relayLines.extraConnections(2) };
+      expect(r2.readiness()).toMatchObject({ ready: true, slackConnections: 2, warning: expect.stringContaining("another relay") });
+      await r2.stop();
     });
   });
 
@@ -427,7 +454,7 @@ describe("relay", () => {
       expect(s.people.find((p: any) => p.user === PRIYA)).toMatchObject({ paired: true, connected: true, live: 1, held: 0 });
       expect(s.names[PRIYA]).toBe("Priya");
       expect(s.runs[0]).toMatchObject({ owner: PRIYA, id: "r1", status: "running" });
-      expect(s.relay).toMatchObject({ protocol: PROTOCOL, ready: true });
+      expect(s.relay).toMatchObject({ protocol: PROTOCOL, ready: true, version: VERSION });
       expect(s.settings).toEqual([{ key: "SLACK_BOT_TOKEN", value: "set" }]);
       expect(s.log).toEqual(logLines);
       expect(JSON.stringify(s)).not.toContain(KEY_A);

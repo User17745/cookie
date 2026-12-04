@@ -301,4 +301,10 @@ export const relayLines = {
   get followUpExpired() {
     return `That question has expired or was already answered. Tag @${brand.handle} if you want me on it.`;
   },
+  /** On /ready and the admin page while Slack reports more connections for the app than this relay's. */
+  extraConnections: (n: number) =>
+    `Slack reports ${n} connections for this app: another relay may be running with the same tokens, and each gets only some messages.`,
+  /** DMed to the relay's admin, once per relay run, when that's first seen. */
+  extraConnectionsDm: (n: number) =>
+    `Heads up: Slack reports ${n} connections for this app, so another relay may be running with the same tokens. Slack gives each message to only one of them, so people will miss replies. Stop the other one (docs/RELAY.md, "Moving the relay to another host").`,
 } as const;

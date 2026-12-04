@@ -379,7 +379,10 @@ SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds
   older don't report, so they show none.
 - **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told).
 - **Pauses**, with pause and resume; **Settings** from `.env` (tokens only as set or missing); and
-  **Activity**: the audit log and the relay's latest 300 log lines.
+  **Activity**: the audit log and the relay's latest 200 log lines.
+- **At the top:** the relay's version (and git commit, from a checkout), protocol and uptime;
+  health pills; and a warning when Slack reports more than one connection for the app (see "One
+  relay per Slack app" below).
 
 It shows no message text, since the relay keeps none. Guards beyond the password, as any page in
 the admin's browser can send requests to localhost: the Host header must be this port on 127.0.0.1 or localhost (against
@@ -592,11 +595,23 @@ change).
 - The relay database is `~/.cookiebot-relay/relay.db`, outside `~/.cookiebot`, so uninstalling the worker
   keeps every pairing (`RELAY_DB` overrides it).
 - After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`.
-- Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok` (the process
+- Check it's up: `curl https://<relay host>/health` returns `ok` (the process
   answers). `/ready` says whether it can do its job: `200` with
-  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3}`, or `503` while the Slack
-  connection is down or the database can't be read. The worker count is for information only: one
-  person's laptop being asleep doesn't make the relay unready. It names no one.
+  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3,"version":"0.43.0","commit":"65b4fac1d2e3","slackConnections":1}`,
+  or `503` while the Slack connection is down or the database can't be read. The worker count is
+  for information only: one person's laptop being asleep doesn't make the relay unready. It names
+  no one. `version` is the release that's running, and `commit` its git commit when it runs from a
+  checkout (a release folder has none). The start line in the log says the same.
+- **One relay per Slack app.** Slack gives each message to just one of an app's connections, so two
+  relays on the same tokens (an old host left running after a move) each see some of the messages
+  and some of the workers. Slack's `hello`, sent when the relay connects, says how many connections
+  the app has; the relay shows it as `slackConnections` on `/ready`. More than one (other than for
+  a moment while Slack refreshes the connection) logs `security slack_connections count=2`, adds a
+  `warning` to `/ready` (still `200`: this relay works, it just misses messages), shows a red pill
+  and the warning on the admin page, and DMs the admin once per relay run. The count is only as
+  fresh as the latest hello: after stopping the other relay, restart this one (or wait for Slack's
+  next refresh) to clear the warning. Fix: stop the other relay, as in
+  [Moving the relay](#moving-the-relay-to-another-host).
 - Manage these services only by label. T3 Code runs its own `cloudflared`, so never kill
   cloudflared by name.
 

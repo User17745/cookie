@@ -12,6 +12,8 @@ import { expandHome, loadSettings } from "../config.ts";
 import { brand, relayHome } from "../brand.ts";
 import { adminServer } from "./admin.ts";
 import { backupNow, backupSettings, listBackups, scheduleBackups } from "./backup.ts";
+import { SlackConnections } from "./connections.ts";
+import { VERSION, gitCommit } from "../version.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 // The relay's .env wins over the shell, so Slack tokens some other tool left there can't pick the app.
@@ -69,6 +71,8 @@ function inviteSettings(): { scriptBase: string; relayUrl: string; skills?: stri
 
 async function start(): Promise<void> {
   const startedAt = Date.now();
+  // What's live, for the log, /ready and the admin page: read once, never per request.
+  const commit = gitCommit(root);
   const adminId = need("RELAY_ADMIN_SLACK_ID");
   const invite = inviteSettings();
   const app = new bolt.App({ token: need("SLACK_BOT_TOKEN"), appToken: need("SLACK_APP_TOKEN"), socketMode: true, logLevel: bolt.LogLevel.INFO });
@@ -81,12 +85,23 @@ async function start(): Promise<void> {
   // The Socket Mode connection's state, for /ready. Bolt keeps the client on its receiver; if a
   // Bolt update moves it, /ready falls back to "connected once app.start() returned".
   let slackUp = false;
-  const socket = (app as unknown as { receiver?: { client?: { on?: (e: string, f: () => void) => void } } }).receiver?.client;
+  const socket = (app as unknown as { receiver?: { client?: { on?: (e: string, f: (data?: unknown) => void) => void } } }).receiver?.client;
   socket?.on?.("connected", () => (slackUp = true));
   for (const e of ["disconnected", "reconnecting"]) socket?.on?.(e, () => (slackUp = false));
+  // A second relay on the same Slack app: Slack's hello frame says how many connections the app
+  // has. Listening before app.start(), so the first hello (the one that matters after a move) is seen.
+  const connections = new SlackConnections({
+    log,
+    warningText: relayLines.extraConnections,
+    tellAdmin: (n) => app.client.chat.postMessage({ channel: adminId, text: relayLines.extraConnectionsDm(n) }),
+  });
+  socket?.on?.("ws_message", (data) => connections.onFrame(data));
+  if (!socket?.on) log("can't watch Slack's connection count with this Bolt version: a second relay on the app won't be spotted");
   const relay = new Relay({
     log,
     slackConnected: () => slackUp,
+    slackConnections: () => connections.status(),
+    build: { version: VERSION, commit },
     db,
     botUserId: auth.user_id ?? "",
     adminId,
@@ -189,7 +204,7 @@ async function start(): Promise<void> {
   });
   await app.start();
   if (!socket?.on) slackUp = true;
-  log(`up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
+  log(`v${VERSION}${commit ? ` (${commit})` : ""} up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
   // A copy of relay.db once a day (RELAY_BACKUP=off turns it off; `pnpm relay backup` still works).
   const stopBackups = backups.daily ? scheduleBackups({ db, dir: backups.dir, keep: backups.keep, log }) : () => {};
   if (!backups.daily) log("daily database backup is off (RELAY_BACKUP=off)");
