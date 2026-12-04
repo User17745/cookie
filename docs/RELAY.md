@@ -57,7 +57,9 @@ Deterministic rules, checked by the relay:
   | anything else | 15 s |
 
 - **Solo channels** are found by counting human members (`conversations.members` plus
-  `users.info`, bots excluded), cached for 10 minutes.
+  `users.info`, bots excluded). "Not solo" is cached for 10 minutes, "solo" for one minute. A join
+  or leave (`member_joined_channel` / `member_left_channel`, or a join or leave message) clears it
+  at once, so untagged messages stop counting as requests as soon as a second person joins.
 - **Two developers in one thread** each get their own agent. If A and B both tag `@<bot>` in the
   same thread, A's request runs on A's machine and B's on B's, and each reply says whose it is.
   B's agent can't see A's local work (worktrees, drafts), only what's in Slack.

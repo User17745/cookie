@@ -40,6 +40,9 @@ settings:
       - message.groups
       - message.im
       - message.mpim
+      # Joins and leaves: whether a channel has just one person in it (untagged messages count there).
+      - member_joined_channel
+      - member_left_channel
       # The Home tab (your tickets, with buttons), filled in when you open it.
       - app_home_opened
   # Buttons and forms: the follow-up ask ("were those for me?"), private values, and Jira's

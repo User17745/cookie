@@ -109,7 +109,12 @@ const ADDRESSES_OTHERS = (botUserId: string) => new RegExp(`<@(?!${botUserId}>)[
 const MEMBERS_TTL_MS = 2 * 60_000;
 /** How long a worker is offline before its runs' status lines are marked on hold. */
 export const OFFLINE_HOLD_MS = 15 * 60_000;
+/** How long a channel's "not solo" is remembered. */
 const SOLO_TTL_MS = 10 * 60_000;
+/** How long a channel's "solo" is trusted before the members are read again. */
+const SOLO_RECHECK_MS = 60_000;
+/** Message subtypes Slack posts when someone joins or leaves a conversation. */
+const MEMBERSHIP_SUBTYPES = new Set(["channel_join", "channel_leave", "group_join", "group_leave"]);
 const PING_MS = 30_000;
 /** On shutdown, how long to wait for batches still being sent before closing worker connections. */
 const STOP_WAIT_MS = 10_000;
@@ -677,9 +682,16 @@ export class Relay {
     return ids;
   }
 
+  /**
+   * True when the channel has exactly one human member. "Not solo" is kept for 10 minutes; "solo"
+   * only for a minute, since a wrong "solo" turns everyone's untagged chatter into requests. A
+   * join or leave clears both at once (see onMembershipChange).
+   */
   async #isSolo(channel: string): Promise<boolean> {
     const hit = this.#solo.get(channel);
-    if (hit && this.#o.now() - hit.at < SOLO_TTL_MS) return hit.value;
+    if (hit && this.#o.now() - hit.at < (hit.value ? SOLO_RECHECK_MS : SOLO_TTL_MS)) return hit.value;
+    // Count from a fresh member list, not one cached for the membership checks.
+    this.#members.delete(channel);
     let humans = 0;
     // Members unreadable: not solo (a tag is needed), as before.
     for (const id of await this.#memberIds(channel).catch(() => new Set<string>())) {
@@ -713,11 +725,23 @@ export class Relay {
   // ---- Slack events -----------------------------------------------------------------------------
 
   /**
+   * Someone joined or left a conversation (Slack's member_joined_channel / member_left_channel
+   * events, or a join or leave message): forget its members and whether it's solo, so a second
+   * person's arrival stops untagged messages counting as requests at once.
+   */
+  onMembershipChange(channel: string): void {
+    this.#solo.delete(channel);
+    this.#members.delete(channel);
+  }
+
+  /**
    * Every message event from Slack comes through here. `eventId` is Slack's `event_id` from the
    * envelope; a repeat of one already handled is dropped.
    */
   async onSlackMessage(event: Record<string, unknown>, eventId?: string): Promise<void> {
     if (!this.#events.first(eventId)) return this.#o.log("duplicate Slack event dropped", eventId);
+    // Slack apps made before the member_joined_channel subscription still get these.
+    if (MEMBERSHIP_SUBTYPES.has(String(event.subtype)) && typeof event.channel === "string") this.onMembershipChange(event.channel);
     // A tag added by editing counts as sent now, except where every message already reached
     // the bot when first sent (DMs and channels where the sender is the only human).
     const edited = mentionAddedByEdit(event, this.#o.botUserId);

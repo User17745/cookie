@@ -973,10 +973,70 @@ describe("relay", () => {
       expect(byChannel).toEqual({ [SOLO]: true, [CHAN]: undefined });
     });
 
+    describe("solo channels when someone joins", () => {
+      const say = (text: string) => relay.onSlackMessage({ channel: SOLO, channel_type: "channel", user: PRIYA, text, ts: ts() });
+      const settle = () => new Promise((r) => setTimeout(r, 100));
+
+      it("stops counting untagged messages the moment a member_joined_channel event arrives", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        relay.onMembershipChange(SOLO);
+        await say("are you there?");
+        await settle();
+        expect(w.got.requests).toHaveLength(1);
+      });
+
+      it("also clears on a join message, for apps without the member events", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", subtype: "channel_join", user: BHANU, text: "has joined", ts: ts() });
+        await say("are you there?");
+        await settle();
+        expect(w.got.requests).toHaveLength(1);
+        // And back to solo once they leave.
+        slack.members[SOLO] = [PRIYA, BOT];
+        await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", subtype: "channel_leave", user: BHANU, text: "has left", ts: ts() });
+        await say("note again.");
+        await waitFor(() => w.got.requests.length === 2);
+      });
+
+      it("re-reads the members after a minute when no event came, and not before", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        const reads = () => slack.of("conversations.members").filter((c) => c.args.channel === SOLO).length;
+        const before = reads();
+        // Within the minute, a solo channel costs no Slack calls.
+        now += 30_000;
+        await say("second note.");
+        await waitFor(() => w.got.requests.length === 2);
+        expect(reads()).toBe(before);
+        // Bhanu joined without an event reaching the relay: after a minute it reads the members again.
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        now += 31_000;
+        await say("are you there?");
+        await settle();
+        expect(reads()).toBe(before + 1);
+        expect(w.got.requests).toHaveLength(2);
+      });
+    });
+
     it("passes on a tagged thread reply sent with 'Also send to channel', in its thread", async () => {
       const w = await pairPriya();
       const at = ts();
-      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", subtype: "thread_broadcast", user: PRIYA, text: `<@${BOT}> can you check?`, thread_ts: "1700000000.000001", ts: at });
+      await relay.onSlackMessage({
+        channel: CHAN,
+        channel_type: "channel",
+        subtype: "thread_broadcast",
+        user: PRIYA,
+        text: `<@${BOT}> can you check?`,
+        thread_ts: "1700000000.000001",
+        ts: at,
+      });
       await waitFor(() => w.got.requests.length === 1);
       expect(w.got.requests[0]!.messages[0]).toMatchObject({ subtype: "thread_broadcast", thread_ts: "1700000000.000001", ts: at, channel: CHAN });
       expect(slack.of("reactions.add").some((c) => c.args.timestamp === at)).toBe(true);
