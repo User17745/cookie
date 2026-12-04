@@ -258,8 +258,8 @@ function plainName(name: string): string {
 
 /**
  * A worker's own footer text (model, T3 thread link), made safe to show before the relay's label.
- * Each " · " part is kept on one line, with mentions removed, and its text and link labels masked
- * like message text (link targets are left alone: a long number in a URL isn't a phone number).
+ * Each " · " part is kept on one line, with mentions removed, and its text, link labels and link
+ * targets masked like message text (a target is shown to anyone who hovers or clicks it).
  * A part whose visible text says "for …" or shows a member ID is dropped, so it can't pass for a
  * second owner label; so is one with invisible characters or letters from a non-Latin script,
  * which could disguise either. Parts past FOOTER_MAX characters are left off whole (cutting one could
@@ -281,7 +281,7 @@ function cleanFooter(footer: string): string {
     if (!visible || DISGUISE.test(visible) || LOOKS_LIKE_LABEL.test(visible) || MEMBER_ID.test(visible)) continue;
     const part = defuseBroadcasts(
       one.replace(/<(?!mailto:|tel:)([^|>]+)\|([^>]*)>|[^<]+|</gi, (m, target?: string, label?: string) =>
-        target === undefined ? redactText(m) : `<${target}|${redactText(label ?? "")}>`,
+        target === undefined ? redactText(m) : `<${redactText(target)}|${redactText(label ?? "")}>`,
       ),
     );
     const next = out ? `${out} · ${part}` : part;
@@ -1401,7 +1401,8 @@ export class Relay {
     const channel = typeof a.channel === "string" && CONVERSATION.test(a.channel) ? a.channel : "";
     const thread = typeof a.thread_ts === "string" && TS.test(a.thread_ts) ? a.thread_ts : undefined;
     const requestId = typeof a.requestId === "string" && /^[\w.:-]{1,100}$/.test(a.requestId) ? a.requestId : "";
-    const label = defuseBroadcasts(redactText(typeof a.label === "string" ? a.label.replace(/\s+/g, " ").trim().slice(0, 140) : ""));
+    // Masked as a post's text is (tokens and keys too), then cut, so the cut can't leave half a token.
+    const label = defuseBroadcasts(redactText(maskSecrets(typeof a.label === "string" ? a.label.replace(/\s+/g, " ").trim() : ""))).slice(0, 140);
     if (!channel || !requestId || !label) throw new PolicyError("invalid_arguments");
     if (!(await this.isMember(owner, channel, false, owner))) throw new PolicyError("not_in_channel");
     const id = randomUUID();

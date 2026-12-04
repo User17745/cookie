@@ -169,7 +169,7 @@ interface Token {
 
 /**
  * Checks a widget a worker sent (anything it sends is untrusted) and returns it cleaned, or throws.
- * `mask` runs over every piece of text shown, as the relay masks message text.
+ * `mask` runs over every piece of text shown, and every link's URL, as the relay masks message text.
  */
 export function cleanWidget(raw: unknown, mask: (s: string) => string = (s) => s): Widget {
   if (!raw || typeof raw !== "object") throw new Error("invalid widget");
@@ -238,7 +238,9 @@ export function cleanWidget(raw: unknown, mask: (s: string) => string = (s) => s
     .slice(0, 5)
     .map((l) => {
       const o = (l ?? {}) as Record<string, unknown>;
-      const url = typeof o.url === "string" && URL_OK.test(o.url) && o.url.length <= LIMITS.url ? o.url : null;
+      // Masked like message text (an address or token in a query string goes too), then checked.
+      const masked = typeof o.url === "string" ? mask(o.url) : "";
+      const url = URL_OK.test(masked) && masked.length <= LIMITS.url ? masked : null;
       return url ? { label: text(o.label, LIMITS.buttonText) ?? "Open", url } : null;
     })
     .filter((l): l is WidgetLink => !!l);

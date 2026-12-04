@@ -408,17 +408,12 @@ export class RelayClient implements SlackTransport {
   }
 
   /**
-   * A Slack call made by the relay on the owner's behalf. Rejects like Slack's client does. A post's
-   * text and footer never carry this machine's relay key: the relay can't know it, so it's masked here.
+   * A Slack call made by the relay on the owner's behalf. Rejects like Slack's client does. No text
+   * in it (a post's text and footer, a widget's labels, a private-value ask's label) ever carries
+   * this machine's relay key: the relay can't know it, so it's masked here.
    */
   call(method: string, args: Record<string, unknown>): Promise<any> {
-    if ((method === "chat.postMessage" || method === "chat.update") && typeof args.text === "string") {
-      args = {
-        ...args,
-        text: maskSecrets(args.text, [this.#o.key]),
-        ...(typeof args.footer === "string" ? { footer: maskSecrets(args.footer, [this.#o.key]) } : {}),
-      };
-    }
+    args = this.#withoutKey(args) as Record<string, unknown>;
     return new Promise((resolve, reject) => {
       if (!this.#ready) return reject(Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } }));
       const id = randomUUID();
@@ -433,6 +428,14 @@ export class RelayClient implements SlackTransport {
         reject(Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } }));
       }
     });
+  }
+
+  /** `value` with this machine's relay key masked in every string, however deep. */
+  #withoutKey(value: unknown): unknown {
+    if (typeof value === "string") return maskSecrets(value, [this.#o.key]);
+    if (Array.isArray(value)) return value.map((v) => this.#withoutKey(v));
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, this.#withoutKey(v)]));
+    return value;
   }
 
   async download(file: SlackFileRef, dest: string): Promise<boolean> {
@@ -451,7 +454,9 @@ export class RelayClient implements SlackTransport {
    */
   async upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void> {
     for (const f of files) {
-      const q = new URLSearchParams({ channel, thread_ts: threadTs, filename: path.basename(f.path), title: f.title });
+      // The file's name and title are shown in Slack: never this machine's relay key either.
+      const mask = (t: string) => maskSecrets(t, [this.#o.key]);
+      const q = new URLSearchParams({ channel, thread_ts: threadTs, filename: mask(path.basename(f.path)), title: mask(f.title) });
       const body = await readFile(f.path);
       // Never this machine's relay key: whoever has it can connect as the owner.
       if (holdsOwnSecret(body, [this.#o.key])) throw new Error(`upload refused: ${path.basename(f.path)} holds this machine's relay key`);

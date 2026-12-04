@@ -246,11 +246,15 @@ Always on in relay mode, with no switch (`src/relay/redact.ts`).
 - **Not covered:** binary files (images, PDFs, videos) pass through as they are, files the worker
   attaches to Jira don't go through the relay, and a standalone worker has no relay, so no masking.
 - **Tokens and keys, going out** (`src/shared/secrets.ts`): in what a worker posts (text, footer,
-  buttons) and uploads (name, title, text contents), GitHub, Slack, Anthropic and OpenAI tokens,
-  AWS key IDs and private key blocks become `[token]`. Not on the way in: a token someone pastes
-  reaches the agent. The worker's own relay key has no shape to match, so the worker masks it in
-  its posts before they're sent and refuses to upload a file that holds it; it does the same for
-  Jira comments and attachments and GitHub replies.
+  buttons and their link URLs, a private-value ask's label) and uploads (name, title, text
+  contents), GitHub, Slack, Anthropic and OpenAI tokens, AWS key IDs and private key blocks become
+  `[token]`. Not on the way in: a token someone pastes reaches the agent. The worker's own relay
+  key has no shape to match, so the worker masks it in every string of every call it sends the
+  relay, and in an upload's name and title, and refuses to upload a file that holds it; it does
+  the same for Jira comments and attachments and GitHub replies.
+- **Links:** a widget button's URL and a footer link's target are masked like message text too
+  (`?e=[email]`), so a harmless label can't hide personal details. Ordinary links (Slack
+  permalinks, PRs, runs, tickets) aren't changed by it.
 - **When the agent needs a real value:** see "Private values" below.
 
 ## Private values
@@ -389,7 +393,7 @@ anyway, set `RELAY_ALLOW_EXTERNAL=on` in the relay's `.env`.
   member ID is what can't be copied. It's plain text, not a mention, so nobody is notified. The relay
   builds the message blocks itself, with the label at the end of the footer; the worker can't change
   it. The worker's own footer text comes before it, on one line and at most 200 characters, with
-  its text and link labels masked like message text (link targets are left as they are). A part
+  its text, link labels and link targets masked like message text. A part
   that shows "for …" or a member ID is dropped, so it can't pass for a second label, and so is one
   with an invisible character (zero-width space, direction mark) or a letter from a non-Latin
   script (Cyrillic "о" in "fоr"), compared after NFKC (so full-width "ｆｏｒ" counts as "for"). A

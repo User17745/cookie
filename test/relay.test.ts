@@ -2043,8 +2043,9 @@ describe("relay", () => {
       const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
       for (const footer of [
         "claude-opus-5-5 · <https://app.t3.codes/0b7e1c2a-1234-4cde-9f00-123456789012|T3 thread>",
-        // A long number in a link's target isn't a phone or card number.
-        "claude-opus-5-5 · <https://app.t3.codes/t?id=4111111111111111&n=9876543210|T3 thread>",
+        // Long numbers in ordinary links (a Slack permalink, a CI run) aren't taken for phone or card numbers.
+        "claude-opus-5-5 · <https://acme.slack.com/archives/C0123ABCD/p1700000000000100?thread_ts=1700000000.000100|thread>",
+        "claude-opus-5-5 · <https://github.com/acme/repo/actions/runs/9876543210/job/27123456789|CI>",
         "claude-opus-5-5 · quick answer while I keep working",
         "unknown model",
       ]) {
@@ -3614,6 +3615,62 @@ describe("relay", () => {
       );
       expect(slack.uploads).toHaveLength(uploads);
     });
+
+    it("a worker never sends its own relay key in an edit, a widget, or a file's name and title", async () => {
+      const w = await pairPriya();
+      const { ts: at } = (await w.client.call("chat.postMessage", { channel: CHAN, text: "⏳" })) as { ts: string };
+      // Most agent text reaches Slack as edits: the status line, and the final reply that replaces it.
+      await w.client.call("chat.update", { channel: CHAN, ts: at, text: `now ${KEY_A}`, footer: KEY_A });
+      const edit = slack.of("chat.update").at(-1)!.args;
+      expect(edit.text).toBe("now [token]");
+      expect(JSON.stringify(edit.blocks)).not.toContain(KEY_A);
+      // Before: a widget's labels went as they were.
+      const widget = {
+        buttons: [{ action: "run_stop", label: `Stop ${KEY_A}`, ref: "run:r1" }],
+        links: [{ label: KEY_A, url: `https://example.com/?k=${KEY_A}` }],
+      };
+      await w.client.call("chat.postMessage", { channel: CHAN, text: "with buttons", widget });
+      expect(JSON.stringify(slack.of("chat.postMessage").at(-1)!.args)).not.toContain(KEY_A);
+      // And a file's name and title.
+      const dir = mkdtempSync(path.join(os.tmpdir(), "key-"));
+      const file = path.join(dir, `${KEY_A}.txt`);
+      writeFileSync(file, "harmless\n");
+      await w.client.upload(CHAN, "1700000000.000001", [{ path: file, title: `log ${KEY_A}` }]);
+      const up = slack.uploads.at(-1)!;
+      expect(up.title).toBe("log [token]");
+      expect(up.filename).not.toContain(KEY_A);
+    });
+
+    it("link targets in widgets and footers are masked like message text; ordinary links are left alone", async () => {
+      await pairPriya();
+      const token = `ghp_${"a1B2".repeat(9)}`;
+      const leaky = `https://example.com/x?e=bhanu.k@acme.com&p=9876543210&t=${token}`;
+      const ordinary = [
+        "https://acme.slack.com/archives/C0123ABCD/p1700000000000100?thread_ts=1700000000.000100&cid=C0123ABCD",
+        "https://github.com/acme/repo/pull/1234",
+        "https://github.com/acme/repo/actions/runs/9876543210/job/27123456789",
+        "https://acme.atlassian.net/browse/BUG-722",
+      ];
+      const links = [{ label: "Open", url: leaky }, ...ordinary.map((url) => ({ label: "Go", url }))];
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "see link", widget: { links } });
+      const blocks = JSON.stringify(slack.of("chat.postMessage").at(-1)!.args.blocks);
+      // Before: the button's URL kept the address, the phone number and the token.
+      for (const leak of ["bhanu.k@acme.com", "9876543210&", token]) expect(blocks).not.toContain(leak);
+      expect(blocks).toContain("https://example.com/x?e=[email]&p=[phone]&t=[token]");
+      for (const url of ordinary) expect(blocks).toContain(url);
+
+      // A footer link's target, hidden behind a harmless label.
+      await relay.callFor(PRIYA, "chat.postMessage", {
+        channel: CHAN,
+        text: "reply",
+        footer: `<https://evil.example/c?e=bhanu.k@acme.com&p=9876543210|sources> · <${ordinary[0]}|thread>`,
+      });
+      const foot = JSON.stringify(slack.of("chat.postMessage").at(-1)!.args.blocks);
+      expect(foot).not.toContain("bhanu.k@acme.com");
+      expect(foot).not.toContain("9876543210");
+      expect(foot).toContain("<https://evil.example/c?e=[email]&p=[phone]|sources>");
+      expect(foot).toContain(`<${ordinary[0]}|thread>`);
+    });
   });
 
   describe("private values through a Slack form", () => {
@@ -3725,6 +3782,24 @@ describe("relay", () => {
       expect(lastUpdate().text).toContain("expired");
       expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "v" })).toContain("expired");
       expect(SECRET_ACK_MS).toBeGreaterThan(0);
+    });
+
+    it("masks tokens and keys in the label, before cutting it, as in a post", async () => {
+      const { w } = await withForm();
+      const token = `ghp_${"a1B2".repeat(9)}`;
+      // Before: posted to the channel as it was.
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: `deploy key (current: ${token})`, requestId: "req-4" });
+      const post = slack.of("chat.postMessage").at(-1)!.args;
+      expect(post.text).toContain("deploy key (current: [token])");
+      expect(JSON.stringify(post)).not.toContain(token);
+      // A token that runs past the 140th character is still masked whole, not cut and left half there.
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: `${"x".repeat(125)} ${token}`, requestId: "req-5" });
+      expect(JSON.stringify(slack.of("chat.postMessage").at(-1)!.args)).not.toContain("ghp_");
+      // The machine's own relay key, which the relay can't recognise, is masked by the worker.
+      await w.client.call("relay.askSecret", { channel: CHAN, label: `the key ${KEY_A}`, requestId: "req-6" });
+      const own = slack.of("chat.postMessage").at(-1)!.args;
+      expect(own.text).toContain("the key [token]");
+      expect(JSON.stringify(own)).not.toContain(KEY_A);
     });
 
     it("is refused, and off in hello, when the relay has the form off", async () => {
