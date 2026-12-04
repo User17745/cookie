@@ -96,9 +96,10 @@ for that version, with the repo, a link to its release notes and an **Install up
 Pressing it installs exactly that version (never a later one you haven't seen), the same way the
 installer does, and says in the DM's thread how it went. Until your relay is updated (it needs
 protocol revision 5), and with a standalone worker, the DM has no button and names the command to run
-instead: the installer again (`node ~/.cookiebot/app/scripts/install.mjs`), which installs the latest
-release and keeps your settings. After a relay restart, the button on an older DM says it has expired;
-run that command then too.
+instead: the installer again (`node ~/.cookiebot/app/scripts/install.mjs`; the DM gives the full path),
+which installs the latest release, keeps your settings and restarts the worker. If `node` isn't
+found, use the installer's own Node as in [doctor](#somethings-not-working-doctor). After a relay
+restart, the button on an older DM says it has expired; run that command then too.
 
 Agent threads already open keep the old copy of a skill; new ones get the update. A skill the
 installer put in is replaced as it is, so a change you made to one by hand is lost; your own skills

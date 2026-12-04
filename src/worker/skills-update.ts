@@ -134,7 +134,7 @@ export class SkillsUpdater {
     }
     // Strictly newer only: a cached "latest" that is older than what's installed isn't offered.
     if (compareVersions(latest, installed) <= 0) return "current";
-    if (this.#notified() === latest) return "already-notified";
+    if (this.#state().notified === latest) return "already-notified";
     const notes = releaseNotesUrl(this.#repo, latest);
     const button = this.#d.canOfferButton();
     const text = button
@@ -150,7 +150,7 @@ export class SkillsUpdater {
       this.#d.log("skills update: couldn't tell the owner about the new release", err);
       return "failed";
     }
-    this.#remember(latest);
+    this.#remember(latest, found.asset!);
     this.#d.log(`skills update: told the owner ${this.#repo} ${latest} is out (installed ${installed})`);
     return "notified";
   }
@@ -178,6 +178,9 @@ export class SkillsUpdater {
     this.#installing = true;
     try {
       await this.#say(lines.skillsInstalling(version), thread);
+      // The file the daily check found for this version, or (an older DM) the usual name for it.
+      const saved = this.#state();
+      const asset = saved.notified === version && saved.asset ? saved.asset : releaseAsset(this.#repo, version);
       this.#d.log(`skills update: the owner asked for ${this.#repo} ${installed ?? "(none)"} → ${version}`);
       const ok = await installSkills({
         repo: this.#repo,
@@ -187,7 +190,7 @@ export class SkillsUpdater {
         yes: true,
         nodePath: this.#d.nodePath ?? process.execPath,
         fetch: this.#d.fetch ?? globalThis.fetch,
-        asset: releaseAsset(this.#repo, version),
+        asset,
       });
       const now = installedSkillsVersion(this.#home);
       if (!ok || now !== version) {
@@ -197,6 +200,11 @@ export class SkillsUpdater {
       }
       await this.#say(lines.skillsUpdated(installed ?? "none", now, this.#repo), thread);
       return "updated";
+    } catch (err) {
+      // Nothing else catches a press (it isn't a poll), so a throw ends here: logged and said.
+      this.#d.log(`skills update: installing ${version} failed`, err);
+      await this.#say(lines.skillsInstallFailed(version), thread);
+      return "failed";
     } finally {
       this.#installing = false;
     }
@@ -207,21 +215,34 @@ export class SkillsUpdater {
     await this.#d.post(text, thread ? { thread } : {}).catch((err) => this.#d.log("skills update: couldn't tell the owner", err));
   }
 
-  /** The version the owner was last told about, or null. */
-  #notified(): string | null {
+  /**
+   * What the state file remembers: the version the owner was last told about, and the release file
+   * the check found for it (installed on the press, so a repo naming its file differently still works).
+   */
+  #state(): { notified?: string; asset?: Asset } {
     try {
-      const state = JSON.parse(readFileSync(this.#d.stateFile, "utf8")) as { notified?: unknown };
-      return typeof state.notified === "string" ? state.notified : null;
+      const state = JSON.parse(readFileSync(this.#d.stateFile, "utf8")) as { notified?: unknown; asset?: Partial<Asset> | null };
+      if (typeof state.notified !== "string") return {};
+      const a = state.asset;
+      const asset =
+        a &&
+        typeof a.name === "string" &&
+        typeof a.browser_download_url === "string" &&
+        a.browser_download_url.startsWith("https://") &&
+        assetVersion(a.name) === state.notified
+          ? { name: a.name, browser_download_url: a.browser_download_url }
+          : undefined;
+      return { notified: state.notified, ...(asset ? { asset } : {}) };
     } catch {
-      return null;
+      return {};
     }
   }
 
-  /** Remembers the version the owner was told about, so a restart doesn't tell them again. */
-  #remember(version: string): void {
+  /** Remembers the version the owner was told about (so a restart doesn't tell them again) and its file. */
+  #remember(version: string, asset: Asset): void {
     try {
       mkdirSync(path.dirname(this.#d.stateFile), { recursive: true });
-      writeFileSync(this.#d.stateFile, `${JSON.stringify({ notified: version })}\n`);
+      writeFileSync(this.#d.stateFile, `${JSON.stringify({ notified: version, asset })}\n`);
     } catch (err) {
       this.#d.log("skills update: couldn't save which version the owner was told about", err);
     }

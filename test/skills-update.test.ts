@@ -298,6 +298,33 @@ describe("the Install update button", () => {
     expect(logs.join("\n")).toContain("didn't finish");
   });
 
+  test("the install throws (e.g. the runner can't start): reported in the thread, no throw, and a later press works", async () => {
+    installed("2.1.0");
+    const good = fakeRun("2.2.0");
+    let broken = true;
+    const run: typeof good.run = async (cmd, args) => {
+      if (broken && cmd === "tar") throw new Error("spawn tar ENOENT");
+      return good.run(cmd, args);
+    };
+    const { u, posts, logs } = updater({ fetch: fakeFetch("2.2.0").fetch, run });
+    expect(await u.install("skills:2.2.0", thread)).toBe("failed");
+    expect(posts.at(-1)).toMatchObject({ thread, text: expect.stringContaining("Couldn't install team skills 2.2.0") });
+    expect(logs.join("\n")).toContain("installing 2.2.0 failed");
+    broken = false;
+    expect(await u.install("skills:2.2.0", thread)).toBe("updated");
+  });
+
+  test("after a DM, the press installs the file the check found (a repo that names its files differently)", async () => {
+    installed("2.1.0");
+    const gh = fakeFetch("2.2.0");
+    const { u } = updater({ fetch: gh.fetch, run: fakeRun("2.2.0").run });
+    expect(await u.check()).toBe("notified");
+    gh.calls.length = 0;
+    expect(await u.install("skills:2.2.0", thread)).toBe("updated");
+    // The API's own download link (fakeFetch serves it from example.test), not a guessed one.
+    expect(gh.calls).toEqual(["https://example.test/skill-issue-2.2.0.tar.gz"]);
+  });
+
   test("the installer says it worked but the version didn't move: treated as a failure", async () => {
     installed("2.1.0");
     const { u } = updater({ fetch: fakeFetch("2.2.0").fetch, run: fakeRun(null).run });

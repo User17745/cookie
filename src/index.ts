@@ -251,8 +251,9 @@ function startSkillsUpdate(slack: SlackAdapter, ownerId: () => string, canOfferB
     repo: process.env.SKILLS_REPO,
     stateFile: path.join(workerHome(), "skills-update.json"),
     canOfferButton,
-    // Re-running the installer installs the latest skills release, keeping SKILLS_REPO and the other settings.
-    installCommand: `node ${path.join(root, "scripts", "install.mjs")}`,
+    // Re-running the installer installs the latest skills release, keeping SKILLS_REPO and the other
+    // settings (it restarts the worker too). Quoted: a home folder may have a space in it.
+    installCommand: `node "${path.join(root, "scripts", "install.mjs")}"`,
     post: async (text, o = {}) => {
       if (o.thread) return void (await slack.post(o.thread.channel, o.thread.ts, text));
       const dm = await slack.openDm(ownerId());
