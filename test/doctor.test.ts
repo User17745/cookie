@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { formatDoctor, requiredSkills, runDoctor, type DoctorDeps, type DoctorExec } from "../src/worker/doctor.ts";
+import { agentAccessCheck, formatDoctor, requiredSkills, runDoctor, type DoctorDeps, type DoctorExec } from "../src/worker/doctor.ts";
 import type { Config } from "../src/config.ts";
 import { workspaceData } from "../src/brand.ts";
 
@@ -14,6 +14,13 @@ const PROFILES = JSON.stringify({
     { name: "site-b", site: "https://b.example.atlassian.net/", project: "OPS" },
   ],
 });
+
+/** What `t3 thread list --json` prints (some of each thread's fields), newest first, in this mode. */
+const THREADS = (mode = "approval-required") =>
+  JSON.stringify([
+    { threadId: "t2", title: "fix the CTA", runtimeMode: mode, createdAt: "2026-02-01T00:00:00.000Z" },
+    { threadId: "t1", title: "older", runtimeMode: mode, createdAt: "2026-01-01T00:00:00.000Z" },
+  ]);
 
 function setup(
   over: {
@@ -60,7 +67,9 @@ function setup(
           ? PROFILES
           : k.startsWith("jira auth status")
             ? '{"authenticated": true}'
-            : "";
+            : k.startsWith("t3 thread list")
+              ? THREADS()
+              : "";
     return { code: hit?.code ?? 0, stdout: hit?.stdout ?? fallback, stderr: hit?.stderr ?? "" };
   };
   const relay = {
@@ -189,5 +198,45 @@ describe("doctor", () => {
     });
     const win = setup();
     expect((await runDoctor({ ...win.deps, platform: "win32" })).find((c) => c.name === "Service")).toMatchObject({ status: "ok" });
+  });
+
+  it("warns when the agent's threads run with full access, from the newest thread, without failing", async () => {
+    const access = async (stdout: string) => {
+      const { deps, calls } = setup({ exec: { "t3 thread list": { code: 0, stdout } } });
+      const checks = await runDoctor(deps);
+      // The thread list doctor already reads: nothing else is asked of T3, and nothing changed.
+      expect(calls.filter((c) => c.startsWith("t3 "))).toEqual([`t3 thread list --project ${deps.config.workspace} --json`]);
+      expect(checks.filter((c) => c.status === "fail")).toEqual([]);
+      return checks.find((c) => c.name === "Agent access")!;
+    };
+    expect(await access(THREADS())).toMatchObject({ status: "ok", detail: "your agent's newest thread runs as approval-required" });
+    const full = await access(THREADS("full-access"));
+    expect(full.status).toBe("warn");
+    expect(full.detail).toContain("Full access");
+    expect(full.fix).toContain("Supervised");
+    expect(full.fix).toContain('"Agent access" in docs/INSTALL.md');
+    // Switched to Supervised: older threads keep full access, the newest one counts.
+    const switched = JSON.stringify([
+      { runtimeMode: "full-access", createdAt: "2026-01-01T00:00:00.000Z" },
+      { runtimeMode: "approval-required", createdAt: "2026-02-01T00:00:00.000Z" },
+      { runtimeMode: "full-access", createdAt: "2025-12-01T00:00:00.000Z" },
+    ]);
+    expect(await access(switched)).toMatchObject({ status: "ok" });
+  });
+
+  it("says so when it can't tell: no threads yet, or output it doesn't know", async () => {
+    expect(agentAccessCheck("[]")).toMatchObject({ status: "warn", detail: "no agent threads in the workspace yet, so it can't tell" });
+    expect(agentAccessCheck('[{"title":"x"}, null, 3]')).toMatchObject({ status: "warn", detail: "no agent threads in the workspace yet, so it can't tell" });
+    expect(agentAccessCheck('{"threads": []}')).toMatchObject({ status: "warn" });
+    for (const odd of ["", "not json", "Error: something"])
+      expect(agentAccessCheck(odd)).toMatchObject({ status: "warn", detail: "couldn't read the workspace's T3 threads to check" });
+  });
+
+  it("doesn't check agent access when T3 can't list the threads, or there's no T3 CLI", async () => {
+    const down = setup({ exec: { "t3 thread": { code: 1, stderr: "connect ECONNREFUSED 127.0.0.1:3773" } } });
+    expect((await runDoctor(down.deps)).find((c) => c.name === "Agent access")).toBeUndefined();
+    const { deps } = setup();
+    const checks = await runDoctor({ ...deps, config: { ...deps.config, t3Bin: path.join(deps.home!, "missing", "t3") } });
+    expect(checks.find((c) => c.name === "Agent access")).toBeUndefined();
   });
 });

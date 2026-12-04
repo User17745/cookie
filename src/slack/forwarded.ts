@@ -1,7 +1,9 @@
 // Messages forwarded to Cookie (Slack's "Forward message", or a pasted message link) arrive as
 // attachments on the forwarding person's message. They carry the original author, text and files.
-// Cookie treats them as part of the request, credited to their author, so the operator can pass a
-// teammate's feedback along without retyping it.
+// They're other people's words the owner brought in: the prompt shows them, credited and quoted, in
+// a section of their own, apart from the owner's request (see "What the agent receives" in
+// docs/RELAY.md).
+import { oneLine, quote } from "../agent/prompt.ts";
 
 export interface SlackFileRef {
   id: string;
@@ -11,6 +13,9 @@ export interface SlackFileRef {
   size?: number;
 }
 
+/** A file from someone else's message, with who posted it and when ("Priya (U2) at 10:02"). */
+export type FileFrom = SlackFileRef & { from: string };
+
 interface SlackAttachment {
   is_share?: boolean;
   is_msg_unfurl?: boolean;
@@ -19,38 +24,33 @@ interface SlackAttachment {
   author_subname?: string;
   text?: string;
   fallback?: string;
+  ts?: string;
   files?: SlackFileRef[];
 }
 
 export interface Forwarded {
-  /** Quoted, credited text to append to the request ("" when nothing was forwarded). */
-  text: string;
-  files: SlackFileRef[];
+  /** Quoted, credited text, one entry per forwarded message (none when nothing was forwarded). */
+  parts: string[];
+  files: FileFrom[];
+}
+
+/** A Slack timestamp as the local time of day ("10:02"), as transcripts show it. */
+export function slackTime(ts: string): string {
+  return new Date(Number(ts) * 1000).toTimeString().slice(0, 5);
 }
 
 export function extractForwarded(attachments: unknown): Forwarded {
-  if (!Array.isArray(attachments)) return { text: "", files: [] };
+  if (!Array.isArray(attachments)) return { parts: [], files: [] };
   const parts: string[] = [];
-  const files: SlackFileRef[] = [];
+  const files: FileFrom[] = [];
   for (const a of attachments as SlackAttachment[]) {
     if (!a || !(a.is_share || a.is_msg_unfurl)) continue;
-    const who = a.author_subname || a.author_name || "a teammate";
-    const id = a.author_id ? ` (${a.author_id})` : "";
-    const body = (a.text || a.fallback || "").trim();
-    const fileNote = a.files?.length ? `\n> [${a.files.length} attached file${a.files.length > 1 ? "s" : ""}]` : "";
-    parts.push(
-      `Forwarded message from ${who}${id}:\n${
-        body
-          ? body
-              .split("\n")
-              .map((l) => `> ${l}`)
-              .join("\n")
-          : "> (no text)"
-      }${fileNote}`,
-    );
-    if (Array.isArray(a.files)) files.push(...a.files);
+    const who = `${oneLine(a.author_subname || a.author_name || "a teammate")}${a.author_id ? ` (${oneLine(a.author_id)})` : ""}`;
+    parts.push(formatLinked(who, a.text || a.fallback || "", a.files?.length ?? 0, "Forwarded message"));
+    const from = a.ts && Number(a.ts) ? `${who} at ${slackTime(a.ts)}` : who;
+    if (Array.isArray(a.files)) files.push(...a.files.map((f) => ({ ...f, from })));
   }
-  return { text: parts.join("\n\n"), files };
+  return { parts, files };
 }
 
 // Pasted Slack message links. Slack unfurls them into attachments only later (through a
@@ -80,16 +80,11 @@ export function parseMessageLinks(text: string): MessageLink[] {
   return links;
 }
 
-/** Formats a linked message like a forwarded one, credited to its author. */
+/**
+ * Formats a linked (or forwarded) message: a one-line credit, then its text quoted with "> " on
+ * every line, so nothing in it can start a line of the prompt.
+ */
 export function formatLinked(who: string, text: string, fileCount: number, label = "Linked message"): string {
-  const body = text.trim();
-  const fileNote = fileCount ? `\n> [${fileCount} attached file${fileCount > 1 ? "s" : ""}]` : "";
-  return `${label} from ${who}:\n${
-    body
-      ? body
-          .split("\n")
-          .map((l) => `> ${l}`)
-          .join("\n")
-      : "> (no text)"
-  }${fileNote}`;
+  const fileNote = fileCount ? [`> [${fileCount} attached file${fileCount > 1 ? "s" : ""}]`] : [];
+  return [`${label} from ${oneLine(who)}:`, ...quote(text), ...fileNote].join("\n");
 }

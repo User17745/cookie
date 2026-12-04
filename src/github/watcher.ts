@@ -30,7 +30,7 @@ import {
   triggerNote,
   triggerPrompt,
 } from "./text.ts";
-import type { PromptContext } from "../agent/prompt.ts";
+import type { PromptContext, PromptFile } from "../agent/prompt.ts";
 import { lines, renderTimeline } from "../copy/lines.ts";
 import { GH_BUTTONS, type GhCommand, type Signer } from "./text.ts";
 import { answerText, answerWidget, type Widget, type WidgetAction, type WidgetEvent } from "../slack/widgets.ts";
@@ -65,7 +65,7 @@ export interface GithubRuns {
     row: RequestRow,
     requester: Requester,
     messages: string[],
-    attachments?: string[],
+    attachments?: PromptFile[],
     since?: Array<{ who: string; text: string }>,
     source?: "slack" | "github",
     custom?: (ctx: PromptContext) => string,

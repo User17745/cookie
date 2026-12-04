@@ -1667,7 +1667,9 @@ describe("relay", () => {
     await waitFor(() => started.length === 1);
     expect(started[0]).toContain("For you:\nwhat's on the pricing page?");
     expect(started[0]).toContain("In: DM");
-    expect(started[0]).not.toContain(PRIYA);
+    // The requester's Slack ID only as a first-person pointer, so the agent can tell their lines apart.
+    expect(started[0].split(PRIYA)).toHaveLength(2);
+    expect(started[0]).toContain(`I'm Priya (${PRIYA}) in Slack.`);
     expect(started[0]).toContain("Use the 'slack-reply' skill");
 
     Object.assign(view, {

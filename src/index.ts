@@ -119,7 +119,12 @@ function buildWorker(
   const store = new Store(cfg.dbPath);
   const gh = new GhCli(ghBin, undefined, cfg.github.account, githubApp(cfg), (msg, err) => log(msg, err));
   const prState = prStateVia(gh);
-  const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji, reactionDelayMs: () => reactionDelayMs() });
+  const slack = new SlackAdapter(transport, {
+    signatureEmoji: cfg.signatureEmoji,
+    reactionDelayMs: () => reactionDelayMs(),
+    // Remembered so "my last reply" in a thread is found by what this worker posted (Worker.#handle).
+    onPosted: (channel, ts) => store.recordOwnPost(channel, ts),
+  });
   // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
   // GitHub support (docs/GITHUB.md): its own tables in the same database, polled on its own timer.
