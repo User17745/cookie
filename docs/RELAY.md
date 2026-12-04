@@ -1008,10 +1008,16 @@ one stops before the new one starts:
    Remove any `RELAY_DB` or `RELAY_BACKUP_DIR` line in that `.env` that names a path on the old host.
 4. **New host: start the relay from a release.** With the installer: `touch
    ~/.cookiebot-relay/set-up-by-installer`, then the one-line install with `--own-relay`, as in
-   [the section above](#run-the-relay-from-a-release-not-a-dev-checkout) (it sets up a worker on
-   that machine too). Without it: clone a release tag and run
-   `RELAY_ENV_FILE=~/.cookiebot-relay/.env node <clone>/src/relay/main.ts start` under the host's
-   service manager.
+   [the section above](#run-the-relay-from-a-release-not-a-dev-checkout). Without it: clone a
+   release tag and run `RELAY_ENV_FILE=~/.cookiebot-relay/.env node <clone>/src/relay/main.ts start`
+   under the host's service manager.
+
+   The installer also sets up a worker on the new host, and once the relay is running it shows a
+   pairing code for that worker. **Don't DM or confirm that code** unless the new host's worker is
+   meant to replace your own: each person has one paired machine, so confirming it unpairs the worker
+   on your laptop (it's disconnected and stops). Let the code expire, or press **Cancel**. The
+   installer then says pairing failed and exits with an error, but the relay is already running as
+   a service, so the move carries on with step 5.
 5. **Check it's the only one:** `curl -s http://127.0.0.1:8787/ready` shows `"ready":true` and
    `"slackConnections":1`, with no `warning`. A `2` means the old relay is still running: back to
    step 1. No `slackConnections` at all means the count is unknown, not one: check by hand that
@@ -1020,7 +1026,8 @@ one stops before the new one starts:
    copied token; the route and DNS don't change. If the public address does change, set
    `RELAY_PUBLIC_URL`, and every worker needs the new address (the installer again, with `--relay`).
 7. **Check the workers came back:** they reconnect on their own; `relay list` or the admin page
-   shows them online within a minute or two. Then DM the bot to try it.
+   shows them online within a minute or two, your own laptop's worker among them (if it isn't, check
+   you didn't confirm the new host's pairing code in step 4). Then DM the bot to try it.
 
 **Rollback:** stop the new relay and tunnel the same way, move the plists back into
 `~/Library/LaunchAgents` and `launchctl bootstrap gui/$(id -u) <plist>` each. Anyone who paired on
