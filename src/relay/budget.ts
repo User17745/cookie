@@ -6,7 +6,7 @@
 // See docs/RELAY.md, "Rate limits".
 
 /** The kinds of worker call with a budget of their own. */
-export type CallFamily = "post" | "edit" | "read" | "other";
+export type CallFamily = "post" | "edit" | "read" | "other" | "lookup";
 
 /** A bucket's size (the burst allowed at once) and how many tokens come back each second. */
 export interface BucketSpec {
@@ -28,12 +28,19 @@ export interface BucketSpec {
  *   refilled at 12 a minute, well under Slack's own limit for the whole app.
  * - other: names, channel info, membership, permalinks and the rest. A transcript looks up each
  *   author's name once, so this one allows the largest burst.
+ * - lookup: not a call a worker makes, but one the relay makes for it: checking who's in a
+ *   conversation it hasn't seen lately (conversations.members, one token a page, or
+ *   conversations.info for a DM). Each worker call to a new conversation would otherwise cost Slack
+ *   calls of its own, uncharged. Sized so one person's lookups, whatever they call, stay under
+ *   Slack's Tier 3 (about 50 a minute): a burst of 20, then 15 a minute. A worker only touches the
+ *   few conversations its requests came from, and their member lists are kept for 2 minutes.
  */
 export const DEFAULT_BUDGETS: Record<CallFamily, BucketSpec> = {
   post: { capacity: 30, perSecond: 1 },
   edit: { capacity: 30, perSecond: 0.7 },
   read: { capacity: 40, perSecond: 0.2 },
   other: { capacity: 120, perSecond: 2 },
+  lookup: { capacity: 20, perSecond: 0.25 },
 };
 
 /** Refusals are counted over this window for `stats`. */
@@ -81,14 +88,22 @@ export class CallBudget {
 
   /** Takes a token for this call. False when the owner has none left for this kind of call. */
   take(owner: string, method: string): boolean {
-    const family = familyOf(method);
+    return this.takeFrom(owner, familyOf(method));
+  }
+
+  /**
+   * Takes a token from one kind of call's bucket. False when the owner has none left. `owe`: take
+   * it even then, so the bucket goes below zero and refills from there. For the later pages of a
+   * member lookup the first token already allowed: it must finish, and the owner pays for it after.
+   */
+  takeFrom(owner: string, family: CallFamily, owe = false): boolean {
     const now = this.#now();
     const key = `${owner}:${family}`;
     const b = this.#buckets.get(key) ?? { tokens: this.#specs[family].capacity, at: now, refused: [] };
     b.tokens = this.#refilled(b, family, now);
     b.at = now;
     this.#buckets.set(key, b);
-    if (b.tokens >= 1) {
+    if (b.tokens >= 1 || owe) {
       b.tokens -= 1;
       return true;
     }

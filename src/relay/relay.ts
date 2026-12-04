@@ -147,6 +147,8 @@ const MEMBERS_TTL_MS = 2 * 60_000;
 const STALE_MEMBERS_MS = 10 * 60_000;
 /** Slack's own error for a rate limit, which a worker treats as "try again later" (see retryable()). */
 const ratelimitedError = () => Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+/** Slack's answers for a conversation that doesn't exist or the bot can't see: remembered as having nobody (see #memberIds). */
+const NO_SUCH_CONVERSATION = new Set(["channel_not_found", "not_in_channel"]);
 /** How long a worker is offline before its runs' status lines are marked on hold. */
 export const OFFLINE_HOLD_MS = 15 * 60_000;
 /** How long a channel's "not solo" is remembered. */
@@ -868,7 +870,7 @@ export class Relay {
     const name = await this.#name(owner);
     const vetted = await vetCall(method, args, {
       owner: { id: owner, name },
-      isMember: (channel) => this.isMember(owner, channel, clientFor(method) === "posts"),
+      isMember: (channel) => this.isMember(owner, channel, clientFor(method) === "posts", owner),
       postOwner: (channel, ts) => this.#o.db.postOwner(channel, ts),
       reads: (channel) => this.#reads(owner, channel),
       isExternal: (channel) => this.#isExternal(channel),
@@ -970,26 +972,40 @@ export class Relay {
    * True when `user` is a member of the conversation. Throws (see #memberIds) when Slack won't say
    * who's in a channel, so the call is refused with an error the worker can retry. `forPost`: the
    * check is for a call through the posts client, which mustn't wait while Slack has reads paused.
+   * `payer`: the owner whose worker call needs the check. A lookup Slack has to answer (nothing
+   * known or cached) is charged to their "lookup" budget, and refused as `ratelimited` when it's
+   * spent, so one worker calling into new conversations can't use up Slack's reads for everyone.
    */
-  async isMember(user: string, channel: string, forPost = false): Promise<boolean> {
+  async isMember(user: string, channel: string, forPost = false, payer?: string): Promise<boolean> {
     if (!CONVERSATION.test(channel)) return false;
     if (channel.startsWith("D")) {
       const known = this.#o.db.dmUser(channel);
       if (known) return known === user;
+      // A DM Slack said it doesn't know (or the bot isn't in) is remembered as nobody's for a while.
+      const missing = this.#members.get(channel);
+      if (missing && this.#o.now() - missing.at < MEMBERS_TTL_MS) return false;
       if (forPost && this.#quota.paused("reads")) throw ratelimitedError();
+      this.#chargeLookup(payer);
       try {
         const info = await this.#o.slack.call("conversations.info", { channel });
         const other = info?.channel?.user as string | undefined;
         if (other) this.#o.db.recordDm(channel, other);
         return other === user;
-      } catch {
+      } catch (err) {
+        if (NO_SUCH_CONVERSATION.has(slackErrorCode(err) ?? "")) this.#members.set(channel, { ids: new Set(), at: this.#o.now() });
         return false;
       }
     }
-    return (await this.#memberIds(channel, forPost)).has(user);
+    return (await this.#memberIds(channel, forPost, payer)).has(user);
   }
 
-  async #memberIds(channel: string, forPost = false): Promise<Set<string>> {
+  /** Charges one member lookup to `payer`'s budget (see isMember); throws `ratelimited` when it's spent. */
+  #chargeLookup(payer: string | undefined): void {
+    if (payer && !this.#budget.takeFrom(payer, "lookup")) throw ratelimitedError();
+  }
+
+  /** Who's in a channel. `payer`: whose budget a lookup is charged to, one token a page (see isMember). */
+  async #memberIds(channel: string, forPost = false, payer?: string): Promise<Set<string>> {
     const hit = this.#members.get(channel);
     if (hit && this.#o.now() - hit.at < MEMBERS_TTL_MS) return hit.ids;
     // While Slack has the reads client paused, a post uses a list up to STALE_MEMBERS_MS old rather
@@ -998,19 +1014,29 @@ export class Relay {
       if (hit && this.#o.now() - hit.at < STALE_MEMBERS_MS) return hit.ids;
       throw ratelimitedError();
     }
+    // The first page needs a token; the rest of a long list is charged even past zero (it can't
+    // stop halfway), and the owner waits longer for their next lookup.
+    this.#chargeLookup(payer);
     const ids = new Set<string>();
     try {
       let cursor: string | undefined;
       do {
+        if (cursor && payer) this.#budget.takeFrom(payer, "lookup", true);
         const res = await this.#o.slack.call("conversations.members", { channel, limit: 200, cursor });
         for (const id of res?.members ?? []) ids.add(id);
         cursor = res?.response_metadata?.next_cursor || undefined;
       } while (cursor && ids.size < 5000);
     } catch (err) {
-      // Can't read it: nobody counts as a member (fail closed), and nothing is cached. The error is
-      // Slack's own (or service_unavailable when Slack couldn't be reached), not not_in_channel, so
-      // a worker tries its reply again later instead of dropping it as refused for good.
+      // A channel Slack says doesn't exist, or the bot isn't in, has nobody for now: remembered like
+      // a member list, so asking again costs nothing (a join clears it: see onMembershipChange).
       const code = slackErrorCode(err) ?? "service_unavailable";
+      if (NO_SUCH_CONVERSATION.has(code)) {
+        this.#members.set(channel, { ids, at: this.#o.now() });
+        return ids;
+      }
+      // Can't read it for now: nobody counts as a member (fail closed), and nothing is cached. The
+      // error is Slack's own (or service_unavailable when Slack couldn't be reached), not
+      // not_in_channel, so a worker tries its reply again later instead of dropping it as refused.
       throw Object.assign(new Error(code), { data: { error: code } });
     }
     this.#members.set(channel, { ids, at: this.#o.now() });
@@ -1377,7 +1403,7 @@ export class Relay {
     const requestId = typeof a.requestId === "string" && /^[\w.:-]{1,100}$/.test(a.requestId) ? a.requestId : "";
     const label = defuseBroadcasts(redactText(typeof a.label === "string" ? a.label.replace(/\s+/g, " ").trim().slice(0, 140) : ""));
     if (!channel || !requestId || !label) throw new PolicyError("invalid_arguments");
-    if (!(await this.isMember(owner, channel))) throw new PolicyError("not_in_channel");
+    if (!(await this.isMember(owner, channel, false, owner))) throw new PolicyError("not_in_channel");
     const id = randomUUID();
     const res = await this.#o.slack.call("chat.postMessage", {
       channel,
@@ -2050,8 +2076,16 @@ export class Relay {
       ...Object.keys(shares.private ?? {}),
     ]);
     let allowed = false;
+    let limited = false;
     // A conversation whose members can't be read doesn't count; another one the file is in may.
-    for (const c of where) if ((allowed = await this.isMember(owner, c).catch(() => false))) break;
+    // Out of lookups (or Slack's reads paused) and in none known: try again shortly, not "not yours".
+    const member = (c: string) =>
+      this.isMember(owner, c, false, owner).catch((err) => {
+        limited ||= slackErrorCode(err) === "ratelimited";
+        return false;
+      });
+    for (const c of where) if ((allowed = await member(c))) break;
+    if (!allowed && limited) return void res.writeHead(429, { "Retry-After": "1" }).end("ratelimited");
     if (!allowed) return void res.writeHead(403).end("not shared with you");
     if ((f.size ?? 0) > MAX_FILE) return void res.writeHead(413).end("too large");
     const src = String(f.url_private_download ?? f.url_private ?? "");
@@ -2080,7 +2114,13 @@ export class Relay {
     const threadTs = url.searchParams.get("thread_ts") || undefined;
     if (!CONVERSATION.test(channel) || (threadTs && !TS.test(threadTs))) return void res.writeHead(400).end("bad channel or thread");
     if (!this.#charge(owner, "files.uploadV2", res)) return;
-    if (!(await this.isMember(owner, channel))) return void res.writeHead(403).end("not_in_channel");
+    // Out of lookups (or Slack's reads paused): try again shortly, as for an upload over budget.
+    const member = await this.isMember(owner, channel, false, owner).catch((err) => {
+      if (slackErrorCode(err) === "ratelimited") return "ratelimited" as const;
+      throw err;
+    });
+    if (member === "ratelimited") return void res.writeHead(429, { "Retry-After": "1" }).end("ratelimited");
+    if (!member) return void res.writeHead(403).end("not_in_channel");
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {

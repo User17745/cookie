@@ -3388,6 +3388,149 @@ describe("relay", () => {
       await expect(relay.callFor(PRIYA, "conversations.history", { channel: CHAN })).rejects.toThrow("ratelimited");
       await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still fine" })).resolves.toBeTruthy();
     });
+    it("charges member lookups for conversations it doesn't know to the owner, so one worker can't spend Slack's reads", async () => {
+      db.allow(PRIYA);
+      // Slack doesn't know any of these conversations (made-up IDs).
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "conversations.info" && /^D9/.test(args.channel)) {
+          slack.calls.push({ method, args });
+          throw Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } });
+        }
+        return realCall(method, args);
+      };
+      // A conversation looked up a moment ago stays known (its list is kept for 2 minutes).
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "first" });
+      const start = now;
+      let n = 0;
+      const id = (p: string) => `${p}9${String(++n).padStart(8, "0")}`;
+      // A minute of a looping worker: cheap calls, each to a conversation the relay hasn't seen.
+      while (now - start < 60_000 - 1000) {
+        for (const [method, args] of [
+          ["chat.getPermalink", { channel: id("C"), message_ts: "1700000000.000100" }],
+          ["conversations.info", { channel: id("D") }],
+          ["chat.postMessage", { channel: id("C"), text: "x" }],
+        ] as const)
+          await relay.callFor(PRIYA, method, args).catch(() => {});
+        now += 50;
+      }
+      const lookups = slack.of("conversations.members").length + slack.of("conversations.info").length;
+      // Before: about 250 conversations.members and 150 conversations.info calls in that minute.
+      expect(lookups).toBeLessThanOrEqual(DEFAULT_BUDGETS.lookup.capacity + DEFAULT_BUDGETS.lookup.perSecond * 60 + 1);
+      expect(lookups).toBeLessThan(50);
+      // Someone else's worker still gets its own lookups.
+      slack.members.C0OTHER1 = [BHANU, BOT];
+      await expect(relay.callFor(BHANU, "chat.postMessage", { channel: "C0OTHER1", text: "mine" })).resolves.toBeTruthy();
+      // And a conversation the relay already knows costs Priya no lookup.
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "known" })).resolves.toBeTruthy();
+      expect(slack.of("conversations.members").filter((c) => c.args.channel === CHAN)).toHaveLength(1);
+    });
+
+    it("refuses an unknown conversation's lookup over budget as ratelimited (retryable), never as not in the channel", async () => {
+      db.allow(PRIYA);
+      for (let i = 0; i < DEFAULT_BUDGETS.lookup.capacity; i++) slack.members[`C1${String(i).padStart(7, "0")}`] = [PRIYA, BOT];
+      for (let i = 0; i < DEFAULT_BUDGETS.lookup.capacity; i++)
+        await relay.callFor(PRIYA, "chat.getPermalink", { channel: `C1${String(i).padStart(7, "0")}`, message_ts: "1700000000.000100" });
+      slack.members.C2NEW001 = [PRIYA, BOT];
+      const err = await relay.callFor(PRIYA, "chat.getPermalink", { channel: "C2NEW001", message_ts: "1700000000.000100" }).catch((e) => e);
+      expect(slackErrorCode(err)).toBe("ratelimited");
+      expect(retryable(err)).toBe(true);
+      // An unknown DM too: not "not_in_channel", which a worker drops for good.
+      const dmErr = await relay.callFor(PRIYA, "conversations.info", { channel: "D2NEW001" }).catch((e) => e);
+      expect(slackErrorCode(dmErr)).toBe("ratelimited");
+      // Lists already looked up still work.
+      await expect(relay.callFor(PRIYA, "chat.getPermalink", { channel: "C1" + "0".repeat(7), message_ts: "1700000000.000100" })).resolves.toBeTruthy();
+      // Refilled: the new channel goes through.
+      now += 4000;
+      await expect(relay.callFor(PRIYA, "chat.getPermalink", { channel: "C2NEW001", message_ts: "1700000000.000100" })).resolves.toBeTruthy();
+    });
+
+    it("charges each page of a long member list, and lets the list finish", async () => {
+      db.allow(PRIYA);
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method !== "conversations.members" || args.channel !== "C0BIG001") return realCall(method, args);
+        slack.calls.push({ method, args });
+        const page = Number(args.cursor ?? 0);
+        return {
+          ok: true,
+          members: page === 29 ? [PRIYA] : [`U9${String(page).padStart(7, "0")}`],
+          response_metadata: { next_cursor: page < 29 ? String(page + 1) : "" },
+        };
+      };
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0BIG001", text: "hi" })).resolves.toBeTruthy();
+      expect(slack.of("conversations.members").filter((c) => c.args.channel === "C0BIG001")).toHaveLength(30);
+      // 30 pages from a bucket of 20: the next lookup waits for the debt.
+      expect(relay.rateStats()).toContainEqual(expect.objectContaining({ owner: PRIYA, family: "lookup", tokens: DEFAULT_BUDGETS.lookup.capacity - 30 }));
+      slack.members.C2NEW001 = [PRIYA, BOT];
+      expect(slackErrorCode(await relay.callFor(PRIYA, "chat.postMessage", { channel: "C2NEW001", text: "x" }).catch((e) => e))).toBe("ratelimited");
+    });
+
+    it("remembers a conversation Slack doesn't know for a while, so asking again costs no Slack call; a join clears it", async () => {
+      db.allow(PRIYA);
+      const realCall = slack.call.bind(slack);
+      let dmMissing = true;
+      slack.call = async (method, args) => {
+        if (method === "conversations.info" && args.channel === "D0GONE01" && dmMissing) {
+          slack.calls.push({ method, args });
+          throw Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } });
+        }
+        return realCall(method, args);
+      };
+      const code = (p: Promise<unknown>) =>
+        p.then(
+          () => "ok",
+          (e) => slackErrorCode(e) ?? (e as Error).message,
+        );
+      for (let i = 0; i < 5; i++) {
+        expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0GONE01", text: "x" }))).toBe("not_in_channel");
+        expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "D0GONE01", text: "x" }))).toBe("not_in_channel");
+      }
+      // Before: five of each.
+      expect(slack.of("conversations.members").filter((c) => c.args.channel === "C0GONE01")).toHaveLength(1);
+      expect(slack.of("conversations.info").filter((c) => c.args.channel === "D0GONE01")).toHaveLength(1);
+      // The bot is added to the channel: Slack says so, and the next post goes through at once.
+      slack.members.C0GONE01 = [PRIYA, BOT];
+      relay.onMembershipChange("C0GONE01");
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0GONE01", text: "x" }))).toBe("ok");
+      // Past the 2 minutes, the DM is asked about again.
+      dmMissing = false;
+      slack.call = async (method, args) =>
+        method === "conversations.info" && args.channel === "D0GONE01"
+          ? (slack.calls.push({ method, args }), { ok: true, channel: { id: args.channel, user: PRIYA } })
+          : realCall(method, args);
+      now += 2 * 60_000 + 1;
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "D0GONE01", text: "x" }))).toBe("ok");
+      // A Slack outage isn't remembered: the next call asks again.
+      slack.call = async (method, args) => {
+        if (method === "conversations.members" && args.channel === "C0DOWN01") {
+          slack.calls.push({ method, args });
+          throw Object.assign(new Error("service_unavailable"), { data: { error: "service_unavailable" } });
+        }
+        return realCall(method, args);
+      };
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0DOWN01", text: "x" }))).toBe("service_unavailable");
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0DOWN01", text: "x" }))).toBe("service_unavailable");
+      expect(slack.of("conversations.members").filter((c) => c.args.channel === "C0DOWN01")).toHaveLength(2);
+    });
+
+    it("answers a file download or upload 429 when the owner is out of lookups, not 403", async () => {
+      db.allow(PRIYA);
+      await pairPriya();
+      for (let i = 0; i < DEFAULT_BUDGETS.lookup.capacity; i++) slack.members[`C1${String(i).padStart(7, "0")}`] = [PRIYA, BOT];
+      for (let i = 0; i < DEFAULT_BUDGETS.lookup.capacity; i++)
+        await relay.callFor(PRIYA, "chat.getPermalink", { channel: `C1${String(i).padStart(7, "0")}`, message_ts: "1700000000.000100" }).catch(() => {});
+      slack.members.C3FILE01 = [PRIYA, BOT];
+      slack.files.F0LOOKUP1 = { id: "F0LOOKUP1", name: "a.png", channels: ["C3FILE01"], url_private: "https://files.slack.com/a.png", size: 10 };
+      const auth = { Authorization: `Bearer ${KEY_A}` };
+      const down = await fetch(`${url}/files/F0LOOKUP1`, { headers: auth });
+      expect(down.status).toBe(429);
+      expect(down.headers.get("retry-after")).toBe("1");
+      const up = await fetch(`${url}/upload?channel=C3FILE01&filename=a.txt`, { method: "POST", body: "x", headers: auth });
+      expect(up.status).toBe(429);
+      now += 10_000;
+      expect((await fetch(`${url}/files/F0LOOKUP1`, { headers: auth })).status).toBe(200);
+    });
   });
 
   describe("personal details", () => {

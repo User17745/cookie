@@ -418,7 +418,8 @@ anyway, set `RELAY_ALLOW_EXTERNAL=on` in the relay's `.env`.
 - Any other method is refused.
 - When Slack won't say who's in a channel, the call is refused (fail closed) with Slack's own error,
   or `service_unavailable` if Slack couldn't be reached, rather than `not_in_channel`. The worker
-  then tries again later instead of treating it as refused for good.
+  then tries again later instead of treating it as refused for good. The exception is a channel
+  Slack says doesn't exist or the bot isn't in: that's `not_in_channel` (see "Per-owner budget").
 - The bot token never leaves the relay. File downloads and uploads go through relay HTTP
   endpoints (`GET /files/:id`, `POST /upload`) instead of the worker calling Slack directly.
 
@@ -786,6 +787,15 @@ steady rate:
 | edit | `chat.update` / `delete`, `reactions.add`, `conversations.open` / `info` (Slack's Tier 3) | 30 | 42 a minute |
 | read | `conversations.history` / `replies` | 40 | 12 a minute |
 | other | everything else (`users.info`, file downloads (`GET /files`), …) | 120 | 2 a second |
+| lookup | the relay's own check of who's in a conversation it hasn't seen in the last 2 minutes, made for any of the calls above (`conversations.members`, one token a page, or `conversations.info` for a DM) | 20 | 15 a minute |
+
+Without the lookup budget, one worker calling cheap methods on made-up conversation IDs made
+several uncharged Slack lookups each, enough to get the reads client paused for everyone. A
+lookup over budget refuses the call as `ratelimited` (a file download or upload gets 429). The rest
+of a long member list is still read once its first page is allowed, and the owner waits longer for
+the next lookup. A conversation Slack says doesn't exist or the bot isn't in (`channel_not_found`,
+`not_in_channel`) is remembered as having nobody for 2 minutes, or until someone joins it, so
+asking again costs nothing.
 
 The read burst covers a busy pickup (a thread of five pages plus ten pasted links at three reads
 each). The edit refill keeps one person under Slack's Tier 3 limit (about 50 a minute) while a few

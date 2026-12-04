@@ -8,6 +8,7 @@ const SPECS = {
   edit: { capacity: 3, perSecond: 1 },
   read: { capacity: 2, perSecond: 0.5 },
   other: { capacity: 5, perSecond: 5 },
+  lookup: { capacity: 2, perSecond: 1 },
 };
 
 describe("call budget", () => {
@@ -88,5 +89,30 @@ describe("call budget", () => {
     expect(DEFAULT_BUDGETS.edit.perSecond * 60).toBeLessThan(TIER_PER_MINUTE[3]);
     // A run's status line is edited at most once a poll: a few runs at once still fit.
     expect(DEFAULT_BUDGETS.edit.perSecond * 60).toBeGreaterThanOrEqual(4 * 6);
+  });
+
+  it("lets a lookup under way finish past zero, then makes the owner wait for the debt", () => {
+    let now = 0;
+    const b = new CallBudget(() => now, SPECS);
+    expect(b.takeFrom("U1", "lookup")).toBe(true);
+    expect(b.takeFrom("U1", "lookup")).toBe(true);
+    expect(b.takeFrom("U1", "lookup")).toBe(false);
+    // The rest of a long member list: taken anyway, and not counted as refused.
+    expect(b.takeFrom("U1", "lookup", true)).toBe(true);
+    expect(b.takeFrom("U1", "lookup", true)).toBe(true);
+    expect(b.stats()).toEqual([{ owner: "U1", family: "lookup", tokens: -2, capacity: 2, refusedLastHour: 1 }]);
+    // Two tokens owed: one a second, so the next lookup waits three seconds, not one.
+    now += 2000;
+    expect(b.takeFrom("U1", "lookup")).toBe(false);
+    now += 1000;
+    expect(b.takeFrom("U1", "lookup")).toBe(true);
+    // Lookups don't touch the budget for the calls that needed them.
+    expect(b.take("U1", "users.info")).toBe(true);
+  });
+
+  it("keeps one person's member lookups under Slack's Tier 3 limit for the whole app", () => {
+    const { capacity, perSecond } = DEFAULT_BUDGETS.lookup;
+    // In any one minute: the burst plus a minute of refills.
+    expect(capacity + perSecond * 60).toBeLessThan(TIER_PER_MINUTE[3]);
   });
 });
