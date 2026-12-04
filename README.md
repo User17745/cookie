@@ -94,8 +94,9 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 
 The simplest way: the installer's `--own-relay` runs a relay and your worker together on one
 machine, with a Slack app you make from a one-click link ([docs/INSTALL.md](docs/INSTALL.md#your-own-relay)).
-By hand, on the machine that hosts it (this Mac for now, behind the Cloudflare tunnel; later a VPS). It needs
-Node 24 and pnpm (`corepack enable pnpm`):
+To run it for a team (a public address through a tunnel, adding teammates, updates), see
+[docs/HOSTING.md](docs/HOSTING.md). By hand, from a release checkout on the machine that hosts it. It
+needs Node 24 and pnpm (`corepack enable pnpm`):
 
 ```bash
 pnpm install
@@ -113,7 +114,7 @@ what each worker is doing, what's waiting, the settings and recent activity, wit
 pause and drop. See [docs/RELAY.md](docs/RELAY.md#admin-page).
 
 The Slack app comes from [slack-manifest.yaml](slack-manifest.yaml). The tunnel setup is in
-[docs/RELAY.md](docs/RELAY.md#tunnel-setup). Since v0.17.0 the manifest turns on the Home tab and the
+[docs/HOSTING.md](docs/HOSTING.md#3-give-it-an-address-teammates-can-reach). Since v0.17.0 the manifest turns on the Home tab and the
 `app_home_opened` event, for Jira's buttons and Home tab ([docs/JIRA.md](docs/JIRA.md#buttons-and-forms)).
 For an existing app, update it from the manifest (or switch both on by hand), then restart the relay.
 
