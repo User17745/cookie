@@ -1379,6 +1379,25 @@ describe("relay", () => {
         expect(dmsTo(PRIYA).filter((t) => t.includes("from IP address 198.51.100.2"))).toHaveLength(1);
         third.ws.close();
       });
+
+      it("a new address replacing a connection that had already died (a network change) is audited, not told", async () => {
+        db.allow(PRIYA);
+        const first = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+        await waitFor(() => first.got.messages.length);
+        await pairWith(PRIYA, DM_PRIYA, first.got.messages[0]!.code!);
+        await waitFor(() => first.got.messages.some((m) => m.type === "hello"));
+        // The laptop's old connection is gone (it reads nothing more), but the relay hasn't noticed.
+        const socket = (first.ws as unknown as { _socket: import("node:net").Socket })._socket;
+        socket.pause();
+        const moved = rawWorker(KEY_A, { "cf-connecting-ip": "198.51.100.2" });
+        await waitFor(() => moved.got.messages.some((m) => m.type === "hello"));
+        expect(db.auditLog()[0]).toMatchObject({ action: "replaced", detail: "a connection from 198.51.100.2 replaced one from 203.0.113.1" });
+        socket.destroy();
+        await new Promise((r) => setTimeout(r, 100));
+        // Before: "Another machine connected with your key …", for a laptop that only changed network.
+        expect(dmsTo(PRIYA).filter((t) => t.startsWith("Another machine connected"))).toEqual([]);
+        moved.ws.close();
+      });
     });
 
     describe("telling people why their worker was disconnected", () => {

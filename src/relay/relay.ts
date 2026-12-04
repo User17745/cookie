@@ -730,7 +730,7 @@ export class Relay {
     if (old) {
       // A connection the relay is already closing (its machine was just re-paired) was dealt with
       // there; otherwise it's the same key connecting again, from this machine or another one.
-      if (!old.closeWhy && old.keyHash === keyHash) this.#sameKeyReplaced(owner, old.ip, conn.ip);
+      if (!old.closeWhy && old.keyHash === keyHash) this.#sameKeyReplaced(owner, old, conn.ip);
       old.closeWhy = "replaced by a newer connection";
       old.ws.close(CLOSE.replaced, "replaced by a newer connection");
     }
@@ -766,17 +766,24 @@ export class Relay {
   }
 
   /**
-   * A second connection with the same key took over from a live one. From the same address it's
-   * the same machine reconnecting (e.g. after sleep): only logged. From another address it's
-   * another machine holding this person's key (a copied key file, or malware): audited, and the
-   * person is told, at most once a day per new address.
+   * A second connection with the same key took over from another. From the same address it's the
+   * same machine reconnecting (e.g. after sleep): only logged. From another address it's either the
+   * same machine on a new network (Wi-Fi to tethering, a VPN) whose old connection died without the
+   * relay noticing yet, or another machine holding this person's key (a copied key file, or
+   * malware). Audited either way; the person is told (at most once a day per new address) only when
+   * the old connection was still there: it answers the relay's close, which a dead one can't.
    */
-  #sameKeyReplaced(owner: string, previousIp: string, ip: string): void {
+  #sameKeyReplaced(owner: string, old: Conn, ip: string): void {
+    const previousIp = old.ip;
     this.#o.log(securityLine("connection_replaced", { user: owner, ip, previous_ip: previousIp }));
     if (ip === previousIp) return;
     this.#o.db.audit("replaced", owner, "same key", `a connection from ${ip} replaced one from ${previousIp}`);
-    const text = relayLines.connectionReplaced({ ip, previousIp, at: this.#o.now() }, this.#o.adminId);
-    void this.#dmOnce(owner, `replaced-${ip}`, text);
+    const at = this.#o.now();
+    old.ws.once("close", (code) => {
+      // Its machine echoed the close: it was alive. A dead socket closes as 1006 (no close frame).
+      if (code !== CLOSE.replaced) return;
+      void this.#dmOnce(owner, `replaced-${ip}`, relayLines.connectionReplaced({ ip, previousIp, at }, this.#o.adminId));
+    });
   }
 
   #ping(): void {

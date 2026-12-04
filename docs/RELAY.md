@@ -481,8 +481,11 @@ replaces the old key. Pairing by code, unpairing and revoking all cancel the per
   tell the admin and DM `unpair`". Every time. "Replaced" is read from the database before the
   new key is linked, not from who's connected.
 - when another connection with the same key takes over from a different IP address (a copied key
-  file, say), with both addresses. At most once a day per new address. From the same address
-  it's the same machine reconnecting (after sleep, say), which is only logged.
+  file, say), with both addresses. At most once a day per new address, and only when the old
+  connection was still alive (it answered the relay's close): a laptop that changed network
+  reconnects from a new address before the relay notices its old connection died, which is only
+  audited. From the same address it's the same machine reconnecting (after sleep, say), which is
+  only logged.
 - when the relay closes their worker for good: 4004 (too old: run the install command from the
   invite again to update), and 4003 from an admin revoke or a revoke from the command line
   (noticed on the worker's next message). At most once a day per reason. Their own `unpair`
