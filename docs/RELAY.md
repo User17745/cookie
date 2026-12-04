@@ -446,6 +446,18 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 - **Close codes:** 4001 code expired (reconnect for a new one), 4002 replaced by a newer
   connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's protocol is too old
   (the worker stops and says to update it).
+- **A refused worker** (4002, 4003, 4004, a relay too old for it, or a hello naming someone else)
+  logs why and what to do, and exits with code 3, not 0, so its service counts it as failed and
+  starts it again (launchd: `KeepAlive` `SuccessfulExit=false`, after `ThrottleInterval` 30 s;
+  systemd: `Restart=on-failure`, `RestartSec=30`; Windows: the task's `RestartOnFailure`, which
+  hasn't been checked on a real Windows machine and may not count an exit code as a failure). So it
+  doesn't knock on the relay every 30 s, it saves the refusal in `~/.cookiebot/refused.json`, and
+  the next start waits before connecting: 5 minutes, doubling with each refusal in a row to 6 hours
+  (`src/worker/refusal.ts`). A refusal a day after the last starts from 5 minutes again; a new
+  version doesn't wait (updating fixes 4004), and `--pair` clears the file. A service run that was
+  refused for its pairing and is then offered a pairing code stops the same way instead of waiting
+  for a code nobody sees. `--pair` itself exits with 1 and saves nothing. The relay's side (telling
+  the person why in Slack) isn't built yet.
 - **Protocol revisions** (`PROTOCOL` in `src/shared/protocol.ts`): one integer, separate from the
   release version, since most releases change nothing on the wire. `speaks` is the newest
   revision the code implements, `accepts` the oldest a peer may speak. The worker sends its
@@ -482,7 +494,7 @@ connection drops (their 2 minutes start then), so a reconnect doesn't lose messa
 - **Older relays** start the 2 minutes when the request was first queued, so a request picked up
   for longer than that, then cut off by a dropped connection, gets a false "wasn't delivered"
   notice there (the worker still handles it).
-- **Shutting down (or unpaired):** a worker stops its polls (waiting up to 15 s for one in
+- **Shutting down (or refused):** a worker stops its polls (waiting up to 15 s for one in
   progress), finishes picking up the requests it has taken (up to 75 s), and stops taking new ones,
   which the relay resends to its next run.
 

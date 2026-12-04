@@ -239,7 +239,7 @@ export class RelayClient implements SlackTransport {
           code === CLOSE.revoked
             ? "this worker was unpaired or revoked"
             : code === CLOSE.outdated
-              ? `this worker is too old for the relay (${reason.toString() || "protocol too old"}); update it and start it again`
+              ? `this worker is too old for the relay (${reason.toString() || "protocol too old"}); run the install command again to update it`
               : "another worker connected with the same key";
         this.#o.log(`relay closed the connection: ${why}`);
         this.#o.onFatal(why, code !== CLOSE.outdated);
@@ -347,7 +347,7 @@ export class RelayClient implements SlackTransport {
     if (pinned === id) return true;
     if (pinned && !this.#o.repinOwner) {
       return this.#refuse(
-        `the relay says this machine belongs to ${id}, but it was paired to ${pinned} (saved in ${file}); refusing to work for someone else. If you meant to pair it to ${id}, pair it again`,
+        `the relay says this machine belongs to ${id}, but it was paired to ${pinned} (saved in ${file}); refusing to work for someone else`,
         true,
       );
     }
