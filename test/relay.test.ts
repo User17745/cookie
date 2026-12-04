@@ -973,6 +973,15 @@ describe("relay", () => {
       expect(byChannel).toEqual({ [SOLO]: true, [CHAN]: undefined });
     });
 
+    it("passes on a tagged thread reply sent with 'Also send to channel', in its thread", async () => {
+      const w = await pairPriya();
+      const at = ts();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", subtype: "thread_broadcast", user: PRIYA, text: `<@${BOT}> can you check?`, thread_ts: "1700000000.000001", ts: at });
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages[0]).toMatchObject({ subtype: "thread_broadcast", thread_ts: "1700000000.000001", ts: at, channel: CHAN });
+      expect(slack.of("reactions.add").some((c) => c.args.timestamp === at)).toBe(true);
+    });
+
     it("takes a tag added by editing as a new message, but only the first time and only where it's needed", async () => {
       const w = await pairPriya();
       const edit = (channel: string, channel_type: string, before: string, after: string, at: string) =>

@@ -37,7 +37,7 @@ Deterministic rules, checked by the relay:
 | --- | --- | --- |
 | DM with `@<bot>` | Every message | The sender's worker |
 | Channel, private channel, group DM | Messages that **@mention `@<bot>`** | The sender's worker |
-| Thread | Messages that @mention `@<bot>`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
+| Thread (a reply sent with "Also send to channel" too) | Messages that @mention `@<bot>`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
 | Channel where the sender is the **only human member** | Every message, like a DM | The sender's worker |
 
 - A message only ever goes to **the sender's own worker**. Nobody else's worker sees it, and no
