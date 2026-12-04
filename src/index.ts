@@ -40,7 +40,7 @@ import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
 import { otherWork, plainHome } from "./worker/home.ts";
 import { SKILLS_CHECK_MS, checkSkillsUpdate, skillsAutoUpdateOn } from "./worker/skills-update.ts";
 import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
-import { REFUSED_EXIT_CODE, clearRefusal, formatWait, pendingWait, readRefusal, recordRefusal, refusalWaitMs } from "./worker/refusal.ts";
+import { clearRefusal, formatWait, pairCodeEndsRun, refusalExit, refusedFix, waitOutRefusal } from "./worker/refusal.ts";
 import { VERSION } from "./version.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -275,13 +275,12 @@ async function runRelayMode(cfg: Config): Promise<void> {
   // The last time the relay refused this worker (src/worker/refusal.ts). The service restarts a
   // refused worker within a minute, so a run started soon after waits before connecting again.
   const refusedFile = path.join(path.dirname(cfg.keyFile), "refused.json");
-  const wait = pairOnly ? null : pendingWait(refusedFile, VERSION);
-  if (wait) {
-    log(
-      `waiting ${formatWait(wait.ms)} before connecting: the relay refused this worker ${formatWait(Date.now() - wait.refusal.at)} ago (${wait.refusal.reason}).${refusedFix(wait.refusal.pairAgain)}`,
+  if (!pairOnly)
+    await waitOutRefusal(refusedFile, VERSION, (w) =>
+      log(
+        `waiting ${formatWait(w.ms)} before connecting: the relay refused this worker ${formatWait(Date.now() - w.refusal.at)} ago (${w.refusal.reason}).${refusedFix(w.refusal.pairAgain)}`,
+      ),
     );
-    await new Promise((r) => setTimeout(r, wait.ms));
-  }
   const jiraOn = pairOnly ? { profiles: [], found: [] } : await watchedJiraProfiles(cfg);
   let identity = { botUserId: "", ownerId: "" };
   let parts: ReturnType<typeof buildWorker> | null = null;
@@ -304,20 +303,11 @@ async function runRelayMode(cfg: Config): Promise<void> {
    */
   const refused = (why: string, pairAgain: boolean) => {
     if (stopping) return;
-    if (pairOnly) {
-      console.error(`${brand.tag} stopping: ${why}.${refusedFix(pairAgain)}`);
-      return void shutdown("relay closed the connection", 1);
-    }
-    let next = "";
-    try {
-      next = ` When the service starts it again, it waits ${formatWait(refusalWaitMs(recordRefusal(refusedFile, why, pairAgain, VERSION).count))} before reconnecting.`;
-    } catch (err) {
-      log(`couldn't save the refusal in ${refusedFile}`, (err as Error).message);
-    }
-    console.error(`${brand.tag} stopping: ${why}.${refusedFix(pairAgain)} Exiting with code ${REFUSED_EXIT_CODE}.${next}`);
+    const { code, line } = refusalExit({ file: refusedFile, why, pairAgain, pairOnly, version: VERSION });
+    console.error(`${brand.tag} ${line}`);
     // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
     // (saved) before the process ends.
-    void shutdown("relay closed the connection", REFUSED_EXIT_CODE);
+    void shutdown("relay closed the connection", code);
   };
 
   const client = new RelayClient({
@@ -332,7 +322,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
     onPairCode: (code, expiresAt, botHandle) => {
       // A service run whose key was unpaired or revoked: a code in its log helps nobody, and waiting
       // for it would keep asking the relay for new ones. Pairing on purpose is `--pair`.
-      if (!pairOnly && readRefusal(refusedFile)?.pairAgain) {
+      if (pairCodeEndsRun(refusedFile, pairOnly)) {
         client.stop();
         return refused("this machine isn't paired any more (the relay offered a new pairing code)", true);
       }
@@ -462,9 +452,6 @@ async function runStandalone(cfg: Config): Promise<void> {
     store.close();
   });
 }
-
-/** What to do after the relay refused this worker, when pairing again is the fix. */
-const refusedFix = (pairAgain: boolean): string => (pairAgain ? " Run `node src/index.ts --pair` (or the install command again) to pair again." : "");
 
 /** Set once shutdown starts: a signal while the relay's "closed for good" shutdown runs is ignored. */
 let stopping = false;

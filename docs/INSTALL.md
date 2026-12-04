@@ -278,8 +278,9 @@ above; if not, tell whoever runs the relay.
 **The relay refused the worker** (unpaired or revoked, another machine with the same key, or a
 worker too old for the relay): the worker's log says why and what to do, on a line starting
 `stopping:`. The service starts it again, and it waits before reconnecting (5 minutes, longer each
-time it's refused in a row) with a line starting `waiting … before connecting`. Pairing again or
-updating (the install command) fixes it, and it connects at once afterwards.
+time it's refused in a row) with a line starting `waiting … before connecting`. Pairing again
+(`--pair`, above) or, for a worker too old for the relay, updating (the install command) fixes it,
+and the waiting worker connects within 30 seconds.
 
 ## Updating
 

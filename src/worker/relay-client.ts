@@ -55,8 +55,8 @@ export function loadOrCreateKey(file: string): string {
   return key;
 }
 
-/** A Slack user id (U… or, on Enterprise Grid, W…), as the relay's hello names the owner. */
-const SLACK_USER_ID = /^[UW][A-Z0-9]{2,40}$/;
+/** A Slack user id (U… or, on Enterprise Grid, W…), as the relay's hello names the owner. Takes every id the relay's allow-list takes. */
+const SLACK_USER_ID = /^[UW][A-Z0-9]+$/;
 
 /** The owner's Slack id this machine was paired to, or null when none is saved yet (or it's unreadable). */
 export function readOwnerPin(file: string): string | null {

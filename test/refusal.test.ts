@@ -4,7 +4,18 @@ import { mkdtempSync, statSync, writeFileSync, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { REFUSED_EXIT_CODE, clearRefusal, formatWait, pendingWait, readRefusal, recordRefusal, refusalWaitMs } from "../src/worker/refusal.ts";
+import {
+  REFUSED_EXIT_CODE,
+  clearRefusal,
+  formatWait,
+  pairCodeEndsRun,
+  pendingWait,
+  readRefusal,
+  recordRefusal,
+  refusalExit,
+  refusalWaitMs,
+  waitOutRefusal,
+} from "../src/worker/refusal.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -89,6 +100,94 @@ describe("refusals", () => {
     expect(existsSync(f)).toBe(false);
     expect(pendingWait(f, "1.0.0")).toBeNull();
     clearRefusal(f); // nothing to clear: fine
+  });
+
+  it("a service run that's refused saves it and exits with the failure code; it used to exit 0, which no service restarts", () => {
+    const f = file();
+    const now = 1_000_000_000_000;
+    const first = refusalExit({ file: f, why: "this worker was unpaired or revoked", pairAgain: true, pairOnly: false, version: "1.0.0", now });
+    expect(first.code).toBe(REFUSED_EXIT_CODE);
+    expect(first.code).not.toBe(0);
+    expect(first.line).toBe(
+      "stopping: this worker was unpaired or revoked. Run `node src/index.ts --pair` to pair again. Exiting with code 3. When the service starts it again, it waits 5 min before reconnecting.",
+    );
+    expect(readRefusal(f)).toMatchObject({ count: 1, pairAgain: true });
+    // Refused again soon after: the next wait is longer. No pairing hint when pairing won't fix it.
+    const second = refusalExit({
+      file: f,
+      why: "this worker is too old for the relay",
+      pairAgain: false,
+      pairOnly: false,
+      version: "1.0.0",
+      now: now + 6 * MIN,
+    });
+    expect(second.line).toBe(
+      "stopping: this worker is too old for the relay. Exiting with code 3. When the service starts it again, it waits 10 min before reconnecting.",
+    );
+  });
+
+  it("--pair exits with 1 and saves nothing, so a failed pairing never delays the service", () => {
+    const f = file();
+    expect(refusalExit({ file: f, why: "this worker is too old for the relay", pairAgain: false, pairOnly: true, version: "1.0.0" })).toEqual({
+      code: 1,
+      line: "stopping: this worker is too old for the relay.",
+    });
+    expect(existsSync(f)).toBe(false);
+  });
+
+  it("still exits with the failure code when the refusal can't be saved", () => {
+    const f = path.join(file(), "no-such-dir", "refused.json");
+    const out = refusalExit({ file: f, why: "x", pairAgain: false, pairOnly: false, version: "1.0.0" });
+    expect(out.code).toBe(REFUSED_EXIT_CODE);
+    expect(out.line).toContain("Couldn't save the refusal");
+  });
+
+  it("a pairing code ends a service run that was refused for its pairing, but not --pair or a first start", () => {
+    const f = file();
+    expect(pairCodeEndsRun(f, false)).toBe(false); // first start, never refused: shows the code
+    recordRefusal(f, "this worker is too old for the relay", false, "1.0.0");
+    expect(pairCodeEndsRun(f, false)).toBe(false);
+    recordRefusal(f, "this worker was unpaired or revoked", true, "1.0.0");
+    expect(pairCodeEndsRun(f, false)).toBe(true);
+    expect(pairCodeEndsRun(f, true)).toBe(false);
+  });
+
+  it("waits out a refusal in slices, and stops waiting as soon as --pair clears it", async () => {
+    const f = file();
+    recordRefusal(f, "this worker was unpaired or revoked", true, "1.0.0");
+    const told: number[] = [];
+    const started = Date.now();
+    setTimeout(() => clearRefusal(f), 60);
+    await waitOutRefusal(f, "1.0.0", (w) => told.push(w.ms), 20);
+    // Told once, with the full 5 minutes still to go, yet it ended about when the file was cleared.
+    expect(told).toHaveLength(1);
+    expect(told[0]).toBeGreaterThan(4 * MIN);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("doesn't wait at all with nothing to wait for", async () => {
+    const told: unknown[] = [];
+    await waitOutRefusal(file(), "1.0.0", (w) => told.push(w), 20);
+    expect(told).toEqual([]);
+  });
+
+  it("waits until the refusal's time is up", async () => {
+    const f = file();
+    let clock = 1_000_000_000_000;
+    recordRefusal(f, "x", false, "1.0.0", clock);
+    // A clock that jumps 2 minutes per slice: done after three slices.
+    let slices = 0;
+    await waitOutRefusal(
+      f,
+      "1.0.0",
+      () => {},
+      1,
+      () => {
+        slices++;
+        return (clock += 2 * MIN);
+      },
+    );
+    expect(slices).toBe(3);
   });
 
   it("says a wait the way people do", () => {

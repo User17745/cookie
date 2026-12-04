@@ -454,10 +454,10 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   doesn't knock on the relay every 30 s, it saves the refusal in `~/.cookiebot/refused.json`, and
   the next start waits before connecting: 5 minutes, doubling with each refusal in a row to 6 hours
   (`src/worker/refusal.ts`). A refusal a day after the last starts from 5 minutes again; a new
-  version doesn't wait (updating fixes 4004), and `--pair` clears the file. A service run that was
-  refused for its pairing and is then offered a pairing code stops the same way instead of waiting
-  for a code nobody sees. `--pair` itself exits with 1 and saves nothing. The relay's side (telling
-  the person why in Slack) isn't built yet.
+  version doesn't wait (updating fixes 4004), and `--pair` clears the file; a waiting worker looks
+  again every 30 s, so either ends the wait. A service run that was refused for its pairing and is
+  then offered a pairing code stops the same way instead of waiting for a code nobody sees. `--pair`
+  itself exits with 1 and saves nothing.
 - **Protocol revisions** (`PROTOCOL` in `src/shared/protocol.ts`): one integer, separate from the
   release version, since most releases change nothing on the wire. `speaks` is the newest
   revision the code implements, `accepts` the oldest a peer may speak. The worker sends its

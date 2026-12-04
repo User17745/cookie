@@ -7,7 +7,8 @@
 // restarts come within a minute, so each refusal is also saved in `refused.json` next to the key, and
 // the next start waits before connecting: 5 minutes after the first refusal, doubling to 6 hours. A
 // refusal more than a day after the last one starts again from 5 minutes, and a new version (an
-// update is how `outdated` is fixed) doesn't wait. Pairing again (`--pair`) clears it.
+// update is how `outdated` is fixed) doesn't wait. Pairing again (`--pair`) clears it, and a waiting
+// worker looks again every 30 s, so it connects soon after.
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 
 /** The exit code for "the relay refused this worker". Not 0, so services restart it. */
@@ -64,6 +65,62 @@ export function pendingWait(file: string, version: string, now = Date.now()): { 
   // Capped at the full wait, in case the clock went back since.
   const ms = Math.min(refusalWaitMs(refusal.count), refusal.at + refusalWaitMs(refusal.count) - now);
   return ms > 0 ? { ms, refusal } : null;
+}
+
+/**
+ * Waits out a recent refusal before connecting, looking again every `sliceMs`: a `--pair` (which
+ * clears the file) or an update ends the wait within that time. `onWait` is told once, when there's
+ * a wait at all.
+ */
+export async function waitOutRefusal(
+  file: string,
+  version: string,
+  onWait: (wait: { ms: number; refusal: Refusal }) => void,
+  sliceMs = 30_000,
+  now: () => number = Date.now,
+): Promise<void> {
+  let told = false;
+  for (let w = pendingWait(file, version, now()); w; w = pendingWait(file, version, now())) {
+    if (!told) onWait(w);
+    told = true;
+    await new Promise((r) => setTimeout(r, Math.min(w.ms, sliceMs)));
+  }
+}
+
+/** What to do after a refusal, when pairing again is the fix. */
+export function refusedFix(pairAgain: boolean): string {
+  return pairAgain ? " Run `node src/index.ts --pair` to pair again." : "";
+}
+
+/**
+ * What a run does once the relay refuses it: the exit code and the line to log. `--pair` exits
+ * with 1 and saves nothing (the installer says what to do). A service run saves the refusal, so
+ * its next start waits, and exits with REFUSED_EXIT_CODE.
+ */
+export function refusalExit(o: { file: string; why: string; pairAgain: boolean; pairOnly: boolean; version: string; now?: number }): {
+  code: number;
+  line: string;
+} {
+  const stopping = `stopping: ${o.why}.${refusedFix(o.pairAgain)}`;
+  if (o.pairOnly) return { code: 1, line: stopping };
+  let next: string;
+  try {
+    const r = recordRefusal(o.file, o.why, o.pairAgain, o.version, o.now);
+    next = `When the service starts it again, it waits ${formatWait(refusalWaitMs(r.count))} before reconnecting.`;
+  } catch (err) {
+    next = `(Couldn't save the refusal in ${o.file}: ${(err as Error).message}.)`;
+  }
+  return { code: REFUSED_EXIT_CODE, line: `${stopping} Exiting with code ${REFUSED_EXIT_CODE}. ${next}` };
+}
+
+/**
+ * Whether a pairing code from the relay ends this run. A service run whose last refusal was about
+ * its pairing (unpaired, revoked, replaced) can't use one: nobody reads its log for the code, and
+ * waiting for it keeps asking the relay for new ones. A `--pair` run, or a first start with no
+ * refusal saved, shows the code as usual.
+ */
+export function pairCodeEndsRun(file: string, pairOnly: boolean): boolean {
+  return !pairOnly && readRefusal(file)?.pairAgain === true;
 }
 
 /** Forgets the saved refusal (after pairing again). */
