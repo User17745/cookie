@@ -225,7 +225,8 @@ export async function state(o: AdminOptions) {
   const view = o.relay.adminView();
   const roster = o.db.roster();
   const runs = o.db.runs();
-  const users = new Set([...roster.map((r) => r.user), ...runs.map((r) => r.owner), ...view.held.map((h) => h.owner)]);
+  const quota = o.relay.quotaView();
+  const users = new Set([...roster.map((r) => r.user), ...runs.map((r) => r.owner), ...view.held.map((h) => h.owner), ...quota.topOwners.map((t) => t.owner)]);
   const names: Record<string, string> = {};
   await Promise.all([...users].map(async (u) => (names[u] = await o.relay.nameOf(u).catch(() => u))));
   const conns = new Map(view.connected.map((c) => [c.owner, c]));
@@ -250,6 +251,8 @@ export async function state(o: AdminOptions) {
     runs,
     held: view.held,
     pauses: o.db.pauses(),
+    /** Slack calls a minute by method, recent 429s, paused clients, top callers, merged status edits. */
+    quota,
     audit: o.db.auditLog(100),
     settings: o.settings,
     log: o.recentLog().slice(-200),

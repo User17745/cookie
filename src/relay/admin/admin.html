@@ -23,6 +23,7 @@
     <a href="#requests">Requests</a>
     <a href="#waiting">Waiting</a>
     <a href="#pauses">Pauses</a>
+    <a href="#quota">Slack quota</a>
     <a href="#settings">Settings</a>
     <a href="#activity">Activity</a>
   </nav>
@@ -66,6 +67,18 @@
       </div>
       <p class="hint">New requests in a paused channel are held back and the sender is told why. Runs already going carry on.</p>
       <div class="scroll"><table id="pauses-table"></table></div>
+    </section>
+
+    <section id="quota">
+      <h2>Slack quota</h2>
+      <p class="hint">Every worker shares this app's Slack limits. Calls in the last minute per method, against Slack's documented limit for its tier (approximate: Slack lets short bursts through). On a 429 Slack pauses one of the relay's two clients: reads, or posts.</p>
+      <p id="quota-pause" class="muted"></p>
+      <div class="scroll"><table id="quota-methods"></table></div>
+      <h3>Recent rate limits</h3>
+      <div class="scroll"><table id="quota-limits"></table></div>
+      <h3>Top callers <span class="muted">(last 10 minutes)</span></h3>
+      <div class="scroll"><table id="quota-owners"></table></div>
+      <p id="quota-edits" class="hint"></p>
     </section>
 
     <section id="settings">
