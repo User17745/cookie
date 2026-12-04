@@ -8,23 +8,33 @@
 // - a password (RELAY_ADMIN_PASSWORD in the relay's .env; without one the page stays off). Signing
 //   in gives a random session cookie (HttpOnly, SameSite=Strict) kept in memory for 12 hours; a
 //   restart signs everyone out. After 5 wrong tries from one address, sign-in from there is locked
-//   for a minute, doubling with each lock after that (up to 15 minutes); after 20 from everywhere
-//   together, it's locked for everyone. Each try is counted before anything is awaited, so tries
-//   sent all at once can't slip past the count. Shell access on this machine is admin access
-//   anyway: the `pnpm relay` commands need no password;
+//   for a minute, doubling with each lock after that (up to 15 minutes). After 20 through the proxy
+//   from everywhere together, it's locked through the proxy for everyone for a minute. Tries
+//   straight from this machine neither count toward that nor wait for it, so guesses from elsewhere
+//   can't lock the admin out here. Each try is counted before anything is awaited, so tries sent all
+//   at once can't slip past the count. Only sign-ins and locks for everyone are kept in relay.db's
+//   events (anyone can cause a wrong try, so those are only logged);
+//   Shell access on this machine is admin access anyway: the `pnpm relay` commands need no password;
 // - the Host header must be this port on 127.0.0.1 or localhost, or a host listed in
 //   RELAY_ADMIN_HOSTS (so DNS rebinding can't reach it);
 // - a change must be a JSON POST with the x-relay-admin header (a web page can't send that to another
 //   origin without a CORS preflight, which this server never allows), from this page's own origin;
 // - the page only ever puts text in with textContent, and its CSP allows only its own script.
+//
+// This file also holds the small checks main.ts makes on the page's settings and on `pnpm relay`
+// arguments (parseAdminHosts, adminPortFrom, adminPasswordProblem, normalizeSlackId,
+// relayCli), so they can
+// be tested without starting a relay.
 import { readFileSync } from "node:fs";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Relay } from "./relay.ts";
+import { QUEUE_TTL_MS, type DropHistory, type Readiness, type Relay } from "./relay.ts";
+import type { BackupView } from "./backup.ts";
 import { securityLine, type RelayDb } from "./db.ts";
+import { OWNER_WINDOW_MS, type QuotaView } from "./quota.ts";
 import { PROTOCOL } from "../shared/protocol.ts";
 
 export const ADMIN_HEADER = "x-relay-admin";
@@ -33,7 +43,10 @@ export const ADMIN_ACTOR = "admin page";
 
 const USER = /^[UW][A-Z0-9]{6,}$/;
 const SCOPE = /^(?:[CGD][A-Z0-9]{6,}|all)$/;
+/** The largest request body read, in bytes; a bigger one gets 413. */
 const MAX_BODY = 10_000;
+/** How much of a too-big body is read (and thrown away) so the 413 reaches the browser; past this the connection is closed. */
+const MAX_DRAIN = 1_000_000;
 const ACTIVE = new Set(["queued", "running", "needs_input"]);
 const COOKIE = "relay_admin";
 export const SESSION_MS = 12 * 3600_000;
@@ -42,22 +55,44 @@ export const MAX_TRIES = 5;
 export const LOCK_MS = 60_000;
 /** Each further lock on the same address lasts twice as long as the one before, up to this. */
 export const MAX_LOCK_MS = 15 * 60_000;
-/** Wrong passwords from every address together before sign-in is locked for everyone. */
+/** Wrong passwords through the proxy from every address together before sign-in is locked for everyone (for LOCK_MS). */
 export const GLOBAL_MAX_TRIES = 20;
 /** Wrong tries are forgotten after this long with none; locks (for the doubling) after a quiet day. */
 export const TRIES_FORGET_MS = 15 * 60_000;
 export const LOCKS_FORGET_MS = 24 * 3600_000;
 /** Addresses tracked at once; the oldest is dropped beyond this (the global count still holds). */
-const MAX_SOURCES = 1000;
+export const MAX_SOURCES = 1000;
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+/** Wrong Host headers logged (once each) per server; past this, new ones aren't logged. */
+const MAX_BAD_HOSTS = 50;
+/** A Host header is echoed or logged only when it's this short and made of [A-Za-z0-9.:-]. */
+const SAFE_HOST = /^[A-Za-z0-9.:-]{1,255}$/;
+/** What the page shows of the audit log and of the relay's log. */
+const AUDIT_ROWS = 100;
+const EVENT_ROWS = 200;
+const LOG_LINES = 200;
+/** The longest pause reason kept. */
+const MAX_REASON = 200;
+/** How often the page reads /api/state (admin.js's REFRESH_MS). */
+export const REFRESH_HINT_MS = 5000;
+/** The admin page's default port; RELAY_ADMIN_PORT=0 turns it off. */
+export const DEFAULT_ADMIN_PORT = 8788;
+/** The shortest admin page password accepted (after trimming spaces). */
+export const MIN_ADMIN_PASSWORD = 12;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const ASSETS: Record<string, { file: string; type: string }> = {
+interface Asset {
+  file: string;
+  type: string;
+}
+const ASSETS: Record<string, Asset> = {
   "/": { file: "admin.html", type: "text/html; charset=utf-8" },
   "/admin.js": { file: "admin.js", type: "text/javascript; charset=utf-8" },
   "/admin.css": { file: "admin.css", type: "text/css; charset=utf-8" },
   "/login.js": { file: "login.js", type: "text/javascript; charset=utf-8" },
 };
+/** The sign-in page, served for any page path while signed out. */
+const LOGIN_PAGE: Asset = { file: "login.html", type: "text/html; charset=utf-8" };
 /** What a visitor without a session may load: the sign-in page and what it needs. */
 const PUBLIC = new Set(["/admin.css", "/login.js"]);
 
@@ -66,20 +101,112 @@ export interface AdminOptions {
   db: RelayDb;
   /** The relay's settings as shown on the page. Secrets are shown only as "set" or "missing". */
   settings: Array<{ key: string; value: string }>;
+  /** True when RELAY_PUBLIC_URL is on this machine only, so invites work only for workers here (see isLoopbackUrl). */
+  invitesLocalOnly?: boolean;
   startedAt: number;
   /** The relay's latest log lines, oldest first. */
   recentLog: () => string[];
+  /** How backups stand (BackupStatus.view); without it the page shows none. */
+  backup?: () => BackupView;
   /** The admin password (RELAY_ADMIN_PASSWORD). */
   password: string;
   /**
    * Extra host names (with port, as the browser sends them) the page answers to over HTTPS, from a
-   * proxy in front of it, e.g. `office-mac.tail1234.ts.net:8446` for `tailscale serve`.
+   * proxy in front of it, e.g. `machine.tailnet.ts.net:8446` for `tailscale serve`. Lower case;
+   * see parseAdminHosts.
    */
   hosts?: string[];
-  /** Where sign-ins and refused ones are logged as security lines. */
+  /**
+   * Where sign-ins, refused ones, wrong hosts and errors are logged. Sign-ins and locks for everyone
+   * are also kept in `db`'s events (see login).
+   */
   log?: (line: string) => void;
   now?: () => number;
 }
+
+// ---- Settings and command-line checks (used by main.ts) -----------------------------------------
+
+/**
+ * RELAY_ADMIN_HOSTS as a list of host names the page answers to: comma-separated, lower-cased, with
+ * any `https://` and trailing `/` taken off, and `:443` dropped (browsers leave out the default port).
+ */
+export function parseAdminHosts(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((h) =>
+      h
+        .trim()
+        .toLowerCase()
+        .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
+        .replace(/\/+$/, "")
+        .replace(/:443$/, ""),
+    )
+    .filter(Boolean);
+}
+
+/** RELAY_ADMIN_PORT as a port (unset: DEFAULT_ADMIN_PORT; 0: off), or what's wrong with it. */
+export function adminPortFrom(raw: string | undefined): { port: number } | { problem: string } {
+  const v = raw?.trim() ?? "";
+  if (!v) return { port: DEFAULT_ADMIN_PORT };
+  if (/^\d{1,5}$/.test(v) && Number(v) <= 65535) return { port: Number(v) };
+  return { problem: `RELAY_ADMIN_PORT=${v} isn't a port (0-65535); admin page off` };
+}
+
+/**
+ * Why the admin password can't be used, for the log, or undefined when it's fine. `envFile`: the
+ * settings file the relay loaded, so the message says where to fix it.
+ */
+export function adminPasswordProblem(password: string | undefined, envFile: string): string | undefined {
+  const length = password?.trim().length ?? 0;
+  if (!length) return `admin page is off: set RELAY_ADMIN_PASSWORD (${MIN_ADMIN_PASSWORD}+ characters) in ${envFile} and restart`;
+  if (length < MIN_ADMIN_PASSWORD)
+    return `admin page is off: RELAY_ADMIN_PASSWORD in ${envFile} is shorter than ${MIN_ADMIN_PASSWORD} characters (if it contains #, put it in double quotes); set a longer one and restart`;
+  return undefined;
+}
+
+/** True when a relay address (RELAY_PUBLIC_URL) points at this machine, so only workers here can reach it. */
+export function isLoopbackUrl(url: string | undefined): boolean {
+  const m = /^(?:https?|wss?):\/\/(\[[^\]]+\]|[^/:]+)/i.exec(url?.trim() ?? "");
+  if (!m) return false;
+  const host = m[1]!.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+/**
+ * A Slack ID as typed or pasted: trimmed and upper-cased, from a mention (`<@U0123ABCD>`,
+ * `<#C0123ABCD|general>`) or a Slack link ending in the ID. "all" in any case is "all". A name
+ * (`general`, `#General`: letters with no digit, some lower case) comes back as typed, so the
+ * caller's ID check refuses it rather than upper-casing it into something that looks like an ID.
+ * Anything else comes back trimmed and upper-cased, for the caller's own check.
+ */
+export function normalizeSlackId(raw: string): string {
+  const v = raw.trim();
+  if (/^all$/i.test(v)) return "all";
+  const mention = /^<[@#]([A-Za-z0-9]+)(?:\|[^>]*)?>$/.exec(v);
+  if (mention) return mention[1]!.toUpperCase();
+  const link = /^https?:\/\/[^\s]*\/([A-Za-z0-9]+)\/?(?:[?#].*)?$/i.exec(v);
+  if (link) return link[1]!.toUpperCase();
+  if (looksLikeName(v)) return v;
+  return v.toUpperCase();
+}
+
+/** A channel or user name rather than an ID: letters (and . _ -) only, no digit, with some lower case. */
+function looksLikeName(v: string): boolean {
+  return /^[#@]?[A-Za-z][A-Za-z._-]*$/.test(v) && /[a-z]/.test(v);
+}
+
+/**
+ * How to run the relay's commands in messages it prints: `pnpm relay` in a checkout, or with
+ * RELAY_ENV_FILE set (an installer-managed relay), the full command the installer's summary prints.
+ * `mainPath`: src/relay/main.ts; `node`: the Node binary running it.
+ */
+export function relayCli(o: { envFile?: string; mainPath: string; node: string; platform: NodeJS.Platform }): string {
+  if (!o.envFile) return "pnpm relay";
+  const cmd = `"${o.node}" "${o.mainPath}"`;
+  return o.platform === "win32" ? `$env:RELAY_ENV_FILE="${o.envFile}"; & ${cmd}` : `RELAY_ENV_FILE="${o.envFile}" ${cmd}`;
+}
+
+// ---- Sign-in counts ---------------------------------------------------------------------------
 
 /** Wrong-password tries from one address, or from all of them together. */
 interface Tries {
@@ -92,29 +219,36 @@ interface Tries {
   lastAt: number;
 }
 
-/** Sessions and the wrong-password counts: per server, in memory. */
+/** Sessions, the wrong-password counts and the wrong hosts seen: per server, in memory. */
 interface Gate {
   sessions: Map<string, number>;
   /** By the address a sign-in comes from (see sourceOf). */
   sources: Map<string, Tries>;
-  /** Every address together: the ceiling when guesses come from many places. */
+  /** Every address together (through the proxy only): the ceiling when guesses come from many places. */
   all: Tries;
+  /** Wrong Host headers already logged (sanitized), at most MAX_BAD_HOSTS. */
+  badHosts: Set<string>;
 }
 
 const noTries = (): Tries => ({ wrong: 0, locks: 0, lockedUntil: 0, lastAt: 0 });
 
+/** How long the `n`th lock in a row on one address lasts: LOCK_MS, doubling each time, up to MAX_LOCK_MS. */
+function lockLength(n: number): number {
+  return Math.min(LOCK_MS * 2 ** (n - 1), MAX_LOCK_MS);
+}
+
 /**
  * Counts one try against `t`, before its password is checked. Returns how long a lock it started
- * (0 for none): reaching `limit` locks for LOCK_MS, doubled for each earlier lock, up to MAX_LOCK_MS.
+ * (0 for none): reaching `limit` locks for lockLength (when `doubling`) or for LOCK_MS.
  */
-function countTry(t: Tries, limit: number, now: number): number {
+function countTry(t: Tries, limit: number, now: number, doubling: boolean): number {
   if (now - t.lastAt > TRIES_FORGET_MS) t.wrong = 0;
   if (now - t.lastAt > LOCKS_FORGET_MS) t.locks = 0;
   t.lastAt = now;
   if (++t.wrong < limit) return 0;
   t.wrong = 0;
   t.locks++;
-  const ms = Math.min(LOCK_MS * 2 ** (t.locks - 1), MAX_LOCK_MS);
+  const ms = doubling ? lockLength(t.locks) : LOCK_MS;
   t.lockedUntil = now + ms;
   return ms;
 }
@@ -146,17 +280,113 @@ function sourceOf(req: IncomingMessage, viaProxy: boolean): string {
   return last && /^[0-9A-Fa-f:.]{2,45}$/.test(last) ? last : peer;
 }
 
+// ---- The server ---------------------------------------------------------------------------------
+
 /** The admin page's http server (not listening yet). */
 export function adminServer(o: AdminOptions): Server {
   if (!o.password) throw new Error("the admin page needs a password (RELAY_ADMIN_PASSWORD)");
-  const gate: Gate = { sessions: new Map(), sources: new Map(), all: noTries() };
+  const gate: Gate = { sessions: new Map(), sources: new Map(), all: noTries(), badHosts: new Set() };
   const server: Server = createServer((req, res) => {
     handle(o, gate, server, req, res).catch((err) => {
-      if (!res.headersSent) json(res, 500, { error: (err as Error).message ?? "error" });
+      // The details go to the relay's log, not to the browser.
+      (o.log ?? (() => {}))(`admin page: a request failed: ${(err as Error)?.message ?? String(err)}`);
+      if (!res.headersSent) json(res, 500, { error: "something went wrong; see the relay log" });
       else res.destroy();
     });
   });
   return server;
+}
+
+/** One request, after the Host check: what every step below needs. */
+interface Ctx {
+  o: AdminOptions;
+  gate: Gate;
+  req: IncomingMessage;
+  res: ServerResponse;
+  url: URL;
+  now: number;
+  log: (line: string) => void;
+  /** The Host header, lower-cased: one the page answers to. */
+  host: string;
+  /** The request came through a proxy listed in RELAY_ADMIN_HOSTS (else straight to 127.0.0.1/localhost). */
+  viaProxy: boolean;
+  /** "; Secure" through the HTTPS proxy, so the cookie is never sent over plain http. */
+  secure: string;
+  /** A JSON request with the x-relay-admin header, from this page's own origin. */
+  fromPage: boolean;
+  session: string | null;
+}
+
+async function handle(o: AdminOptions, gate: Gate, server: Server, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const log = o.log ?? (() => {});
+  const checked = hostCheck(o, gate, server, req, res, log);
+  if (!checked) return;
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  );
+  const now = (o.now ?? Date.now)();
+  const origin = req.headers.origin;
+  const origins = [...checked.local.map((h) => `http://${h}`), ...(o.hosts ?? []).map((h) => `https://${h}`)];
+  const c: Ctx = {
+    o,
+    gate,
+    req,
+    res,
+    url: new URL(req.url ?? "/", "http://admin"),
+    now,
+    log,
+    host: checked.host,
+    viaProxy: checked.viaProxy,
+    secure: checked.viaProxy ? "; Secure" : "",
+    fromPage: req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || origins.includes(origin)),
+    session: sessionOf(req, gate, now),
+  };
+  if (req.method === "POST" && c.url.pathname === "/login") return login(c);
+  if (req.method === "POST" && c.url.pathname === "/logout") return logout(c);
+  return api(c);
+}
+
+/**
+ * The Host header must be one this page answers to (127.0.0.1 or localhost on its port, or a host
+ * in RELAY_ADMIN_HOSTS), or DNS rebinding could reach it. Otherwise answers 421 with how to fix
+ * it, logs each wrong host once, and returns null.
+ */
+function hostCheck(
+  o: AdminOptions,
+  gate: Gate,
+  server: Server,
+  req: IncomingMessage,
+  res: ServerResponse,
+  log: (line: string) => void,
+): { host: string; local: string[]; viaProxy: boolean } | null {
+  const port = (server.address() as AddressInfo | null)?.port;
+  const local = [`127.0.0.1:${port}`, `localhost:${port}`];
+  const proxied = o.hosts ?? [];
+  const host = (req.headers.host ?? "").toLowerCase();
+  if (port && local.includes(host)) return { host, local, viaProxy: false };
+  if (port && proxied.includes(host)) return { host, local, viaProxy: true };
+  // Anyone can send any Host: it's echoed and logged only when it's plainly a host name.
+  const raw = req.headers.host ?? "";
+  const safe = SAFE_HOST.test(raw) ? raw : undefined;
+  const key = safe ?? "(invalid)";
+  if (!gate.badHosts.has(key) && gate.badHosts.size < MAX_BAD_HOSTS) {
+    gate.badHosts.add(key);
+    log(securityLine("admin_wrong_host", { host: safe ?? "invalid" }));
+  }
+  const answers = [...local, ...proxied.map((h) => `https://${h}`)];
+  const text = [
+    `This admin page answers only at ${answers.join(", ")}.`,
+    `This request was for ${safe ? `"${safe}"` : "an invalid host"}.`,
+    "To open the page at another address, add that host name (with its port, unless it's 443) to RELAY_ADMIN_HOSTS in the relay's .env, then restart the relay.",
+    "",
+  ].join("\n");
+  res.writeHead(421, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }).end(text);
+  return null;
 }
 
 /** Same length, compared in constant time, so the answer's timing gives nothing away. */
@@ -176,140 +406,309 @@ function sessionOf(req: IncomingMessage, gate: Gate, now: number): string | null
   return m[1]!;
 }
 
-async function handle(o: AdminOptions, gate: Gate, server: Server, req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const port = (server.address() as AddressInfo | null)?.port;
-  const local = [`127.0.0.1:${port}`, `localhost:${port}`];
-  const proxied = o.hosts ?? [];
-  const host = req.headers.host ?? "";
-  if (!port || (!local.includes(host) && !proxied.includes(host))) return void res.writeHead(421).end("wrong host");
-  // Through an HTTPS proxy the cookie is marked Secure, so it's never sent over plain http.
-  const secure = proxied.includes(host) ? "; Secure" : "";
-  res.setHeader("Cache-Control", "no-store");
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("X-Frame-Options", "DENY");
-  res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader(
-    "Content-Security-Policy",
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-  );
-  const url = new URL(req.url ?? "/", "http://admin");
-  const now = (o.now ?? Date.now)();
-  const log = o.log ?? (() => {});
-  const session = sessionOf(req, gate, now);
-  const origin = req.headers.origin;
-  const origins = [...local.map((h) => `http://${h}`), ...proxied.map((h) => `https://${h}`)];
-  const fromPage =
-    req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || origins.includes(origin));
-
-  if (req.method === "POST" && url.pathname === "/login") {
-    if (!fromPage) return json(res, 403, { error: "sign in from the admin page" });
-    const from = sourceOf(req, proxied.includes(host));
-    const where = { from, host };
-    const mine = triesFor(gate, from);
-    const lockedUntil = Math.max(mine.lockedUntil, gate.all.lockedUntil);
-    if (lockedUntil > now) return json(res, 429, { error: "locked", retryInMs: lockedUntil - now });
-    // Counted as wrong now, before the body is awaited, so tries sent all at once can't all get
-    // past the limit; taken back below if the password is right.
-    const myLock = countTry(mine, MAX_TRIES, now);
-    const allLock = countTry(gate.all, GLOBAL_MAX_TRIES, now);
-    const body = await readJson(req);
-    const given = typeof body?.password === "string" ? body.password : "";
-    if (!given || !samePassword(given, o.password)) {
-      log(securityLine("admin_login_refused", { ...where, tries: String(mine.wrong || MAX_TRIES) }));
-      if (myLock) log(securityLine("admin_login_locked", { ...where, forSeconds: String(myLock / 1000) }));
-      if (allLock) log(securityLine("admin_login_locked", { scope: "everyone", forSeconds: String(allLock / 1000) }));
-      if (myLock || allLock) return json(res, 429, { error: "locked", retryInMs: Math.max(myLock, allLock) });
-      return json(res, 401, { error: "wrong password", triesLeft: MAX_TRIES - mine.wrong });
-    }
-    // The right password: this try wasn't a wrong one after all.
-    gate.sources.delete(from);
-    if (allLock) {
-      gate.all.lockedUntil = 0;
-      gate.all.locks--;
-    } else gate.all.wrong = Math.max(0, gate.all.wrong - 1);
-    for (const [t, until] of gate.sessions) if (until < now) gate.sessions.delete(t);
-    const token = randomBytes(32).toString("base64url");
-    gate.sessions.set(token, now + SESSION_MS);
-    log(securityLine("admin_login", where));
-    res.setHeader("Set-Cookie", `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}`);
-    return json(res, 200, { ok: true });
+/**
+ * POST /login. 401 { error, triesLeft, nextLockMs, scope } for a wrong password (`scope`: whom the
+ * next lock is for); 429 { error: "locked", retryInMs, scope: "you" | "everyone" } while locked;
+ * 413 for a body over MAX_BODY (still counted as a wrong try); 200 with the session cookie when right.
+ */
+async function login(c: Ctx): Promise<void> {
+  const { gate, now, res } = c;
+  if (!c.fromPage) return json(res, 403, { error: "sign in from the admin page" });
+  const from = sourceOf(c.req, c.viaProxy);
+  const where = { from, host: c.host };
+  const mine = triesFor(gate, from);
+  // Tries straight from this machine (not through the proxy) neither count toward the lock for
+  // everyone nor wait for it: guesses from elsewhere can't lock the admin out of their own machine.
+  const counted = c.viaProxy;
+  const allUntil = counted ? gate.all.lockedUntil : 0;
+  const lockedUntil = Math.max(mine.lockedUntil, allUntil);
+  if (lockedUntil > now) return json(res, 429, { error: "locked", retryInMs: lockedUntil - now, scope: allUntil >= mine.lockedUntil ? "everyone" : "you" });
+  // Counted as wrong now, before the body is awaited, so tries sent all at once can't all get
+  // past the limit; taken back below if the password is right.
+  const myLock = countTry(mine, MAX_TRIES, now, true);
+  const allLock = counted ? countTry(gate.all, GLOBAL_MAX_TRIES, now, false) : 0;
+  const body = await readJson(c.req);
+  const given = typeof body.value?.password === "string" ? body.value.password : "";
+  if (!given || !samePassword(given, c.o.password)) {
+    // Anyone can send a wrong password, so these are only logged: kept in relay.db, they could push
+    // everything else out of its events. A lock for everyone happens at most once a minute.
+    c.log(securityLine("admin_login_refused", { ...where, tries: String(mine.wrong || MAX_TRIES) }));
+    if (myLock) c.log(securityLine("admin_login_locked", { ...where, forSeconds: String(myLock / 1000) }));
+    if (allLock) keep(c, securityLine("admin_login_locked", { scope: "everyone", forSeconds: String(allLock / 1000) }));
+    if (myLock || allLock) return json(res, 429, { error: "locked", retryInMs: Math.max(myLock, allLock), scope: allLock >= myLock ? "everyone" : "you" });
+    if (body.problem === "too big") return json(res, 413, { error: "request too big" }, true);
+    const mineLeft = MAX_TRIES - mine.wrong;
+    const myNext = lockLength(mine.locks + 1);
+    if (!counted) return json(res, 401, { error: "wrong password", triesLeft: mineLeft, nextLockMs: myNext, scope: "you" });
+    // Through the proxy, whichever limit comes first, chosen as the 429 above chooses its scope.
+    const allLeft = GLOBAL_MAX_TRIES - gate.all.wrong;
+    const everyone = allLeft < mineLeft || (allLeft === mineLeft && LOCK_MS >= myNext);
+    return json(res, 401, {
+      error: "wrong password",
+      triesLeft: Math.min(mineLeft, allLeft),
+      nextLockMs: allLeft === mineLeft ? Math.max(myNext, LOCK_MS) : everyone ? LOCK_MS : myNext,
+      scope: everyone ? "everyone" : "you",
+    });
   }
-  if (req.method === "POST" && url.pathname === "/logout") {
-    if (!fromPage) return json(res, 403, { error: "sign out from the admin page" });
-    if (session) gate.sessions.delete(session);
-    res.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}`);
-    return json(res, 200, { ok: true });
-  }
+  // The right password: this try wasn't a wrong one after all.
+  gate.sources.delete(from);
+  if (allLock) gate.all.lockedUntil = 0;
+  else if (counted) gate.all.wrong = Math.max(0, gate.all.wrong - 1);
+  for (const [t, until] of gate.sessions) if (until < now) gate.sessions.delete(t);
+  const token = randomBytes(32).toString("base64url");
+  gate.sessions.set(token, now + SESSION_MS);
+  keep(c, securityLine("admin_login", where));
+  res.setHeader("Set-Cookie", `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${c.secure}`);
+  return json(res, 200, { ok: true });
+}
 
-  // Not signed in: the sign-in page (any page path), its files, and nothing else.
-  if (!session) {
-    if (req.method === "GET" && PUBLIC.has(url.pathname)) return asset(res, url.pathname);
-    if (req.method === "GET" && !url.pathname.startsWith("/api/"))
-      return void res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(readFileSync(path.join(here, "admin", "login.html")));
-    return json(res, 401, { error: "signed out" });
-  }
-
-  if (req.method === "GET") {
-    const asset = ASSETS[url.pathname];
-    if (asset) return void res.writeHead(200, { "Content-Type": asset.type }).end(readFileSync(path.join(here, "admin", asset.file)));
-    if (url.pathname === "/api/state") return json(res, 200, await state(o));
-    return void res.writeHead(404).end("not found");
-  }
-  if (req.method !== "POST" || !url.pathname.startsWith("/api/")) return void res.writeHead(405).end("not allowed");
-
-  if (!fromPage) {
-    return json(res, 403, { error: "changes come from the admin page only" });
-  }
-  const body = await readJson(req);
-  if (!body) return json(res, 400, { error: "bad request body" });
-  const str = (k: string) => (typeof body[k] === "string" ? (body[k] as string).trim() : "");
-
-  switch (url.pathname) {
-    case "/api/allow": {
-      const user = str("user");
-      if (!USER.test(user)) return json(res, 400, { error: "a Slack member ID looks like U0123ABCD" });
-      // Allowing someone also DMs them an invite (the one-line install that pairs them, no code).
-      const invited = await o.relay.invite(user, ADMIN_ACTOR);
-      return json(res, 200, { ok: true, invited });
-    }
-    case "/api/revoke": {
-      const user = str("user");
-      if (!USER.test(user)) return json(res, 400, { error: "bad member ID" });
-      o.relay.revoke(user, ADMIN_ACTOR);
-      return json(res, 200, { ok: true });
-    }
-    case "/api/pause":
-    case "/api/resume": {
-      const scope = str("scope");
-      if (!SCOPE.test(scope)) return json(res, 400, { error: `a channel ID looks like C0123ABCD, or use "all"` });
-      const key = scope === "all" ? "*" : scope;
-      if (url.pathname === "/api/pause") o.db.pause(key, str("reason").slice(0, 200) || undefined, ADMIN_ACTOR);
-      else o.db.resume(key, ADMIN_ACTOR);
-      return json(res, 200, { ok: true });
-    }
-    case "/api/drop": {
-      const owner = str("owner");
-      const id = str("id");
-      if (!USER.test(owner) || !id) return json(res, 400, { error: "bad request" });
-      const dropped = await o.relay.dropHeld(owner, id, ADMIN_ACTOR);
-      return json(res, dropped ? 200 : 404, dropped ? { ok: true } : { error: "it isn't waiting any more" });
-    }
-    default:
-      return json(res, 404, { error: "unknown action" });
+/** Logs a security line and keeps it in relay.db's events, so a restart doesn't erase it. */
+function keep(c: Ctx, line: string): void {
+  c.log(line);
+  try {
+    c.o.db.recordSecurityLine(line);
+  } catch (err) {
+    c.log(`admin page: couldn't record a security line in relay.db: ${(err as Error)?.message ?? String(err)}`);
   }
 }
 
+/** POST /logout: ends the session and clears the cookie. */
+function logout(c: Ctx): void {
+  if (!c.fromPage) return json(c.res, 403, { error: "sign out from the admin page" });
+  if (c.session) c.gate.sessions.delete(c.session);
+  c.res.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${c.secure}`);
+  return json(c.res, 200, { ok: true });
+}
+
+/**
+ * Everything else: the page's files, GET /api/state, and POST /api/<action> (see ACTIONS). Every
+ * /api/ answer is JSON, with an "error" string when it's refused.
+ */
+async function api(c: Ctx): Promise<void> {
+  const { req, res, url } = c;
+  const isApi = url.pathname.startsWith("/api/");
+  // Not signed in: the sign-in page (any page path), its files, and nothing else.
+  if (!c.session) {
+    if (req.method === "GET" && PUBLIC.has(url.pathname)) return sendAsset(res, ASSETS[url.pathname]!);
+    if (req.method === "GET" && !isApi) return sendAsset(res, LOGIN_PAGE);
+    return json(res, 401, { error: "signed out" });
+  }
+  if (!isApi) {
+    if (req.method !== "GET") return void res.writeHead(405).end("not allowed");
+    const file = ASSETS[url.pathname];
+    return file ? sendAsset(res, file) : void res.writeHead(404).end("not found");
+  }
+  const name = url.pathname.slice("/api/".length);
+  if (name === "state") return req.method === "GET" ? json(res, 200, await state(c.o)) : json(res, 405, { error: "use GET for /api/state" });
+  const action = Object.hasOwn(ACTIONS, name) ? ACTIONS[name] : undefined;
+  if (!action) return json(res, 404, { error: "unknown action" });
+  if (req.method !== "POST") return json(res, 405, { error: "changes are POST requests" });
+  if (!c.fromPage) return json(res, 403, { error: "changes come from the admin page only" });
+  const body = await readJson(req);
+  if (body.problem === "too big") return json(res, 413, { error: "request too big" }, true);
+  if (!body.value) return json(res, 400, { error: "bad request body" });
+  const [code, answer] = await action({ o: c.o, body: body.value });
+  return json(res, code, answer);
+}
+
+// ---- Actions ------------------------------------------------------------------------------------
+
+/** What an action gets: the server's options and the request's JSON body (an object). */
+interface ActionInput {
+  o: AdminOptions;
+  body: Record<string, unknown>;
+}
+
+/** An action's answer: the HTTP status and the JSON body ({ ok: true, … } or { error: "…" }). */
+type ActionResult = [status: number, body: Record<string, unknown>];
+
+/** A string field from a body, trimmed; "" when it's missing or not a string. */
+const field = (body: Record<string, unknown>, key: string): string => (typeof body[key] === "string" ? (body[key] as string).trim() : "");
+
+/**
+ * The changes the page can make: POST /api/<name> with a JSON body. Before one runs, the request
+ * has been checked for a session, the x-relay-admin header, the page's origin and the body's size.
+ * To add one: add an entry here that checks every field it reads, answers 4xx with an "error"
+ * string (shown to the admin as is) when it refuses, and records the change in the audit log with
+ * ADMIN_ACTOR; then a control in admin.js that calls post("<name>", body).
+ */
+const ACTIONS: Record<string, (a: ActionInput) => Promise<ActionResult> | ActionResult> = {
+  /**
+   * Allows someone and DMs them an invite (the one-line install that pairs them, no code). Answers
+   * { ok, sent, error?, text?, alreadyAllowed, paired }: `text`, the invite with its token, only
+   * when the DM failed, for the admin to send themselves. This answer is the only place it's shown.
+   */
+  allow: async ({ o, body }) => {
+    const user = field(body, "user");
+    if (!USER.test(user)) return [400, { error: "a Slack member ID looks like U0123ABCD" }];
+    return [200, { ok: true, ...(await o.relay.invite(user, ADMIN_ACTOR)) }];
+  },
+  /** Revokes someone and closes their worker now. 404 when they weren't on the list (and not connected). */
+  revoke: ({ o, body }) => {
+    const user = field(body, "user");
+    if (!USER.test(user)) return [400, { error: "bad member ID" }];
+    if (user === o.relay.adminView().adminId) return [400, { error: "that's the relay's admin (RELAY_ADMIN_SLACK_ID); change that setting instead" }];
+    return o.relay.revoke(user, ADMIN_ACTOR) ? [200, { ok: true }] : [404, { error: "they aren't on the list" }];
+  },
+  /** Holds back new requests in a channel or everywhere. `replaced`: it was paused already (the reason is replaced). */
+  pause: ({ o, body }) => {
+    const scope = field(body, "scope");
+    if (!SCOPE.test(scope)) return [400, { error: `a channel ID looks like C0123ABCD, or use "all"` }];
+    const replaced = o.db.pause(scope === "all" ? "*" : scope, field(body, "reason").slice(0, MAX_REASON) || undefined, ADMIN_ACTOR);
+    return [200, { ok: true, replaced }];
+  },
+  /**
+   * Lets new requests through again. 404 when it wasn't paused. For a channel, `stillPausedEverywhere`
+   * says a pause on everything still holds them back.
+   */
+  resume: ({ o, body }) => {
+    const scope = field(body, "scope");
+    if (!SCOPE.test(scope)) return [400, { error: `a channel ID looks like C0123ABCD, or use "all"` }];
+    const key = scope === "all" ? "*" : scope;
+    if (!o.db.resume(key, ADMIN_ACTOR)) return [404, { error: "it wasn't paused" }];
+    if (key === "*") return [200, { ok: true }];
+    return [200, { ok: true, stillPausedEverywhere: o.db.pauses().some((p) => p.scope === "*") }];
+  },
+  /** Drops a request waiting for its worker. `told`: the notice to the sender was posted. */
+  drop: async ({ o, body }) => {
+    const owner = field(body, "owner");
+    const id = field(body, "id");
+    if (!USER.test(owner) || !id) return [400, { error: "bad request" }];
+    const { dropped, told } = await o.relay.dropHeld(owner, id, ADMIN_ACTOR);
+    return dropped ? [200, { ok: true, told }] : [404, { error: "it isn't waiting any more" }];
+  },
+};
+
+// ---- What the page shows ------------------------------------------------------------------------
+
+type RosterRow = ReturnType<RelayDb["roster"]>[number];
+
+/** One person on the page. Their roster row from relay.db, without its `online` copy (see `connected`). */
+export interface AdminPerson extends Omit<RosterRow, "online"> {
+  /** A worker is connected to this relay now. The live truth; relay.db's `online` can lag behind it. */
+  connected: boolean;
+  /** Messages sent to their connected worker and not acknowledged yet. */
+  unacked: number;
+  /** Requests their worker reports as queued, running or waiting for an answer; counted only while it's connected. */
+  live: number;
+  /** The same, as last reported by a worker that isn't connected now: possibly out of date. */
+  staleRuns: number;
+  /** Requests waiting here for their worker to connect. */
+  held: number;
+  /** Their worker's disconnections since the relay started: how many in the last day, and the latest few. */
+  drops: DropHistory;
+  /**
+   * Not on the allowed list, yet their worker is still connected (revoked from the command line;
+   * the relay closes it within PING_MS, or sooner on its next message). Such a row has no roster details (nulls).
+   */
+  revokedButConnected: boolean;
+}
+
+/** Numbers the page's copy uses, so it doesn't hard-code them. All in milliseconds. */
+export interface AdminLimits {
+  /** How long a request waits for its worker to connect before it's dropped (relay.ts QUEUE_TTL_MS). */
+  queueTtlMs: number;
+  /** How far back the quota's "top callers" looks (quota.ts OWNER_WINDOW_MS). */
+  ownerWindowMs: number;
+  /** The first sign-in lock, and the lock for everyone. */
+  lockMs: number;
+  /** The longest sign-in lock on one address. */
+  maxLockMs: number;
+  /** How often the page reads /api/state. */
+  refreshHintMs: number;
+}
+
+/** GET /api/state: everything the page shows, in one read. No message text, keys or invite tokens. */
+export interface AdminState {
+  /** The relay's clock when this was read. */
+  now: number;
+  /** The relay: protocol, start time, readiness (version, commit, checks, warning), batches being delivered, sockets waiting to pair, and its admin's member ID. */
+  relay: Readiness & {
+    protocol: typeof PROTOCOL;
+    startedAt: number;
+    delivering: number;
+    pairingWaiting: number;
+    adminId: string;
+    /** What Slack's latest hello said about the app's connections: this relay alone ("ok"), more ("extra"), or nothing ("unknown"). */
+    slackConnectionsStatus: "ok" | "extra" | "unknown";
+  };
+  /** Real names by member ID, for everyone the page shows; the ID itself when Slack didn't answer in time. */
+  names: Record<string, string>;
+  /** Everyone allowed, then anyone revoked whose worker is still connected. */
+  people: AdminPerson[];
+  /** Every request workers reported, live ones first (relay.db). */
+  runs: ReturnType<RelayDb["runs"]>;
+  /** Requests waiting for their worker to connect. */
+  held: ReturnType<Relay["adminView"]>["held"];
+  /** Unused, unexpired invites: who for, when each expires, who issued it. Never the token. */
+  invites: ReturnType<RelayDb["pendingInvites"]>;
+  /** Where new requests are held back ("*" is everywhere). */
+  pauses: ReturnType<RelayDb["pauses"]>;
+  /** Slack calls a minute by method, recent 429s, paused clients, top callers, merged status edits. */
+  quota: QuotaView;
+  /** The latest admin changes, newest first (AUDIT_ROWS of them). */
+  audit: ReturnType<RelayDb["auditLog"]>;
+  /** The latest request outcomes, security lines and Slack 429s, newest first (EVENT_ROWS of them). No text. */
+  events: ReturnType<RelayDb["events"]>;
+  /** How backups stand, or null when the relay didn't say. */
+  backup: BackupView | null;
+  /** The relay's settings; secrets only as "set" or "missing". */
+  settings: Array<{ key: string; value: string }>;
+  /** RELAY_PUBLIC_URL points at this machine, so invites work only for a worker on it. */
+  invitesLocalOnly: boolean;
+  /** Numbers the page's copy needs (timeouts, lock lengths, refresh interval). */
+  limits: AdminLimits;
+  /** The relay's latest log lines, oldest first (LOG_LINES of them). */
+  log: string[];
+}
+
 /** Everything the page shows, in one read. Message text is never part of it: the relay doesn't keep any. */
-export async function state(o: AdminOptions) {
+export async function state(o: AdminOptions): Promise<AdminState> {
   const now = (o.now ?? Date.now)();
   const view = o.relay.adminView();
   const roster = o.db.roster();
   const runs = o.db.runs();
   const quota = o.relay.quotaView();
-  const users = new Set([...roster.map((r) => r.user), ...runs.map((r) => r.owner), ...view.held.map((h) => h.owner), ...quota.topOwners.map((t) => t.owner)]);
+  const audit = o.db.auditLog(AUDIT_ROWS);
+  const invites = o.db.pendingInvites();
+  const conns = new Map(view.connected.map((c) => [c.owner, c]));
+  const allowed = new Set(roster.map((r) => r.user));
+  const users = new Set([
+    ...allowed,
+    ...conns.keys(),
+    ...runs.map((r) => r.owner),
+    ...view.held.map((h) => h.owner),
+    ...quota.topOwners.map((t) => t.owner),
+    ...invites.map((i) => i.user),
+    ...audit.flatMap((a) => [a.target, a.actor]).filter((id) => USER.test(id)),
+  ]);
   const names: Record<string, string> = {};
   await Promise.all([...users].map(async (u) => (names[u] = await o.relay.nameOf(u).catch(() => u))));
-  const conns = new Map(view.connected.map((c) => [c.owner, c]));
+  const leftover = (user: string): RosterRow => ({
+    user,
+    paired: o.db.hasKey(user),
+    online: true,
+    since: null,
+    lastSeen: null,
+    version: null,
+    protocol: null,
+    closeReason: null,
+  });
+  const rows = [...roster, ...[...conns.keys()].filter((u) => !allowed.has(u)).map(leftover)];
+  const people = rows.map(({ online: _online, ...r }): AdminPerson => {
+    const connected = conns.has(r.user);
+    const active = runs.filter((x) => x.owner === r.user && ACTIVE.has(x.status)).length;
+    return {
+      ...r,
+      connected,
+      unacked: conns.get(r.user)?.unacked ?? 0,
+      live: connected ? active : 0,
+      staleRuns: connected ? 0 : active,
+      held: view.held.filter((h) => h.owner === r.user).length,
+      drops: view.drops[r.user] ?? { count24h: 0, recent: [] },
+      revokedButConnected: !allowed.has(r.user),
+    };
+  });
   return {
     now,
     // Readiness carries the version, the git commit, and any warning (a second relay on the app).
@@ -319,47 +718,66 @@ export async function state(o: AdminOptions) {
       ...view.readiness,
       delivering: view.delivering,
       pairingWaiting: view.pairingWaiting,
+      adminId: view.adminId,
+      slackConnectionsStatus: view.slackConnections,
     },
     names,
-    people: roster.map((r) => ({
-      ...r,
-      connected: conns.has(r.user),
-      unacked: conns.get(r.user)?.unacked ?? 0,
-      live: runs.filter((x) => x.owner === r.user && ACTIVE.has(x.status)).length,
-      held: view.held.filter((h) => h.owner === r.user).length,
-    })),
+    people,
     runs,
     held: view.held,
+    invites,
     pauses: o.db.pauses(),
-    /** Slack calls a minute by method, recent 429s, paused clients, top callers, merged status edits. */
     quota,
-    audit: o.db.auditLog(100),
+    audit,
+    events: o.db.events(EVENT_ROWS),
+    backup: o.backup?.() ?? null,
     settings: o.settings,
-    log: o.recentLog().slice(-200),
+    invitesLocalOnly: o.invitesLocalOnly ?? false,
+    limits: { queueTtlMs: QUEUE_TTL_MS, ownerWindowMs: OWNER_WINDOW_MS, lockMs: LOCK_MS, maxLockMs: MAX_LOCK_MS, refreshHintMs: REFRESH_HINT_MS },
+    log: o.recentLog().slice(-LOG_LINES),
   };
 }
 
-function asset(res: ServerResponse, pathname: string): void {
-  const a = ASSETS[pathname]!;
+// ---- Small helpers ------------------------------------------------------------------------------
+
+function sendAsset(res: ServerResponse, a: Asset): void {
   res.writeHead(200, { "Content-Type": a.type }).end(readFileSync(path.join(here, "admin", a.file)));
 }
 
-function json(res: ServerResponse, code: number, body: unknown): void {
-  res.writeHead(code, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+/** A JSON answer. `close`: close the connection after it (a too-big body may still be arriving). */
+function json(res: ServerResponse, code: number, body: unknown, close = false): void {
+  res.writeHead(code, { "Content-Type": "application/json", ...(close ? { Connection: "close" } : {}) }).end(JSON.stringify(body));
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | null> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size > MAX_BODY) return null;
-    chunks.push(chunk as Buffer);
-  }
-  try {
-    const v = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+/** A request body read as a JSON object: `value`, or `problem` when it's too big or not a JSON object. */
+type Body = { value: Record<string, unknown>; problem?: undefined } | { value?: undefined; problem: "too big" | "malformed" };
+
+/**
+ * Reads a JSON object body of at most MAX_BODY bytes. A bigger one is read on without being kept,
+ * up to MAX_DRAIN, so the 413 that follows reaches the browser; past that, reading stops at once
+ * (the 413 closes the connection), so an endless body can't keep the server busy. An empty body is {}.
+ */
+function readJson(req: IncomingMessage): Promise<Body> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= MAX_BODY) chunks.push(chunk);
+      else if (size > MAX_DRAIN) {
+        req.pause();
+        resolve({ problem: "too big" });
+      }
+    });
+    req.on("error", () => resolve({ problem: "malformed" }));
+    req.on("end", () => {
+      if (size > MAX_BODY) return resolve({ problem: "too big" });
+      try {
+        const v = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        resolve(v && typeof v === "object" && !Array.isArray(v) ? { value: v as Record<string, unknown> } : { problem: "malformed" });
+      } catch {
+        resolve({ problem: "malformed" });
+      }
+    });
+  });
 }

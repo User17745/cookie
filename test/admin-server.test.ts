@@ -1,0 +1,429 @@
+// The admin page's HTTP server (src/relay/admin.ts) on its own: request checks, security headers
+// and cookies, the error path, and the sign-in locks. It runs against a real RelayDb(":memory:")
+// and a small fake relay, so nothing here connects to Slack. The end-to-end admin page tests, with
+// a real relay and workers, are in relay.test.ts ("admin page").
+import { Agent, request as httpRequest, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ADMIN_HEADER, adminServer, GLOBAL_MAX_TRIES, LOCK_MS, MAX_LOCK_MS, MAX_SOURCES, MAX_TRIES, SESSION_MS } from "../src/relay/admin.ts";
+import { RelayDb } from "../src/relay/db.ts";
+import type { InviteResult, Relay } from "../src/relay/relay.ts";
+
+const PASSWORD = "correct horse battery";
+const ADMIN = "U0ADMIN01";
+const PERSON = "U0123ABCD";
+const CHANNEL = "C0123ABCD";
+const PROXY = "machine.tailnet.ts.net:8446";
+
+/** What the fake relay was asked to do. */
+interface Calls {
+  invite: string[];
+  revoke: string[];
+  dropHeld: string[];
+}
+
+/**
+ * The parts of Relay the admin server uses, backed by the real db where a change is made. `invite`
+ * can be swapped per test (e.g. to reject).
+ */
+function fakeRelay(db: RelayDb, calls: Calls, invite: { fn: (user: string) => Promise<InviteResult> }): Relay {
+  return {
+    adminView: () => ({
+      adminId: ADMIN,
+      readiness: { ready: true, checks: { slack: true, db: true }, workersConnected: 0, version: "0.0.0" },
+      slackConnections: "unknown",
+      connected: [],
+      held: [],
+      drops: {},
+      delivering: 0,
+      pairingWaiting: 0,
+    }),
+    quotaView: () => ({ methods: [], recentLimits: [], paused: [], topOwners: [], edits: { waiting: 0, saved: 0, delayed: 0 } }),
+    nameOf: async (user: string) => user,
+    invite: (user: string) => {
+      calls.invite.push(user);
+      return invite.fn(user);
+    },
+    revoke: (user: string, actor: string) => {
+      calls.revoke.push(user);
+      return db.revoke(user, actor);
+    },
+    dropHeld: async (owner: string) => {
+      calls.dropHeld.push(owner);
+      return { dropped: false, told: false };
+    },
+  } as unknown as Relay;
+}
+
+/** One HTTP answer: status, headers and body text. */
+interface Answer {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  text: string;
+}
+
+describe("admin server", () => {
+  let now: number;
+  let db: RelayDb;
+  let server: Server;
+  let port: number;
+  let cookie: string;
+  let log: string[];
+  let calls: Calls;
+  let invite: { fn: (user: string) => Promise<InviteResult> };
+  /** Keeps connections open between requests, so the long loops below stay quick. */
+  let agent: Agent;
+
+  /**
+   * A request with any method, path, headers and body (fetch can't set Host). The Host header is
+   * 127.0.0.1:<port> unless one is given.
+   */
+  const send = (method: string, p: string, headers: Record<string, string> = {}, body?: string) =>
+    new Promise<Answer>((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port, path: p, method, headers, agent }, (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => (text += c));
+        res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers, text }));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+
+  /** A change as the page sends it: JSON, the x-relay-admin header and the session cookie. */
+  const change = (action: string, body: string, extra: Record<string, string> = {}) =>
+    send("POST", `/api/${action}`, { "content-type": "application/json", [ADMIN_HEADER]: "1", cookie, ...extra }, body);
+
+  /** A sign-in as the page sends it; `headers` can add a proxy's Host and X-Forwarded-For. */
+  const signIn = async (password: string, headers: Record<string, string> = {}) => {
+    const r = await send("POST", "/login", { "content-type": "application/json", [ADMIN_HEADER]: "1", ...headers }, JSON.stringify({ password }));
+    return { ...r, body: JSON.parse(r.text || "{}") as Record<string, unknown> };
+  };
+  const viaProxy = (from: string) => ({ host: PROXY, "x-forwarded-for": from });
+
+  beforeEach(async () => {
+    now = Date.UTC(2026, 11, 1, 10);
+    db = new RelayDb(":memory:", () => now);
+    log = [];
+    calls = { invite: [], revoke: [], dropHeld: [] };
+    invite = { fn: async () => ({ sent: true, alreadyAllowed: false, paired: false }) };
+    agent = new Agent({ keepAlive: true });
+    server = adminServer({
+      relay: fakeRelay(db, calls, invite),
+      db,
+      password: PASSWORD,
+      hosts: [PROXY],
+      log: (l) => log.push(l),
+      startedAt: now,
+      recentLog: () => [],
+      settings: [],
+      now: () => now,
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    port = (server.address() as AddressInfo).port;
+    const set = String((await signIn(PASSWORD)).headers["set-cookie"] ?? "");
+    cookie = set.split(";")[0]!;
+    log.length = 0;
+  });
+  afterEach(async () => {
+    agent.destroy();
+    await new Promise((r) => server.close(r));
+  });
+
+  describe("request checks", () => {
+    /** What a refused request must leave alone. */
+    const snapshot = () => ({ roster: db.roster(), pauses: db.pauses(), audit: db.auditLog(1000).length, invites: db.pendingInvites() });
+
+    const json = { "content-type": "application/json", [ADMIN_HEADER]: "1" };
+    const cases: Array<{ name: string; req: () => Promise<Answer>; status: number; error?: string }> = [
+      {
+        name: "a body over the limit",
+        req: () => change("allow", JSON.stringify({ user: PERSON, pad: "x".repeat(20_000) })),
+        status: 413,
+        error: "request too big",
+      },
+      { name: "a body that isn't JSON", req: () => change("pause", "{nope"), status: 400, error: "bad request body" },
+      { name: "a JSON array", req: () => change("pause", JSON.stringify([CHANNEL])), status: 400, error: "bad request body" },
+      { name: "JSON null", req: () => change("pause", "null"), status: 400, error: "bad request body" },
+      {
+        name: "text/plain with the header",
+        req: () => send("POST", "/api/pause", { "content-type": "text/plain", [ADMIN_HEADER]: "1", cookie }, JSON.stringify({ scope: "all" })),
+        status: 403,
+      },
+      {
+        name: "no Content-Type",
+        req: () => send("POST", "/api/pause", { [ADMIN_HEADER]: "1", cookie }, JSON.stringify({ scope: "all" })),
+        status: 403,
+      },
+      {
+        name: "no x-relay-admin header",
+        req: () => send("POST", "/api/pause", { "content-type": "application/json", cookie }, JSON.stringify({ scope: "all" })),
+        status: 403,
+      },
+      { name: "the header with another value", req: () => change("pause", JSON.stringify({ scope: "all" }), { [ADMIN_HEADER]: "true" }), status: 403 },
+      { name: "another site's origin", req: () => change("pause", JSON.stringify({ scope: "all" }), { origin: "http://evil.example" }), status: 403 },
+      { name: "an unknown action", req: () => change("foo", "{}"), status: 404, error: "unknown action" },
+      { name: "an inherited property name", req: () => change("constructor", "{}"), status: 404, error: "unknown action" },
+      { name: "GET on an action", req: () => send("GET", "/api/revoke", { cookie }), status: 405 },
+      { name: "PUT on an action", req: () => send("PUT", "/api/pause", { ...json, cookie }, JSON.stringify({ scope: "all" })), status: 405 },
+      { name: "POST to /api/state", req: () => change("state", "{}"), status: 405 },
+      { name: "signed out", req: () => change("pause", JSON.stringify({ scope: "all" }), { cookie: "" }), status: 401, error: "signed out" },
+      { name: "revoke: not a member ID", req: () => change("revoke", JSON.stringify({ user: "bob" })), status: 400, error: "bad member ID" },
+      { name: "revoke: lower case", req: () => change("revoke", JSON.stringify({ user: PERSON.toLowerCase() })), status: 400, error: "bad member ID" },
+      { name: "revoke: a number", req: () => change("revoke", JSON.stringify({ user: 123 })), status: 400, error: "bad member ID" },
+      { name: "revoke: a channel ID", req: () => change("revoke", JSON.stringify({ user: CHANNEL })), status: 400, error: "bad member ID" },
+      { name: "drop: bad owner", req: () => change("drop", JSON.stringify({ owner: "x", id: "r1" })), status: 400, error: "bad request" },
+      { name: "drop: no id", req: () => change("drop", JSON.stringify({ owner: PERSON, id: "  " })), status: 400, error: "bad request" },
+      { name: "drop: id not a string", req: () => change("drop", JSON.stringify({ owner: PERSON, id: 7 })), status: 400, error: "bad request" },
+      { name: "pause: a channel name", req: () => change("pause", JSON.stringify({ scope: "general" })), status: 400 },
+      { name: "pause: ALL in capitals", req: () => change("pause", JSON.stringify({ scope: "ALL" })), status: 400 },
+      { name: "pause: no scope", req: () => change("pause", "{}"), status: 400 },
+      { name: "resume: a member ID", req: () => change("resume", JSON.stringify({ scope: PERSON })), status: 400 },
+      { name: "allow: not a member ID", req: () => change("allow", JSON.stringify({ user: "<@U0123ABCD>" })), status: 400 },
+    ];
+
+    it.each(cases)("$name: $status with a JSON error, and nothing changes", async ({ req, status, error }) => {
+      db.allow(PERSON, "admin");
+      db.pause(CHANNEL, "release freeze", "admin");
+      const before = snapshot();
+      const r = await req();
+      expect(r.status).toBe(status);
+      expect(r.headers["content-type"]).toBe("application/json");
+      const body = JSON.parse(r.text) as { error?: unknown };
+      expect(typeof body.error).toBe("string");
+      if (error) expect(body.error).toBe(error);
+      expect(snapshot()).toEqual(before);
+      expect(calls).toEqual({ invite: [], revoke: [], dropHeld: [] });
+    });
+
+    it("signed in, a page path that doesn't exist is a plain 404, and a POST to a page is a 405", async () => {
+      const missing = await send("GET", "/nope", { cookie });
+      expect(missing.status).toBe(404);
+      expect(missing.text).toBe("not found");
+      const post = await send("POST", "/", { ...json, cookie }, "{}");
+      expect(post.status).toBe(405);
+    });
+
+    it("sign-out without the header is refused, and the session still works", async () => {
+      const r = await send("POST", "/logout", { "content-type": "application/json", cookie }, "{}");
+      expect(r.status).toBe(403);
+      expect(JSON.parse(r.text)).toEqual({ error: "sign out from the admin page" });
+      expect(r.headers["set-cookie"]).toBeUndefined();
+      expect((await send("GET", "/api/state", { cookie })).status).toBe(200);
+    });
+
+    it("a sign-in without the header is refused and isn't counted as a try", async () => {
+      for (let i = 0; i < MAX_TRIES + 1; i++)
+        expect((await send("POST", "/login", { "content-type": "application/json" }, JSON.stringify({ password: "guess" }))).status).toBe(403);
+      expect((await signIn("guess")).body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS, scope: "you" });
+    });
+
+    it("a sign-in body over the limit is a 413 that still counts as a wrong try", async () => {
+      const r = await send("POST", "/login", { "content-type": "application/json", [ADMIN_HEADER]: "1" }, JSON.stringify({ password: "x".repeat(20_000) }));
+      expect(r.status).toBe(413);
+      expect(r.headers.connection).toBe("close");
+      expect((await signIn("guess")).body).toMatchObject({ triesLeft: MAX_TRIES - 2 });
+    });
+
+    it("stops reading an endless sign-in body instead of draining it all", async () => {
+      // 2 MB, past what's drained for a 413: the server answers and closes, or the socket is cut.
+      const outcome = await new Promise<string>((resolve) => {
+        const req = httpRequest(
+          { host: "127.0.0.1", port, path: "/login", method: "POST", headers: { "content-type": "application/json", [ADMIN_HEADER]: "1" } },
+          (res) => {
+            res.resume();
+            resolve(String(res.statusCode));
+          },
+        );
+        req.on("error", () => resolve("closed"));
+        req.end(`{"password":"${"x".repeat(2_000_000)}"}`);
+      });
+      expect(["413", "closed"]).toContain(outcome);
+    });
+  });
+
+  describe("security headers and the cookie", () => {
+    const HEADERS = {
+      "content-security-policy":
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "x-frame-options": "DENY",
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+    };
+
+    it.each([
+      ["the page", "GET", "/", true],
+      ["the page's script", "GET", "/admin.js", true],
+      ["the sign-in page", "GET", "/", false],
+      ["the state", "GET", "/api/state", true],
+      ["signed out of the API", "GET", "/api/state", false],
+      ["an unknown action", "POST", "/api/foo", true],
+      ["a missing page", "GET", "/nope", true],
+    ] as const)("%s carries every security header", async (_name, method, p, signedIn) => {
+      const r = await send(
+        method,
+        p,
+        { "content-type": "application/json", [ADMIN_HEADER]: "1", ...(signedIn ? { cookie } : {}) },
+        method === "POST" ? "{}" : undefined,
+      );
+      for (const [k, v] of Object.entries(HEADERS)) expect(r.headers[k], k).toBe(v);
+    });
+
+    it("the session cookie is HttpOnly, SameSite=Strict, for the whole site, for 12 hours; Secure only through a listed proxy", async () => {
+      const local = String((await signIn(PASSWORD)).headers["set-cookie"]);
+      expect(local).toMatch(new RegExp(`^relay_admin=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}$`));
+      const proxied = String((await signIn(PASSWORD, viaProxy("100.64.0.1"))).headers["set-cookie"]);
+      expect(proxied).toMatch(new RegExp(`^relay_admin=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}; Secure$`));
+      // Two sign-ins, two different sessions.
+      expect(proxied.split(";")[0]).not.toBe(local.split(";")[0]);
+    });
+
+    it("sign-out clears the cookie with the same attributes, and ends the session", async () => {
+      const out = await send("POST", "/logout", { "content-type": "application/json", [ADMIN_HEADER]: "1", cookie }, "{}");
+      expect(out.status).toBe(200);
+      expect(out.headers["set-cookie"]).toEqual(["relay_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"]);
+      expect((await send("GET", "/api/state", { cookie })).status).toBe(401);
+      const proxied = await send("POST", "/logout", { "content-type": "application/json", [ADMIN_HEADER]: "1", host: PROXY }, "{}");
+      expect(proxied.headers["set-cookie"]).toEqual(["relay_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure"]);
+    });
+
+    it("finds the session cookie among other cookies, and only under its own name", async () => {
+      const token = cookie.slice("relay_admin=".length);
+      expect((await send("GET", "/api/state", { cookie: `theme=dark; other=1; relay_admin=${token}` })).status).toBe(200);
+      expect((await send("GET", "/api/state", { cookie: `theme=dark;relay_admin=${token}; last=x` })).status).toBe(200);
+      expect((await send("GET", "/api/state", { cookie: `xrelay_admin=${token}` })).status).toBe(401);
+      expect((await send("GET", "/api/state", { cookie: `theme=relay_admin=${token}` })).status).toBe(401);
+      expect((await send("GET", "/api/state", { cookie: "relay_admin=" + "a".repeat(43) })).status).toBe(401);
+    });
+  });
+
+  describe("errors", () => {
+    it("an action that throws gets a plain JSON 500, and the details go to the relay's log", async () => {
+      invite.fn = () => Promise.reject(new Error("socket hang up"));
+      const r = await change("allow", JSON.stringify({ user: PERSON }));
+      expect(r.status).toBe(500);
+      expect(r.headers["content-type"]).toBe("application/json");
+      expect(JSON.parse(r.text)).toEqual({ error: "something went wrong; see the relay log" });
+      expect(log).toContain("admin page: a request failed: socket hang up");
+      expect(calls.invite).toEqual([PERSON]);
+      // The server still answers afterwards.
+      expect((await send("GET", "/api/state", { cookie })).status).toBe(200);
+    });
+  });
+
+  describe("sign-in locks", () => {
+    it("one address's locks last exactly 1, 2, 4 and 8 minutes, then the ceiling every time", async () => {
+      const lengths: number[] = [];
+      for (let lock = 1; lock <= 7; lock++) {
+        const expected = Math.min(LOCK_MS * 2 ** (lock - 1), MAX_LOCK_MS);
+        for (let i = 1; i < MAX_TRIES; i++) {
+          const wrong = await signIn(`guess${i}`);
+          expect(wrong.status).toBe(401);
+          expect(wrong.body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - i, nextLockMs: expected, scope: "you" });
+        }
+        const locked = await signIn("last guess");
+        expect(locked.status).toBe(429);
+        expect(locked.body).toEqual({ error: "locked", retryInMs: expected, scope: "you" });
+        lengths.push(locked.body.retryInMs as number);
+        // Halfway through, it says how long is left, even for the right password.
+        now += expected / 2;
+        expect((await signIn(PASSWORD)).body).toEqual({ error: "locked", retryInMs: expected / 2, scope: "you" });
+        // A millisecond before the end it's still locked; at the end it isn't (checked by the next round's tries).
+        now += expected / 2 - 1;
+        expect((await signIn(PASSWORD)).body).toEqual({ error: "locked", retryInMs: 1, scope: "you" });
+        now += 1;
+      }
+      expect(lengths).toEqual([1, 2, 4, 8, 15, 15, 15].map((m) => m * 60_000));
+      expect(MAX_LOCK_MS).toBe(15 * 60_000);
+      expect(log.filter((l) => l.includes("admin_login_locked")).map((l) => /forSeconds=(\d+)/.exec(l)![1])).toEqual([
+        "60",
+        "120",
+        "240",
+        "480",
+        "900",
+        "900",
+        "900",
+      ]);
+    });
+
+    it("after the right password reaches the limit for everyone, that count starts again from nothing", async () => {
+      const per = MAX_TRIES - 1;
+      for (let n = 0; n < GLOBAL_MAX_TRIES - 1; n++) await signIn(`guess${n}`, viaProxy(`100.64.10.${Math.floor(n / per)}`));
+      const right = await signIn(PASSWORD, viaProxy("100.64.11.1"));
+      expect(right.status).toBe(200);
+      expect(log.some((l) => l.includes("scope=everyone"))).toBe(false);
+      expect(log.at(-1)).toBe(`security admin_login from=100.64.11.1 host=${PROXY}`);
+      // A whole new round of tries is needed to lock everyone: the last of them does it.
+      for (let n = 0; n < GLOBAL_MAX_TRIES - 1; n++) expect((await signIn(`again${n}`, viaProxy(`100.64.12.${Math.floor(n / per)}`))).status).toBe(401);
+      const last = await signIn("again last", viaProxy("100.64.13.1"));
+      expect(last.body).toEqual({ error: "locked", retryInMs: LOCK_MS, scope: "everyone" });
+    });
+
+    it("wrong tries straight from this machine don't use up everyone's count", async () => {
+      const per = MAX_TRIES - 1;
+      const proxied = GLOBAL_MAX_TRIES - 3;
+      for (let n = 0; n < proxied; n++) await signIn(`guess${n}`, viaProxy(`100.64.20.${Math.floor(n / per)}`));
+      // Three from this machine: they count down only this machine's tries.
+      for (let i = 1; i <= 3; i++) expect((await signIn(`local${i}`)).body).toMatchObject({ triesLeft: MAX_TRIES - i });
+      // Through the proxy, only the proxied tries are counted: this one leaves 2 before everyone is locked.
+      expect((await signIn("one more", viaProxy("100.64.21.1"))).body).toEqual({
+        error: "wrong password",
+        triesLeft: GLOBAL_MAX_TRIES - proxied - 1,
+        nextLockMs: LOCK_MS,
+        scope: "everyone",
+      });
+      expect(log.some((l) => l.includes("scope=everyone"))).toBe(false);
+    });
+
+    it("the lock for everyone doesn't stop a sign-in straight from this machine", async () => {
+      const per = MAX_TRIES - 1;
+      for (let n = 0; n < GLOBAL_MAX_TRIES; n++) await signIn(`guess${n}`, viaProxy(`100.64.40.${Math.floor(n / per)}`));
+      expect((await signIn(PASSWORD, viaProxy("100.64.41.1"))).body).toMatchObject({ error: "locked", scope: "everyone" });
+      // Straight to 127.0.0.1, the right password still works: guesses from elsewhere can't lock the admin out here.
+      expect((await signIn(PASSWORD)).status).toBe(200);
+      // A wrong one from here says the next lock is this machine's own.
+      expect((await signIn("typo")).body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS, scope: "you" });
+    });
+
+    it("says when the next lock would be for everyone, and how long it is", async () => {
+      const a = viaProxy("100.64.50.1");
+      // This address is locked twice (its next lock would be 4 minutes)…
+      for (let lock = 0; lock < 2; lock++) {
+        for (let i = 0; i < MAX_TRIES; i++) await signIn(`guess${i}`, a);
+        now += MAX_LOCK_MS + 1;
+      }
+      // …but only 2 tries are left for everyone, which is the closer limit.
+      const per = MAX_TRIES - 1;
+      for (let n = 0; n < GLOBAL_MAX_TRIES - 2; n++) await signIn(`spread${n}`, viaProxy(`100.64.51.${Math.floor(n / per)}`));
+      expect((await signIn("one", a)).body).toEqual({ error: "wrong password", triesLeft: 1, nextLockMs: LOCK_MS, scope: "everyone" });
+    });
+
+    it("keeps sign-ins and locks for everyone in relay.db's events, not wrong tries anyone can send", async () => {
+      for (let i = 0; i < MAX_TRIES; i++) await signIn(`guess${i}`);
+      const per = MAX_TRIES - 1;
+      for (let n = 0; n < GLOBAL_MAX_TRIES; n++) await signIn(`guess${n}`, viaProxy(`100.64.60.${Math.floor(n / per)}`));
+      now += MAX_LOCK_MS + 1;
+      await signIn(PASSWORD);
+      const kept = db.events(1000).map((e) => e.detail!.split(" ")[0]);
+      // beforeEach's sign-in, the lock for everyone, and this sign-in: no refused tries, no per-address locks.
+      expect(kept).toEqual(["admin_login", "admin_login_locked", "admin_login"]);
+      expect(db.events(1)[0]!.detail).toBe("admin_login host=127.0.0.1:" + port);
+      expect(log.filter((l) => l.startsWith("security admin_login_refused")).length).toBe(MAX_TRIES + GLOBAL_MAX_TRIES);
+    });
+
+    it("tracks at most MAX_SOURCES addresses: the oldest one's lock is forgotten beyond that", async () => {
+      const a = viaProxy("100.64.30.1");
+      // Locked twice, so its lock (2 minutes) outlasts the lock for everyone (1 minute) below.
+      for (let i = 0; i < MAX_TRIES; i++) await signIn(`guess${i}`, a);
+      now += LOCK_MS + 1;
+      for (let i = 0; i < MAX_TRIES; i++) await signIn(`guess${i}`, a);
+      expect((await signIn(PASSWORD, a)).body).toMatchObject({ error: "locked", scope: "you" });
+      // MAX_SOURCES other addresses: the first few lock everyone, and every one is still tracked.
+      for (let n = 0; n < MAX_SOURCES; n++) await signIn("flood", viaProxy(`10.0.${n >> 8}.${n & 255}`));
+      now += LOCK_MS + 1;
+      // Everyone's lock is over, and the first address's tries were dropped to make room.
+      expect((await signIn(PASSWORD, a)).status).toBe(200);
+    });
+  });
+});

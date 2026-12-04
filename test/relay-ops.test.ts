@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { REFRESH_GRACE_MS, SlackConnections } from "../src/relay/connections.ts";
+import { RelayDb } from "../src/relay/db.ts";
 import { relayLines } from "../src/copy/lines.ts";
 import { gitCommit } from "../src/version.ts";
 
@@ -138,10 +139,15 @@ describe("gitCommit", () => {
 describe("pnpm relay allow", () => {
   it("tells the admin the whole way to pair by code, Confirm included", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "relay-allow-"));
-    writeFileSync(path.join(dir, ".env"), `RELAY_DB=${path.join(dir, "relay.db")}\n`);
+    const dbFile = path.join(dir, "relay.db");
+    writeFileSync(path.join(dir, ".env"), `RELAY_DB=${dbFile}\n`);
+    // Admin commands refuse a missing database rather than create one.
+    new RelayDb(dbFile).close();
+    // Only this test's relay settings reach the command, never the shell's (a real relay's).
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(RELAY_|SLACK_)/.test(k)));
     const out = execFileSync(process.execPath, [path.join(import.meta.dirname, "..", "src", "relay", "main.ts"), "allow", "U0123ABCD"], {
       cwd: dir,
-      env: { ...process.env, RELAY_ENV_FILE: path.join(dir, ".env"), BOT_HANDLE: "cook" },
+      env: { ...env, RELAY_DB: dbFile, RELAY_ENV_FILE: path.join(dir, ".env"), BOT_HANDLE: "cook" },
       encoding: "utf8",
     });
     // Before: it stopped at "DM the code", and nothing is paired until Confirm.

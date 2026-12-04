@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { RelayDb, hashKey } from "../src/relay/db.ts";
 import {
   BACKUP_EVERY_MS,
+  BackupStatus,
   DEFAULT_BACKUP_KEEP,
   backupDue,
   backupSettings,
@@ -168,5 +169,27 @@ describe("relay.db backups", () => {
     const lines: string[] = [];
     expect(() => scheduleBackups({ db: live, dir: out, keep: 14, log: (l) => lines.push(l), now: () => T0 })()).not.toThrow();
     expect(lines).toEqual([`couldn't back up the database to ${out}`]);
+  });
+
+  it("tells the admin page how backups stand: the newest one, how many are kept, and a failure until one works", () => {
+    const dir = tmp();
+    const live = db(path.join(dir, "relay.db"));
+    const out = path.join(dir, "backups");
+    const status = new BackupStatus({ enabled: true, dir: out });
+    expect(status.view()).toEqual({ enabled: true, lastOkAt: null, lastError: null, lastErrorAt: null, kept: 0 });
+    // A failed daily backup is shown, with when it failed.
+    const taken = path.join(dir, "taken");
+    writeFileSync(taken, "");
+    const failing = new BackupStatus({ enabled: true, dir: taken });
+    scheduleBackups({ db: live, dir: taken, keep: 14, log: () => {}, status: failing, now: () => T0 })();
+    expect(failing.view()).toMatchObject({ lastOkAt: null, lastError: expect.any(String), lastErrorAt: T0, kept: 0 });
+    // A backup that works clears the failure; the folder says when the newest one was taken.
+    status.failed(T0 - 1, new Error("disk full"));
+    expect(status.view()).toMatchObject({ lastError: "disk full", lastErrorAt: T0 - 1 });
+    scheduleBackups({ db: live, dir: out, keep: 14, log: () => {}, status, now: () => T0 })();
+    expect(status.view()).toEqual({ enabled: true, lastOkAt: T0, lastError: null, lastErrorAt: null, kept: 1 });
+    // A backup made by `pnpm relay backup` counts too; with the daily one off, it says so.
+    backupNow({ db: live, dir: out, keep: 14, now: T0 + DAY });
+    expect(new BackupStatus({ enabled: false, dir: out }).view()).toEqual({ enabled: false, lastOkAt: T0 + DAY, lastError: null, lastErrorAt: null, kept: 2 });
   });
 });
