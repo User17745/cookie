@@ -23,7 +23,8 @@ Setting Cookie up for yourself, with no team relay to join? See
    you're set up shows it too.
 
 2. **What you need.** At least 2 GB of memory: T3 Code and the agent together don't fit in 1 GB
-   (T3 Code gets killed and the agent never answers). The installer installs what's missing and
+   (the system kills the agent or T3 Code, and the installer's agent check says it's probably memory).
+   The installer installs what's missing and
    leaves what's there:
    - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
      `~/.cookiebot/node`, just for this app. Missing git comes from apt or dnf on Linux (with
