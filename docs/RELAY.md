@@ -398,6 +398,40 @@ the ⏳ line of each of its queued or running requests to say it's on hold until
 and removes its buttons. It only edits a line the database says that worker posted. When the
 worker reconnects it writes its status lines again on the next poll.
 
+## Backups
+
+`relay.db` is the only record of who's allowed, each worker's key hash, the audit log and which
+worker posted which message. Losing it sends every teammate back to pairing. So the relay backs it
+up itself, once a day: at start and every hour it checks, and copies the database when the newest
+backup is a day old (a relay that restarts often still makes one a day). `pnpm relay backup` makes
+one now; it's safe while the relay runs.
+
+- **Where:** `~/.cookiebot-relay/backups` (`RELAY_BACKUP_DIR`), as `relay-2026-12-04T09-30-00Z.db`
+  (UTC). The folder is owner-only, and so is each file. Only the newest 14 are kept
+  (`RELAY_BACKUP_KEEP`); other files in the folder are left alone. `RELAY_BACKUP=off` stops the
+  daily copy.
+- **What:** a whole, consistent database (SQLite's `VACUUM INTO`), including writes still in
+  `relay.db-wal`. Copying `relay.db` by hand while the relay runs can miss those, so use the command.
+  Backups hold what `relay.db` holds: member IDs and key hashes, no message text (see
+  [PRIVACY.md](PRIVACY.md)).
+- **Off the host:** a backup on the same disk doesn't survive losing the disk. Copy the folder
+  somewhere else on a schedule, e.g. `rsync -a <relay host>:.cookiebot-relay/backups/ <safe place>/`
+  from another machine, or point `RELAY_BACKUP_DIR` at a synced folder. An installer-managed relay's
+  `--uninstall` deletes `~/.cookiebot-relay`, backups included, unless `RELAY_BACKUP_DIR` is
+  elsewhere.
+- **Restore:** stop the relay (see [Moving the relay](#moving-the-relay-to-another-host) for how to
+  stop a service for good), then:
+
+  ```bash
+  cd ~/.cookiebot-relay
+  mv relay.db relay.db.broken                      # keep the old one until the restore checks out
+  rm -f relay.db-wal relay.db-shm                  # the old database's journal: it must not be applied to the copy
+  cp backups/relay-<time>Z.db relay.db && chmod 600 relay.db
+  ```
+
+  Start the relay and check `pnpm relay list`. People paired after that backup have to pair again;
+  everyone else reconnects on their own.
+
 ## Keys and connections
 
 - The relay stores key hashes, allowed Slack IDs and pairing codes in SQLite (`relay.db`).
@@ -482,7 +516,7 @@ probably need to cache history and members; that stays inside the relay, with no
 
 | Where | Setting |
 | --- | --- |
-| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_PORT` (8788, the admin page; 0 = off), `RELAY_ADMIN_SLACK_ID` |
+| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_PORT` (8788, the admin page; 0 = off), `RELAY_ADMIN_SLACK_ID`, `RELAY_BACKUP` (`off` stops the daily backup), `RELAY_BACKUP_DIR` (`~/.cookiebot-relay/backups`), `RELAY_BACKUP_KEEP` (14) |
 | Worker `~/.cookiebot/.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `WORKER_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.cookiebot/key` |
 
 New dependency: `ws` (both sides). New Slack scopes: `im:read`, `mpim:read` (membership checks for DMs

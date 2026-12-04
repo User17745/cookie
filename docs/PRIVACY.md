@@ -24,6 +24,11 @@ Cookie sends nothing to any service of its own: no telemetry, no analytics. It t
 | `pauses` | Channels where new requests are held back, the admin's reason | Until `relay resume` |
 | `runs` | Each worker's requests as it reports them: request ID, state, Slack channel and permalink, status-line ts, times, turn count. No text | Replaced on each report; a finished request is reported for a day; deleted on revoke or `unpair` |
 
+**Backups of `relay.db`** (`~/.cookiebot-relay/backups`, `RELAY_BACKUP_DIR`): whole copies of the
+tables above, one a day, the newest 14 kept, owner-only. Anything copied off the host (as
+[RELAY.md](RELAY.md#backups) suggests) carries the same member IDs, key hashes, channels and
+permalinks, so keep that place as private as the relay host.
+
 **In memory only** (gone on restart):
 
 | What | Masked? | Kept |

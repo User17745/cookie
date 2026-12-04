@@ -134,6 +134,9 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 
 - **Settings and data:** `~/.cookiebot-relay/` (`.env`, readable only by you, and `relay.db`).
   The port is 8787; if something else uses it, set `RELAY_PORT` there and run the install again.
+- **Backups:** the relay copies `relay.db` to `~/.cookiebot-relay/backups` once a day and keeps
+  the newest 14. Copy that folder off the machine now and then; `--uninstall` deletes it. See
+  [RELAY.md](RELAY.md#backups) for settings and how to restore.
 - **Logs:** `~/Library/Logs/cookiebot-relay.log` (macOS), `journalctl --user -u cookiebot-relay -f`
   (Linux), `%USERPROFILE%\.cookiebot-relay\relay.log` (Windows).
 - **Updating:** the same one-line install, without `--own-relay`: it remembers, and restarts the
