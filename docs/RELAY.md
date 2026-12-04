@@ -293,7 +293,9 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   ref `retry:<request id>:<turn>`, the same as replying `retry`). `<turn>` is how many turns the
   conversation had finished when the button was made: a Stop or Retry left over from an earlier turn
   says so and does nothing, rather than stopping or replaying newer work. (A `run:<request id>` from
-  before this counts as the current turn.) The worker routes an action by its name.
+  before this counts as the current turn.) A new team skills release's DM has Install update
+  (`skills_install`, ref `skills:<version>`: only that version is installed). The worker routes an
+  action by its name.
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
   publishes for that owner only. If the worker is offline, the relay publishes a line saying so.
@@ -658,7 +660,9 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   Slack is copied to GitHub. Revision 4 added the `runs` message: the worker sends its live
   requests and those finished in the last day (state, place and times, no text) on each hello and
   whenever they change; the relay checks every field (`cleanRunReports`) and keeps them for the
-  admin page and the on-hold check. An older relay ignores the message. When a change
+  admin page and the on-hold check. An older relay ignores the message. Revision 5 added the
+`skills_install` button (Install update on a new team skills release); a worker on an older relay
+leaves it off and its DM names the command that installs the update instead. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
   teammates update their workers at different times, a relay sending something new should check the
   worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:

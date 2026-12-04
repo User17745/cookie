@@ -131,6 +131,18 @@ describe("WidgetKit tokens", () => {
     expect(() => cleanWidget({ buttons: [{ action: "gh_deploy", label: "x", ref: "gh:r:1" }] })).toThrow("invalid widget action");
   });
 
+  it("a skills release's Install update comes back as skills_install with its version ref", () => {
+    const kit = new WidgetKit();
+    const w = cleanWidget({ buttons: [{ action: "skills_install", label: "Install update", ref: "skills:2.2.0", style: "primary" }] });
+    const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ value: string }> }>;
+    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1", channel: "D1", ts: "1.2" })).toEqual({
+      kind: "deliver",
+      owner: "U1",
+      event: { action: "skills_install", ref: "skills:2.2.0", channel: "D1", ts: "1.2" },
+    });
+    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U2", channel: "D1", ts: "1.2" })).toMatchObject({ kind: "notice" });
+  });
+
   it("the status line's Stop asks first and comes back as run_stop", () => {
     const kit = new WidgetKit();
     const w = cleanWidget({

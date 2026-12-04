@@ -3219,6 +3219,21 @@ describe("relay", () => {
       expect(w.got.actions[0]).toEqual({ action: "jira_approve", ref: "r1:1", channel: CHAN, ts: "1.1" });
     });
 
+    it("takes a new team skills release's Install update (protocol 5): only the owner's press reaches the worker", async () => {
+      const w = await pairPriya();
+      const widget = { buttons: [{ action: "skills_install", label: "Install update", ref: "skills:2.2.0", style: "primary" }] };
+      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "Team skills 2.2.0 is out.", widget });
+      const [install] = elements();
+      expect(install!.text.text).toBe("Install update");
+      await relay.onWidgetClick({ actionId: install!.action_id, value: install!.value, userId: BHANU, channel: DM_PRIYA, ts: "1.1" });
+      expect(slack.of("chat.postEphemeral").at(-1)!.args).toMatchObject({ user: BHANU, text: WIDGET_NOT_YOURS });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(w.got.actions).toEqual([]);
+      await relay.onWidgetClick({ actionId: install!.action_id, value: install!.value, userId: PRIYA, channel: DM_PRIYA, ts: "1.1" });
+      await waitFor(() => w.got.actions.length === 1);
+      expect(w.got.actions[0]).toEqual({ action: "skills_install", ref: "skills:2.2.0", channel: DM_PRIYA, ts: "1.1" });
+    });
+
     it("a menu only accepts the options it was shown with", async () => {
       const w = await pairPriya();
       await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "card", widget: WIDGET });

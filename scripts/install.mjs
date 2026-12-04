@@ -1657,9 +1657,12 @@ export async function pairedOwner(relayUrl, keyFile, fetch) {
  *
  * Its installer runs with --skills-only (the person's AGENTS.md and CLAUDE.md are left alone) and
  * --keep-existing (a skill of theirs with the same name stays, and that one isn't installed).
- * @param {{ repo: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
+ *
+ * `asset` installs that release file instead of looking up the latest: the worker passes the one its
+ * owner approved, so a release published after the approval isn't what runs.
+ * @param {{ repo: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch, asset?: { name: string, browser_download_url: string } }} o
  */
-export async function installSkills({ repo, dry, act, log, yes, nodePath, fetch }) {
+export async function installSkills({ repo, dry, act, log, yes, nodePath, fetch, asset: pinned }) {
   const flags = [...SKILLS_FLAGS, ...(yes ? ["--yes"] : [])];
   if (dry) {
     const tmp = path.join(os.tmpdir(), `${SLUG}-skills-XXXXXX`);
@@ -1673,7 +1676,7 @@ export async function installSkills({ repo, dry, act, log, yes, nodePath, fetch 
     /** @type {{ name: string, browser_download_url: string } | undefined} */
     let asset;
     try {
-      const found = await latestSkillsAsset(repo, fetch);
+      const found = pinned ? { asset: pinned, why: "" } : await latestSkillsAsset(repo, fetch);
       if (!found.asset) return warn(log, found.why);
       asset = found.asset;
       log(`  downloading ${asset.browser_download_url}`);

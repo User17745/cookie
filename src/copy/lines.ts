@@ -132,9 +132,20 @@ export const lines = {
   },
   draftFollowUp: (who: string, label: string | null) =>
     `${who} the draft change${label ? ` (${label})` : ""} is still waiting here. Want me to finalize it (full checks, then a PR), or keep iterating?`,
-  /** The daily skills check installed a newer release (src/worker/skills-update.ts). */
+  /** The daily skills check found a newer release; the Install update button is under it (src/worker/skills-update.ts). */
+  skillsAvailable: (from: string, to: string, repo: string, notes: string) =>
+    `Team skills ${to} is out (you have ${from}), from ${repo}. Have a look at the <${notes}|release notes>, then press Install update if you want it.`,
+  /** The same, when the relay can't show the button yet: the command that installs it. */
+  skillsAvailableRun: (from: string, to: string, repo: string, notes: string, command: string) =>
+    `Team skills ${to} is out (you have ${from}), from ${repo}. Have a look at the <${notes}|release notes>. To install it, run \`${command}\` on this machine.`,
+  skillsInstallButton: "Install update",
+  /** The owner pressed Install update and it went in. */
   skillsUpdated: (from: string, to: string, repo: string) =>
     `Updated your team skills to ${to} (was ${from}), from ${repo}. Agent threads already open keep the old copy; new ones get the update.`,
+  skillsInstalling: (to: string) => `⏳ Installing team skills ${to}.`,
+  skillsInstallFailed: (to: string) => `Couldn't install team skills ${to}. The worker's log says why. Press Install update to try again.`,
+  skillsAlreadyInstalled: (have: string) => `You already have team skills ${have}. Nothing to install.`,
+  skillsInstallBusy: "Already installing. I'll say here when it's done.",
   prMerged: (who: string, prUrl: string) => `${who} your change was merged 🎉 (<${prUrl}|pull request>).`,
   prClosed: (who: string, prUrl: string) =>
     `${who} heads-up: the <${prUrl}|pull request> was closed without merging. Reply here if you'd like me to pick it up again.`,
