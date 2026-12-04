@@ -55,7 +55,7 @@ class FakeSlack implements RelaySlack {
   members: Record<string, string[]> = { [CHAN]: [PRIYA, BHANU, BOT], [SOLO]: [PRIYA, BOT], [SECRET]: [BHANU, BOT] };
   files: Record<string, Record<string, any>> = {};
   /** Real names (full names) by member ID. */
-  realNames: Record<string, string> = { [PRIYA]: "Priya", [BHANU]: "Bhanu", [ADMIN]: "Abhishek" };
+  realNames: Record<string, string> = { [PRIYA]: "Priya", [BHANU]: "Bhanu", [ADMIN]: "Asha" };
   /** Display names, which people set themselves; the same as the real name unless a test changes one. */
   displayNames: Record<string, string> = {};
   #n = 0;
@@ -1244,7 +1244,7 @@ describe("relay", () => {
         channel: CHAN,
         text: "hello",
         footer: "claude-opus-5-5",
-        username: "Abhishek",
+        username: "Asha",
         icon_url: "https://evil",
         blocks: [{ type: "section", text: { type: "mrkdwn", text: "fake" } }],
         as_user: true,
@@ -1318,12 +1318,27 @@ describe("relay", () => {
       // Nothing left: just the label.
       await post(" · for · ");
       expect(lastFooter()).toBe("for Priya (U0000001)");
+      // A member ID is only ever the relay's to show, even without the word "for" (or with a look-alike).
+      await post("claude-opus-5-5 · Bhanu (U0000002)");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      await post("fоr Bhanu (U0000002)");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // Judged by what Slack shows: a link label that says "for" goes, a target with "for" in it stays.
+      await post("<https://x.example|for Bhanu>");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      await post("<https://x.example/for/1|T3 thread>");
+      expect(lastFooter()).toBe("<https://x.example/for/1|T3 thread> · for Priya (U0000001)");
+      // A link's label is masked; a mail link's address too.
+      await post("<https://x.example|priya@example.com> · <mailto:priya@example.com|mail>");
+      expect(lastFooter()).toBe("<https://x.example|[email]> · <mailto:[email]|mail> · for Priya (U0000001)");
     });
 
     it("leaves the footers workers really send as they are", async () => {
       const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
       for (const footer of [
         "claude-opus-5-5 · <https://app.t3.codes/0b7e1c2a-1234-4cde-9f00-123456789012|T3 thread>",
+        // A long number in a link's target isn't a phone or card number.
+        "claude-opus-5-5 · <https://app.t3.codes/t?id=4111111111111111&n=9876543210|T3 thread>",
         "claude-opus-5-5 · quick answer while I keep working",
         "unknown model",
       ]) {
@@ -1455,19 +1470,28 @@ describe("relay", () => {
 
       it("isn't fooled by the bot's own posts and files, edits, or messages elsewhere", async () => {
         await pairPriya();
-        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
-        // Slack echoes the bot's own post and file back as events.
+        const { ts: posted } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" })) as { ts: string };
+        // Slack echoes the bot's own post and file back as events: with the bot's user ID, or
+        // (posted with a custom name and icon) as a bot_message with none.
         await relay.onSlackMessage({
           channel: CHAN,
           channel_type: "channel",
           user: BOT,
           bot_id: "B0BOT001",
           text: "here's the report",
-          ts: ts(),
+          ts: posted,
+          thread_ts: T,
+        });
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "bot_message",
+          bot_id: "B0BOT001",
+          text: "here's the report",
+          ts: posted,
           thread_ts: T,
         });
         await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: BOT, subtype: "file_share", ts: ts(), thread_ts: T });
-        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", subtype: "bot_message", bot_id: "B0BOT001", text: "x", ts: ts(), thread_ts: T });
         // An edit isn't a new message, and a message in another thread is somewhere else.
         await relay.onSlackMessage({
           channel: CHAN,
@@ -1481,6 +1505,22 @@ describe("relay", () => {
         await upload();
         await upload();
         expect(comments()).toEqual([undefined, undefined]);
+      });
+
+      it("labels the file when another app posted in between", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "bot_message",
+          bot_id: "B0CIAPP1",
+          text: "build passed",
+          ts: ts(),
+          thread_ts: T,
+        });
+        await upload();
+        expect(comments()).toEqual([LABEL]);
       });
 
       it("labels the file when another person's worker posted a file in between", async () => {

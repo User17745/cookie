@@ -119,6 +119,10 @@ const NAME_TTL_MS = 60 * 60_000;
 const FOOTER_MAX = 200;
 /** A footer part that says "for …", which could pass for the relay's label: dropped. */
 const LOOKS_LIKE_LABEL = /(?:^|[^\p{L}\p{N}])for(?![\p{L}\p{N}])/iu;
+/** Something shaped like a Slack member ID, which only the relay's label may show. */
+const MEMBER_ID = /(?<![A-Za-z0-9])[UW][A-Z0-9]{6,}(?![A-Za-z0-9])/;
+/** Message subtypes that are a new post (not an edit, deletion or join), from a person or an app. */
+const NEW_POST_SUBTYPES = new Set([undefined, "bot_message", "file_share", "me_message", "thread_broadcast"]);
 /** Message subtypes Slack posts when someone joins or leaves a conversation. */
 const MEMBERSHIP_SUBTYPES = new Set(["channel_join", "channel_leave", "group_join", "group_leave"]);
 const PING_MS = 30_000;
@@ -185,22 +189,27 @@ function plainName(name: string): string {
 
 /**
  * A worker's own footer text (model, T3 thread link), made safe to show before the relay's label.
- * Each " · " part is masked like message text, on one line, with mentions removed. A part that
- * says "for …" is dropped, so it can't pass for a second owner label, and parts past FOOTER_MAX
- * characters are left off whole (cutting one could break a link).
+ * Each " · " part is kept on one line, with mentions removed, and its text and link labels masked
+ * like message text (link targets are left alone: a long number in a URL isn't a phone number).
+ * A part whose visible text says "for …" or shows a member ID is dropped, so it can't pass for a
+ * second owner label. Parts past FOOTER_MAX characters are left off whole (cutting one could
+ * break a link).
  */
 function cleanFooter(footer: string): string {
   let out = "";
   for (const raw of footer.split("·")) {
+    const one = raw
+      .replace(/<@[UW][A-Z0-9]+(?:\|[^>]*)?>/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    // What Slack shows: a link's label, or its target when it has none.
+    const visible = one.replace(/<[^|>]*\|([^>]*)>/g, "$1").replace(/<([^>]*)>/g, "$1");
+    if (!visible || LOOKS_LIKE_LABEL.test(visible) || MEMBER_ID.test(visible)) continue;
     const part = defuseBroadcasts(
-      redactText(
-        raw
-          .replace(/<@[UW][A-Z0-9]+(?:\|[^>]*)?>/g, "")
-          .replace(/\s+/g, " ")
-          .trim(),
+      one.replace(/<(?!mailto:|tel:)([^|>]+)\|([^>]*)>|[^<]+|</gi, (m, target?: string, label?: string) =>
+        target === undefined ? redactText(m) : `<${target}|${redactText(label ?? "")}>`,
       ),
     );
-    if (!part || LOOKS_LIKE_LABEL.test(part)) continue;
     const next = out ? `${out} · ${part}` : part;
     if (next.length > FOOTER_MAX) break;
     out = next;
@@ -791,13 +800,16 @@ export class Relay {
   }
 
   /**
-   * A person posted (not an edit, and not the bot's own post): the last labelled post in that place
-   * is no longer right above the next upload, so the upload needs its own label. A reply also sent
-   * to the channel lands in both the thread and the channel. Other workers' posts and uploads
-   * update #lastLabel themselves.
+   * A person or another app posted (not an edit, and not this bot's own post): the last labelled
+   * post in that place is no longer right above the next upload, so the upload needs its own label.
+   * A reply also sent to the channel lands in both the thread and the channel. Workers' posts and
+   * uploads go through the relay and update #lastLabel themselves.
    */
   #forgetLabelAbove(m: SlackMessage): void {
-    if (!isFromPerson(m, this.#o.botUserId)) return;
+    // A post this relay made can echo back without the bot's user ID (with a custom name and
+    // icon); it's known by its recorded ts. One whose echo beats the record only adds a label.
+    const otherApp = !!m.bot_id && m.user !== this.#o.botUserId && NEW_POST_SUBTYPES.has(m.subtype) && !this.#o.db.postOwner(m.channel, m.ts);
+    if (!otherApp && !isFromPerson(m, this.#o.botUserId)) return;
     const inThread = !!m.thread_ts && m.thread_ts !== m.ts;
     this.#lastLabel.delete(`${m.channel}:${inThread ? m.thread_ts : ""}`);
     if (m.subtype === "thread_broadcast") this.#lastLabel.delete(`${m.channel}:`);

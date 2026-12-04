@@ -269,11 +269,13 @@ Workers can only make these calls, each checked against the key's owner (`O`):
   from `users.info`, read again every hour, not the display name. Both can be edited, so the
   member ID is what can't be copied. It's plain text, not a mention, so nobody is notified. The relay
   builds the message blocks itself, with the label at the end of the footer; the worker can't change
-  it. The worker's own footer text comes before it, masked like message text, on one line, at most
-  200 characters, and with any part that says "for …" dropped, so it can't pass for a second label.
+  it. The worker's own footer text comes before it, on one line and at most 200 characters, with
+  its text and link labels masked like message text (link targets are left as they are). A part
+  that shows "for …" or a member ID is dropped, so it can't pass for a second label.
   Uploads carry the label as their comment, unless the owner's labelled reply or file was posted
-  just before them in the same thread (within 10 minutes). Any person's message there in between, the
-  owner's included, or another worker's post or file, means the next file is labelled again. The one
+  just before them in the same thread (within 10 minutes). A message there in between from any
+  person (the owner too) or another app, or another worker's post or file, means the next file is
+  labelled again. The one
   exception is the owner's own 1:1 DM with the bot, where only they can see the message, so the
   name is left out (otherwise every short inline bubble would carry it).
 - **No broadcasts.** Slack turns a typed `@here`, `@channel` or `@everyone` in a block's text into a
