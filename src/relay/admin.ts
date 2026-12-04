@@ -7,7 +7,11 @@
 // Guards, since anything on this machine and any web page in the admin's browser can reach it:
 // - a password (RELAY_ADMIN_PASSWORD in the relay's .env; without one the page stays off). Signing
 //   in gives a random session cookie (HttpOnly, SameSite=Strict) kept in memory for 12 hours; a
-//   restart signs everyone out. After 5 wrong tries, sign-in is locked for a minute;
+//   restart signs everyone out. After 5 wrong tries from one address, sign-in from there is locked
+//   for a minute, doubling with each lock after that (up to 15 minutes); after 20 from everywhere
+//   together, it's locked for everyone. Each try is counted before anything is awaited, so tries
+//   sent all at once can't slip past the count. Shell access on this machine is admin access
+//   anyway: the `pnpm relay` commands need no password;
 // - the Host header must be this port on 127.0.0.1 or localhost, or a host listed in
 //   RELAY_ADMIN_HOSTS (so DNS rebinding can't reach it);
 // - a change must be a JSON POST with the x-relay-admin header (a web page can't send that to another
@@ -22,7 +26,6 @@ import { fileURLToPath } from "node:url";
 import type { Relay } from "./relay.ts";
 import { securityLine, type RelayDb } from "./db.ts";
 import { PROTOCOL } from "../shared/protocol.ts";
-import { VERSION } from "../version.ts";
 
 export const ADMIN_HEADER = "x-relay-admin";
 /** Who the audit log says made a change from the page. */
@@ -34,9 +37,19 @@ const MAX_BODY = 10_000;
 const ACTIVE = new Set(["queued", "running", "needs_input"]);
 const COOKIE = "relay_admin";
 export const SESSION_MS = 12 * 3600_000;
-/** Wrong passwords in a row before sign-in is locked, and for how long. */
+/** Wrong passwords from one address before sign-in is locked there, and how long the first lock lasts. */
 export const MAX_TRIES = 5;
 export const LOCK_MS = 60_000;
+/** Each further lock on the same address lasts twice as long as the one before, up to this. */
+export const MAX_LOCK_MS = 15 * 60_000;
+/** Wrong passwords from every address together before sign-in is locked for everyone. */
+export const GLOBAL_MAX_TRIES = 20;
+/** Wrong tries are forgotten after this long with none; locks (for the doubling) after a quiet day. */
+export const TRIES_FORGET_MS = 15 * 60_000;
+const LOCKS_FORGET_MS = 24 * 3600_000;
+/** Addresses tracked at once; the oldest is dropped beyond this (the global count still holds). */
+const MAX_SOURCES = 1000;
+const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ASSETS: Record<string, { file: string; type: string }> = {
@@ -68,17 +81,75 @@ export interface AdminOptions {
   now?: () => number;
 }
 
-/** Sessions and the wrong-password count: per server, in memory. */
+/** Wrong-password tries from one address, or from all of them together. */
+interface Tries {
+  /** Wrong tries since the last lock (or since they were forgotten). */
+  wrong: number;
+  /** Locks so far, for the doubling. */
+  locks: number;
+  lockedUntil: number;
+  /** When the last try was counted. */
+  lastAt: number;
+}
+
+/** Sessions and the wrong-password counts: per server, in memory. */
 interface Gate {
   sessions: Map<string, number>;
-  wrong: number;
-  lockedUntil: number;
+  /** By the address a sign-in comes from (see sourceOf). */
+  sources: Map<string, Tries>;
+  /** Every address together: the ceiling when guesses come from many places. */
+  all: Tries;
+}
+
+const noTries = (): Tries => ({ wrong: 0, locks: 0, lockedUntil: 0, lastAt: 0 });
+
+/**
+ * Counts one try against `t`, before its password is checked. Returns how long a lock it started
+ * (0 for none): reaching `limit` locks for LOCK_MS, doubled for each earlier lock, up to MAX_LOCK_MS.
+ */
+function countTry(t: Tries, limit: number, now: number): number {
+  if (now - t.lastAt > TRIES_FORGET_MS) t.wrong = 0;
+  if (now - t.lastAt > LOCKS_FORGET_MS) t.locks = 0;
+  t.lastAt = now;
+  if (++t.wrong < limit) return 0;
+  t.wrong = 0;
+  t.locks++;
+  const ms = Math.min(LOCK_MS * 2 ** (t.locks - 1), MAX_LOCK_MS);
+  t.lockedUntil = now + ms;
+  return ms;
+}
+
+/** One address's tries, made on first use. Keeps at most MAX_SOURCES, dropping the oldest. */
+function triesFor(gate: Gate, from: string): Tries {
+  let t = gate.sources.get(from);
+  if (t) return t;
+  if (gate.sources.size >= MAX_SOURCES) gate.sources.delete(gate.sources.keys().next().value!);
+  t = noTries();
+  gate.sources.set(from, t);
+  return t;
+}
+
+/**
+ * Where a sign-in comes from: the connecting address. Through a proxy listed in RELAY_ADMIN_HOSTS
+ * (which connects from this machine), the address the proxy appended last to X-Forwarded-For, when
+ * it sets one. Anyone can send that header, so it's believed only from a listed proxy's host on
+ * this machine; a forged one there is still one of the proxy's clients, and the global count holds.
+ */
+function sourceOf(req: IncomingMessage, viaProxy: boolean): string {
+  const peer = req.socket.remoteAddress ?? "unknown";
+  if (!viaProxy || !LOOPBACK.has(peer)) return peer;
+  const last = String(req.headers["x-forwarded-for"] ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .at(-1);
+  return last && /^[0-9A-Fa-f:.]{2,45}$/.test(last) ? last : peer;
 }
 
 /** The admin page's http server (not listening yet). */
 export function adminServer(o: AdminOptions): Server {
   if (!o.password) throw new Error("the admin page needs a password (RELAY_ADMIN_PASSWORD)");
-  const gate: Gate = { sessions: new Map(), wrong: 0, lockedUntil: 0 };
+  const gate: Gate = { sessions: new Map(), sources: new Map(), all: noTries() };
   const server: Server = createServer((req, res) => {
     handle(o, gate, server, req, res).catch((err) => {
       if (!res.headersSent) json(res, 500, { error: (err as Error).message ?? "error" });
@@ -132,25 +203,34 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
 
   if (req.method === "POST" && url.pathname === "/login") {
     if (!fromPage) return json(res, 403, { error: "sign in from the admin page" });
-    if (gate.lockedUntil > now) return json(res, 429, { error: "locked", retryInMs: gate.lockedUntil - now });
+    const from = sourceOf(req, proxied.includes(host));
+    const where = { from, host };
+    const mine = triesFor(gate, from);
+    const lockedUntil = Math.max(mine.lockedUntil, gate.all.lockedUntil);
+    if (lockedUntil > now) return json(res, 429, { error: "locked", retryInMs: lockedUntil - now });
+    // Counted as wrong now, before the body is awaited, so tries sent all at once can't all get
+    // past the limit; taken back below if the password is right.
+    const myLock = countTry(mine, MAX_TRIES, now);
+    const allLock = countTry(gate.all, GLOBAL_MAX_TRIES, now);
     const body = await readJson(req);
     const given = typeof body?.password === "string" ? body.password : "";
     if (!given || !samePassword(given, o.password)) {
-      gate.wrong++;
-      log(securityLine("admin_login_refused", { tries: String(gate.wrong) }));
-      if (gate.wrong >= MAX_TRIES) {
-        gate.wrong = 0;
-        gate.lockedUntil = now + LOCK_MS;
-        log(securityLine("admin_login_locked", { forSeconds: String(LOCK_MS / 1000) }));
-        return json(res, 429, { error: "locked", retryInMs: LOCK_MS });
-      }
-      return json(res, 401, { error: "wrong password", triesLeft: MAX_TRIES - gate.wrong });
+      log(securityLine("admin_login_refused", { ...where, tries: String(mine.wrong || MAX_TRIES) }));
+      if (myLock) log(securityLine("admin_login_locked", { ...where, forSeconds: String(myLock / 1000) }));
+      if (allLock) log(securityLine("admin_login_locked", { scope: "everyone", forSeconds: String(allLock / 1000) }));
+      if (myLock || allLock) return json(res, 429, { error: "locked", retryInMs: Math.max(myLock, allLock) });
+      return json(res, 401, { error: "wrong password", triesLeft: MAX_TRIES - mine.wrong });
     }
-    gate.wrong = 0;
+    // The right password: this try wasn't a wrong one after all.
+    gate.sources.delete(from);
+    if (allLock) {
+      gate.all.lockedUntil = 0;
+      gate.all.locks--;
+    } else gate.all.wrong = Math.max(0, gate.all.wrong - 1);
     for (const [t, until] of gate.sessions) if (until < now) gate.sessions.delete(t);
     const token = randomBytes(32).toString("base64url");
     gate.sessions.set(token, now + SESSION_MS);
-    log(securityLine("admin_login", {}));
+    log(securityLine("admin_login", where));
     res.setHeader("Set-Cookie", `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}`);
     return json(res, 200, { ok: true });
   }
@@ -232,8 +312,8 @@ export async function state(o: AdminOptions) {
   const conns = new Map(view.connected.map((c) => [c.owner, c]));
   return {
     now,
+    // Readiness carries the version, the git commit, and any warning (a second relay on the app).
     relay: {
-      version: VERSION,
       protocol: PROTOCOL,
       startedAt: o.startedAt,
       ...view.readiness,

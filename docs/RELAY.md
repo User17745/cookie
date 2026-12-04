@@ -492,9 +492,27 @@ tailscale serve --bg --https=8446 http://127.0.0.1:8788    # tailnet only, not p
 There the session cookie is marked `Secure`. It needs a password,
 `RELAY_ADMIN_PASSWORD` in the relay's `.env`, at least 12 characters; without one the page stays
 off and the relay logs why. Signing in gives a random session cookie (HttpOnly, SameSite=Strict),
-kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords in a row, sign-in
-is locked for a minute. Sign-ins, wrong passwords and locks are logged as security lines. On a server, open it through an
-SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds and shows:
+kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords from one address,
+sign-in from there is locked for a minute; each later lock on that address doubles, up to 15
+minutes, and the right password clears it. After 20 wrong passwords from all addresses together,
+sign-in is locked for everyone the same way. Each try is counted the moment it arrives, so tries
+sent all at once can't get past the limit. Sign-ins, wrong passwords and locks are logged as
+security lines with where they came from: `security admin_login_locked from=127.0.0.1
+host=127.0.0.1:8788 forSeconds=60`.
+
+The address is the connection's. Through a proxy in `RELAY_ADMIN_HOSTS`, it's the last address in
+`X-Forwarded-For`, if the proxy sets one (not checked for `tailscale serve`); a header sent straight
+to the page is ignored. Through an SSH tunnel, and on the relay's own machine, every sign-in comes
+from `127.0.0.1`, so they share one count: guessing from anything local can keep the admin locked
+out there, now for up to 15 minutes at a time. The `pnpm relay` commands still work then. On a server, open it through an SSH tunnel with the same port on both ends
+(`ssh -L 8788:127.0.0.1:8788 <server>`): the page answers only to its own port. Never list the
+tunnel's public host name in `RELAY_ADMIN_HOSTS`; that would put the page on the internet.
+
+**Shell access is admin access.** The `pnpm relay` commands (`allow`, `invite`, `revoke`, `pause`,
+`backup` …) open `relay.db` directly and ask for no password. Anyone who can run commands as the
+relay's user on its host is an admin, whatever the page's password.
+
+It refreshes every 5 seconds and shows:
 
 - **People:** everyone allowed, whether their machine is paired and online, its version and protocol,
   their live and waiting requests. Allow someone, or revoke them (which disconnects their worker at
@@ -510,7 +528,10 @@ SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds
   merged (Slack calls saved), sent after waiting, or are waiting now. It's in memory: a restart
   starts it again.
 - **Pauses**, with pause and resume; **Settings** from `.env` (tokens only as set or missing); and
-  **Activity**: the audit log and the relay's latest 300 log lines.
+  **Activity**: the audit log and the relay's latest 200 log lines.
+- **At the top:** the relay's version (and git commit, when its folder is a git clone), protocol and uptime;
+  health pills; and a warning when Slack reports more than one connection for the app (see "One
+  relay per Slack app" below).
 
 It shows no message text, since the relay keeps none. Guards beyond the password, as any page in
 the admin's browser can send requests to localhost: the Host header must be this port on 127.0.0.1 or localhost (against
@@ -530,6 +551,39 @@ shows up when someone queries it; a log line can be alerted on.
 the ⏳ line of each of its queued or running requests to say it's on hold until the machine is back,
 and removes its buttons. It only edits a line the database says that worker posted. When the
 worker reconnects it writes its status lines again on the next poll.
+
+## Backups
+
+`relay.db` is the only record of who's allowed, each worker's key hash, the audit log and which
+worker posted which message. Losing it sends every teammate back to pairing. So the relay backs it
+up itself, once a day: at start and every hour it checks, and copies the database when the newest
+backup is a day old (a relay that restarts often still makes one a day). `pnpm relay backup` makes
+one now; it's safe while the relay runs.
+
+- **Where:** `~/.cookiebot-relay/backups` (`RELAY_BACKUP_DIR`), as `relay-2026-12-04T09-30-00Z.db`
+  (UTC). The folder is owner-only, and so is each file. Only the newest 14 are kept
+  (`RELAY_BACKUP_KEEP`); other files in the folder are left alone. `RELAY_BACKUP=off` stops the
+  daily copy.
+- **What:** a whole, consistent database (SQLite's `VACUUM INTO`), including writes still in
+  `relay.db-wal`. Copying `relay.db` by hand while the relay runs can miss those, so use the command.
+  Backups hold what `relay.db` holds: member IDs and key hashes, no message text (see
+  [PRIVACY.md](PRIVACY.md)).
+- **Off the host:** a backup on the same disk doesn't survive losing the disk. Copy the folder
+  somewhere else on a schedule, e.g. `rsync -a <relay host>:.cookiebot-relay/backups/ <safe place>/`
+  from another machine, or point `RELAY_BACKUP_DIR` at a synced folder. An installer-managed relay's
+  `--uninstall` deletes `~/.cookiebot-relay`, backups included, unless `RELAY_BACKUP_DIR` is
+  elsewhere.
+- **Restore:** stop the relay (see [Moving the relay](#moving-the-relay-to-another-host) for how to
+  stop a service for good), then:
+
+  ```bash
+  cd ~/.cookiebot-relay
+  mkdir broken && mv relay.db* broken/             # the old database with its -wal and -shm, kept until the restore checks out
+  cp backups/relay-<time>Z.db relay.db && chmod 600 relay.db
+  ```
+
+  Start the relay and check `pnpm relay list`. People paired after that backup have to pair again;
+  everyone else reconnects on their own.
 
 ## Keys and connections
 
@@ -676,7 +730,7 @@ hour, for the admin page. Buckets live in memory: a restart fills them up again.
 
 | Where | Setting |
 | --- | --- |
-| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_PORT` (8788, the admin page; 0 = off), `RELAY_ADMIN_SLACK_ID`, `RELAY_ALLOW_EXTERNAL` (`on` takes requests in channels shared with other organisations; off by default) |
+| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_PORT` (8788, the admin page; 0 = off), `RELAY_ADMIN_SLACK_ID`, `RELAY_ALLOW_EXTERNAL` (`on` takes requests in channels shared with other organisations; off by default), `RELAY_BACKUP` (`off` stops the daily backup), `RELAY_BACKUP_DIR` (`~/.cookiebot-relay/backups`), `RELAY_BACKUP_KEEP` (14) |
 | Worker `~/.cookiebot/.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `WORKER_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.cookiebot/key` |
 
 New dependency: `ws` (both sides). New Slack scopes: `im:read`, `mpim:read` (membership checks for DMs
@@ -739,7 +793,8 @@ one stays, so workers that haven't re-run the installer still connect); both ans
 Both files are secrets and are git-ignored. To change the route, PUT
 `/accounts/<account>/cfd_tunnel/<id>/configurations` with the API token inside `cert.pem`. On a
 VPS: install `cloudflared`, copy `slacko-bot.token`, run the same command (route and DNS don't
-change).
+change), after stopping this Mac's relay and tunnel for good: see
+[Moving the relay](#moving-the-relay-to-another-host) for the order.
 
 ## Running on this Mac
 
@@ -751,14 +806,148 @@ change).
 
 - The relay database is `~/.cookiebot-relay/relay.db`, outside `~/.cookiebot`, so uninstalling the worker
   keeps every pairing (`RELAY_DB` overrides it).
-- After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`.
-- Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok` (the process
+- After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`. Running
+  from a checkout means whatever is checked out goes live on the next restart; see
+  [Run the relay from a release](#run-the-relay-from-a-release-not-a-dev-checkout).
+- Check it's up: `curl https://<relay host>/health` returns `ok` (the process
   answers). `/ready` says whether it can do its job: `200` with
-  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3}`, or `503` while the Slack
-  connection is down or the database can't be read. The worker count is for information only: one
-  person's laptop being asleep doesn't make the relay unready. It names no one.
+  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3,"version":"0.43.0","commit":"65b4fac1d2e3","slackConnections":1}`,
+  or `503` while the Slack connection is down or the database can't be read. The worker count is
+  for information only: one person's laptop being asleep doesn't make the relay unready. It names
+  no one. `version` is the release that's running, and `commit` the git commit of the folder it
+  runs from (the installer's `~/.cookiebot/app` is a clone at a release tag; a folder with no
+  `.git` has none). The start line in the log says the same.
+- **One relay per Slack app.** Slack gives each message to just one of an app's connections, so two
+  relays on the same tokens (an old host left running after a move) each see some of the messages
+  and some of the workers. Slack's `hello`, sent when the relay connects, says how many connections
+  the app has (its `num_connections` field, per Slack's Socket Mode docs; not yet confirmed against
+  a live connection, and Slack's client library doesn't read it). The relay shows it as
+  `slackConnections` on `/ready`. No `slackConnections` means unknown, not one: the relay logs
+  "Slack's hello gave no connection count" once when that happens. More than one (other than for
+  a moment while Slack refreshes the connection) logs `security slack_connections count=2`, adds a
+  `warning` to `/ready` (still `200`: this relay works, it just misses messages), shows a red pill
+  and the warning on the admin page, and DMs the admin once per relay run. The count is only as
+  fresh as the latest hello: after stopping the other relay, restart this one (or wait for Slack's
+  next refresh) to clear the warning. Fix: stop the other relay, as in
+  [Moving the relay](#moving-the-relay-to-another-host).
 - Manage these services only by label. T3 Code runs its own `cloudflared`, so never kill
   cloudflared by name.
+
+## Run the relay from a release, not a dev checkout
+
+A relay that runs from a working checkout runs whatever is checked out: a branch switch, a pull or
+a half-done edit goes live at its next restart, and its `.env` (the Slack tokens) sits in the
+repo. The installer's `--own-relay` runs the relay from `~/.cookiebot/app` instead (a clone at a
+release tag, changed only by the installer), with its settings in `~/.cookiebot-relay/.env`.
+
+The installer refuses `--own-relay` next to a relay it didn't set up (a `relay.db` or relay service
+already there), so it never takes one over by accident (`scripts/install.mjs`, "a relay this
+installer didn't set up"). To move a hand-run relay on macOS over to the release layout, keeping
+every pairing. Not yet tried end to end: pick a quiet time, since nothing answers in Slack between
+steps 2 and 4.
+
+1. **Back up**, from the checkout (safe while it runs): `pnpm relay backup`.
+2. **Stop the hand-run relay for good.** `bootout` stops it, but its plist would start it again at
+   the next login (`RunAtLoad`) and KeepAlive restarts a plain kill, so move the plist away too
+   (kept for a rollback):
+
+   ```bash
+   launchctl bootout gui/$(id -u)/com.cookiebot.relay
+   mkdir -p ~/relay-moved && mv ~/Library/LaunchAgents/com.cookiebot.relay.plist ~/relay-moved/
+   curl -s http://127.0.0.1:8787/health || echo stopped
+   ```
+
+   Leave the tunnel running: it points at port 8787, which the new relay uses too.
+3. **Hand its settings to the installer.** The database stays where it is: `~/.cookiebot-relay/relay.db`
+   is the installer's place too.
+
+   ```bash
+   cp <checkout>/.env ~/.cookiebot-relay/.env && chmod 600 ~/.cookiebot-relay/.env
+   touch ~/.cookiebot-relay/set-up-by-installer
+   ```
+
+   The mark tells the installer this relay is now its own, so `--own-relay` adopts it instead of
+   refusing. The installer rewrites that `.env`: it keeps the tokens, admin ID, port,
+   `RELAY_PUBLIC_URL` and every other setting (`RELAY_ADMIN_PASSWORD`, `RELAY_BACKUP_*` …), and
+   pins `RELAY_DB` to `~/.cookiebot-relay/relay.db`.
+4. **Run the one-line install with `--own-relay`** ([INSTALL.md](INSTALL.md#your-own-relay)). It
+   checks the tokens with Slack, writes the relay's LaunchAgent (same label, now running
+   `~/.cookiebot/app`), starts it and waits for `/ready`. This machine's worker is already paired in
+   that database, so there's no code to DM; its `RELAY_URL` becomes `ws://127.0.0.1:8787`.
+5. **Check:** `curl -s http://127.0.0.1:8787/ready` shows `"ready":true`, `"slackConnections":1`, no
+   `warning` (no `slackConnections` at all means the count is unknown: check the old relay is
+   stopped by hand), and the release's `version`; the start line in `~/Library/Logs/cookiebot-relay.log`
+   says the same. `pnpm relay list` from now on is
+   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`.
+6. **Take the tokens out of the repo:** delete `<checkout>/.env` once the new relay has run for a
+   day.
+
+Updates from then on: the one-line install again, without `--own-relay` (it remembers). Note that
+`--uninstall` now removes `~/.cookiebot-relay`, database and backups included, since the mark says
+the installer set it up.
+
+**Rollback:** `launchctl bootout gui/$(id -u)/com.cookiebot.relay`, move the old plist back into
+`~/Library/LaunchAgents`, `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cookiebot.relay.plist`,
+and delete `~/.cookiebot-relay/set-up-by-installer` (or a later `--uninstall` deletes the database).
+
+## Moving the relay to another host
+
+Not yet tried end to end. Plan a quiet time: while no relay runs, messages to the bot get no reply,
+and requests waiting for an offline worker are lost. Moving to a host run by someone new also sends
+unmasked Slack text and the Slack tokens there, so settle that first ([PRIVACY.md](PRIVACY.md)).
+
+Never let two relays run on the same Slack app (see "One relay per Slack app" above), so the old
+one stops before the new one starts:
+
+1. **Old host: stop the relay and its tunnel, for good.** `bootout` stops a LaunchAgent; moving its
+   plist away stops `RunAtLoad` bringing it back at the next login (keep the files for a rollback).
+   A second tunnel connector on the same token would also take some of the workers' traffic.
+
+   ```bash
+   launchctl bootout gui/$(id -u)/com.cookiebot.relay
+   launchctl bootout gui/$(id -u)/com.cookiebot.tunnel
+   mkdir -p ~/relay-moved
+   mv ~/Library/LaunchAgents/com.cookiebot.relay.plist ~/Library/LaunchAgents/com.cookiebot.tunnel.plist ~/relay-moved/
+   launchctl print gui/$(id -u)/com.cookiebot.relay    # should say it can't find the service
+   curl -s http://127.0.0.1:8787/health || echo stopped
+   ```
+
+   On Linux, for an installer-made relay: `systemctl --user disable --now cookiebot-relay.service`.
+2. **Old host: back up.** The relay is stopped, so nothing changes after this copy:
+   `pnpm relay backup` in a checkout, or
+   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts backup`.
+   It prints the file it wrote.
+3. **Copy to the new host**, owner-only: that backup as `relay.db`, the relay's `.env` (the
+   checkout's, or `~/.cookiebot-relay/.env`) and the tunnel's run token.
+
+   ```bash
+   ssh <new host> 'mkdir -p -m 700 ~/.cookiebot-relay'
+   scp ~/.cookiebot-relay/backups/relay-<time>Z.db <new host>:.cookiebot-relay/relay.db
+   scp <the relay's .env> <new host>:.cookiebot-relay/.env
+   ssh <new host> 'chmod 600 ~/.cookiebot-relay/relay.db ~/.cookiebot-relay/.env'
+   ```
+
+   Remove any `RELAY_DB` or `RELAY_BACKUP_DIR` line in that `.env` that names a path on the old host.
+4. **New host: start the relay from a release.** With the installer: `touch
+   ~/.cookiebot-relay/set-up-by-installer`, then the one-line install with `--own-relay`, as in
+   [the section above](#run-the-relay-from-a-release-not-a-dev-checkout) (it sets up a worker on
+   that machine too). Without it: clone a release tag and run
+   `RELAY_ENV_FILE=~/.cookiebot-relay/.env node <clone>/src/relay/main.ts start` under the host's
+   service manager.
+5. **Check it's the only one:** `curl -s http://127.0.0.1:8787/ready` shows `"ready":true` and
+   `"slackConnections":1`, with no `warning`. A `2` means the old relay is still running: back to
+   step 1. No `slackConnections` at all means the count is unknown, not one: check by hand that
+   the old host's relay is stopped.
+6. **Point the tunnel at it.** Run `cloudflared tunnel run --token-file …` on the new host with the
+   copied token; the route and DNS don't change. If the public address does change, set
+   `RELAY_PUBLIC_URL`, and every worker needs the new address (the installer again, with `--relay`).
+7. **Check the workers came back:** they reconnect on their own; `relay list` or the admin page
+   shows them online within a minute or two. Then DM the bot to try it.
+
+**Rollback:** stop the new relay and tunnel the same way, move the plists back into
+`~/Library/LaunchAgents` and `launchctl bootstrap gui/$(id -u) <plist>` each. Anyone who paired on
+the new host meanwhile has to pair again. Once the new host has run for a few days, delete the
+tokens (`.env`, the tunnel token) and `relay.db` from the old one.
 
 ## Anthropic terms (what was checked)
 

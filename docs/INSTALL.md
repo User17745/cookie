@@ -137,6 +137,9 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 - **Channels shared with another organisation** (Slack Connect): the relay doesn't take requests
   there; whoever tags the bot is told privately. To allow them, add `RELAY_ALLOW_EXTERNAL=on` to
   that `.env` and restart the relay (see RELAY.md, "Channels shared with another organisation").
+- **Backups:** the relay copies `relay.db` to `~/.cookiebot-relay/backups` once a day and keeps
+  the newest 14. Copy that folder off the machine now and then; `--uninstall` deletes it. See
+  [RELAY.md](RELAY.md#backups) for settings and how to restore.
 - **Logs:** `~/Library/Logs/cookiebot-relay.log` (macOS), `journalctl --user -u cookiebot-relay -f`
   (Linux), `%USERPROFILE%\.cookiebot-relay\relay.log` (Windows).
 - **Updating:** the same one-line install, without `--own-relay`: it remembers, and restarts the
@@ -145,7 +148,9 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`
   (also `allow`, `invite`, `revoke` with a member ID).
 - A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
-  and says so, and `--uninstall` doesn't touch it.
+  and says so, and `--uninstall` doesn't touch it. To move a hand-run relay over to the
+  installer, keeping its pairings, see
+  [RELAY.md](RELAY.md#run-the-relay-from-a-release-not-a-dev-checkout).
 
 ### Adding teammates
 

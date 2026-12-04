@@ -443,6 +443,15 @@ export class RelayDb {
     }
   }
 
+  /**
+   * Writes a consistent copy of the whole database to `file` (which must not exist yet), with
+   * SQLite's `VACUUM INTO`: it includes rows still in the write-ahead log, and other connections
+   * keep reading and writing meanwhile. See src/relay/backup.ts.
+   */
+  backupTo(file: string): void {
+    this.#db.prepare(`VACUUM INTO ?`).run(file);
+  }
+
   close(): void {
     this.#db.close();
   }
