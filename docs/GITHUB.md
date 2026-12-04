@@ -114,7 +114,8 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      status line.
      - **On a public repo the steps aren't shown,** only "Still working (N min)": a step can name
        a private repo's file, a ticket or an internal host. The same goes for a repo whose
-       visibility GitHub doesn't return (it's asked again after 10 minutes). Slack still shows the steps.
+       visibility GitHub doesn't return (it's asked again at the next update; an answer is reused
+       for 10 minutes). Slack still shows the steps.
    - The answer then replaces that comment, so a `/cook` leaves one comment. Slack gets it too.
      - If the turn fails or you stop it, the comment says so. `retry` edits the same comment again.
      - If the agent asks you something, the question replaces the comment, and the Slack thread
@@ -154,9 +155,9 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      so all of these must hold. Each is checked before anything is posted (one GraphQL call for the
      PR, one REST call for the repo):
      - **You were asked by name, by a person.** A request to a team you're in doesn't count, so one
-       team request doesn't start a review on every teammate's worker. Neither does a request
-       CODEOWNERS made for you (GitHub's `asCodeOwner`). If you're later asked by name on the same
-       PR, it's reviewed then.
+       team request doesn't start a review on every teammate's worker. If a person later asks you
+       by name on the same PR, it's reviewed then. A request CODEOWNERS made for you (GitHub's
+       `asCodeOwner`) doesn't count either, and that PR is skipped for good: ask with `/cook`.
      - **The author has a say in the repo:** GitHub's `author_association` is `OWNER`, `MEMBER` or
        `COLLABORATOR`. A PR from an outside contributor or a first-timer is never reviewed on its own.
      - **The repo isn't public,** unless `GITHUB_AUTO_REVIEW_PUBLIC` lists it. Private and internal
@@ -475,6 +476,9 @@ install paths.
 
 ## Known limits
 
+- **Team review assignment (not verified).** A team set to auto-assign reviewers may turn its
+  request into requests for named members, which count as asked by name. The author and
+  public-repo checks still apply, but several teammates on that team could each post a review.
 - **Your push during a CI fix turn.** "The commit a CI fix turn left" is the PR's head when that turn
   ends. If you push during the turn, your commit counts as the fix and skips the one flaky-job rerun.
   The cost is at most one extra fix attempt, within the budget.
