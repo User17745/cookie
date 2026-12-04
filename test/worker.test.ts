@@ -1964,6 +1964,25 @@ describe("other people's words", () => {
     expect(await whoSince([mine], [T(2)])).toEqual(["Bhanu (U0000002)", "Slacko (for Priya (U0000009))"]);
   });
 
+  it("knows its own reply labelled with its member ID alone (the relay had no name for it)", async () => {
+    const t = new ScriptedTransport({
+      names: { U0000002: "Bhanu" },
+      thread: [
+        { ts: T(1), user: OWNER, text: "make the button bigger" },
+        { ts: T(2), user: "U0000002", text: "old feedback" },
+        { ts: T(3), user: "U0BOT001", bot_id: "B0OWN", text: "done", ...footed(`claude-opus-5-5 · for ${OWNER}`) },
+        { ts: T(4), user: "U0000002", text: "still small" },
+        // Another owner's, labelled the same way: context.
+        { ts: T(5), user: "U0BOT001", bot_id: "B0OWN", text: "try 52px", ...footed("for U0000009") },
+      ],
+    });
+    const { worker, store, calls } = setup({ t });
+    openThread(store);
+    await worker.handle({ id: "a", trigger: "mention", messages: [ownerSays("again please")] });
+    // Before: no label matched, so the whole thread, its own reply included, was "since".
+    expect((calls[0] as unknown as FollowUp).args[4].map((c) => c.who)).toEqual(["Bhanu (U0000002)", "Slacko (for U0000009)"]);
+  });
+
   it("leaves its own uploads out of what others posted since, files and all", async () => {
     const t = new ScriptedTransport({
       names: { U0000002: "Bhanu" },

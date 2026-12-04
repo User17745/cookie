@@ -1913,9 +1913,11 @@ describe("relay", () => {
       const res = old.got.messages.find((m) => m.type === "result") as unknown as { ok: boolean; data: { messages: Array<{ blocks?: any }> } };
       expect(res.ok).toBe(true);
       const who = res.data.messages.map((m) => mainBotAuthor(m, "Cookie"));
-      // Before: "Cookie (for Priya (U0000001))", which main's worker never takes for its own.
-      expect(who[1]).toBe("Cookie (for Pri)");
-      expect(res.data.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5 · for Pri");
+      // Its own reply comes back unlabelled, which main's worker takes for its own whatever name it
+      // cached. ("Cookie (for Priya (U0000001))" it never would.)
+      expect(who[1]).toBe("Cookie");
+      expect(res.data.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5");
+      // Another owner's: "for <display name>", as relays before wrote it.
       expect(who[2]).toBe("Cookie (for Bhanu)");
       expect(who[3]).toBe(`Cookie (for Fake (${PRIYA}))`);
       // What Slack shows, and what a current worker reads, is unchanged.
@@ -1928,6 +1930,74 @@ describe("relay", () => {
       await waitFor(() => now6.got.requests.length === 1);
       const fresh = (await now6.client.call("conversations.replies", { channel: CHAN, ts: T })) as { messages: Array<{ blocks?: any }> };
       expect(fresh.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5 · for Priya (U0000001)");
+    });
+
+    it("an old worker still finds its own reply after its owner renames themselves, an hour on", async () => {
+      // main's worker caches its owner's display name for as long as it runs, and matches its own
+      // reply by "<bot> (for <that name>)" or a bare "<bot>".
+      const mainMine = (footer: string, cached: string) => {
+        const owner = footer.match(/(?:^|· )for ([^·]+)$/)?.[1]?.trim();
+        const who = owner ? `Cookie (for ${owner})` : "Cookie";
+        return who === "Cookie" || who === `Cookie (for ${cached})`;
+      };
+      const T = "1700000000.000001";
+      slack.displayNames[PRIYA] = "Pri";
+      db.allow(PRIYA);
+      const first = await pairPriya();
+      const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "done", footer: "claude-opus-5-5" })) as {
+        ts: string;
+      };
+      slack.history = [
+        { ts: T, user: PRIYA, text: "make it bigger" },
+        { ts: mine, user: BOT, bot_id: "B0BOT01", text: "done", blocks: slack.of("chat.postMessage").at(-1)!.args.blocks },
+      ];
+      first.client.stop();
+      const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: "5" });
+      await waitFor(() => old.got.messages.some((m) => m.type === "hello"));
+      // Priya renames herself, and more than an hour passes: the relay reads her name again.
+      slack.displayNames[PRIYA] = "Priya K";
+      now += 61 * 60_000;
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> again`, ts: ts(), thread_ts: T });
+      await waitFor(() => old.got.messages.some((m) => m.type === "request"));
+      old.ws.send(JSON.stringify({ type: "call", id: "c1", method: "conversations.replies", args: { channel: CHAN, ts: T } }));
+      await waitFor(() => old.got.messages.some((m) => m.type === "result"));
+      const res = old.got.messages.find((m) => m.type === "result") as unknown as { data: { messages: Array<{ blocks: any }> } };
+      const footer = res.data.messages[1]!.blocks.at(-1).elements[0].text as string;
+      // Before: "claude-opus-5-5 · for Priya K", and the worker (which cached "Pri") lost its reply.
+      expect(mainMine(footer, "Pri")).toBe(true);
+      old.ws.close();
+      await waitFor(() => old.got.closed);
+    });
+
+    it("a post labelled with the member ID alone (no name to hand) is still its worker's own, old or new", async () => {
+      const T = "1700000000.000001";
+      db.allow(PRIYA);
+      // users.info fails on a fresh relay: the label is "for U0000001".
+      const call = slack.call.bind(slack);
+      slack.call = async (method, args) => (method === "users.info" ? Promise.reject(new Error("fetch failed")) : call(method, args));
+      const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "done", footer: "claude-opus-5-5" })) as {
+        ts: string;
+      };
+      const blocks = slack.of("chat.postMessage").at(-1)!.args.blocks;
+      expect(blocks.at(-1).elements[0].text).toBe(`claude-opus-5-5 · for ${PRIYA}`);
+      slack.call = call;
+      slack.history = [
+        { ts: T, user: PRIYA, text: "make it bigger" },
+        { ts: mine, user: BOT, bot_id: "B0BOT01", text: "done", blocks },
+      ];
+      // An old worker gets it unlabelled. Before: "for U0000001" was left, which it never matched.
+      const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: "5" });
+      await waitFor(() => old.got.messages.some((m) => m.type === "pairCode"));
+      await pairWith(PRIYA, DM_PRIYA, (old.got.messages.find((m) => m.type === "pairCode") as unknown as { code: string }).code);
+      await waitFor(() => old.got.messages.some((m) => m.type === "hello"));
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> again`, ts: ts(), thread_ts: T });
+      await waitFor(() => old.got.messages.some((m) => m.type === "request"));
+      old.ws.send(JSON.stringify({ type: "call", id: "c1", method: "conversations.replies", args: { channel: CHAN, ts: T } }));
+      await waitFor(() => old.got.messages.some((m) => m.type === "result"));
+      const res = old.got.messages.find((m) => m.type === "result") as unknown as { data: { messages: Array<{ blocks: any }> } };
+      expect(res.data.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5");
+      old.ws.close();
+      await waitFor(() => old.got.closed);
     });
 
     it("a worker connected as it pairs (by code or by invite) reads labels with the member ID", async () => {

@@ -1190,11 +1190,14 @@ export class Relay {
 
   /**
    * For a worker older than revision 6, puts the label on worker posts in a conversation it read
-   * back the way relays before it wrote it: "for <display name>", as that worker's users.info gives
-   * it. Such a worker finds its own last reply only by that exact label; with the new one it would
-   * take a whole thread, its own replies included, for "what others posted since". Only posts the
-   * relay recorded as a worker's are changed (anyone's webhook can write a footer); what Slack shows
-   * stays as it is. `res` is the result about to go to the worker, changed in place.
+   * back the way that worker can match it. Such a worker finds its own last reply only by its label
+   * ("for <display name>", the name it looked up when it started) or by no label at all; with the
+   * new label it would take a whole thread, its own replies included, for "what others posted
+   * since". So its own posts lose the label (the name it cached may be out of date: its owner can
+   * rename themselves), and other owners' posts get "for <display name>", as relays before this one
+   * wrote it. Only posts the relay recorded as a worker's are changed (anyone's webhook can write a
+   * footer); what Slack shows stays as it is. `res` is the result about to go to the worker,
+   * changed in place.
    */
   async #labelForOldWorker(owner: string, channel: string, res: unknown): Promise<void> {
     const conn = this.#conns.get(owner);
@@ -1208,10 +1211,17 @@ export class Relay {
         .filter((b) => b?.type === "context")
         .at(-1)
         ?.elements?.at(-1);
-      if (!poster || typeof footer?.text !== "string" || !footer.text.endsWith(` (${poster})`)) continue;
+      const text = footer?.text;
+      if (!footer || !poster || typeof text !== "string") continue;
+      // The relay's label: "for <name> (<ID>)", or "for <ID>" when it had no name for them.
+      if (!(text.endsWith(` (${poster})`) || text === `for ${poster}` || text.endsWith(` · for ${poster}`))) continue;
+      if (poster === owner) {
+        footer.text = text.replace(/(?:^| · )for [^·]*$/, "");
+        continue;
+      }
       await this.#name(poster);
       const shown = this.#names.get(poster)?.shown ?? poster;
-      footer.text = footer.text.replace(/(^|· )for [^·]*$/, (_m, lead: string) => `${lead}for ${shown}`);
+      footer.text = text.replace(/(^|· )for [^·]*$/, (_m, lead: string) => `${lead}for ${shown}`);
     }
   }
 

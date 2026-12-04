@@ -486,8 +486,8 @@ export class Worker {
    * bot's own posts labelled for this owner. After it, this bot's posts unlabelled or labelled for
    * this owner (uploads, DM replies, the relay's own notes) are left out; another owner's worker's
    * replies are context like anyone else's.
-   * The relay labels "for <real name> (<member ID>)" (older relays "for <name>"), so a label is this
-   * owner's by its trailing member ID, which the relay alone writes: the name in it may not be the
+   * The relay labels "for <real name> (<member ID>)", or "for <member ID>" when it has no name (older
+   * relays "for <name>"), so a label is this owner's by its member ID, which the relay alone writes: the name in it may not be the
    * one this worker knows, and a teammate can have the same name.
    */
   #sinceMyReply<T extends { who: string; ts: string; ownBot: boolean }>(channel: string, chat: T[], owner: { id: string; name: string }): T[] {
@@ -497,7 +497,9 @@ export class Worker {
       chat.map((c) => c.ts),
     );
     const oldLabel = `${botName} (for ${oneLine(owner.name)})`;
-    const forMe = (who: string) => who === oldLabel || (who.startsWith(`${botName} (for `) && who.endsWith(` (${owner.id}))`));
+    // "for <ID>" alone: the relay had no name for them when it posted.
+    const idLabel = `${botName} (for ${owner.id})`;
+    const forMe = (who: string) => who === oldLabel || who === idLabel || (who.startsWith(`${botName} (for `) && who.endsWith(` (${owner.id}))`));
     const labelledMine = (c: T) => c.ownBot && (c.who === botName || forMe(c.who));
     const last = recorded.size ? chat.findLastIndex((c) => recorded.has(c.ts)) : chat.findLastIndex(labelledMine);
     return chat.slice(last + 1).filter((c) => !recorded.has(c.ts) && !labelledMine(c));

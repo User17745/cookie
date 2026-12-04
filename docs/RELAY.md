@@ -142,10 +142,10 @@ Use the 'slack-reply' skill to come up with the final response.
   under. "Since your last reply" in a follow-up counts from the last message this worker recorded
   posting (its `own_posts` table, kept 90 days), not from a name. A thread answered before the
   worker kept that record falls back to this app's posts labelled for this owner, known by the
-  member ID at the end of the relay's label ("for <real name> (<ID>)"; older relays' "for <name>"
-  still counts). A worker on revision 5 or older knows only that older label, so the relay puts
-  "for <display name>" back on worker posts in the conversations such a worker reads (see
-  "Protocol revisions").
+  member ID in the relay's label ("for <real name> (<ID>)", or "for <ID>" when the relay had no
+  name for them; older relays' "for <name>" still counts). A worker on revision 5 or older knows
+  only that older label, so the relay rewrites the labels in the conversations such a worker reads
+  (see "Protocol revisions").
 - **Missing history is said, not hidden.** The transcript is "(no earlier messages)" only when
   there were none. If Slack couldn't be read, it says so instead; if there were more messages than
   were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the
@@ -715,9 +715,11 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   relay labels posts "for <real name> (<member ID>)", where older relays wrote "for <display
   name>", and `hello` carries the bot's own `botId`, so a worker knows its posts (which can come
   back without `user`) before it has posted anything. A worker on 5 or older finds its own last
-  reply only by the exact old label, so for it the relay puts "for <display name>" back on worker
-  posts (those it recorded as posted by a worker) in `conversations.history` and
-  `conversations.replies` results; what Slack shows doesn't change. A worker on revision 6 with an
+  reply only by the exact old label (with the display name it looked up when it started) or by no
+  label, so in `conversations.history` and `conversations.replies` results for it the relay takes
+  the label off that worker's own posts (its owner may have renamed themselves since), and puts
+  "for <display name>" back on other workers' posts. Only posts the relay recorded as posted by a
+  worker are changed; what Slack shows doesn't change. A worker on revision 6 with an
   older relay gets no `botId` and learns the bot ID from its first post, as before. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
   teammates update their workers at different times, a relay sending something new checks the
