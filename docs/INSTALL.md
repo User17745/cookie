@@ -166,7 +166,7 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 - A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
   and says so, and `--uninstall` doesn't touch it. To move a hand-run relay over to the
   installer, keeping its pairings, see
-  [RELAY.md](RELAY.md#run-the-relay-from-a-release-not-a-dev-checkout).
+  [HOSTING.md](HOSTING.md#move-a-hand-run-relay-to-a-release).
 
 ### Adding teammates
 
@@ -176,7 +176,8 @@ it a public HTTPS address with a tunnel to `localhost:8787` (for example Cloudfl
 run the install again (until then, invites carry this machine's own address, which teammates
 can't use). Then invite each teammate with the admin command's `invite <member ID>`:
 it prints a message with their install command to send them. Your own worker keeps using the
-relay on this machine. See [RELAY.md](RELAY.md) for how the relay works.
+relay on this machine. [HOSTING.md](HOSTING.md) has the tunnel steps and how to check it from
+outside; [RELAY.md](RELAY.md) says how the relay works.
 
 ## Installing with a coding agent
 
