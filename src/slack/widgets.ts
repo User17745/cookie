@@ -30,6 +30,9 @@ export const WIDGET_ACTIONS = [
   "run_stop",
   // A failure message's Retry (src/runs/supervisor.ts): the same as replying `retry`, for that turn only.
   "run_retry",
+  // A new team skills release's Install update (src/worker/skills-update.ts; protocol revision 5,
+  // see REVISION.skillsButton). Ref `skills:<version>`: only that version is installed.
+  "skills_install",
   "dismiss",
 ] as const;
 export type WidgetAction = (typeof WIDGET_ACTIONS)[number];

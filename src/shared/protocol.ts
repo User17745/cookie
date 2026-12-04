@@ -138,7 +138,7 @@ export interface RelayFeatures {
  * peer may speak and still work with this code. Bump `speaks` when a message is added or changed;
  * raise `accepts` only when support for older peers is dropped.
  */
-export const PROTOCOL = { speaks: 4, accepts: 1 } as const;
+export const PROTOCOL = { speaks: 5, accepts: 1 } as const;
 
 /**
  * What each revision added, for a worker deciding what an older relay can take:
@@ -146,8 +146,10 @@ export const PROTOCOL = { speaks: 4, accepts: 1 } as const;
  * 3: the `gh_answer` widget action, the ✍️ Answer form for a GitHub `/cook` turn's questions.
  * 4: the `runs` message: a worker reports its requests' state (for the admin page, and so the relay
  *    can mark a status line on hold when the worker goes offline). An older relay ignores it.
+ * 5: the `skills_install` widget action, the Install update button on a new team skills release.
+ *    On an older relay (which would refuse the post) the DM says which command installs it instead.
  */
-export const REVISION = { retryButton: 2, answerForm: 3, runReports: 4 } as const;
+export const REVISION = { retryButton: 2, answerForm: 3, runReports: 4, skillsButton: 5 } as const;
 
 /** The header a worker sends its `speaks` revision in when it connects. */
 export const PROTOCOL_HEADER = "x-relay-protocol";
