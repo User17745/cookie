@@ -38,8 +38,21 @@ import { JiraCli, jiraProfiles } from "./jira/cli.ts";
 import { JiraSites, migrateOldJobs } from "./jira/sites.ts";
 import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
 import { otherWork, plainHome } from "./worker/home.ts";
-import { SKILLS_CHECK_MS, checkSkillsUpdate, skillsAutoUpdateOn } from "./worker/skills-update.ts";
+import { SKILLS_CHECK_MS, SkillsUpdater, skillsAutoUpdateOn } from "./worker/skills-update.ts";
 import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
+import {
+  clearPairing,
+  clearRefusal,
+  formatWait,
+  markPairing,
+  pairCodeEndsRun,
+  refusalExit,
+  refusedFix,
+  waitOutPairing,
+  waitOutRefusal,
+} from "./worker/refusal.ts";
+import { VERSION } from "./version.ts";
+import { rememberSecret } from "./shared/secrets.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 loadSettings(process.env.WORKER_ENV_FILE || path.join(workerHome(), ".env"), path.join(root, ".env"));
@@ -117,7 +130,12 @@ function buildWorker(
   const store = new Store(cfg.dbPath);
   const gh = new GhCli(ghBin, undefined, cfg.github.account, githubApp(cfg), (msg, err) => log(msg, err));
   const prState = prStateVia(gh);
-  const slack = new SlackAdapter(transport, { signatureEmoji: cfg.signatureEmoji, reactionDelayMs: () => reactionDelayMs() });
+  const slack = new SlackAdapter(transport, {
+    signatureEmoji: cfg.signatureEmoji,
+    reactionDelayMs: () => reactionDelayMs(),
+    // Remembered so "my last reply" in a thread is found by what this worker posted (Worker.#handle).
+    onPosted: (channel, ts) => store.recordOwnPost(channel, ts),
+  });
   // Reads T3's activity log (read-only token next to the relay key) to show when a long thread is compacting.
   const activity = new T3Activity({ t3Bin: cfg.t3Bin, tokenFile: path.join(path.dirname(cfg.keyFile), "t3-read.json") });
   // GitHub support (docs/GITHUB.md): its own tables in the same database, polled on its own timer.
@@ -241,21 +259,33 @@ function startJira(jira: JiraSites | null, cfg: Config): void {
 }
 
 /**
- * Once a day (and at start), installs a newer release of the team skills when there is one, and DMs the
- * owner which version went in (src/worker/skills-update.ts). SKILLS_AUTO_UPDATE=off turns it off.
+ * Once a day (and at start), looks for a newer release of the team skills and DMs the owner about it
+ * once, with an Install update button when the relay can show it (src/worker/skills-update.ts).
+ * Nothing is installed until they press it. SKILLS_AUTO_UPDATE=off turns the check off; the button
+ * on a DM already sent still works.
  */
-function startSkillsUpdate(slack: SlackAdapter, ownerId: () => string): void {
-  if (!skillsAutoUpdateOn(process.env)) return log("skills auto-update off (SKILLS_AUTO_UPDATE=off)");
-  const notify = async (text: string) => {
-    const dm = await slack.openDm(ownerId());
-    if (dm) await slack.post(dm, null, text);
-  };
-  polls.push(
-    repeat(() => checkSkillsUpdate({ repo: process.env.SKILLS_REPO, notify, log: (m, e) => log(m, e) }), SKILLS_CHECK_MS, {
-      now: true,
-      onError: (err) => log("skills update failed", err),
-    }),
-  );
+function startSkillsUpdate(slack: SlackAdapter, ownerId: () => string, canOfferButton: () => boolean): SkillsUpdater {
+  const skills = new SkillsUpdater({
+    repo: process.env.SKILLS_REPO,
+    stateFile: path.join(workerHome(), "skills-update.json"),
+    canOfferButton,
+    // Re-running the installer installs the latest skills release, keeping SKILLS_REPO and the other
+    // settings (it restarts the worker too). Quoted: a home folder may have a space in it.
+    installCommand: `node "${path.join(root, "scripts", "install.mjs")}"`,
+    post: async (text, o = {}) => {
+      if (o.thread) return void (await slack.post(o.thread.channel, o.thread.ts, text));
+      const dm = await slack.openDm(ownerId());
+      if (!dm) throw new Error("couldn't open the DM");
+      await slack.post(dm, null, text, o.widget ? { widget: o.widget } : {});
+    },
+    log: (m, e) => log(m, e),
+  });
+  if (!skillsAutoUpdateOn(process.env)) {
+    log("skills: daily check for new releases off (SKILLS_AUTO_UPDATE=off)");
+    return skills;
+  }
+  polls.push(repeat(() => skills.check(), SKILLS_CHECK_MS, { now: true, onError: (err) => log("skills update check failed", err) }));
+  return skills;
 }
 
 let shutdownHooks: Array<() => Promise<void> | void> = [];
@@ -270,12 +300,35 @@ function startPolling(supervisor: Supervisor, worker: Worker, ms: number): void 
 
 async function runRelayMode(cfg: Config): Promise<void> {
   const key = loadOrCreateKey(cfg.keyFile);
+  // Masked in anything posted to Jira or GitHub, and refused in uploads (see src/shared/secrets.ts).
+  rememberSecret(key);
+  // The last time the relay refused this worker (src/worker/refusal.ts). The service restarts a
+  // refused worker within a minute, so a run started soon after waits before connecting again.
+  const refusedFile = path.join(path.dirname(cfg.keyFile), "refused.json");
+  // `--pair` running on this machine (src/worker/refusal.ts): a service start waits for it, so it
+  // doesn't connect with the same key and take the pairing over.
+  const pairingFile = path.join(path.dirname(cfg.keyFile), "pairing.json");
+  if (pairOnly) {
+    markPairing(pairingFile);
+    // However --pair ends (paired, failed, Ctrl-C), the service stops waiting for it.
+    process.on("exit", () => clearPairing(pairingFile));
+  } else {
+    await waitOutRefusal(refusedFile, VERSION, (w) =>
+      log(
+        `waiting ${formatWait(w.ms)} before connecting: the relay refused this worker ${formatWait(Date.now() - w.refusal.at)} ago (${w.refusal.reason}).${refusedFix(w.refusal.pairAgain, w.refusal.replaced)}`,
+      ),
+    );
+    await waitOutPairing(pairingFile, () => log("waiting before connecting: `--pair` is running on this machine"));
+  }
   const jiraOn = pairOnly ? { profiles: [], found: [] } : await watchedJiraProfiles(cfg);
   let identity = { botUserId: "", ownerId: "" };
   let parts: ReturnType<typeof buildWorker> | null = null;
   let started = false;
   let widgetsOn = false;
   let relayProtocol = 1;
+  /** When this run first got a hello (service runs); undefined until then. */
+  let connectedAt: number | undefined;
+  let skills: SkillsUpdater | null = null;
   /** The run reports last sent, so an unchanged set isn't sent again. Cleared on each hello. */
   let reported = "";
   const reportRuns = () => {
@@ -285,29 +338,64 @@ async function runRelayMode(cfg: Config): Promise<void> {
     if (json !== reported && client.report(runs)) reported = json;
   };
 
+  /**
+   * The relay won't take this worker. Says why and what to do, then stops like any shutdown. A
+   * service run also saves the refusal and exits with REFUSED_EXIT_CODE, so the service starts it
+   * again and that run waits first; `--pair` exits with 1 and saves nothing.
+   */
+  const refused = (why: string, pairAgain: boolean, replaced = false, codeOffered = false) => {
+    if (stopping) return;
+    const { code, line } = refusalExit({ file: refusedFile, why, pairAgain, replaced, codeOffered, pairOnly, version: VERSION, connectedAt });
+    console.error(`${brand.tag} ${line}`);
+    // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
+    // (saved) before the process ends.
+    void shutdown("relay closed the connection", code);
+  };
+
   const client = new RelayClient({
     url: cfg.relayUrl!,
     key,
     // The installer passes the token from an invite DM (--invite) for `--pair` only; it isn't saved.
     invite: pairOnly ? process.env.WORKER_INVITE?.trim() || undefined : undefined,
+    // The owner's Slack id, saved next to the key at the first hello: a later hello naming someone
+    // else is refused. Pairing on purpose (`--pair`) replaces it.
+    ownerFile: path.join(path.dirname(cfg.keyFile), "owner"),
+    repinOwner: pairOnly,
     onPairCode: (code, expiresAt, botHandle) => {
+      // A service run whose key was unpaired or revoked: a code in its log helps nobody, and waiting
+      // for it would keep asking the relay for new ones. Pairing on purpose is `--pair`.
+      if (pairCodeEndsRun(refusedFile, pairOnly)) {
+        client.stop();
+        return refused("this machine isn't paired any more (the relay offered a new pairing code)", true, false, true);
+      }
+      // Each new code keeps the marker fresh, so a long --pair isn't mistaken for a dead one.
+      if (pairOnly) markPairing(pairingFile);
       const mins = Math.max(1, Math.round((expiresAt - Date.now()) / 60_000));
       // The relay knows the app's real handle; BOT_HANDLE here still wins.
       if (botHandle && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = botHandle;
       console.log(`\nDM @${brand.handle}: pair ${code}\n(the code works once and expires in ${mins} min)\n`);
     },
+    // `--pair` ends when its code does (expired, or Cancel pressed): the installer says pairing
+    // failed, rather than this run showing a new code that anyone could confirm.
+    ...(pairOnly ? { onCodeEnded: (why: string) => refused(`the relay ended the pairing (${why})`, true) } : {}),
     onHello: async (hello) => {
       identity = { botUserId: hello.botUserId, ownerId: hello.owner.id };
       // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).
       if (hello.botHandle && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = hello.botHandle;
       log(`paired with ${hello.owner.name} (${hello.owner.id})`);
       if (pairOnly) {
+        // Paired again: an earlier refusal no longer applies, so the service connects at once.
+        clearRefusal(refusedFile);
         client.stop();
         process.exit(0);
       }
+      // When this run first connected: a refusal long after it doesn't count as in a row (refusal.ts).
+      connectedAt ??= Date.now();
       // Every hello, not only the first: the relay may have been updated while the worker ran.
       relayProtocol = hello.protocol;
       reported = "";
+      // This bot's posts are known as its own from the start, not only once it has posted (revision 6).
+      parts?.slack.knowOwnBot(hello.botId);
       if (started) {
         // The relay may have put a status line on hold while this worker was away: write them again.
         parts?.store.forgetStatusText();
@@ -318,23 +406,32 @@ async function runRelayMode(cfg: Config): Promise<void> {
       if (relayProtocol < PROTOCOL.speaks)
         log(`the relay speaks protocol ${relayProtocol} (this worker ${PROTOCOL.speaks}): newer buttons are left off until it's updated`);
       parts = buildWorker(cfg, client, () => identity, jiraOn, !!hello.features.secretForm, widgetsOn, relayProtocol);
+      parts.slack.knowOwnBot(hello.botId);
       await parts.supervisor.recover();
       startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
       startJira(parts.jira, cfg);
-      startSkillsUpdate(parts.slack, () => identity.ownerId);
+      // A getter: the relay may be updated (a newer protocol) while this worker runs.
+      skills = startSkillsUpdate(
+        parts.slack,
+        () => identity.ownerId,
+        () => widgetsOn && relayProtocol >= REVISION.skillsButton,
+      );
       parts.store.forgetStatusText();
       polls.push(repeat(reportRuns, cfg.pollIntervalMs, { now: true, onError: (err) => log("reporting runs to the relay failed", err) }));
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
     },
     onSecret: async (secret, keys) => (parts ? parts.worker.receiveSecret(secret, keys) : false),
-    // Buttons: GitHub's (the PR card and pings) and Jira's; the Home tab is Jira's.
+    // Buttons: a request's Stop and Retry, the team skills' Install update, GitHub's (the PR card and
+    // pings) and Jira's; the Home tab is Jira's.
     onAction: (event) =>
       void (event.action === "run_stop" || event.action === "run_retry"
         ? parts?.worker.onTurnButton(event)
-        : GithubWatcher.handles(event.action)
-          ? parts?.github?.onAction(event)
-          : parts?.jira?.onAction(event)),
+        : event.action === "skills_install"
+          ? skills?.install(event.ref, event.channel && event.ts ? { channel: event.channel, ts: event.ts } : undefined)
+          : GithubWatcher.handles(event.action)
+            ? parts?.github?.onAction(event)
+            : parts?.jira?.onAction(event)),
     onHomeOpened: () =>
       void (parts?.jira
         ? parts.jira.homeOpened()
@@ -345,12 +442,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       // Acknowledged once saved, so a crash while picking it up doesn't lose it (the relay resends).
       return parts.worker.handle(req, saved);
     },
-    onFatal: (why, pairAgain) => {
-      console.error(`${brand.tag} stopping: ${why}.${pairAgain ? " Run `node src/index.ts --pair` to pair again." : ""}`);
-      // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
-      // (saved) before the process ends.
-      void shutdown("relay closed the connection", pairOnly ? 1 : 0);
-    },
+    onFatal: refused,
     log: (m) => log(m),
   });
   client.start();
@@ -375,16 +467,21 @@ async function runStandalone(cfg: Config): Promise<void> {
   if (auth.user && !process.env.BOT_HANDLE) process.env.BOT_HANDLE = auth.user;
   // Buttons, forms and the Home tab come from the relay; a standalone worker uses typed replies.
   const { store, slack, supervisor, worker, github, jira } = buildWorker(cfg, transport, () => identity, await watchedJiraProfiles(cfg));
+  // Its posts under the custom name can come back with only a bot_id: known as its own from the start.
+  slack.knowOwnBot(auth.bot_id);
 
-  // Channels where the owner is the only human count as DMs (re-checked every 10 minutes).
+  // Channels where the owner is the only human count as DMs. "Solo" is re-checked after a minute,
+  // "not solo" after 10, and a join or leave clears it at once (as the relay does).
   const solo = new Map<string, { value: boolean; at: number }>();
   const isSolo = async (channel: string) => {
     const hit = solo.get(channel);
-    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.value;
+    if (hit && Date.now() - hit.at < (hit.value ? 60_000 : 10 * 60_000)) return hit.value;
     const value = (await slack.humanMemberCount(channel)) === 1;
     solo.set(channel, { value, at: Date.now() });
     return value;
   };
+  app.event("member_joined_channel", async ({ event }) => void solo.delete(event.channel));
+  app.event("member_left_channel", async ({ event }) => void solo.delete(event.channel));
   let n = 0;
   const batcher = new Batcher(cfg.burstQuietMs, (_owner, trigger, messages) => void worker.handle({ id: `local-${++n}`, trigger, messages }));
 
@@ -393,6 +490,8 @@ async function runStandalone(cfg: Config): Promise<void> {
     // Slack can deliver one event twice (a retry, a reconnect); a repeat is dropped.
     if (!events.first((body as { event_id?: string }).event_id)) return;
     const raw = event as unknown as Record<string, unknown>;
+    // Apps made before the member_joined_channel subscription still get join and leave messages.
+    if (/^(channel|group)_(join|leave)$/.test(String(raw.subtype))) solo.delete(String(raw.channel));
     // A tag added by editing counts as sent now (see the relay for the same rule).
     const edited = mentionAddedByEdit(raw, identity.botUserId);
     const m = edited ?? pickMessage(raw);
@@ -411,7 +510,12 @@ async function runStandalone(cfg: Config): Promise<void> {
   startPolling(supervisor, worker, cfg.pollIntervalMs);
   startGithub(cfg, github);
   startJira(jira, cfg);
-  startSkillsUpdate(slack, () => identity.ownerId);
+  // No buttons standalone: the DM names the command that installs the update.
+  startSkillsUpdate(
+    slack,
+    () => identity.ownerId,
+    () => false,
+  );
   log(`${brand.name} is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
   shutdownHooks.push(async () => {
     batcher.flushAll();

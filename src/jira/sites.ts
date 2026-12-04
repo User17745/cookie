@@ -49,8 +49,9 @@ export class JiraSites {
     };
   }
 
-  async slackCommand(row: RequestRow, text: string): Promise<"done" | "refused" | false> {
-    return (await this.#of(row)?.slackCommand(row, text)) ?? false;
+  /** `linked`: what the owner linked or forwarded with it, passed on for the agent (see JiraBridge.slackCommand). */
+  async slackCommand(row: RequestRow, text: string, linked: readonly string[] = []): Promise<"done" | "refused" | false> {
+    return (await this.#of(row)?.slackCommand(row, text, linked)) ?? false;
   }
 
   async fromSlack(row: RequestRow, requester: Requester, texts: string[]): Promise<((ctx: PromptContext) => string) | "held" | undefined> {
@@ -60,14 +61,15 @@ export class JiraSites {
   /**
    * `take BUG-123` / `test BUG-123` in Slack: handled by the one profile that has the project. With
    * none it's an ordinary request; with several it asks rather than guess which site was meant.
+   * `linked`: what the owner linked or forwarded with it, for the agent only (see JiraBridge.startFromSlack).
    */
-  async startFromSlack(text: string, origin: { channel: string; threadTs: string }): Promise<boolean> {
+  async startFromSlack(text: string, origin: { channel: string; threadTs: string }, linked: string[] = []): Promise<boolean> {
     const m = takeCommand(text);
     if (!m) return false;
     const project = m[2]!.split("-")[0]!;
     const owners: JiraBridge[] = [];
     for (const b of this.bridges) if (await b.watches(project)) owners.push(b);
-    if (owners.length === 1) return owners[0]!.startFromSlack(text, origin);
+    if (owners.length === 1) return owners[0]!.startFromSlack(text, origin, linked);
     if (!owners.length) return false;
     await this.#d.slack.post(
       origin.channel,
@@ -82,6 +84,8 @@ export class JiraSites {
 
   /** A button, menu or form: the job's own profile; a pasted-link prompt goes to the profile that asked for them. */
   async onAction(ev: WidgetEvent): Promise<void> {
+    // Start anyway goes to the profile that held the job back; a link prompt's button to the first.
+    if (ev.action === "jira_take" && ev.ref.startsWith("anyway:")) return this.bridges.find((b) => b.ownsAnyway(ev.ref))?.onAction(ev);
     if (ev.action === "jira_take") return this.bridges[0]?.onAction(ev);
     const row = this.#d.store.get(ev.ref.split(":")[0]!);
     if (row) return this.#of(row)?.onAction(ev);

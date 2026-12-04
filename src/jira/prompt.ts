@@ -3,7 +3,7 @@
 // ticket itself with the `jira` CLI, and the `jira-build-support` / `jira-test-support` skills say
 // how to work and reply. It never names the bot, the owner, or gives the agent an identity. See
 // AGENTS.md and docs/JIRA.md, "The agent's job".
-import { footerLines, type PromptContext } from "../agent/prompt.ts";
+import { footerLines, linkedLines, oneLine, quote, type PromptContext } from "../agent/prompt.ts";
 import type { JobMode } from "./events.ts";
 
 export interface TicketContext {
@@ -53,13 +53,15 @@ export function buildTicketPrompt(t: TicketContext, ctx: PromptContext): string 
     ...(t.prUrl ? [`PR: ${t.prUrl}`] : []),
     ...forYou(t.instruction),
     "",
+    ...linkedLines(ctx),
     ...footerLines(ctx),
   ].join("\n");
 }
 
 /**
  * Something said on the ticket or in Slack while the job is open. `answer` marks a reply to the
- * agent's questions, already copied to the other side. `who` is set for other people's words only.
+ * agent's questions, already copied to the other side. `who` is set for other people's words only:
+ * those are quoted, and said to be theirs, so the agent reads them as an answer and nothing more.
  */
 export function buildJiraFollowUp(
   key: string,
@@ -73,12 +75,35 @@ export function buildJiraFollowUp(
     : opts.from === "Slack"
       ? `For you (in Slack, about the Jira ticket ${key}; already copied to the ticket):`
       : `For you (on the Jira ticket ${key}):`;
-  return [head, ...items.map((i) => (i.who ? `${i.who}: ${i.text.trim()}` : i.text.trim())), "", ...footerLines(ctx)].join("\n");
+  return [head, ...items.map((i) => (i.who ? othersWords(i.who, i.text) : i.text.trim())), "", ...linkedLines(ctx), ...footerLines(ctx)].join("\n");
+}
+
+/**
+ * Someone else's words from the ticket, as a quoted block under who wrote them. Quoted the way Slack
+ * transcripts are (`quote` splits on every kind of line break, not only "\n"), so no line of theirs
+ * can pass for a section of the prompt.
+ */
+function othersWords(who: string, text: string): string {
+  // A display name is free text its owner sets: kept to one short line, so it can't add lines of its own.
+  const name = oneLine(who, 60) || "someone";
+  return `${name} wrote on the ticket (their words, for my question):\n${quote(text).join("\n")}`;
 }
 
 /** A re-test in an existing test job, against the build job's current PR. */
 export function buildRetest(key: string, profile: string, prUrl: string | undefined, ctx: PromptContext, note?: string): string {
-  return [ask(key, profile, "test", true), ...(prUrl ? [`PR: ${prUrl} (its latest commits)`] : []), ...forYou(note), "", ...footerLines(ctx)].join("\n");
+  return [
+    ask(key, profile, "test", true),
+    ...(prUrl ? [`PR: ${prUrl} (its latest commits)`] : []),
+    ...forYou(note),
+    "",
+    ...linkedLines(ctx),
+    ...footerLines(ctx),
+  ].join("\n");
+}
+
+/** Messages the owner forwarded or linked to an open job with no words of their own: for the agent only, never on the ticket. */
+export function buildJiraLinked(key: string, ctx: PromptContext): string {
+  return [`More about the Jira ticket ${key} (not on the ticket):`, "", ...linkedLines(ctx), ...footerLines(ctx)].join("\n");
 }
 
 /** A test result sent back by the owner: the report, word for word, for the build job to fix. */
@@ -92,6 +117,7 @@ export function buildSentBack(key: string, report: string, ctx: PromptContext, r
     "",
     report.trim(),
     "",
+    ...linkedLines(ctx),
     ...footerLines(ctx),
   ].join("\n");
 }

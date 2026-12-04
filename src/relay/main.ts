@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,10 @@ import { logRateLimits } from "../slack/transport.ts";
 import { expandHome, loadSettings } from "../config.ts";
 import { brand, relayHome } from "../brand.ts";
 import { adminServer } from "./admin.ts";
+import { splitCalls } from "./quota.ts";
+import { backupNow, backupSettings, listBackups, scheduleBackups } from "./backup.ts";
+import { SlackConnections } from "./connections.ts";
+import { VERSION, gitCommit } from "../version.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 // The relay's .env wins over the shell, so Slack tokens some other tool left there can't pick the app.
@@ -20,6 +25,7 @@ const env = process.env;
 const USER = /^[UW][A-Z0-9]{6,}$/;
 // Kept out of the worker's home (brand.ts) so uninstalling a worker on the same machine keeps every pairing.
 const dbPath = path.resolve(expandHome(env.RELAY_DB?.trim() || path.join(relayHome(), "relay.db")));
+const backups = backupSettings(env, relayHome());
 
 function need(key: string): string {
   const v = env[key]?.trim();
@@ -64,12 +70,26 @@ function inviteSettings(): { scriptBase: string; relayUrl: string; skills?: stri
   return { scriptBase: env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE, relayUrl, skills };
 }
 
+/** RELAY_ALLOW_EXTERNAL=on: take requests in channels shared with other organisations (off by default). */
+function allowExternal(): boolean {
+  return /^(on|true|1|yes)$/i.test(env.RELAY_ALLOW_EXTERNAL?.trim() ?? "");
+}
+
 async function start(): Promise<void> {
   const startedAt = Date.now();
+  // What's live, for the log, /ready and the admin page: read once, never per request.
+  const commit = gitCommit(root);
   const adminId = need("RELAY_ADMIN_SLACK_ID");
   const invite = inviteSettings();
   const app = new bolt.App({ token: need("SLACK_BOT_TOKEN"), appToken: need("SLACK_APP_TOKEN"), socketMode: true, logLevel: bolt.LogLevel.INFO });
-  logRateLimits(app.client, (m) => log(m));
+  // Two clients over the same token: Bolt's (posts, edits, reactions, uploads, forms) and one for
+  // reads (src/relay/quota.ts). On a 429 a client pauses all its calls, so someone's agent paging a
+  // long channel no longer holds up everyone's replies. Keep the log level at INFO or above.
+  const clients = { posts: app.client, reads: new bolt.webApi.WebClient(need("SLACK_BOT_TOKEN"), { logLevel: bolt.LogLevel.INFO }) };
+  // The relay is made below (it needs auth.test's answer); 429s before then are only logged.
+  let relay: Relay | undefined;
+  for (const scope of ["posts", "reads"] as const)
+    logRateLimits(clients[scope], (m) => log(m), Date.now, { scope, onLimit: (method, sec) => relay?.rateLimited(scope, method, sec) });
   const auth = await app.client.auth.test();
   // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).
   if (auth.user && !env.BOT_HANDLE) env.BOT_HANDLE = auth.user;
@@ -78,14 +98,28 @@ async function start(): Promise<void> {
   // The Socket Mode connection's state, for /ready. Bolt keeps the client on its receiver; if a
   // Bolt update moves it, /ready falls back to "connected once app.start() returned".
   let slackUp = false;
-  const socket = (app as unknown as { receiver?: { client?: { on?: (e: string, f: () => void) => void } } }).receiver?.client;
+  const socket = (app as unknown as { receiver?: { client?: { on?: (e: string, f: (data?: unknown) => void) => void } } }).receiver?.client;
   socket?.on?.("connected", () => (slackUp = true));
   for (const e of ["disconnected", "reconnecting"]) socket?.on?.(e, () => (slackUp = false));
-  const relay = new Relay({
+  // A second relay on the same Slack app: Slack's hello frame says how many connections the app
+  // has. Listening before app.start(), so the first hello (the one that matters after a move) is seen.
+  const connections = new SlackConnections({
+    log,
+    warningText: relayLines.extraConnections,
+    tellAdmin: (n) => app.client.chat.postMessage({ channel: adminId, text: relayLines.extraConnectionsDm(n) }),
+  });
+  socket?.on?.("ws_message", (data) => connections.onFrame(data));
+  if (!socket?.on) log("can't watch Slack's connection count with this Bolt version: a second relay on the app won't be spotted");
+  relay = new Relay({
     log,
     slackConnected: () => slackUp,
+    slackConnections: () => connections.status(),
+    build: { version: VERSION, commit },
     db,
     botUserId: auth.user_id ?? "",
+    botId: auth.bot_id ?? undefined,
+    teamId: auth.team_id ?? undefined,
+    allowExternal: allowExternal(),
     adminId,
     quietMs: Number(env.BURST_QUIET_MS) || 15_000,
     guideUrl: env.RELAY_GUIDE_URL?.trim() || "https://github.com/User17745/cookie/blob/main/docs/INSTALL.md",
@@ -94,7 +128,7 @@ async function start(): Promise<void> {
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
     signatureEmoji: env.BOT_EMOJI?.trim().replace(/^:|:$/g, "") || "cookie",
     slack: {
-      call: (method, args) => app.client.apiCall(method, args),
+      call: splitCalls(clients),
       upload: async ({ thread_ts, ...rest }) => {
         // Slack's types want thread_ts present only when posting into a thread.
         await app.client.files.uploadV2(thread_ts ? { ...rest, thread_ts } : rest);
@@ -103,6 +137,9 @@ async function start(): Promise<void> {
     },
   });
   app.event("message", async ({ event, body }) => relay.onSlackMessage(event as unknown as Record<string, unknown>, (body as { event_id?: string }).event_id));
+  // A join or leave changes whether a channel is solo (where untagged messages count as requests).
+  app.event("member_joined_channel", async ({ event }) => relay.onMembershipChange(event.channel));
+  app.event("member_left_channel", async ({ event }) => relay.onMembershipChange(event.channel));
   // Yes / No on a follow-up ask. Always acknowledged, so Slack never shows an error on the button.
   app.action(new RegExp(`^(${FOLLOW_UP_ACTIONS.yes}|${FOLLOW_UP_ACTIONS.no})$`), async ({ ack, action, body, respond }) => {
     await ack();
@@ -186,7 +223,10 @@ async function start(): Promise<void> {
   });
   await app.start();
   if (!socket?.on) slackUp = true;
-  log(`up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
+  log(`v${VERSION}${commit ? ` (${commit})` : ""} up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
+  // A copy of relay.db once a day (RELAY_BACKUP=off turns it off; `pnpm relay backup` still works).
+  const stopBackups = backups.daily ? scheduleBackups({ db, dir: backups.dir, keep: backups.keep, log }) : () => {};
+  if (!backups.daily) log("daily database backup is off (RELAY_BACKUP=off)");
 
   // The admin page, on its own port on this machine only (never behind the tunnel).
   const adminPort = env.RELAY_ADMIN_PORT?.trim() ? Number(env.RELAY_ADMIN_PORT) : 8788;
@@ -225,6 +265,7 @@ async function start(): Promise<void> {
   const stop = async (signal: string) => {
     console.log(`[relay] ${signal}: stopping`);
     // Sends batches still being collected before anything closes (sending needs Slack and the db).
+    stopBackups();
     await relay.stop();
     server.close();
     admin?.close();
@@ -255,8 +296,37 @@ function settings(port: number, adminPort: number, adminId: string): Array<{ key
     { key: "BOT_ICON_URL", value: opt("BOT_ICON_URL", "none") },
     { key: "BOT_EMOJI", value: opt("BOT_EMOJI", "cookie") },
     { key: "BURST_QUIET_MS", value: opt("BURST_QUIET_MS", "15000") },
+    { key: "RELAY_ALLOW_EXTERNAL", value: allowExternal() ? "on" : "off (default)" },
+    { key: "RELAY_BACKUP", value: backups.daily ? "daily" : "off" },
+    { key: "RELAY_BACKUP_DIR", value: backups.dir },
+    { key: "RELAY_BACKUP_KEEP", value: String(backups.keep) },
     { key: "Follow-up ask, private-value form, buttons", value: "on (set in relay.ts)" },
   ];
+}
+
+/**
+ * `pnpm relay backup`: one copy of relay.db into the backup folder now, safe while the relay runs.
+ * Refuses when there's no database yet, rather than creating an empty one to back up.
+ */
+function backup(): void {
+  if (!existsSync(dbPath)) {
+    console.error(`There's no relay database at ${dbPath} to back up. Set RELAY_DB (or RELAY_ENV_FILE) to the relay's own.`);
+    process.exitCode = 1;
+    return;
+  }
+  const db = new RelayDb(dbPath);
+  try {
+    const { file, removed } = backupNow({ db, dir: backups.dir, keep: backups.keep, now: Date.now() });
+    console.log(`Backed up ${dbPath} to ${file}`);
+    console.log(
+      `${listBackups(backups.dir).length} kept in ${backups.dir} (the newest ${backups.keep})${removed.length ? `; removed ${removed.length} older` : ""}.`,
+    );
+  } catch (err) {
+    console.error(`Couldn't back up ${dbPath} to ${backups.dir}: ${(err as Error).message}`);
+    process.exitCode = 1;
+  } finally {
+    db.close();
+  }
 }
 
 function admin(cmd: string, args: string[]): void {
@@ -302,15 +372,16 @@ function admin(cmd: string, args: string[]): void {
     }
     if (cmd === "allow") {
       db.allow(user, "admin");
-      console.log(`${user} can now pair a worker. They run the installer, then DM @${brand.handle} the code it shows.`);
+      console.log(`${user} can now pair a worker. They run the installer, DM @${brand.handle} the code it shows, then press Confirm on the bot's reply.`);
       console.log(`To skip the code, send them an invite instead: pnpm relay invite ${user} (or Allow on the admin page, which DMs it).`);
     } else if (cmd === "invite") {
       // The command line can't DM (the running relay holds the Slack connection): print the message to send.
       db.allow(user, "admin");
-      const { token } = db.createInvite(user);
+      const { token } = db.createInvite(user, "admin");
       db.audit("invite", user, "admin");
-      console.log(`${user} is allowed. Send them this in a DM (it works once, for 7 days):\n`);
-      console.log(relayLines.invite({ token, ...inviteSettings(), days: Math.round(INVITE_TTL_MS / 86_400_000) }));
+      const hours = Math.round(INVITE_TTL_MS / 3_600_000);
+      console.log(`${user} is allowed. Send them this in a DM (it works once, for ${hours} hours):\n`);
+      console.log(relayLines.invite({ token, ...inviteSettings(), hours }));
     } else {
       db.revoke(user, "admin");
       console.log(`${user} removed. A running relay disconnects their worker on its next message.`);
@@ -326,9 +397,11 @@ if (cmd === "start") {
     console.error("[relay] failed to start", err);
     process.exit(1);
   });
+} else if (cmd === "backup") {
+  backup();
 } else if (["allow", "invite", "revoke", "list", "audit", "pause", "resume"].includes(cmd ?? "")) {
   admin(cmd!, process.argv.slice(3));
 } else {
-  console.log("Usage: pnpm relay start | allow <U…> | invite <U…> | revoke <U…> | list | audit [n] | pause <C…|all> [reason] | resume <C…|all>");
+  console.log("Usage: pnpm relay start | allow <U…> | invite <U…> | revoke <U…> | list | audit [n] | pause <C…|all> [reason] | resume <C…|all> | backup");
   process.exitCode = cmd ? 1 : 0;
 }

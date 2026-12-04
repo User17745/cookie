@@ -25,6 +25,9 @@ export interface JiraComment {
   id: string;
   author?: JiraUser;
   created: string;
+  /** Who last edited it, and when: Jira gives the author and `created` for a comment never edited. */
+  updateAuthor?: JiraUser;
+  updated?: string;
   body: unknown;
   /** Set when the comment is restricted to a group or role: its text is never copied out. */
   restricted?: boolean;
@@ -181,7 +184,15 @@ export class JiraCli implements JiraPort {
       `maxResults=${max}`,
     ]);
     return ((res?.comments ?? []) as any[])
-      .map((c) => ({ id: String(c.id), author: user(c.author), created: String(c.created), body: c.body, ...(c.visibility ? { restricted: true } : {}) }))
+      .map((c) => ({
+        id: String(c.id),
+        author: user(c.author),
+        created: String(c.created),
+        ...(c.updateAuthor ? { updateAuthor: user(c.updateAuthor) } : {}),
+        ...(c.updated ? { updated: String(c.updated) } : {}),
+        body: c.body,
+        ...(c.visibility ? { restricted: true } : {}),
+      }))
       .reverse();
   }
 

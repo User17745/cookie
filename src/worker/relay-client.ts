@@ -10,6 +10,7 @@ import WebSocket from "ws";
 import type { SlackTransport } from "../slack/transport.ts";
 import { VERSION } from "../version.ts";
 import {
+  BOT_ID,
   CLOSE,
   peerRevision,
   PROTOCOL,
@@ -25,6 +26,8 @@ import {
 import { generateSealKeys, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { brand } from "../brand.ts";
+import { logSafe } from "../shared/safe-path.ts";
+import { holdsOwnSecret, maskSecrets } from "../shared/secrets.ts";
 
 const CALL_TIMEOUT_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -34,6 +37,10 @@ const DEAD_AFTER_MS = 75_000;
 /** A connect that hasn't completed by then (e.g. a proxy that accepts and never answers) is
  * given up: the socket errors and closes, and the usual backoff retries it. */
 const HANDSHAKE_TIMEOUT_MS = 30_000;
+/** How many times an upload refused for the owner's call budget (429) is tried in all. */
+const UPLOAD_TRIES = 3;
+/** The longest wait between those tries, whatever the relay asks for. */
+const MAX_UPLOAD_WAIT_MS = 30_000;
 /** Request ids remembered, so one resent after a reconnect isn't handled twice. */
 const SEEN_IDS = 500;
 
@@ -54,12 +61,45 @@ export function loadOrCreateKey(file: string): string {
   return key;
 }
 
+/** A Slack user id (U… or, on Enterprise Grid, W…), as the relay's hello names the owner. Takes every id the relay's allow-list takes. */
+const SLACK_USER_ID = /^[UW][A-Z0-9]+$/;
+
+/** The owner's Slack id this machine was paired to, or null when none is saved yet (or it's unreadable). */
+export function readOwnerPin(file: string): string | null {
+  try {
+    const id = readFileSync(file, "utf8").trim();
+    return SLACK_USER_ID.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Saves the owner's Slack id next to the key, readable only by this user. */
+export function writeOwnerPin(file: string, ownerId: string): void {
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, `${ownerId}\n`, { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    // Windows has no Unix modes; the file sits in the user's own profile folder.
+  }
+}
+
 /** The relay's WebSocket and HTTP addresses from RELAY_URL (https://…, http://…, wss://… or ws://…). */
 export function relayAddresses(url: string): { ws: string; http: string } {
   const u = new URL(url);
   const secure = u.protocol === "https:" || u.protocol === "wss:";
   const host = u.host;
   return { ws: `${secure ? "wss" : "ws"}://${host}/worker`, http: `${secure ? "https" : "http"}://${host}` };
+}
+
+/**
+ * How long to wait before trying an upload again after a 429, from its Retry-After header (seconds):
+ * what it asks for, at most MAX_UPLOAD_WAIT_MS, and 1 s when it's missing or not a number.
+ */
+export function uploadWaitMs(retryAfter: string | null): number {
+  const asked = Number(retryAfter ?? Number.NaN);
+  return Math.min(MAX_UPLOAD_WAIT_MS, (Number.isFinite(asked) && asked >= 0 ? asked : 1) * 1000);
 }
 
 /** Wait before the nth reconnect: 1 s doubling to 30 s, with up to 30% jitter. */
@@ -73,12 +113,36 @@ export interface RelayClientOptions {
   key: string;
   /** An invite token from the admin's invite DM: an unpaired key pairs with it, with no code. */
   invite?: string;
-  /** `protocol`: the relay's revision (1 for relays from before revisions). */
-  onHello: (hello: { botUserId: string; botHandle?: string; owner: { id: string; name: string }; features: RelayFeatures; protocol: number }) => void;
+  /**
+   * Where this machine keeps its owner's Slack id (next to the key). The first hello saves it; a
+   * later hello naming someone else is refused, so a relay can't hand this machine to another
+   * person. Left out: no pin (tests).
+   */
+  ownerFile?: string;
+  /** Pairing on purpose (`--pair`): the hello's owner replaces the saved one instead of being refused. */
+  repinOwner?: boolean;
+  /**
+   * `protocol`: the relay's revision (1 for relays from before revisions). `botId`: the bot's own
+   * bot ID, from a relay on revision 6 or newer.
+   */
+  onHello: (hello: {
+    botUserId: string;
+    botHandle?: string;
+    botId?: string;
+    owner: { id: string; name: string };
+    features: RelayFeatures;
+    protocol: number;
+  }) => void;
   /** A private value from the owner, sealed to this machine. Resolve true once it's saved. */
   onSecret?: (secret: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys) => Promise<boolean>;
   /** botHandle: the Slack app's bot username, from relays that send it. */
   onPairCode: (code: string, expiresAt: number, botHandle?: string) => void;
+  /**
+   * The relay ended the pairing code it showed (it expired, or the person pressed Cancel: 4001).
+   * Given, the client stops there; left out, it reconnects and the relay offers a new code, as a
+   * service run wants. `--pair` gives it, so it fails instead of showing code after code.
+   */
+  onCodeEnded?: (reason: string) => void;
   /**
    * A request from the owner. It's acknowledged (the relay stops holding it) when the returned
    * promise settles, or earlier when `saved` is called; if nothing is returned, at once.
@@ -89,8 +153,11 @@ export interface RelayClientOptions {
   /** The owner opened the bot's Home tab. */
   onHomeOpened?: () => void;
   /** The relay closed for good (key revoked or unpaired); the worker should stop. */
-  /** The relay won't take this worker. `pairAgain`: pairing again would fix it (false for a version mismatch). */
-  onFatal?: (reason: string, pairAgain: boolean) => void;
+  /**
+   * The relay won't take this worker. `pairAgain`: pairing again would fix it (false for a version
+   * mismatch). `replaced`: another connection with the same key took over (4002).
+   */
+  onFatal?: (reason: string, pairAgain: boolean, replaced?: boolean) => void;
   log?: (msg: string) => void;
   /** For tests: how long without any traffic from the relay before reconnecting. */
   deadAfterMs?: number;
@@ -99,7 +166,8 @@ export interface RelayClientOptions {
 }
 
 export class RelayClient implements SlackTransport {
-  readonly #o: Required<RelayClientOptions>;
+  /** The options with their defaults; `onCodeEnded` stays optional (whether it's given matters). */
+  readonly #o: Required<Omit<RelayClientOptions, "onCodeEnded">> & Pick<RelayClientOptions, "onCodeEnded">;
   readonly #addr: { ws: string; http: string };
   readonly #pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   #ws: WebSocket | null = null;
@@ -124,6 +192,8 @@ export class RelayClient implements SlackTransport {
       onAction: () => {},
       onHomeOpened: () => {},
       invite: "",
+      ownerFile: "",
+      repinOwner: false,
       deadAfterMs: DEAD_AFTER_MS,
       handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
       ...opts,
@@ -204,10 +274,16 @@ export class RelayClient implements SlackTransport {
           code === CLOSE.revoked
             ? "this worker was unpaired or revoked"
             : code === CLOSE.outdated
-              ? `this worker is too old for the relay (${reason.toString() || "protocol too old"}); update it and start it again`
+              ? `this worker is too old for the relay (${reason.toString() || "protocol too old"}); run the install command again to update it`
               : "another worker connected with the same key";
         this.#o.log(`relay closed the connection: ${why}`);
-        this.#o.onFatal(why, code !== CLOSE.outdated);
+        this.#o.onFatal(why, code !== CLOSE.outdated, code === CLOSE.replaced);
+        return;
+      }
+      if (code === CLOSE.unpaired && this.#o.onCodeEnded) {
+        const why = reason.toString() || "pairing code expired or cancelled";
+        this.#o.log(`relay closed the connection: ${why}`);
+        this.#o.onCodeEnded(why);
         return;
       }
       const wait = backoffMs(this.#attempt++);
@@ -231,15 +307,24 @@ export class RelayClient implements SlackTransport {
         // A relay too old for this worker: stop rather than half-work against messages it doesn't know.
         const relaySpeaks = peerRevision(msg.protocol);
         if (relaySpeaks < PROTOCOL.accepts) {
-          const why = `the relay speaks protocol ${relaySpeaks}, and this worker needs ${PROTOCOL.accepts} or newer; ask whoever runs the relay to update it`;
-          this.#o.log(why);
-          this.stop();
-          this.#o.onFatal(why, false);
+          this.#refuse(
+            `the relay speaks protocol ${relaySpeaks}, and this worker needs ${PROTOCOL.accepts} or newer; ask whoever runs the relay to update it`,
+            false,
+          );
           return;
         }
+        if (!this.#ownerAllowed(msg.owner)) return;
         this.#ready = true;
         this.#send({ type: "publicKey", key: this.#keys.publicKey });
-        this.#o.onHello({ botUserId: msg.botUserId, botHandle: msg.botHandle, owner: msg.owner, features: msg.features ?? {}, protocol: relaySpeaks });
+        const botId = typeof msg.botId === "string" && BOT_ID.test(msg.botId) ? msg.botId : undefined;
+        this.#o.onHello({
+          botUserId: msg.botUserId,
+          botHandle: msg.botHandle,
+          ...(botId ? { botId } : {}),
+          owner: msg.owner,
+          features: msg.features ?? {},
+          protocol: relaySpeaks,
+        });
         return;
       }
       case "secret":
@@ -295,6 +380,44 @@ export class RelayClient implements SlackTransport {
     }
   }
 
+  /**
+   * Checks the owner a hello names against the one saved at pairing, and saves it when there's none
+   * yet (the first hello after pairing, or an install from before the pin). A hello naming someone
+   * else, or no valid Slack id, stops the worker: it would otherwise act for that person.
+   */
+  #ownerAllowed(owner: unknown): boolean {
+    const id = owner && typeof owner === "object" ? (owner as { id?: unknown }).id : undefined;
+    if (typeof id !== "string" || !SLACK_USER_ID.test(id)) {
+      return this.#refuse(`the relay's hello named no valid owner (${logSafe(id)}); ask whoever runs the relay to check it`, false);
+    }
+    const file = this.#o.ownerFile;
+    if (!file) return true;
+    const pinned = readOwnerPin(file);
+    if (pinned === id) return true;
+    if (pinned && !this.#o.repinOwner) {
+      return this.#refuse(
+        `the relay says this machine belongs to ${id}, but it was paired to ${pinned} (saved in ${file}); refusing to work for someone else`,
+        true,
+      );
+    }
+    try {
+      writeOwnerPin(file, id);
+      this.#o.log(pinned ? `paired to a new owner: ${id} (was ${pinned})` : `saved this machine's owner (${id}) in ${file}`);
+    } catch (err) {
+      // Not saved: this run still works, and the next hello tries again.
+      this.#o.log(`couldn't save this machine's owner in ${file}: ${(err as Error).message}`);
+    }
+    return true;
+  }
+
+  /** Stops for good and tells the worker why. Returns false, for `return this.#refuse(…)`. */
+  #refuse(why: string, pairAgain: boolean): false {
+    this.#o.log(why);
+    this.stop();
+    this.#o.onFatal(why, pairAgain);
+    return false;
+  }
+
   #send(msg: unknown): boolean {
     if (!this.#ws || this.#ws.readyState !== WebSocket.OPEN) return false;
     this.#ws.send(JSON.stringify(msg));
@@ -306,8 +429,13 @@ export class RelayClient implements SlackTransport {
     return this.#send({ type: "runs", runs });
   }
 
-  /** A Slack call made by the relay on the owner's behalf. Rejects like Slack's client does. */
+  /**
+   * A Slack call made by the relay on the owner's behalf. Rejects like Slack's client does. No text
+   * in it (a post's text and footer, a widget's labels, a private-value ask's label) ever carries
+   * this machine's relay key: the relay can't know it, so it's masked here.
+   */
   call(method: string, args: Record<string, unknown>): Promise<any> {
+    args = this.#withoutKey(args) as Record<string, unknown>;
     return new Promise((resolve, reject) => {
       if (!this.#ready) return reject(Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } }));
       const id = randomUUID();
@@ -324,6 +452,14 @@ export class RelayClient implements SlackTransport {
     });
   }
 
+  /** `value` with this machine's relay key masked in every string, however deep. */
+  #withoutKey(value: unknown): unknown {
+    if (typeof value === "string") return maskSecrets(value, [this.#o.key]);
+    if (Array.isArray(value)) return value.map((v) => this.#withoutKey(v));
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, this.#withoutKey(v)]));
+    return value;
+  }
+
   async download(file: SlackFileRef, dest: string): Promise<boolean> {
     const res = await fetch(`${this.#addr.http}/files/${encodeURIComponent(file.id)}`, {
       headers: { Authorization: `Bearer ${this.#o.key}` },
@@ -334,16 +470,31 @@ export class RelayClient implements SlackTransport {
     return true;
   }
 
+  /**
+   * Uploads files one by one. One the relay refuses for this owner's call budget (429) is tried
+   * again after the wait it asks for, a few times; then it fails as Slack's rate limit does.
+   */
   async upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void> {
     for (const f of files) {
-      const q = new URLSearchParams({ channel, thread_ts: threadTs, filename: path.basename(f.path), title: f.title });
-      const res = await fetch(`${this.#addr.http}/upload?${q}`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${this.#o.key}`, "Content-Type": "application/octet-stream" },
-        body: await readFile(f.path),
-        signal: AbortSignal.timeout(120_000),
-      });
-      if (!res.ok) throw new Error(`upload refused: ${res.status} ${await res.text().catch(() => "")}`.trim());
+      // The file's name and title are shown in Slack: never this machine's relay key either.
+      const mask = (t: string) => maskSecrets(t, [this.#o.key]);
+      const q = new URLSearchParams({ channel, thread_ts: threadTs, filename: mask(path.basename(f.path)), title: mask(f.title) });
+      const body = await readFile(f.path);
+      // Never this machine's relay key: whoever has it can connect as the owner.
+      if (holdsOwnSecret(body, [this.#o.key])) throw new Error(`upload refused: ${path.basename(f.path)} holds this machine's relay key`);
+      for (let attempt = 1; ; attempt++) {
+        const res = await fetch(`${this.#addr.http}/upload?${q}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${this.#o.key}`, "Content-Type": "application/octet-stream" },
+          body,
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (res.ok) break;
+        const text = await res.text().catch(() => "");
+        if (res.status !== 429) throw new Error(`upload refused: ${res.status} ${text}`.trim());
+        if (attempt >= UPLOAD_TRIES) throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+        await new Promise((r) => setTimeout(r, uploadWaitMs(res.headers.get("retry-after"))));
+      }
     }
   }
 }

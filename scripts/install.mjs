@@ -544,18 +544,33 @@ WantedBy=default.target
 /**
  * Windows launcher script that Task Scheduler runs at logon. The worker logs to <worker home>/worker.log,
  * the relay to <relay home>/relay.log.
+ *
+ * The worker's launcher starts it again itself when it exits with code 3 (the relay refused it, and
+ * its next run waits before connecting: src/worker/refusal.ts), after 30 seconds, as launchd and
+ * systemd do. Task Scheduler's RestartOnFailure may not count an exit code as a failure, so it isn't
+ * relied on for that. Any other exit ends the launcher. (`ping` waits: `timeout` needs a console.)
  * @param {{ nodePath: string, appDir: string, home: string, role?: "worker" | "relay" }} opts
  */
 export function windowsCmd({ nodePath, appDir, home, role = "worker" }) {
   const r = serviceRole(role, appDir, home);
   const logFile = role === "relay" ? path.join(relayDir(home), "relay.log") : path.join(home, `.${SLUG}`, "worker.log");
+  const run = `${[nodePath, r.script, ...r.args].map((a) => `"${a}"`).join(" ")} >> "${logFile}" 2>&1`;
   return [
     "@echo off",
     `rem Written by scripts/install.mjs. Started by the "${role === "relay" ? RELAY_TASK_NAME : TASK_NAME}" scheduled task.`,
     `set "${r.envVar}=${r.envFile}"`,
     'set "T3CODE_TELEMETRY_ENABLED=false"',
     `cd /d "${appDir}"`,
-    `${[nodePath, r.script, ...r.args].map((a) => `"${a}"`).join(" ")} >> "${logFile}" 2>&1`,
+    ...(role === "relay"
+      ? [run]
+      : [
+          ":run",
+          run,
+          "rem Code 3: refused by the relay. Start again after 30 s; the worker waits more itself.",
+          "if %errorlevel% neq 3 goto :eof",
+          "ping -n 31 127.0.0.1 >nul",
+          "goto run",
+        ]),
     "",
   ].join("\r\n");
 }
@@ -1657,9 +1672,12 @@ export async function pairedOwner(relayUrl, keyFile, fetch) {
  *
  * Its installer runs with --skills-only (the person's AGENTS.md and CLAUDE.md are left alone) and
  * --keep-existing (a skill of theirs with the same name stays, and that one isn't installed).
- * @param {{ repo: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch }} o
+ *
+ * `asset` installs that release file instead of looking up the latest: the worker passes the one its
+ * owner approved, so a release published after the approval isn't what runs.
+ * @param {{ repo: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, yes: boolean, nodePath: string, fetch: typeof globalThis.fetch, asset?: { name: string, browser_download_url: string } }} o
  */
-export async function installSkills({ repo, dry, act, log, yes, nodePath, fetch }) {
+export async function installSkills({ repo, dry, act, log, yes, nodePath, fetch, asset: pinned }) {
   const flags = [...SKILLS_FLAGS, ...(yes ? ["--yes"] : [])];
   if (dry) {
     const tmp = path.join(os.tmpdir(), `${SLUG}-skills-XXXXXX`);
@@ -1673,7 +1691,7 @@ export async function installSkills({ repo, dry, act, log, yes, nodePath, fetch 
     /** @type {{ name: string, browser_download_url: string } | undefined} */
     let asset;
     try {
-      const found = await latestSkillsAsset(repo, fetch);
+      const found = pinned ? { asset: pinned, why: "" } : await latestSkillsAsset(repo, fetch);
       if (!found.asset) return warn(log, found.why);
       asset = found.asset;
       log(`  downloading ${asset.browser_download_url}`);

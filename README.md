@@ -37,7 +37,8 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 - **No accidental @here:** an `@here`, `@channel`, `@everyone` or user-group mention in anything
   the bot posts is shown as text and notifies nobody.
 - **Personal details are masked:** emails, phone numbers, card, Aadhaar and PAN numbers are replaced
-  (e.g. `[email]`) before a request reaches anyone's agent, and in what it posts back. Files aren't masked.
+  (e.g. `[email]`) before a request reaches anyone's agent, and in what it posts back. Text files are
+  masked too; images and PDFs aren't.
   [PRIVACY.md](docs/PRIVACY.md) lists everything kept, where, for how long, and what isn't masked.
 - **Private values:** when the agent needs a real value (a key, a password), you get an **Enter it
   privately** button in the thread (experimental), or a private card in T3 Code.
@@ -55,7 +56,7 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 - **DM conversations:** messages in a DM, or a channel where you and the bot are the only members, within 30 minutes of each other share one agent thread
   (`DM_SESSION_MIN`). When a long thread compacts its context, the status line says so.
 - **Replies:** short answers inline in DMs and in channels where you and the bot are the only members, everything else in a thread, with a small grey footer:
-  model · T3 thread · *for <owner>* (the relay adds the owner's name; workers can't change it).
+  model · T3 thread · *for <owner> (<member ID>)* (the relay adds the owner's real name and Slack ID; workers can't change it).
   The name is left out in the owner's own DM with the bot, where only they see it.
   Screenshots and videos from the agent are attached. A new PR is announced once; merges and
   closes are reported; an unfinalized draft gets one reminder after 4 hours.
@@ -83,7 +84,8 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
     `resume`, `rerun` or `ready` in the thread does the same; the card says so.
   - Write `/cook` or `/cookie` at the start of a line in your own comment on GitHub, in any repo you
     can see, to ask your agent there. It answers there and in Slack, and an issue that asks for a change becomes a draft PR.
-  - With `GITHUB_AUTO_REVIEW=on`, a PR where your review is requested is reviewed on its own, and the
+  - With `GITHUB_AUTO_REVIEW=on`, a teammate's PR where a person asked you by name for a review is
+    reviewed on its own (not a team's request, and not on public repos unless you list them), and the
     review is posted there with a notice that it's an automatic AI review.
 - **People without a worker** get a one-line pointer to the setup guide (once a day). If their
   worker is offline, the request waits 2 minutes for it to reconnect, then they're told.
@@ -122,7 +124,7 @@ The installer does all of this: [docs/INSTALL.md](docs/INSTALL.md). By hand:
 ```bash
 pnpm install
 echo "RELAY_URL=https://<your relay>" >> ~/.cookiebot/.env
-pnpm pair      # prints "DM @<bot>: pair 1234-5678"; send that DM
+pnpm pair      # prints "DM @<bot>: pair 1234-5678"; send that DM, then press Confirm
 pnpm start
 ```
 

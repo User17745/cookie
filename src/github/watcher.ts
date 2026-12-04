@@ -30,7 +30,7 @@ import {
   triggerNote,
   triggerPrompt,
 } from "./text.ts";
-import type { PromptContext } from "../agent/prompt.ts";
+import type { PromptContext, PromptFile } from "../agent/prompt.ts";
 import { lines, renderTimeline } from "../copy/lines.ts";
 import { GH_BUTTONS, type GhCommand, type Signer } from "./text.ts";
 import { answerText, answerWidget, type Widget, type WidgetAction, type WidgetEvent } from "../slack/widgets.ts";
@@ -42,6 +42,11 @@ export interface GithubSettings {
   bots: ReadonlySet<string>;
   /** Review PRs where the owner's review is requested, and post the review (GITHUB_AUTO_REVIEW). */
   autoReview?: boolean;
+  /**
+   * Public repos (owner/repo, lower case) where an automatic review may start anyway
+   * (GITHUB_AUTO_REVIEW_PUBLIC). Every other public repo is skipped.
+   */
+  autoReviewPublic?: ReadonlySet<string>;
   maxRounds: number;
   maxCiFixes: number;
 }
@@ -65,7 +70,7 @@ export interface GithubRuns {
     row: RequestRow,
     requester: Requester,
     messages: string[],
-    attachments?: string[],
+    attachments?: PromptFile[],
     since?: Array<{ who: string; text: string }>,
     source?: "slack" | "github",
     custom?: (ctx: PromptContext) => string,
@@ -118,8 +123,17 @@ const TRIGGER_MAX_AGE_MS = 6 * 3600_000;
 /** gh_cursor row: review requests are read from here (notifications updated since). */
 const REVIEW_CURSOR = "review-requests";
 const reviewKey = (repo: string, number: number) => `review-request:${repo.toLowerCase()}#${number}`;
+/** What became of a review request: "done" (started, or skipped for good), "later" (skipped for now), "retry". */
+type AutoReviewOutcome = "done" | "later" | "retry";
 /** gh_cursor row: when review requests were first searched for (requests already there then are old). */
 const REVIEW_SEARCH_CURSOR = "review-search";
+/**
+ * PR authors whose PRs an automatic review may start on: people with a say in the repo, not anyone
+ * who can open a PR there (GitHub's author_association).
+ */
+const AUTO_REVIEW_AUTHORS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+/** How long a repo's visibility (public or not) is reused before asking GitHub again. */
+const VISIBILITY_TTL_MS = 10 * 60_000;
 /** gh_cursor row: when the owner's activity feed was first read. */
 const FEED_CURSOR = "feed";
 /**
@@ -152,6 +166,8 @@ export class GithubWatcher implements SupervisorHooks {
   #activeReposAt = 0;
   /** "Working on it" comments that show the agent's steps already (the first step is shown at once). */
   readonly #stepsShown = new Set<number>();
+  /** Whether each repo (lower case) is private, and when GitHub said so (see #repoPrivate). */
+  readonly #visibility = new Map<string, { private: boolean; at: number }>();
 
   constructor(deps: WatcherDeps) {
     this.#d = {
@@ -378,7 +394,8 @@ export class GithubWatcher implements SupervisorHooks {
   /**
    * The agent's progress on a /cook (or requested review) turn: its "working on it" comment on
    * GitHub shows the steps so far, as the Slack status line does. Edited as soon as the first step
-   * arrives, then at most every PROGRESS_EVERY_MS.
+   * arrives, then at most every PROGRESS_EVERY_MS. On a public repo (or one whose visibility can't
+   * be read) it shows only the minutes: step titles can name private files, tickets or hosts.
    */
   async progress(row: RequestRow, info: { steps: readonly string[]; elapsedMs: number }): Promise<void> {
     const { gh, gstore } = this.#d;
@@ -387,13 +404,16 @@ export class GithubWatcher implements SupervisorHooks {
     const now = this.#d.now();
     const firstStep = info.steps.length > 0 && !this.#stepsShown.has(o.progressId);
     if (!firstStep && now - (o.progressAt ?? 0) < PROGRESS_EVERY_MS) return;
-    const minutes = Math.max(1, Math.round(info.elapsedMs / 60_000));
-    // The same text as the Slack status line; with no notes from the agent yet, "still working".
-    const text = progressLines.update(info.steps.length ? renderTimeline(info.steps, minutes) : lines.stillWorking(minutes));
-    const body = githubBody(text, await this.#sign(), { autoReview: !!o.auto });
-    // Booked first: a slow or failing edit isn't tried again on every poll.
+    // Booked first: a slow or failing edit (or visibility lookup) isn't tried again on every poll.
     gstore.setProgress(row.id, { progressAt: now });
     if (info.steps.length) this.#stepsShown.add(o.progressId);
+    const minutes = Math.max(1, Math.round(info.elapsedMs / 60_000));
+    const showSteps =
+      info.steps.length > 0 &&
+      (await this.#repoPrivate(o.repo).catch((err) => (this.#d.log(`can't tell whether ${o.repo} is public; its progress shows no steps`, err), false)));
+    // The same text as the Slack status line; with no notes from the agent yet (or none to show), "still working".
+    const text = progressLines.update(showSteps ? renderTimeline(info.steps, minutes) : lines.stillWorking(minutes));
+    const body = githubBody(text, await this.#sign(), { autoReview: !!o.auto });
     if (!body) return;
     await gh
       .editComment(o.repo, o.progressKind ?? "issue", o.progressId, body)
@@ -1050,7 +1070,9 @@ export class GithubWatcher implements SupervisorHooks {
   async #startProgress(
     origin: Pick<Origin, "repo" | "number" | "commentId" | "commentKind" | "auto">,
   ): Promise<Pick<Origin, "progressId" | "progressKind" | "progressAt">> {
-    const body = githubBody(progressLines.start, await this.#sign(), { autoReview: !!origin.auto });
+    // A public repo's comment doesn't promise steps: they aren't shown there (see progress).
+    const isPrivate = await this.#repoPrivate(origin.repo).catch(() => false);
+    const body = githubBody(isPrivate ? progressLines.start : progressLines.startPublic, await this.#sign(), { autoReview: !!origin.auto });
     if (!body) return {};
     const inThread = origin.commentKind === "review" && !!origin.commentId;
     try {
@@ -1062,6 +1084,20 @@ export class GithubWatcher implements SupervisorHooks {
       this.#d.log(`"working on it" not posted on ${origin.repo}#${origin.number}`, err);
       return {};
     }
+  }
+
+  /**
+   * Whether a repo is private (or internal), reused for VISIBILITY_TTL_MS. Throws when GitHub can't
+   * say: callers treat that as public. A failed lookup isn't cached.
+   */
+  async #repoPrivate(repo: string): Promise<boolean> {
+    const key = repo.toLowerCase();
+    const now = this.#d.now();
+    const known = this.#visibility.get(key);
+    if (known && now - known.at < VISIBILITY_TTL_MS) return known.private;
+    const isPrivate = await this.#d.gh.repoPrivate(repo);
+    this.#visibility.set(key, { private: isPrivate, at: now });
+    return isPrivate;
   }
 
   /** Sends what's waiting for GitHub. A post that keeps failing is given up after a few polls, and the owner told. */
@@ -1297,7 +1333,7 @@ export class GithubWatcher implements SupervisorHooks {
   // ---- Review requests ---------------------------------------------------------------------------
 
   /**
-   * PRs where the owner's review was requested (to them or a team they're in): each new one gets a
+   * PRs where the owner's review was requested: each new one that passes #autoReviewGate gets a
    * conversation in the owner's DM that reviews it, and the review is posted on the PR with a notice
    * that it's automatic. Requests already there the first time are left alone (no backlog), and each
    * PR is reviewed once: later reviews are the owner's own `/cook`.
@@ -1327,12 +1363,12 @@ export class GithubWatcher implements SupervisorHooks {
       const key = reviewKey(r.repo, r.number);
       if (tried.has(key) || gstore.seen(key)) continue;
       tried.add(key);
-      const done = await this.#autoReview(r, viewer).catch((err) => {
+      const outcome = await this.#autoReview(r, viewer).catch((err): AutoReviewOutcome => {
         this.#d.log(`starting a review of ${r.repo}#${r.number} failed`, err);
-        return false;
+        return "retry";
       });
-      if (done) gstore.markSeen(key);
-      else failed = true;
+      if (outcome === "done") gstore.markSeen(key);
+      else if (outcome === "retry") failed = true;
     }
     // A request that couldn't start yet is read again next time (notifications are read from here).
     if (!failed) gstore.setCursor(REVIEW_CURSOR, new Date(now - 60_000).toISOString());
@@ -1360,17 +1396,49 @@ export class GithubWatcher implements SupervisorHooks {
     return found;
   }
 
-  /** Starts the review of one requested PR. False: try again later. True: handled (or skipped). */
-  async #autoReview(r: GhReviewRequest, viewer: string): Promise<boolean> {
+  /**
+   * Whether a requested PR may be reviewed without anyone asking, checked before anything is posted.
+   * Null: it may. Otherwise why not, and whether that's final ("done": never for this PR) or may
+   * change ("later": a team's request now, the owner's own one later, is still reviewed).
+   * An automatic review runs the owner's agent on text the PR's author wrote, so it starts only when
+   * the owner was asked by name, by a person (not through a team or CODEOWNERS), the author has a say
+   * in the repo, and the repo is private or listed in GITHUB_AUTO_REVIEW_PUBLIC.
+   */
+  async #autoReviewGate(r: GhReviewRequest, viewer: string): Promise<{ outcome: "done" | "later"; reason: string } | null> {
+    const info = await this.#d.gh.reviewInfo(r.repo, r.number, viewer);
+    if (info.request === "team") return { outcome: "later", reason: "requested from a team, not from you" };
+    if (info.request === "none") return { outcome: "later", reason: "no open request for you" };
+    if (info.request === "codeowner") return { outcome: "done", reason: "requested by CODEOWNERS, not by a person" };
+    if (!AUTO_REVIEW_AUTHORS.has(info.authorAssociation)) {
+      return { outcome: "done", reason: `its author isn't a member or collaborator (${info.authorAssociation || "unknown"})` };
+    }
+    const allowed = this.#d.settings.autoReviewPublic?.has(r.repo.toLowerCase()) ?? false;
+    if (!allowed && !(await this.#repoPrivate(r.repo))) return { outcome: "done", reason: "public repo, not in GITHUB_AUTO_REVIEW_PUBLIC" };
+    return null;
+  }
+
+  /**
+   * Starts the review of one requested PR. "done": started, or skipped for good. "later": skipped
+   * for now (seen again if it changes). "retry": try again next poll.
+   */
+  async #autoReview(r: GhReviewRequest, viewer: string): Promise<AutoReviewOutcome> {
     const { gh, gstore, runs, slack } = this.#d;
+    const skip = (outcome: "done" | "later", reason: string) => {
+      this.#d.log(`automatic review of ${r.repo}#${r.number} skipped: ${reason}`);
+      return outcome;
+    };
     const pr = await gh.issue(r.repo, r.number);
-    if (!pr.isPr || !pr.open || pr.author.toLowerCase() === viewer.toLowerCase()) return true;
+    if (!pr.isPr) return skip("done", "not a pull request");
+    if (!pr.open) return skip("done", "closed or merged");
+    if (pr.author.toLowerCase() === viewer.toLowerCase()) return skip("done", "your own PR");
+    const gate = await this.#autoReviewGate(r, viewer);
+    if (gate) return skip(gate.outcome, gate.reason);
     const ownerId = this.#d.ownerId();
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
     const channel = await slack.openDm(ownerId);
-    if (!channel) return false;
+    if (!channel) return "retry";
     const threadTs = await slack.post(channel, null, autoReviewHead(pr.url, r.repo, r.number, pr.title || r.title));
-    if (!threadTs) return false;
+    if (!threadTs) return "retry";
     // Marked handled once the request is saved (onCreated), or once starting it failed (said in the DM
     // thread): never a second review. Not before, so a worker that stops in between picks the request
     // up again after a restart (its DM heading is then posted again), as for a /cook.
@@ -1400,7 +1468,7 @@ export class GithubWatcher implements SupervisorHooks {
       await this.#failedStart(origin);
       throw err;
     }
-    return true;
+    return "done";
   }
 
   /**

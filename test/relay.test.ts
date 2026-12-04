@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { request as httpRequest } from "node:http";
-import { adminServer, ADMIN_HEADER, LOCK_MS, MAX_TRIES } from "../src/relay/admin.ts";
+import { adminServer, ADMIN_HEADER, GLOBAL_MAX_TRIES, LOCK_MS, LOCKS_FORGET_MS, MAX_LOCK_MS, MAX_TRIES, TRIES_FORGET_MS } from "../src/relay/admin.ts";
 import { relayLines } from "../src/copy/lines.ts";
 import {
   Relay,
@@ -20,8 +20,14 @@ import {
   FOLLOW_UP_ACTIONS,
   FOLLOW_UP_TTL_MS,
   FOLLOW_UP_WINDOW_MS,
+  READ_GRANT_MAX_MS,
+  READ_GRANT_MS,
+  MAX_SENDS,
   type RelaySlack,
 } from "../src/relay/relay.ts";
+import { sharedOutside } from "../src/relay/policy.ts";
+import { DEFAULT_BUDGETS } from "../src/relay/budget.ts";
+import { STATUS_EDIT_GAP_MS, UPDATE_BUDGET_PER_MINUTE } from "../src/relay/quota.ts";
 import { RelayDb, CODE_TTL_MS, INVITE_TTL_MS, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
@@ -29,7 +35,8 @@ import { Supervisor } from "../src/runs/supervisor.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
 import { Store } from "../src/store/db.ts";
 import type { T3Port, ThreadView } from "../src/agent/t3.ts";
-import { CLOSE, PROTOCOL, PROTOCOL_HEADER, type WorkerRequest } from "../src/shared/protocol.ts";
+import { CLOSE, INVITE_HEADER, PROTOCOL, PROTOCOL_HEADER, VERSION_HEADER, type WorkerRequest } from "../src/shared/protocol.ts";
+import { VERSION } from "../src/version.ts";
 import { WebSocket } from "ws";
 import { retryable, slackErrorCode } from "../src/slack/transport.ts";
 import { blockProblems, WIDGET_EXPIRED, WIDGET_NOT_YOURS, WIDGET_OFFLINE, type WidgetEvent } from "../src/slack/widgets.ts";
@@ -54,13 +61,22 @@ class FakeSlack implements RelaySlack {
   uploads: Array<Record<string, any>> = [];
   members: Record<string, string[]> = { [CHAN]: [PRIYA, BHANU, BOT], [SOLO]: [PRIYA, BOT], [SECRET]: [BHANU, BOT] };
   files: Record<string, Record<string, any>> = {};
+  /** Messages conversations.history and conversations.replies return. */
+  history: Array<Record<string, any>> = [];
+  /** conversations.info flags per channel, e.g. { is_ext_shared: true } for a Slack Connect channel. */
+  shared: Record<string, Record<string, boolean>> = {};
+  /** Real names (full names) by member ID. */
+  realNames: Record<string, string> = { [PRIYA]: "Priya", [BHANU]: "Bhanu", [ADMIN]: "Asha" };
+  /** Display names, which people set themselves; the same as the real name unless a test changes one. */
+  displayNames: Record<string, string> = {};
   #n = 0;
   async call(method: string, args: Record<string, any>): Promise<any> {
     this.calls.push({ method, args });
     switch (method) {
       case "users.info": {
-        const names: Record<string, string> = { [PRIYA]: "Priya", [BHANU]: "Bhanu", [ADMIN]: "Abhishek" };
-        return { ok: true, user: { id: args.user, is_bot: args.user === BOT, profile: { display_name: names[args.user] ?? "" } } };
+        const real = this.realNames[args.user] ?? "";
+        const profile = { display_name: this.displayNames[args.user] ?? real, real_name: real };
+        return { ok: true, user: { id: args.user, is_bot: args.user === BOT, profile } };
       }
       case "conversations.members":
         if (!this.members[args.channel]) throw Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } });
@@ -68,7 +84,12 @@ class FakeSlack implements RelaySlack {
       case "conversations.info":
         return {
           ok: true,
-          channel: { id: args.channel, name: "general", ...(args.channel.startsWith("D") ? { user: args.channel === DM_PRIYA ? PRIYA : BHANU } : {}) },
+          channel: {
+            id: args.channel,
+            name: "general",
+            ...(args.channel.startsWith("D") ? { user: args.channel === DM_PRIYA ? PRIYA : BHANU } : {}),
+            ...this.shared[args.channel],
+          },
         };
       case "conversations.open":
         return { ok: true, channel: { id: args.users === PRIYA ? DM_PRIYA : DM_BHANU } };
@@ -76,7 +97,7 @@ class FakeSlack implements RelaySlack {
         return { ok: true, ts: `${1800000000 + ++this.#n}.000100`, channel: args.channel };
       case "conversations.history":
       case "conversations.replies":
-        return { ok: true, messages: [] };
+        return { ok: true, messages: this.history };
       case "chat.getPermalink":
         return { ok: true, permalink: `https://x.slack.com/archives/${args.channel}/p1` };
       case "reactions.add":
@@ -93,7 +114,11 @@ class FakeSlack implements RelaySlack {
   async upload(args: Record<string, any>) {
     this.uploads.push(args);
   }
+  /** What Slack's file host returns for a URL; anything not listed is a small PNG. */
+  fileBodies: Record<string, { body: Buffer<ArrayBuffer>; type: string }> = {};
   async fetchFile(url: string) {
+    const set = this.fileBodies[url];
+    if (set) return new Response(set.body, { headers: { "content-type": set.type } });
     return new Response(Buffer.from(`bytes of ${url}`), { headers: { "content-type": "image/png" } });
   }
   of(method: string) {
@@ -126,20 +151,24 @@ describe("relay", () => {
   let server: Server;
   let url: string;
   const clients: RelayClient[] = [];
+  /** The relay's `security …` log lines in this test. */
+  let securityLog: string[] = [];
 
   beforeEach(async () => {
     now = 1_000_000_000_000;
+    securityLog = [];
     slack = new FakeSlack();
     db = new RelayDb(":memory:", () => now);
     relay = new Relay({
       db,
       slack,
       botUserId: BOT,
+      botId: "B0BOT01",
       adminId: ADMIN,
       quietMs: 20,
       guideUrl: "https://guide",
       now: () => now,
-      log: () => {},
+      log: (m) => void (m.startsWith("security") && securityLog.push(m)),
       reactionDelayMs: () => 0,
     });
     server = createServer();
@@ -183,13 +212,47 @@ describe("relay", () => {
     return { client, got };
   }
 
+  /** A raw worker socket, so the address and version headers can be anything. */
+  function rawWorker(key: string, headers: Record<string, string> = {}) {
+    const got = { messages: [] as Array<{ type: string; code?: string }>, closed: null as null | { code: number; reason: string } };
+    const ws = new WebSocket(`${url.replace("http", "ws")}/worker`, {
+      headers: { Authorization: `Bearer ${key}`, [PROTOCOL_HEADER]: String(PROTOCOL.speaks), ...headers },
+    });
+    ws.on("message", (d) => got.messages.push(JSON.parse(String(d))));
+    ws.on("close", (code, reason) => (got.closed = { code, reason: String(reason) }));
+    ws.on("error", () => {});
+    return { ws, got };
+  }
+
   const dm = (user: string, channel: string, text: string) => relay.onSlackMessage({ channel, channel_type: "im", user, text, ts: ts() });
+
+  /** The latest pairing confirmation posted in a DM: the post, and its Confirm and Cancel buttons. */
+  const pairAsk = (channel: string) => {
+    const post = slack
+      .of("chat.postMessage")
+      .filter((c) => c.args.channel === channel && String(c.args.text).startsWith("A machine asked to pair"))
+      .at(-1)!;
+    const [confirm, cancel] = post.args.blocks[1].elements as Array<{ action_id: string; value: string }>;
+    return { post, confirm: confirm!, cancel: cancel! };
+  };
+
+  /** Presses a button on the latest pairing confirmation in `channel`, as `clicker`. */
+  const answerPair = (channel: string, clicker: string, which: "confirm" | "cancel" = "confirm") => {
+    const button = pairAsk(channel)[which];
+    return relay.onWidgetClick({ actionId: button.action_id, value: button.value, userId: clicker, channel });
+  };
+
+  /** How a person pairs by code: DM `pair <code>`, then press Confirm. */
+  async function pairWith(user: string, channel: string, code: string) {
+    await dm(user, channel, `pair ${code}`);
+    await answerPair(channel, user);
+  }
 
   async function pairPriya(key = KEY_A) {
     db.allow(PRIYA);
     const w = connect(key);
     await waitFor(() => w.got.codes.length);
-    await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+    await pairWith(PRIYA, DM_PRIYA, w.got.codes[0]!);
     await waitFor(() => w.got.hello);
     return w;
   }
@@ -212,7 +275,7 @@ describe("relay", () => {
       expect(await (await fetch(`${url}/health`)).text()).toBe("ok");
       const res = await fetch(`${url}/ready`);
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ ready: true, checks: { slack: true, db: true }, workersConnected: 0 });
+      expect(await res.json()).toEqual({ ready: true, checks: { slack: true, db: true }, workersConnected: 0, version: VERSION });
       await pairPriya();
       expect(((await (await fetch(`${url}/ready`)).json()) as { workersConnected: number }).workersConnected).toBe(1);
     });
@@ -232,7 +295,7 @@ describe("relay", () => {
     it("isn't ready while Slack is disconnected or the database is gone, and names no one", async () => {
       let up = false;
       const r2 = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {}, slackConnected: () => up });
-      expect(r2.readiness()).toEqual({ ready: false, checks: { slack: false, db: true }, workersConnected: 0 });
+      expect(r2.readiness()).toEqual({ ready: false, checks: { slack: false, db: true }, workersConnected: 0, version: VERSION });
       up = true;
       expect(r2.readiness().ready).toBe(true);
       const gone = new RelayDb(":memory:");
@@ -241,6 +304,32 @@ describe("relay", () => {
       expect(r3.readiness()).toMatchObject({ ready: false, checks: { db: false } });
       await r2.stop();
       await r3.stop();
+    });
+
+    it("says which version and commit are live, and warns (still ready) about a second relay on the app", async () => {
+      let status: { count?: number; warning?: string } = { count: 1 };
+      const r2 = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        log: () => {},
+        build: { version: "9.9.9", commit: "0123456789ab" },
+        slackConnections: () => status,
+      });
+      expect(r2.readiness()).toEqual({
+        ready: true,
+        checks: { slack: true, db: true },
+        workersConnected: 0,
+        version: "9.9.9",
+        commit: "0123456789ab",
+        slackConnections: 1,
+      });
+      status = { count: 2, warning: relayLines.extraConnections(2) };
+      expect(r2.readiness()).toMatchObject({ ready: true, slackConnections: 2, warning: expect.stringContaining("another relay") });
+      await r2.stop();
     });
   });
 
@@ -427,15 +516,53 @@ describe("relay", () => {
       expect(s.people.find((p: any) => p.user === PRIYA)).toMatchObject({ paired: true, connected: true, live: 1, held: 0 });
       expect(s.names[PRIYA]).toBe("Priya");
       expect(s.runs[0]).toMatchObject({ owner: PRIYA, id: "r1", status: "running" });
-      expect(s.relay).toMatchObject({ protocol: PROTOCOL, ready: true });
+      expect(s.relay).toMatchObject({ protocol: PROTOCOL, ready: true, version: VERSION });
       expect(s.settings).toEqual([{ key: "SLACK_BOT_TOKEN", value: "set" }]);
       expect(s.log).toEqual(logLines);
       expect(JSON.stringify(s)).not.toContain(KEY_A);
     });
 
+    it("shows the Slack quota: calls per method, 429s, the pause, top callers and merged edits, with no text", async () => {
+      const posted = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "secret plans" })) as { ts: string };
+      // conversations.info: a read that needs no open request (history would, see "the read window").
+      await relay.callFor(BHANU, "conversations.info", { channel: CHAN });
+      await relay.callFor(BHANU, "conversations.info", { channel: CHAN });
+      const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: posted.ts, text: "⏳ one", widget: stop });
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: posted.ts, text: "⏳ two", widget: stop });
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: posted.ts, text: "⏳ three", widget: stop });
+      relay.rateLimited("reads", "conversations.history", 30);
+      const q = ((await (await get("/api/state")).json()) as Record<string, any>).quota;
+      expect(q.methods.find((m: any) => m.method === "conversations.info")).toEqual({
+        method: "conversations.info",
+        client: "reads",
+        lastMinute: 2,
+        tier: 3,
+        limit: 50,
+      });
+      // chat.postMessage has no tier (Slack limits it per channel): no bar, no guessed limit.
+      expect(q.methods.find((m: any) => m.method === "chat.postMessage")).toEqual({ method: "chat.postMessage", client: "posts", lastMinute: 1 });
+      expect(q.recentLimits).toEqual([{ at: now, client: "reads", method: "conversations.history", retrySec: 30 }]);
+      expect(q.paused).toEqual([{ client: "reads", until: now + 30_000 }]);
+      expect(q.topOwners).toEqual([
+        { owner: PRIYA, calls: 4, refused: 0 },
+        { owner: BHANU, calls: 2, refused: 0 },
+      ]);
+      expect(q.edits).toEqual({ waiting: 1, saved: 1, delayed: 0 });
+      expect(JSON.stringify(q)).not.toContain("secret plans");
+      expect(JSON.stringify(q)).not.toContain("⏳");
+      // The page draws it with textContent and a <meter> (the CSP allows no inline style).
+      const js = await (await get("/admin.js")).text();
+      expect(js).toContain("drawQuota");
+      expect(js).toContain("Refused (last hour)");
+      expect(js).not.toMatch(/innerHTML|style\s*=|\.style\./);
+      expect(await (await get("/")).text()).toContain('id="quota"');
+    });
+
     it("needs the password: signed out, it shows only the sign-in page", async () => {
       expect(cookie).toMatch(/^relay_admin=[\w-]{40,}$/);
-      expect(security).toEqual(["security admin_login"]);
+      // Sign-ins say where they came from.
+      expect(security).toEqual([`security admin_login from=127.0.0.1 host=127.0.0.1:${port}`]);
       const out = await get("/", "");
       expect(await out.text()).toContain('id="login-form"');
       expect((await get("/api/state", "")).status).toBe(401);
@@ -457,12 +584,138 @@ describe("relay", () => {
       expect((await signIn(PASSWORD)).status).toBe(429);
       now += LOCK_MS + 1;
       expect((await signIn(PASSWORD)).status).toBe(200);
-      expect(security.filter((l) => l.includes("locked"))).toEqual(["security admin_login_locked forSeconds=60"]);
+      expect(security.filter((l) => l.includes("locked"))).toEqual([`security admin_login_locked from=127.0.0.1 host=127.0.0.1:${port} forSeconds=60`]);
+      expect(security).toContain(`security admin_login_refused from=127.0.0.1 host=127.0.0.1:${port} tries=1`);
       // A sign-in from another page is refused like any change.
       expect(
         (await fetch(`${base}/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: PASSWORD }) }))
           .status,
       ).toBe(403);
+    });
+
+    /** A sign-in with chosen headers (a proxy's Host and X-Forwarded-For), which fetch can't set. */
+    const signInWith = (password: string, headers: Record<string, string>) =>
+      new Promise<{ status: number; body: any }>((resolve, reject) => {
+        const req = httpRequest(
+          { host: "127.0.0.1", port, path: "/login", method: "POST", headers: { "content-type": "application/json", [ADMIN_HEADER]: "1", ...headers } },
+          (res) => {
+            let text = "";
+            res.on("data", (c) => (text += c));
+            res.on("end", () => resolve({ status: res.statusCode!, body: JSON.parse(text || "{}") }));
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify({ password }));
+      });
+    const PROXY = "office-mac.tail1234.ts.net:8446";
+
+    it("counts tries sent all at once before reading any of them, so a burst can't get past the limit", async () => {
+      // Every sign-in's headers arrive first, bodies held back: the old check-then-await let all of them through.
+      const n = MAX_TRIES + 2;
+      // Headers are sent one request at a time, each once the server has taken the one before, so
+      // the right password (last) is always the last to arrive.
+      let seen = 0;
+      admin.on("request", () => seen++);
+      const reqs: Array<{ req: ReturnType<typeof httpRequest>; status: Promise<number>; password: string }> = [];
+      for (let i = 0; i < n; i++) {
+        const req = httpRequest({
+          host: "127.0.0.1",
+          port,
+          path: "/login",
+          method: "POST",
+          headers: { "content-type": "application/json", [ADMIN_HEADER]: "1" },
+        });
+        const status = new Promise<number>((resolve, reject) => {
+          req.on("response", (res) => {
+            res.resume();
+            resolve(res.statusCode!);
+          });
+          req.on("error", reject);
+        });
+        req.flushHeaders();
+        await waitFor(() => seen === i + 1);
+        reqs.push({ req, status, password: i === n - 1 ? PASSWORD : `guess${i}` });
+      }
+      for (const r of reqs) r.req.end(JSON.stringify({ password: r.password }));
+      const statuses = await Promise.all(reqs.map((r) => r.status));
+      expect(statuses.filter((s) => s === 401)).toHaveLength(MAX_TRIES - 1);
+      expect(statuses.at(-1)).toBe(429);
+      expect(security.filter((l) => l.startsWith("security admin_login "))).toHaveLength(1); // only beforeEach's
+    });
+
+    it("locks each address on its own, believing X-Forwarded-For only from a listed proxy", async () => {
+      // Through the proxy: one address guesses and is locked; another, and this machine, still sign in.
+      for (let i = 0; i < MAX_TRIES; i++) await signInWith(`guess${i}`, { host: PROXY, "x-forwarded-for": "100.64.0.1" });
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.0.1" })).status).toBe(429);
+      expect(security).toContain(`security admin_login_locked from=100.64.0.1 host=${PROXY} forSeconds=60`);
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "203.0.113.9, 100.64.0.2" })).status).toBe(200);
+      // The proxy's own entry is the last one: a client's made-up first entry doesn't pick the address.
+      expect(security).toContain(`security admin_login from=100.64.0.2 host=${PROXY}`);
+      expect((await signIn(PASSWORD)).status).toBe(200);
+      // Straight to the page, the header is ignored: a new made-up address each try is still one address.
+      for (let i = 0; i < MAX_TRIES; i++) await signInWith(`guess${i}`, { "x-forwarded-for": `198.51.100.${i}` });
+      expect((await signIn(PASSWORD)).status).toBe(429);
+    });
+
+    it("doubles the lock each time an address is locked again, up to a ceiling", async () => {
+      const lockOnce = async () => {
+        for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
+        return (await (await signIn("last guess")).json()) as { retryInMs: number };
+      };
+      expect((await lockOnce()).retryInMs).toBe(LOCK_MS);
+      now += LOCK_MS + 1;
+      expect((await lockOnce()).retryInMs).toBe(2 * LOCK_MS);
+      now += 2 * LOCK_MS + 1;
+      expect((await lockOnce()).retryInMs).toBe(4 * LOCK_MS);
+      for (let k = 0; k < 5; k++) {
+        now += MAX_LOCK_MS + 1;
+        expect((await lockOnce()).retryInMs).toBeLessThanOrEqual(MAX_LOCK_MS);
+      }
+      expect(security.at(-1)).toContain(`forSeconds=${MAX_LOCK_MS / 1000}`);
+      // The right password clears it all: the next lock is a minute again.
+      now += MAX_LOCK_MS + 1;
+      expect((await signIn(PASSWORD)).status).toBe(200);
+      expect((await lockOnce()).retryInMs).toBe(LOCK_MS);
+    });
+
+    it("locks everyone once guesses from many addresses add up", async () => {
+      const per = MAX_TRIES - 1;
+      for (let a = 0; a * per < GLOBAL_MAX_TRIES; a++)
+        for (let i = 0; i < per; i++) await signInWith(`guess${i}`, { host: PROXY, "x-forwarded-for": `100.64.1.${a}` });
+      expect(security).toContain(`security admin_login_locked scope=everyone forSeconds=${LOCK_MS / 1000}`);
+      // A fresh address with the right password waits too.
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.9.9" })).status).toBe(429);
+      now += LOCK_MS + 1;
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.9.9" })).status).toBe(200);
+    });
+
+    it("the admin's own right sign-ins don't count toward the lock for everyone", async () => {
+      // Every try is counted before the password is checked; a right one is taken back. Without
+      // that, a few tabs or expired sessions in 15 minutes would lock everyone out.
+      // beforeEach signed in once; with these, one short of the limit for everyone.
+      for (let i = 0; i < GLOBAL_MAX_TRIES - 2; i++) expect((await signIn(PASSWORD)).status).toBe(200);
+      // A single typo then is just a wrong password, not a lock for everyone.
+      expect((await signIn("typo")).status).toBe(401);
+      expect(security.some((l) => l.includes("scope=everyone"))).toBe(false);
+    });
+
+    it("lock lengths drop back to a minute after a day with no tries", async () => {
+      const lockOnce = async () => {
+        for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
+        return (await (await signIn("last guess")).json()) as { retryInMs: number };
+      };
+      expect((await lockOnce()).retryInMs).toBe(LOCK_MS);
+      now += LOCK_MS + 1;
+      expect((await lockOnce()).retryInMs).toBe(2 * LOCK_MS);
+      // A day later (with no right sign-in in between), the doubling starts again.
+      now += LOCKS_FORGET_MS + 1;
+      expect((await lockOnce()).retryInMs).toBe(LOCK_MS);
+    });
+
+    it("forgets wrong tries after a quiet spell", async () => {
+      for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
+      now += TRIES_FORGET_MS + 1;
+      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1 });
     });
 
     it("signs out, and sessions end after 12 hours", async () => {
@@ -635,9 +888,26 @@ describe("relay", () => {
   });
 
   describe("pairing", () => {
+    it("a code pairs only the key it was shown for: Confirm can't pair a different machine", () => {
+      db.allow(PRIYA);
+      const mine = hashKeyOf(KEY_A);
+      const other = hashKeyOf("b".repeat(43));
+      const { code } = db.createCode(mine);
+      // The confirmation showed KEY_A's machine: asked to pair another key with that code, nothing changes.
+      expect(db.redeem(code, PRIYA, other)).toEqual({ ok: false, reason: "unknown" });
+      expect(db.hasKey(PRIYA)).toBe(false);
+      expect(db.ownerOf(other)).toBeUndefined();
+      expect(db.peekCode(code)).toMatchObject({ ok: true, keyHash: mine });
+      // The key it was made for pairs.
+      expect(db.redeem(code, PRIYA, mine)).toMatchObject({ ok: true, keyHash: mine });
+      expect(db.ownerOf(mine)).toBe(PRIYA);
+    });
+
     it("links a key to the person who DMs its code, and says hello", async () => {
       const w = await pairPriya();
       expect(w.got.hello!.owner).toEqual({ id: PRIYA, name: "Priya" });
+      // Revision 6: the bot's own bot ID, so the worker knows its posts after a restart.
+      expect((w.got.hello as { botId?: string }).botId).toBe("B0BOT01");
       expect(slack.texts().at(-1)).toContain("Paired");
       expect(db.ownerOf((await import("../src/relay/db.ts")).hashKey(KEY_A))).toBe(PRIYA);
     });
@@ -668,7 +938,7 @@ describe("relay", () => {
       const got: Array<{ type: string; code?: string; protocol?: number }> = [];
       ws.on("message", (d) => got.push(JSON.parse(String(d))));
       await waitFor(() => got.length);
-      await dm(PRIYA, DM_PRIYA, `pair ${got[0]!.code}`);
+      await pairWith(PRIYA, DM_PRIYA, got[0]!.code!);
       await waitFor(() => got.some((m) => m.type === "hello"));
       expect(got.find((m) => m.type === "hello")!.protocol).toBe(PROTOCOL.speaks);
       ws.close();
@@ -699,7 +969,7 @@ describe("relay", () => {
       await dm(PRIYA, DM_PRIYA, `pair ${code}`);
       expect(slack.texts().at(-1)).toContain("didn't work");
       now -= CODE_TTL_MS + 1;
-      await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+      await pairWith(PRIYA, DM_PRIYA, code);
       await waitFor(() => w.got.hello);
       await dm(BHANU, DM_BHANU, `pair ${code}`); // used once already
       expect(slack.texts().at(-1)).toContain("didn't work");
@@ -720,7 +990,7 @@ describe("relay", () => {
         expect(token).toMatch(/^[\w-]{32}$/);
         expect(text).toContain(`curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --invite ${token}`);
         expect(text).toContain(`$env:INSTALL_ARGS="--invite ${token}"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex`);
-        expect(text).toContain("expires in 7 days");
+        expect(text).toContain("expires in 24 hours");
         expect(text).toContain("Don't share this message");
         expect(text).not.toContain("--relay");
         expect(db.auditLog()[0]).toMatchObject({ action: "invite", target: BHANU, actor: ADMIN });
@@ -752,7 +1022,9 @@ describe("relay", () => {
         expect(w.got.codes).toEqual([]);
         expect(db.ownerOf(hashKeyOf(KEY_A))).toBe(BHANU);
         expect(slack.of("chat.postMessage").at(-1)!.args).toMatchObject({ channel: BHANU, text: relayLines.paired });
-        expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: BHANU, detail: "by invite" });
+        // The pair is recorded as the invite issuer's doing, with the machine's address.
+        expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: BHANU, actor: ADMIN });
+        expect(db.auditLog()[0]!.detail).toMatch(/^by invite; from (::ffff:)?127\.0\.0\.1$/);
       });
 
       it("works once: a second machine with the same invite gets a code instead", async () => {
@@ -790,7 +1062,7 @@ describe("relay", () => {
         const second = tokenIn(slack.texts().at(-1)!);
         expect(second).not.toBe(first);
         expect(db.redeemInvite(first, "h1")).toEqual({ ok: false, reason: "unknown" });
-        expect(db.redeemInvite(second, "h2")).toEqual({ ok: true, user: BHANU });
+        expect(db.redeemInvite(second, "h2")).toEqual({ ok: true, user: BHANU, actor: ADMIN, replaced: false });
         expect(db.redeemInvite(second, "h3")).toEqual({ ok: false, reason: "used" });
       });
 
@@ -802,6 +1074,23 @@ describe("relay", () => {
         await waitFor(() => old.got.fatal);
         expect(db.ownerOf(hashKeyOf(KEY_B))).toBe(PRIYA);
         expect(db.ownerOf(hashKeyOf(KEY_A))).toBeUndefined();
+      });
+
+      it("a relay.db from before invites recorded their issuer gains the column, and its invites still work", async () => {
+        const file = path.join(mkdtempSync(path.join(os.tmpdir(), "relay-db-")), "relay.db");
+        const { DatabaseSync } = await import("node:sqlite");
+        const before = new DatabaseSync(file);
+        before.exec(`CREATE TABLE allowed (user TEXT PRIMARY KEY, addedAt INTEGER NOT NULL);`);
+        before.exec(`CREATE TABLE invites (tokenHash TEXT PRIMARY KEY, user TEXT NOT NULL, expiresAt INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);`);
+        before.prepare(`INSERT INTO allowed (user, addedAt) VALUES (?, ?)`).run(BHANU, now);
+        before.prepare(`INSERT INTO invites (tokenHash, user, expiresAt) VALUES (?, ?, ?)`).run(hashKeyOf("t".repeat(32)), BHANU, now + 1000);
+        before.close();
+        const upgraded = new RelayDb(file, () => now);
+        expect(upgraded.redeemInvite("t".repeat(32), "h1")).toEqual({ ok: true, user: BHANU, actor: null, replaced: false });
+        expect(upgraded.createInvite(BHANU, ADMIN).token).toMatch(/^[\w-]{32}$/);
+        upgraded.close();
+        // Opening it again doesn't try to add the column twice.
+        new RelayDb(file, () => now).close();
       });
 
       it("says so when the invite DM can't be sent; they're still allowed", async () => {
@@ -860,11 +1149,456 @@ describe("relay", () => {
       expect(first.got.fatal).toContain("another worker connected");
     });
 
-    it("revoke takes effect on the next call", async () => {
+    it("a connection with a different key taking over (a re-pair racing a reconnect) isn't logged as the same key", async () => {
+      const first = await pairPriya(KEY_A);
+      first.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      // The relay reads names again after an hour: hold that lookup, so the old key's reconnect
+      // waits in the middle of connecting.
+      now += 61 * 60_000;
+      const realCall = slack.call.bind(slack);
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      let holding = true;
+      slack.call = async (method, args) => {
+        if (method === "users.info" && holding) {
+          holding = false;
+          await held;
+        }
+        return realCall(method, args);
+      };
+      const k1 = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+      await waitFor(() => !holding);
+      // Meanwhile Priya pairs a new machine by invite; nothing is connected yet to mark as closing.
+      const { token } = db.createInvite(PRIYA, ADMIN);
+      const k2 = rawWorker(KEY_B, { "cf-connecting-ip": "203.0.113.2", [INVITE_HEADER]: token });
+      await waitFor(() => k2.got.messages.some((m) => m.type === "hello"));
+      // The old key's connection now finishes and takes over from the new key's.
+      release();
+      await waitFor(() => k2.got.closed);
+      // Before: logged and audited as "the same key from another address", which it isn't.
+      expect(securityLog.some((l) => l.startsWith("security connection_replaced"))).toBe(false);
+      expect(db.auditLog().filter((a) => a.action === "replaced")).toEqual([]);
+      k1.ws.close();
+    });
+
+    it("revoke takes effect on the next call, and the person is told why", async () => {
       const w = await pairPriya();
       db.revoke(PRIYA);
       await expect(w.client.call("users.info", { user: PRIYA })).rejects.toThrow();
       await waitFor(() => w.got.fatal);
+      await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedRevoked(ADMIN)));
+    });
+
+    /** DMs the bot sent straight to a person (by their member ID). */
+    const dmsTo = (user: string) => slack.texts().filter((_, i) => slack.of("chat.postMessage")[i]!.args.channel === user);
+
+    describe("confirming a code", () => {
+      it("pairs nothing until Confirm, and shows the machine's address, version and when its code was made", async () => {
+        db.allow(PRIYA);
+        const w = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.7", [VERSION_HEADER]: "9.8.7" });
+        await waitFor(() => w.got.messages.length);
+        const code = w.got.messages[0]!.code!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        // The old relay paired here, on the DM alone.
+        expect(db.hasKey(PRIYA)).toBe(false);
+        const { post } = pairAsk(DM_PRIYA);
+        expect(post.args.text).toContain(`code \`${code}\``);
+        expect(post.args.text).toContain("IP address: 203.0.113.7");
+        expect(post.args.text).toContain("version: 9.8.7");
+        expect(post.args.text).toContain(`<!date^${Math.floor(now / 1000)}^`);
+        expect(post.args.text).toContain(`tell <@${ADMIN}>`);
+        expect(blockProblems(post.args.blocks)).toEqual([]);
+        await answerPair(DM_PRIYA, PRIYA);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        expect(db.ownerOf(hashKeyOf(KEY_A))).toBe(PRIYA);
+        // The buttons go, and the confirmation says what happened.
+        expect(slack.of("chat.update").at(-1)!.args).toMatchObject({ channel: DM_PRIYA, text: relayLines.pairAskConfirmed });
+        expect(slack.texts().at(-1)).toBe(relayLines.paired);
+        expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: PRIYA, actor: PRIYA, detail: "by code; from 203.0.113.7" });
+        expect(securityLog).toContain(`security pair_asked user=${PRIYA} ip=203.0.113.7`);
+        w.ws.close();
+      });
+
+      it("only the person who sent the code can confirm it", async () => {
+        db.allow(PRIYA);
+        db.allow(BHANU);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        await answerPair(DM_PRIYA, BHANU);
+        expect(slack.of("chat.postEphemeral").at(-1)!.args).toMatchObject({ user: BHANU, text: WIDGET_NOT_YOURS });
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(db.hasKey(BHANU)).toBe(false);
+        // Priya can still confirm it.
+        await answerPair(DM_PRIYA, PRIYA);
+        await waitFor(() => w.got.hello);
+        expect(w.got.hello!.owner.id).toBe(PRIYA);
+      });
+
+      it("a code sent twice: Confirm on one retires the other, so its Cancel can't claim nothing was paired", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        const code = w.got.codes[0]!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        const first = pairAsk(DM_PRIYA);
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        const second = pairAsk(DM_PRIYA);
+        expect(second.confirm.value).not.toBe(first.confirm.value);
+        await relay.onWidgetClick({ actionId: first.confirm.action_id, value: first.confirm.value, userId: PRIYA, channel: DM_PRIYA });
+        await waitFor(() => w.got.hello);
+        // Both confirmations lost their buttons with the first answer.
+        const confirmed = slack.of("chat.update").filter((c) => c.args.channel === DM_PRIYA && c.args.text === relayLines.pairAskConfirmed);
+        expect(new Set(confirmed.map((c) => c.args.ts)).size).toBe(2);
+        // Before: this Cancel said "that machine isn't paired with you" while it stayed paired.
+        await relay.onWidgetClick({ actionId: second.cancel.action_id, value: second.cancel.value, userId: PRIYA, channel: DM_PRIYA });
+        expect(slack.of("chat.update").map((c) => c.args.text)).not.toContain(relayLines.pairAskCancelled(ADMIN));
+        expect(securityLog.some((l) => l.startsWith("security pair_cancelled"))).toBe(false);
+        expect(db.hasKey(PRIYA)).toBe(true);
+        expect(w.got.fatal).toBeNull();
+      });
+
+      it("Cancel kills the code: nothing is paired, and the machine that asked gets a new code", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        const code = w.got.codes[0]!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        await answerPair(DM_PRIYA, PRIYA, "cancel");
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(db.peekCode(code)).toEqual({ ok: false, reason: "unknown" });
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.pairAskCancelled(ADMIN));
+        expect(slack.of("chat.update").at(-1)!.args.blocks).toHaveLength(1);
+        expect(securityLog.some((l) => /^security pair_cancelled user=U0000001 ip=(::ffff:)?127\.0\.0\.1$/.test(l))).toBe(true);
+        await waitFor(() => w.got.codes.length === 2, 5000);
+        expect(w.got.codes[1]).not.toBe(code);
+        // The old code doesn't work in a new DM either, and a second click does nothing.
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        expect(slack.texts().at(-1)).toBe(relayLines.badCode);
+        expect(w.got.hello).toBeNull();
+      });
+
+      it("lapses with its code: a late Confirm pairs nothing, and the sweep retires the buttons", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        now += CODE_TTL_MS + 1;
+        await answerPair(DM_PRIYA, PRIYA);
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.pairAskExpired);
+        // An ask nobody answers is retired by the sweep.
+        now -= CODE_TTL_MS + 1;
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        const updates = slack.of("chat.update").length;
+        now += CODE_TTL_MS + 1;
+        await relay.sweep();
+        expect(slack.of("chat.update")).toHaveLength(updates + 1);
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.pairAskExpired);
+        await answerPair(DM_PRIYA, PRIYA);
+        expect(slack.of("chat.postEphemeral").at(-1)!.args.text).toBe(relayLines.pairAskExpired);
+        expect(db.hasKey(PRIYA)).toBe(false);
+      });
+
+      it("a double click pairs once", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        await Promise.all([answerPair(DM_PRIYA, PRIYA), answerPair(DM_PRIYA, PRIYA)]);
+        await waitFor(() => w.got.hello);
+        expect(db.auditLog().filter((a) => a.action === "pair")).toHaveLength(1);
+        expect(slack.texts().filter((t) => t === relayLines.paired)).toHaveLength(1);
+        expect(slack.of("chat.update").filter((u) => u.args.text === relayLines.badCode)).toEqual([]);
+      });
+
+      it("refuses at Confirm someone revoked after sending the code", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        db.revoke(PRIYA);
+        await answerPair(DM_PRIYA, PRIYA);
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.notAllowed(ADMIN));
+      });
+
+      it("two people DM one code: the first Confirm pairs it with them, and the other is told it went elsewhere", async () => {
+        db.allow(PRIYA);
+        db.allow(BHANU);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        const code = w.got.codes[0]!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        await dm(BHANU, DM_BHANU, `pair ${code}`);
+        const priyas = pairAsk(DM_PRIYA);
+        await answerPair(DM_BHANU, BHANU);
+        await waitFor(() => w.got.hello);
+        expect(db.ownerOf(hashKeyOf(KEY_A))).toBe(BHANU);
+        // Before: Priya's confirmation said "Confirmed. Pairing that machine with you."
+        const toPriya = slack.of("chat.update").filter((c) => c.args.channel === DM_PRIYA);
+        expect(toPriya.map((c) => [c.args.text, c.args.blocks.length])).toEqual([[relayLines.pairAskTakenByOther(ADMIN), 1]]);
+        // Her buttons are gone: a late Confirm pairs nothing.
+        await relay.onWidgetClick({ actionId: priyas.confirm.action_id, value: priyas.confirm.value, userId: PRIYA, channel: DM_PRIYA });
+        expect(db.hasKey(PRIYA)).toBe(false);
+      });
+
+      it("two people DM one code: one Cancel doesn't kill the other's pairing", async () => {
+        db.allow(PRIYA);
+        db.allow(BHANU);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        const code = w.got.codes[0]!;
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        await dm(BHANU, DM_BHANU, `pair ${code}`);
+        await answerPair(DM_BHANU, BHANU, "cancel");
+        expect(slack.of("chat.update").at(-1)!.args).toMatchObject({ channel: DM_BHANU, text: relayLines.pairAskCancelled(ADMIN) });
+        // Before: the code was dropped and Priya's machine sent away with a new code.
+        expect(slack.of("chat.update").filter((c) => c.args.channel === DM_PRIYA)).toEqual([]);
+        expect(db.peekCode(code).ok).toBe(true);
+        await answerPair(DM_PRIYA, PRIYA);
+        await waitFor(() => w.got.hello);
+        expect(w.got.hello!.owner.id).toBe(PRIYA);
+        expect(w.got.codes).toEqual([code]);
+        // On her own, a Cancel still drops the code.
+        const w2 = connect(KEY_B);
+        await waitFor(() => w2.got.codes.length);
+        await dm(BHANU, DM_BHANU, `pair ${w2.got.codes[0]}`);
+        await answerPair(DM_BHANU, BHANU, "cancel");
+        expect(db.peekCode(w2.got.codes[0]!)).toEqual({ ok: false, reason: "unknown" });
+      });
+
+      it("a machine that reconnects while Confirm is still updating Slack keeps its new connection", async () => {
+        db.allow(PRIYA);
+        const old = rawWorker(KEY_A);
+        await waitFor(() => old.got.messages.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${old.got.messages[0]!.code}`);
+        // Slack is slow to update the confirmation.
+        const realCall = slack.call.bind(slack);
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        slack.call = async (method, args) => {
+          if (method === "chat.update") await held;
+          return realCall(method, args);
+        };
+        const click = answerPair(DM_PRIYA, PRIYA);
+        await waitFor(() => db.ownerOf(hashKeyOf(KEY_A)) === PRIYA);
+        // Meanwhile the machine's socket died on its side (the relay still has it open), and it reconnects.
+        const fresh = rawWorker(KEY_A);
+        await waitFor(() => fresh.got.messages.some((m) => m.type === "hello"));
+        release();
+        await click;
+        await new Promise((r) => setTimeout(r, 50));
+        // Before: the stale pairing socket took over, and the live one was closed as replaced (4002),
+        // which stops a worker for at least 5 minutes.
+        expect(fresh.got.closed).toBeNull();
+        expect(old.got.messages.some((m) => m.type === "hello")).toBe(false);
+        await waitFor(() => old.got.closed);
+        expect(securityLog.some((l) => l.startsWith("security connection_replaced"))).toBe(false);
+        fresh.ws.close();
+      });
+
+      it("forgets the machine that asked for a code once the code is gone, and not before", async () => {
+        db.allow(PRIYA);
+        const w = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.9" });
+        await waitFor(() => w.got.messages.length);
+        const code = w.got.messages[0]!.code!;
+        w.ws.close();
+        await waitFor(() => w.got.closed);
+        // The code is still live: its machine's address is kept for the confirmation.
+        await relay.sweep();
+        await dm(PRIYA, DM_PRIYA, `pair ${code}`);
+        expect(pairAsk(DM_PRIYA).post.args.text).toContain("IP address: 203.0.113.9");
+        // Once the code has expired, the sweep forgets it. Before: kept for good, one entry for
+        // every pairing socket anyone opened.
+        now += CODE_TTL_MS + 1;
+        await relay.sweep();
+        const again = db.createCode(hashKeyOf(KEY_A));
+        await dm(PRIYA, DM_PRIYA, `pair ${again.code}`);
+        expect(pairAsk(DM_PRIYA).post.args.text).toContain("IP address: unknown");
+      });
+
+      it("never shows a CF-Connecting-IP header that isn't an address", async () => {
+        db.allow(PRIYA);
+        const w = rawWorker(KEY_A, { "cf-connecting-ip": "<!here> call 555" });
+        await waitFor(() => w.got.messages.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.messages[0]!.code}`);
+        const text = String(pairAsk(DM_PRIYA).post.args.text);
+        expect(text).not.toContain("<!here>");
+        expect(text).toMatch(/IP address: (::ffff:)?127\.0\.0\.1/);
+        w.ws.close();
+      });
+    });
+
+    describe("telling people their pairing or connection was replaced", () => {
+      it("a re-pair by code while the old machine is offline is still recorded as replacing it, and the person is told", async () => {
+        const old = await pairPriya(KEY_A);
+        old.client.stop();
+        await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+        const w = rawWorker(KEY_B, { "cf-connecting-ip": "198.51.100.9" });
+        await waitFor(() => w.got.messages.length);
+        await pairWith(PRIYA, DM_PRIYA, w.got.messages[0]!.code!);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        // The old relay looked only at live connections, so this read as a plain pair.
+        expect(db.auditLog()[0]).toMatchObject({ action: "pair", actor: PRIYA, detail: "by code; from 198.51.100.9; replaced the machine paired before" });
+        const alert = dmsTo(PRIYA).find((t) => t.startsWith("A different machine was just paired"));
+        expect(alert).toContain("by code, from IP address 198.51.100.9");
+        expect(alert).toContain(`tell <@${ADMIN}> and DM me \`unpair\``);
+        w.ws.close();
+      });
+
+      it("a re-pair by invite names the invite's issuer, closes the old machine, and tells the person", async () => {
+        const old = await pairPriya(KEY_A);
+        await relay.invite(PRIYA, BHANU);
+        const token = /--invite ([\w-]+)/.exec(slack.texts().at(-1)!)![1]!;
+        const w = rawWorker(KEY_B, { "cf-connecting-ip": "2001:db8::5", [INVITE_HEADER]: token });
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        await waitFor(() => old.got.fatal);
+        expect(db.auditLog()[0]).toMatchObject({
+          action: "pair",
+          target: PRIYA,
+          actor: BHANU,
+          detail: "by invite; from 2001:db8::5; replaced the machine paired before",
+        });
+        expect(dmsTo(PRIYA).some((t) => t.includes("by invite, from IP address 2001:db8::5"))).toBe(true);
+        w.ws.close();
+      });
+
+      it("a first pairing, or the same machine pairing again, isn't called a replacement", async () => {
+        await pairPriya(KEY_A);
+        expect(db.auditLog()[0]!.detail).not.toContain("replaced");
+        expect(dmsTo(PRIYA).filter((t) => t.startsWith("A different machine"))).toEqual([]);
+      });
+
+      it("another machine connecting with the same key is audited and the person told, once a day per address; a reconnect isn't", async () => {
+        db.allow(PRIYA);
+        const first = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+        await waitFor(() => first.got.messages.length);
+        await pairWith(PRIYA, DM_PRIYA, first.got.messages[0]!.code!);
+        await waitFor(() => first.got.messages.some((m) => m.type === "hello"));
+        const audits = db.auditLog().length;
+        // The same address again (e.g. after sleep): nothing to tell.
+        const again = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+        await waitFor(() => first.got.closed && again.got.messages.length);
+        expect(first.got.closed!.code).toBe(CLOSE.replaced);
+        expect(db.auditLog()).toHaveLength(audits);
+        // Still logged, as the only record of a takeover from the same address.
+        expect(securityLog).toContain(`security connection_replaced user=${PRIYA} ip=203.0.113.1 previous_ip=203.0.113.1`);
+        // Another address: audited and told.
+        const other = rawWorker(KEY_A, { "cf-connecting-ip": "198.51.100.2" });
+        await waitFor(() => again.got.closed && other.got.messages.length);
+        expect(db.auditLog()[0]).toMatchObject({
+          action: "replaced",
+          target: PRIYA,
+          actor: "same key",
+          detail: "a connection from 198.51.100.2 replaced one from 203.0.113.1",
+        });
+        await waitFor(() => dmsTo(PRIYA).some((t) => t.startsWith("Another machine connected")));
+        const alert = dmsTo(PRIYA).find((t) => t.startsWith("Another machine connected"))!;
+        expect(alert).toContain("from IP address 198.51.100.2");
+        expect(alert).toContain("the one on 203.0.113.1 was disconnected");
+        // Back and forth with the same new address the same day: audited, but told once.
+        const back = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+        await waitFor(() => other.got.closed && back.got.messages.length);
+        const third = rawWorker(KEY_A, { "cf-connecting-ip": "198.51.100.2" });
+        await waitFor(() => back.got.closed && third.got.messages.length);
+        await new Promise((r) => setTimeout(r, 30));
+        expect(dmsTo(PRIYA).filter((t) => t.includes("from IP address 198.51.100.2"))).toHaveLength(1);
+        third.ws.close();
+      });
+
+      it("a new address replacing a connection that had already died (a network change) is audited, not told", async () => {
+        db.allow(PRIYA);
+        const first = rawWorker(KEY_A, { "cf-connecting-ip": "203.0.113.1" });
+        await waitFor(() => first.got.messages.length);
+        await pairWith(PRIYA, DM_PRIYA, first.got.messages[0]!.code!);
+        await waitFor(() => first.got.messages.some((m) => m.type === "hello"));
+        // The laptop's old connection is gone (it reads nothing more), but the relay hasn't noticed.
+        const socket = (first.ws as unknown as { _socket: import("node:net").Socket })._socket;
+        socket.pause();
+        const moved = rawWorker(KEY_A, { "cf-connecting-ip": "198.51.100.2" });
+        await waitFor(() => moved.got.messages.some((m) => m.type === "hello"));
+        expect(db.auditLog()[0]).toMatchObject({ action: "replaced", detail: "a connection from 198.51.100.2 replaced one from 203.0.113.1" });
+        socket.destroy();
+        await new Promise((r) => setTimeout(r, 100));
+        // Before: "Another machine connected with your key …", for a laptop that only changed network.
+        expect(dmsTo(PRIYA).filter((t) => t.startsWith("Another machine connected"))).toEqual([]);
+        moved.ws.close();
+      });
+    });
+
+    describe("telling people why their worker was disconnected", () => {
+      it("a paired worker too old for the relay: the person is told to update, once a day", async () => {
+        await pairPriya(KEY_A);
+        const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
+        await waitFor(() => old.got.closed);
+        expect(old.got.closed!.code).toBe(CLOSE.outdated);
+        await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedOutdated("https://guide")));
+        const again = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
+        await waitFor(() => again.got.closed);
+        await new Promise((r) => setTimeout(r, 30));
+        expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedOutdated("https://guide"))).toHaveLength(1);
+        // An unpaired key has nobody to tell.
+        const stranger = rawWorker(KEY_B, { [PROTOCOL_HEADER]: String(PROTOCOL.accepts - 1) });
+        await waitFor(() => stranger.got.closed);
+        expect(dmsTo(BHANU)).toEqual([]);
+      });
+
+      it("revoked from the admin page: told why; unpaired by themselves: only the usual reply", async () => {
+        const w = await pairPriya();
+        await dm(PRIYA, DM_PRIYA, "unpair");
+        await waitFor(() => w.got.fatal);
+        expect(slack.texts().at(-1)).toBe(relayLines.unpaired);
+        expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedRevoked(ADMIN) || t === relayLines.closedUnpaired(ADMIN))).toEqual([]);
+        const again = await pairPriya(KEY_B);
+        relay.revoke(PRIYA, "admin page");
+        await waitFor(() => again.got.fatal);
+        await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedRevoked(ADMIN)));
+      });
+
+      it("pairing removed outside the running relay while still allowed: told it was unpaired, not removed", async () => {
+        const w = await pairPriya();
+        // The command line's revoke, then allow again: the key is gone but they're on the list.
+        db.revoke(PRIYA);
+        db.allow(PRIYA);
+        await expect(w.client.call("users.info", { user: PRIYA })).rejects.toThrow();
+        await waitFor(() => w.got.fatal);
+        await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedUnpaired(ADMIN)));
+        expect(dmsTo(PRIYA)).not.toContain(relayLines.closedRevoked(ADMIN));
+      });
+    });
+
+    describe("open invites", () => {
+      const tokenOf = () =>
+        /--invite ([\w-]+)/.exec(
+          slack
+            .texts()
+            .filter((t) => t.includes("--invite"))
+            .at(-1)!,
+        )![1]!;
+
+      it("are cancelled when the person pairs by code instead", async () => {
+        await relay.invite(PRIYA, ADMIN);
+        const token = tokenOf();
+        await pairPriya();
+        expect(db.redeemInvite(token, "h1")).toEqual({ ok: false, reason: "unknown" });
+      });
+
+      it("are cancelled when the person unpairs", async () => {
+        await pairPriya();
+        await relay.invite(PRIYA, ADMIN);
+        const token = tokenOf();
+        await dm(PRIYA, DM_PRIYA, "unpair");
+        expect(db.redeemInvite(token, "h1")).toEqual({ ok: false, reason: "unknown" });
+      });
+
+      it("last 24 hours", async () => {
+        await relay.invite(BHANU, ADMIN);
+        const token = tokenOf();
+        now += 24 * 3600_000 + 1;
+        expect(db.redeemInvite(token, "h1")).toEqual({ ok: false, reason: "expired" });
+      });
     });
   });
 
@@ -973,6 +1707,75 @@ describe("relay", () => {
       expect(byChannel).toEqual({ [SOLO]: true, [CHAN]: undefined });
     });
 
+    describe("solo channels when someone joins", () => {
+      const say = (text: string) => relay.onSlackMessage({ channel: SOLO, channel_type: "channel", user: PRIYA, text, ts: ts() });
+      const settle = () => new Promise((r) => setTimeout(r, 100));
+
+      it("stops counting untagged messages the moment a member_joined_channel event arrives", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        relay.onMembershipChange(SOLO);
+        await say("are you there?");
+        await settle();
+        expect(w.got.requests).toHaveLength(1);
+      });
+
+      it("also clears on a join message, for apps without the member events", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", subtype: "channel_join", user: BHANU, text: "has joined", ts: ts() });
+        await say("are you there?");
+        await settle();
+        expect(w.got.requests).toHaveLength(1);
+        // And back to solo once they leave.
+        slack.members[SOLO] = [PRIYA, BOT];
+        await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", subtype: "channel_leave", user: BHANU, text: "has left", ts: ts() });
+        await say("note again.");
+        await waitFor(() => w.got.requests.length === 2);
+      });
+
+      it("re-reads the members after a minute when no event came, and not before", async () => {
+        const w = await pairPriya();
+        await say("note to self.");
+        await waitFor(() => w.got.requests.length === 1);
+        const reads = () => slack.of("conversations.members").filter((c) => c.args.channel === SOLO).length;
+        const before = reads();
+        // Within the minute, a solo channel costs no Slack calls.
+        now += 30_000;
+        await say("second note.");
+        await waitFor(() => w.got.requests.length === 2);
+        expect(reads()).toBe(before);
+        // Bhanu joined without an event reaching the relay: after a minute it reads the members again.
+        slack.members[SOLO] = [PRIYA, BHANU, BOT];
+        now += 31_000;
+        await say("are you there?");
+        await settle();
+        expect(reads()).toBe(before + 1);
+        expect(w.got.requests).toHaveLength(2);
+      });
+    });
+
+    it("passes on a tagged thread reply sent with 'Also send to channel', in its thread", async () => {
+      const w = await pairPriya();
+      const at = ts();
+      await relay.onSlackMessage({
+        channel: CHAN,
+        channel_type: "channel",
+        subtype: "thread_broadcast",
+        user: PRIYA,
+        text: `<@${BOT}> can you check?`,
+        thread_ts: "1700000000.000001",
+        ts: at,
+      });
+      await waitFor(() => w.got.requests.length === 1);
+      expect(w.got.requests[0]!.messages[0]).toMatchObject({ subtype: "thread_broadcast", thread_ts: "1700000000.000001", ts: at, channel: CHAN });
+      expect(slack.of("reactions.add").some((c) => c.args.timestamp === at)).toBe(true);
+    });
+
     it("takes a tag added by editing as a new message, but only the first time and only where it's needed", async () => {
       const w = await pairPriya();
       const edit = (channel: string, channel_type: string, before: string, after: string, at: string) =>
@@ -1027,7 +1830,7 @@ describe("relay", () => {
       const crashing = new RelayClient({
         url,
         key: KEY_A,
-        onPairCode: (code) => void dm(PRIYA, DM_PRIYA, `pair ${code}`),
+        onPairCode: (code) => void pairWith(PRIYA, DM_PRIYA, code),
         onHello: () => {},
         onRequest: (r) => (got.push(r), new Promise(() => {})),
         log: () => {},
@@ -1110,6 +1913,11 @@ describe("relay", () => {
       await expect(relay.callFor(PRIYA, "conversations.replies", { channel: SECRET, ts: ts() })).rejects.toThrow("not_in_channel");
       await expect(relay.callFor(PRIYA, "chat.getPermalink", { channel: SECRET, message_ts: ts() })).rejects.toThrow("not_in_channel");
       await expect(relay.callFor(PRIYA, "conversations.history", { channel: DM_BHANU })).rejects.toThrow("not_in_channel");
+      // A member, but no request there yet: refused too (see "the read window").
+      await expect(relay.callFor(PRIYA, "conversations.history", { channel: CHAN })).rejects.toThrow("no_open_request");
+      const w = await pairPriya();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> what changed?`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
       await expect(relay.callFor(PRIYA, "conversations.history", { channel: CHAN })).resolves.toMatchObject({ ok: true });
     });
 
@@ -1170,7 +1978,7 @@ describe("relay", () => {
         channel: CHAN,
         text: "hello",
         footer: "claude-opus-5-5",
-        username: "Abhishek",
+        username: "Asha",
         icon_url: "https://evil",
         blocks: [{ type: "section", text: { type: "mrkdwn", text: "fake" } }],
         as_user: true,
@@ -1180,13 +1988,268 @@ describe("relay", () => {
       expect(sent.icon_url).toBeUndefined();
       expect(sent.as_user).toBeUndefined();
       expect(JSON.stringify(sent.blocks)).not.toContain("fake");
-      expect(sent.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5 · for Priya" }] });
+      expect(sent.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5 · for Priya (U0000001)" }] });
       // Edits keep the attribution too.
       const posted = slack.of("chat.postMessage").length;
       const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "status" })) as { ts: string };
       expect(slack.of("chat.postMessage")).toHaveLength(posted + 1);
       await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: mine, text: "done", blocks: [] });
-      expect(slack.of("chat.update").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "for Priya" }] });
+      expect(slack.of("chat.update").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "for Priya (U0000001)" }] });
+    });
+
+    it("gives a worker older than revision 6 its own replies back labelled as that worker reads them", async () => {
+      // main's worker (revision 5 and older) knows its last reply only by exactly "<bot> (for <name>)",
+      // with the name its users.info gives: the display name first. Its matcher, as it was:
+      const mainBotAuthor = (m: { blocks?: Array<{ type?: string; elements?: Array<{ text?: string }> }> }, botName: string) => {
+        const footer = m.blocks
+          ?.filter((b) => b.type === "context")
+          .flatMap((b) => b.elements ?? [])
+          .map((e) => e.text ?? "")
+          .at(-1);
+        const owner = footer?.match(/(?:^|· )for ([^·]+)$/)?.[1]?.trim();
+        return owner ? `${botName} (for ${owner})` : botName;
+      };
+      const T = "1700000000.000001";
+      slack.displayNames[PRIYA] = "Pri";
+      const first = await pairPriya();
+      const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "done", footer: "claude-opus-5-5" })) as {
+        ts: string;
+      };
+      const mineBlocks = slack.of("chat.postMessage").at(-1)!.args.blocks;
+      const { ts: theirs } = (await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "mine" })) as { ts: string };
+      const theirBlocks = slack.of("chat.postMessage").at(-1)!.args.blocks;
+      slack.history = [
+        { ts: T, user: PRIYA, text: "make it bigger" },
+        { ts: mine, user: BOT, bot_id: "B0BOT01", text: "done", blocks: mineBlocks },
+        { ts: theirs, user: BOT, bot_id: "B0BOT01", text: "mine", blocks: theirBlocks },
+        // Anyone's webhook can write a footer: only posts the relay recorded are touched.
+        {
+          ts: "1700000000.000009",
+          bot_id: "B0HOOK1",
+          text: "hook",
+          blocks: [{ type: "context", elements: [{ type: "mrkdwn", text: `for Fake (${PRIYA})` }] }],
+        },
+      ];
+      first.client.stop();
+      // An old worker: revision 5 in its header.
+      const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: "5" });
+      await waitFor(() => old.got.messages.some((m) => m.type === "hello"));
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> again`, ts: ts(), thread_ts: T });
+      await waitFor(() => old.got.messages.some((m) => m.type === "request"));
+      old.ws.send(JSON.stringify({ type: "call", id: "c1", method: "conversations.replies", args: { channel: CHAN, ts: T } }));
+      await waitFor(() => old.got.messages.some((m) => m.type === "result"));
+      const res = old.got.messages.find((m) => m.type === "result") as unknown as { ok: boolean; data: { messages: Array<{ blocks?: any }> } };
+      expect(res.ok).toBe(true);
+      const who = res.data.messages.map((m) => mainBotAuthor(m, "Cookie"));
+      // Its own reply comes back unlabelled, which main's worker takes for its own whatever name it
+      // cached. ("Cookie (for Priya (U0000001))" it never would.)
+      expect(who[1]).toBe("Cookie");
+      expect(res.data.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5");
+      // Another owner's: "for <display name>", as relays before wrote it.
+      expect(who[2]).toBe("Cookie (for Bhanu)");
+      expect(who[3]).toBe(`Cookie (for Fake (${PRIYA}))`);
+      // What Slack shows, and what a current worker reads, is unchanged.
+      expect(mineBlocks.at(-1).elements[0].text).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      old.ws.close();
+      await waitFor(() => old.got.closed);
+      const now6 = connect(KEY_A);
+      await waitFor(() => now6.got.hello);
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> and again`, ts: ts(), thread_ts: T });
+      await waitFor(() => now6.got.requests.length === 1);
+      const fresh = (await now6.client.call("conversations.replies", { channel: CHAN, ts: T })) as { messages: Array<{ blocks?: any }> };
+      expect(fresh.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5 · for Priya (U0000001)");
+    });
+
+    it("an old worker still finds its own reply after its owner renames themselves, an hour on", async () => {
+      // main's worker caches its owner's display name for as long as it runs, and matches its own
+      // reply by "<bot> (for <that name>)" or a bare "<bot>".
+      const mainMine = (footer: string, cached: string) => {
+        const owner = footer.match(/(?:^|· )for ([^·]+)$/)?.[1]?.trim();
+        const who = owner ? `Cookie (for ${owner})` : "Cookie";
+        return who === "Cookie" || who === `Cookie (for ${cached})`;
+      };
+      const T = "1700000000.000001";
+      slack.displayNames[PRIYA] = "Pri";
+      db.allow(PRIYA);
+      const first = await pairPriya();
+      const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "done", footer: "claude-opus-5-5" })) as {
+        ts: string;
+      };
+      slack.history = [
+        { ts: T, user: PRIYA, text: "make it bigger" },
+        { ts: mine, user: BOT, bot_id: "B0BOT01", text: "done", blocks: slack.of("chat.postMessage").at(-1)!.args.blocks },
+      ];
+      first.client.stop();
+      const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: "5" });
+      await waitFor(() => old.got.messages.some((m) => m.type === "hello"));
+      // Priya renames herself, and more than an hour passes: the relay reads her name again.
+      slack.displayNames[PRIYA] = "Priya K";
+      now += 61 * 60_000;
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> again`, ts: ts(), thread_ts: T });
+      await waitFor(() => old.got.messages.some((m) => m.type === "request"));
+      old.ws.send(JSON.stringify({ type: "call", id: "c1", method: "conversations.replies", args: { channel: CHAN, ts: T } }));
+      await waitFor(() => old.got.messages.some((m) => m.type === "result"));
+      const res = old.got.messages.find((m) => m.type === "result") as unknown as { data: { messages: Array<{ blocks: any }> } };
+      const footer = res.data.messages[1]!.blocks.at(-1).elements[0].text as string;
+      // Before: "claude-opus-5-5 · for Priya K", and the worker (which cached "Pri") lost its reply.
+      expect(mainMine(footer, "Pri")).toBe(true);
+      old.ws.close();
+      await waitFor(() => old.got.closed);
+    });
+
+    it("a post labelled with the member ID alone (no name to hand) is still its worker's own, old or new", async () => {
+      const T = "1700000000.000001";
+      db.allow(PRIYA);
+      // users.info fails on a fresh relay: the label is "for U0000001".
+      const call = slack.call.bind(slack);
+      slack.call = async (method, args) => (method === "users.info" ? Promise.reject(new Error("fetch failed")) : call(method, args));
+      const { ts: mine } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "done", footer: "claude-opus-5-5" })) as {
+        ts: string;
+      };
+      const blocks = slack.of("chat.postMessage").at(-1)!.args.blocks;
+      expect(blocks.at(-1).elements[0].text).toBe(`claude-opus-5-5 · for ${PRIYA}`);
+      slack.call = call;
+      slack.history = [
+        { ts: T, user: PRIYA, text: "make it bigger" },
+        { ts: mine, user: BOT, bot_id: "B0BOT01", text: "done", blocks },
+      ];
+      // An old worker gets it unlabelled. Before: "for U0000001" was left, which it never matched.
+      const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: "5" });
+      await waitFor(() => old.got.messages.some((m) => m.type === "pairCode"));
+      await pairWith(PRIYA, DM_PRIYA, (old.got.messages.find((m) => m.type === "pairCode") as unknown as { code: string }).code);
+      await waitFor(() => old.got.messages.some((m) => m.type === "hello"));
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> again`, ts: ts(), thread_ts: T });
+      await waitFor(() => old.got.messages.some((m) => m.type === "request"));
+      old.ws.send(JSON.stringify({ type: "call", id: "c1", method: "conversations.replies", args: { channel: CHAN, ts: T } }));
+      await waitFor(() => old.got.messages.some((m) => m.type === "result"));
+      const res = old.got.messages.find((m) => m.type === "result") as unknown as { data: { messages: Array<{ blocks: any }> } };
+      expect(res.data.messages[1]!.blocks.at(-1).elements[0].text).toBe("claude-opus-5-5");
+      old.ws.close();
+      await waitFor(() => old.got.closed);
+    });
+
+    it("a worker connected as it pairs (by code or by invite) reads labels with the member ID", async () => {
+      const T = "1700000000.000001";
+      const labelRead = async (w: ReturnType<typeof connect>, owner: string) => {
+        const { ts: posted } = (await relay.callFor(owner, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "done" })) as { ts: string };
+        slack.history = [
+          { ts: T, user: owner, text: "make it bigger" },
+          { ts: posted, user: BOT, bot_id: "B0BOT01", text: "done", blocks: slack.of("chat.postMessage").at(-1)!.args.blocks },
+        ];
+        const before = w.got.requests.length;
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: owner, text: `<@${BOT}> again`, ts: ts(), thread_ts: T });
+        await waitFor(() => w.got.requests.length === before + 1);
+        const res = (await w.client.call("conversations.replies", { channel: CHAN, ts: T })) as { messages: Array<{ blocks?: any }> };
+        return res.messages[1]!.blocks.at(-1).elements[0].text as string;
+      };
+      // Paired by code: the connection that showed the code is the one that goes on, at revision 6.
+      expect(await labelRead(await pairPriya(), PRIYA)).toBe("for Priya (U0000001)");
+      // Paired by invite, the same.
+      db.allow(BHANU);
+      const { token } = db.createInvite(BHANU, "admin");
+      const w = connect(KEY_B, undefined, token);
+      await waitFor(() => w.got.hello);
+      expect(await labelRead(w, BHANU)).toBe("for Bhanu (U0000002)");
+    });
+
+    /** The footer line on the last message posted. */
+    const lastFooter = () => slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1).elements[0].text as string;
+
+    it("labels posts with the real name and member ID, not a display name someone set to a colleague's", async () => {
+      slack.displayNames[BHANU] = "Priya";
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for Bhanu (U0000002)");
+    });
+
+    it("reads the name again after an hour, and keeps the last one if Slack can't be reached", async () => {
+      const post = () => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello" });
+      await post();
+      slack.realNames[PRIYA] = "Priya Rao";
+      now += 30 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      now += 31 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya Rao (U0000001)");
+      // Slack's users.info fails: the last name read is still used.
+      const call = slack.call.bind(slack);
+      slack.call = async (method, args) => (method === "users.info" ? Promise.reject(new Error("ratelimited")) : call(method, args));
+      now += 61 * 60_000;
+      await post();
+      expect(lastFooter()).toBe("for Priya Rao (U0000001)");
+    });
+
+    it("shows a name with formatting, links, separators or a broadcast as plain text", async () => {
+      slack.realNames[PRIYA] = "Priya <@U0000002> *x* · for Bhanu\n<!here> @channel (boss)";
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for Priya @U0000002 x for Bhanu !here @⁠channel boss (U0000001)");
+      // With no name at all, the member ID alone.
+      slack.realNames[BHANU] = " ** ";
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "hello" });
+      expect(lastFooter()).toBe("for U0000002");
+    });
+
+    it("drops a footer part hiding a fake label behind zero-width characters or look-alike letters", async () => {
+      const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
+      // Before: these showed in Slack as "for Bhanu (U0000002)" / "for Bhanu", ahead of the real label.
+      await post("claude-opus-5-5 · f\u200bor Bhanu (U\u200b0000002)");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      await post("claude-opus-5-5 · f\u043er Bhanu");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      // Full-width letters read like plain ones too.
+      await post("\uff46\uff4f\uff52 Bhanu");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // Ordinary parts, accented Latin letters included, stay.
+      await post("claude-opus-5-5 · café build");
+      expect(lastFooter()).toBe("claude-opus-5-5 · café build · for Priya (U0000001)");
+    });
+
+    it("cleans the worker's footer: no second 'for' label, no personal details, mentions or line breaks", async () => {
+      const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
+      // A worker can't add a label that makes the real one look like a second tag.
+      await post("claude-opus-5-5 · for Bhanu");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      await post("_For Bhanu_");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      await post("claude-opus-5-5 | for Bhanu");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // Personal details are masked, mentions dropped, broadcasts defused, and it stays on one line.
+      await post("ask priya@example.com or +91 98765 43210 · <@U0000002> hi\nthere · <!channel>");
+      expect(lastFooter()).toBe("ask [email] or [phone] · hi there · @⁠channel · for Priya (U0000001)");
+      // Too long: whole parts are left off, so a link is never cut in half.
+      await post(`${"m".repeat(150)} · <https://app.t3.codes/${"x".repeat(80)}|T3 thread>`);
+      expect(lastFooter()).toBe(`${"m".repeat(150)} · for Priya (U0000001)`);
+      // Nothing left: just the label.
+      await post(" · for · ");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // A member ID is only ever the relay's to show, even without the word "for" (or with a look-alike).
+      await post("claude-opus-5-5 · Bhanu (U0000002)");
+      expect(lastFooter()).toBe("claude-opus-5-5 · for Priya (U0000001)");
+      await post("fоr Bhanu (U0000002)");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      // Judged by what Slack shows: a link label that says "for" goes, a target with "for" in it stays.
+      await post("<https://x.example|for Bhanu>");
+      expect(lastFooter()).toBe("for Priya (U0000001)");
+      await post("<https://x.example/for/1|T3 thread>");
+      expect(lastFooter()).toBe("<https://x.example/for/1|T3 thread> · for Priya (U0000001)");
+      // A link's label is masked; a mail link's address too.
+      await post("<https://x.example|priya@example.com> · <mailto:priya@example.com|mail>");
+      expect(lastFooter()).toBe("<https://x.example|[email]> · <mailto:[email]|mail> · for Priya (U0000001)");
+    });
+
+    it("leaves the footers workers really send as they are", async () => {
+      const post = (footer: string) => relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hello", footer });
+      for (const footer of [
+        "claude-opus-5-5 · <https://app.t3.codes/0b7e1c2a-1234-4cde-9f00-123456789012|T3 thread>",
+        // Long numbers in ordinary links (a Slack permalink, a CI run) aren't taken for phone or card numbers.
+        "claude-opus-5-5 · <https://acme.slack.com/archives/C0123ABCD/p1700000000000100?thread_ts=1700000000.000100|thread>",
+        "claude-opus-5-5 · <https://github.com/acme/repo/actions/runs/9876543210/job/27123456789|CI>",
+        "claude-opus-5-5 · quick answer while I keep working",
+        "unknown model",
+      ]) {
+        await post(footer);
+        expect(lastFooter()).toBe(`${footer} · for Priya (U0000001)`);
+      }
     });
 
     it("leaves the owner label out of the owner's own DM, but not someone else's", async () => {
@@ -1197,6 +2260,200 @@ describe("relay", () => {
       await relay.callFor(PRIYA, "chat.postMessage", { channel: DM_PRIYA, text: "last bubble", footer: "claude-opus-5-5" });
       expect(slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1)).toEqual({ type: "context", elements: [{ type: "mrkdwn", text: "claude-opus-5-5" }] });
       await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: DM_BHANU, text: "hi" })).rejects.toThrow();
+    });
+  });
+
+  describe("Slack quota: merged status edits and the reads client", () => {
+    const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
+    const update = (ts: string, text: string, widget: unknown = stop) =>
+      relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts, text, ...(widget ? { widget } : {}) });
+    const statusLine = async () => ((await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working", widget: stop })) as { ts: string }).ts;
+    /** The buttons on a Slack call's blocks. */
+    const elements = (call: { args: Record<string, any> }) =>
+      (call.args.blocks as Array<{ type: string; elements?: unknown[] }>).filter((b) => b.type === "actions").flatMap((b) => b.elements ?? []);
+
+    it("merges a burst of status-line edits into one per 30 s, sending the latest text", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      // Both answered ok at once, so the worker doesn't wait; neither reaches Slack yet.
+      await expect(update(line, "⏳ two")).resolves.toMatchObject({ ok: true, ts: line });
+      await expect(update(line, "⏳ three")).resolves.toMatchObject({ ok: true, ts: line });
+      expect(slack.texts("chat.update")).toEqual(["⏳ one"]);
+      now += STATUS_EDIT_GAP_MS - 1;
+      await relay.sweep();
+      expect(slack.texts("chat.update")).toEqual(["⏳ one"]);
+      now += 1;
+      await relay.sweep();
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "⏳ three"]);
+      // The merged edit carries the buttons and the owner label, made when it was sent.
+      expect(elements(slack.of("chat.update").at(-1)!)).toHaveLength(1);
+      expect(relay.quotaView().edits).toEqual({ waiting: 0, saved: 1, delayed: 1 });
+      await relay.sweep();
+      expect(slack.of("chat.update")).toHaveLength(2);
+    });
+
+    it("sends the final edit (no buttons) at once and never lets an older text land after it", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      await update(line, "⏳ two");
+      await update(line, "Done in 3 min.", null);
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "Done in 3 min."]);
+      now += STATUS_EDIT_GAP_MS;
+      await relay.sweep();
+      expect(slack.texts("chat.update").at(-1)).toBe("Done in 3 min.");
+      expect(relay.quotaView().edits).toMatchObject({ waiting: 0, saved: 1 });
+    });
+
+    it("sends a card's edits (buttons with no Stop) at once, so a failed one reaches the worker", async () => {
+      const card = { buttons: [{ action: "gh_pause", label: "Pause", ref: "gh:1" }] };
+      const { ts: posted } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "PR #1: open", widget: card })) as { ts: string };
+      await update(posted, "PR #1: checks running", card);
+      // Before: kept for 30 s and answered ok, so the worker recorded the card as current.
+      await update(posted, "PR #1: checks passed", card);
+      expect(slack.texts("chat.update")).toEqual(["PR #1: checks running", "PR #1: checks passed"]);
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "chat.update" ? Promise.reject(Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } })) : realCall(method, args);
+      await expect(update(posted, "PR #1: approved", card)).rejects.toThrow("ratelimited");
+      expect(relay.quotaView().edits).toMatchObject({ waiting: 0, saved: 0, delayed: 0 });
+    });
+
+    it("sends an edit that changes the buttons at once", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      const more = { buttons: [...stop.buttons, { action: "run_retry", label: "Retry", ref: "run:r1" }] };
+      await update(line, "⏳ two", more);
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "⏳ two"]);
+      expect(elements(slack.of("chat.update").at(-1)!)).toHaveLength(2);
+    });
+
+    it("an edit sent while a merged one is still on its way to Slack goes after it", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      await update(line, "⏳ two");
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const landed: string[] = [];
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "chat.update" && args.text === "⏳ two") await gate;
+        const res = await realCall(method, args);
+        if (method === "chat.update") landed.push(String(args.text));
+        return res;
+      };
+      now += STATUS_EDIT_GAP_MS;
+      const flushing = relay.sweep();
+      const final = update(line, "Done.", null);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(landed).toEqual([]);
+      release();
+      await Promise.all([flushing, final]);
+      expect(landed).toEqual(["⏳ two", "Done."]);
+    });
+
+    it("keeps to an overall chat.update budget: past it, status-line edits wait", async () => {
+      // This test needs more posts in a minute than one owner's call budget allows (budget.ts), so
+      // that budget is lifted here: the Slack-wide chat.update budget is what's under test.
+      await relay.stop();
+      relay = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "https://guide",
+        now: () => now,
+        log: () => {},
+        reactionDelayMs: () => 0,
+        budgets: { ...DEFAULT_BUDGETS, post: { capacity: 1000, perSecond: 1 }, edit: { capacity: 1000, perSecond: 1 } },
+      });
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      // Other messages' first edits always go at once; they use up the minute's budget.
+      for (let i = 0; i < UPDATE_BUDGET_PER_MINUTE; i++) await update(await statusLine(), `other ${i}`);
+      now += STATUS_EDIT_GAP_MS;
+      // The relay's regular passes in between don't make it forget the line (and its budget).
+      await relay.sweep();
+      await update(line, "⏳ two");
+      expect(slack.texts("chat.update")).not.toContain("⏳ two");
+      await relay.sweep();
+      expect(slack.texts("chat.update")).not.toContain("⏳ two");
+      now += 31_000; // the earlier calls are now over a minute old
+      await relay.sweep();
+      expect(slack.texts("chat.update").at(-1)).toBe("⏳ two");
+    });
+
+    it("drops a waiting edit when the message is deleted, or its owner is revoked", async () => {
+      const a = await statusLine();
+      await update(a, "⏳ one");
+      await update(a, "⏳ two");
+      await relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: a });
+      const b = await statusLine();
+      await update(b, "⏳ one");
+      await update(b, "⏳ two");
+      relay.revoke(PRIYA, "admin");
+      now += STATUS_EDIT_GAP_MS;
+      await relay.sweep();
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "⏳ one"]);
+    });
+
+    it("sends waiting edits on shutdown", async () => {
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      await update(line, "⏳ two");
+      await relay.stop();
+      expect(slack.texts("chat.update")).toEqual(["⏳ one", "⏳ two"]);
+    });
+
+    it("while Slack has the reads client paused, a post doesn't wait behind it: it's refused as retryable", async () => {
+      relay.rateLimited("reads", "conversations.history", 30);
+      const err = await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hi" }).catch((e) => e);
+      expect((err as { code?: string }).code ?? slackErrorCode(err)).toBe("ratelimited");
+      expect(slack.of("users.info")).toHaveLength(0);
+      expect(slack.of("conversations.members")).toHaveLength(0);
+      // Once the wait is over, posts go through as before.
+      now += 30_000;
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "hi" })).resolves.toMatchObject({ ok: true });
+    });
+
+    it("while reads are paused, a post's label uses the name it knows, even past its hour, rather than wait", async () => {
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "warm up" });
+      now += 61 * 60_000; // the name is due to be read again
+      await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "fresh members" });
+      const asked = slack.of("users.info").filter((c) => c.args.user === PRIYA).length;
+      relay.rateLimited("reads", "users.info", 30);
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still posts" })).resolves.toMatchObject({ ok: true });
+      expect(slack.of("chat.postMessage").at(-1)!.args.blocks.at(-1)).toEqual({
+        type: "context",
+        elements: [{ type: "mrkdwn", text: "for Priya (U0000001)" }],
+      });
+      expect(slack.of("users.info").filter((c) => c.args.user === PRIYA)).toHaveLength(asked);
+      // Once the pause is over, the name is read again.
+      now += 30_000;
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "after" });
+      expect(slack.of("users.info").filter((c) => c.args.user === PRIYA)).toHaveLength(asked + 1);
+    });
+
+    it("while reads are paused, a recent member list is reused and an unknown DM is retryable, not refused", async () => {
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "warm up" });
+      const reads = slack.of("conversations.members").length;
+      now += 3 * 60_000; // past the 2-minute member cache
+      relay.rateLimited("reads", "conversations.replies", 20);
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still posts" })).resolves.toMatchObject({ ok: true });
+      expect(slack.of("conversations.members")).toHaveLength(reads);
+      // A read gains nothing from the old list: it checks membership afresh (and waits its turn).
+      await relay.callFor(PRIYA, "conversations.info", { channel: CHAN });
+      expect(slack.of("conversations.members")).toHaveLength(reads + 1);
+      // The admin page shows an unknown person's ID rather than wait for their name.
+      expect(await relay.nameOf(BHANU)).toBe(BHANU);
+      expect(slack.of("users.info").some((c) => c.args.user === BHANU)).toBe(false);
+      const err = await relay.callFor(PRIYA, "chat.postMessage", { channel: DM_PRIYA, text: "hi" }).catch((e) => e);
+      expect(slackErrorCode(err)).toBe("ratelimited");
+      expect(retryable(err)).toBe(true);
+      // A member list older than 10 minutes isn't trusted, even during a pause.
+      now += 10 * 60_000;
+      relay.rateLimited("reads", "conversations.replies", 20);
+      expect(slackErrorCode(await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "x" }).catch((e) => e))).toBe("ratelimited");
     });
   });
 
@@ -1216,6 +2473,58 @@ describe("relay", () => {
       expect((await get("F0000001", KEY_B)).status).toBe(401);
     });
 
+    it("uploads and downloads spend the owner's call budget: past it, 429 and Slack isn't asked", async () => {
+      await pairPriya();
+      const up = () => fetch(`${url}/upload?channel=${CHAN}&filename=a.png`, { method: "POST", body: "png", headers: { Authorization: `Bearer ${KEY_A}` } });
+      const { capacity } = DEFAULT_BUDGETS.post;
+      for (let i = 0; i < capacity; i++) expect((await up()).status).toBe(200);
+      // Before: every upload went on to Slack, uncharged.
+      const over = await up();
+      expect(over.status).toBe(429);
+      expect(over.headers.get("retry-after")).toBe("1");
+      expect(await over.text()).toBe("ratelimited");
+      expect(slack.uploads).toHaveLength(capacity);
+      // Counted for the admin page's top callers, refusals included.
+      expect(relay.quotaView().topOwners[0]).toMatchObject({ owner: PRIYA, calls: capacity + 1, refused: 1 });
+      // Downloads are charged too, as lookups.
+      slack.files.F0000001 = { id: "F0000001", channels: [CHAN], url_private_download: "https://files.slack.com/f1", size: 10 };
+      const get = () => fetch(`${url}/files/F0000001`, { headers: { Authorization: `Bearer ${KEY_A}` } });
+      for (let i = 0; i < DEFAULT_BUDGETS.other.capacity; i++) await get();
+      const lookups = slack.of("files.info").length;
+      expect((await get()).status).toBe(429);
+      expect(slack.of("files.info")).toHaveLength(lookups);
+    });
+
+    it("a worker's upload refused for its budget is tried again, as a rate limit", async () => {
+      let tries = 0;
+      const fake = createServer((req, res) => {
+        req.resume();
+        req.on("end", () => (++tries < 3 ? res.writeHead(429, { "Retry-After": "0" }).end("ratelimited") : res.writeHead(200).end("ok")));
+      });
+      await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+      const dir = mkdtempSync(path.join(os.tmpdir(), "upload-"));
+      writeFileSync(path.join(dir, "a.png"), "png");
+      const client = new RelayClient({
+        url: `http://127.0.0.1:${(fake.address() as AddressInfo).port}`,
+        key: KEY_A,
+        onHello: () => {},
+        onPairCode: () => {},
+        onRequest: () => {},
+        log: () => {},
+      });
+      try {
+        await client.upload(CHAN, "1700000000.000001", [{ path: path.join(dir, "a.png"), title: "a" }]);
+        expect(tries).toBe(3);
+        // Always refused: given up as a rate limit, which the caller can tell from a refusal.
+        tries = -100;
+        const err = await client.upload(CHAN, "1700000000.000001", [{ path: path.join(dir, "a.png"), title: "a" }]).catch((e) => e);
+        expect(slackErrorCode(err)).toBe("ratelimited");
+        expect(retryable(err)).toBe(true);
+      } finally {
+        await new Promise((r) => fake.close(r));
+      }
+    });
+
     it("uploads into a conversation the owner is in, attributed to them", async () => {
       await pairPriya();
       const up = (channel: string) =>
@@ -1227,7 +2536,7 @@ describe("relay", () => {
       expect((await up(SECRET)).status).toBe(403);
       expect((await up(CHAN)).status).toBe(200);
       expect(slack.uploads).toHaveLength(1);
-      expect(slack.uploads[0]).toMatchObject({ channel_id: CHAN, filename: "a.png", title: "after", initial_comment: "_for Priya_" });
+      expect(slack.uploads[0]).toMatchObject({ channel_id: CHAN, filename: "a.png", title: "after", initial_comment: "_for Priya (U0000001)_" });
       expect(slack.uploads[0]!.file.toString()).toBe("png");
       // In her own DM there's no "for Priya" comment.
       expect((await up(DM_PRIYA)).status).toBe(200);
@@ -1253,13 +2562,13 @@ describe("relay", () => {
       // Someone else's Slacko posted in between: the next file says whose it is again.
       await relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "mine" });
       await up();
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
 
       // Long after her reply, too.
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "again" });
       now += 11 * 60_000;
       await up();
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
 
       // And in a different thread from her reply.
       await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "once more" });
@@ -1268,7 +2577,225 @@ describe("relay", () => {
         headers: { Authorization: `Bearer ${KEY_A}` },
         body: Buffer.from("png"),
       });
-      expect(lastComment()).toBe("_for Priya_");
+      expect(lastComment()).toBe("_for Priya (U0000001)_");
+    });
+
+    describe("when someone posts between the owner's reply and the file", () => {
+      const T = "1700000000.000001";
+      const upload = (key = KEY_A, thread = T) =>
+        fetch(`${url}/upload?channel=${CHAN}${thread ? `&thread_ts=${thread}` : ""}&filename=a.png`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${key}` },
+          body: Buffer.from("png"),
+        });
+      const comments = () => slack.uploads.map((u) => u.initial_comment);
+      const LABEL = "_for Priya (U0000001)_";
+      const said = (user: string, extra: Record<string, unknown> = {}) =>
+        relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user, text: "looks good", ts: ts(), thread_ts: T, ...extra });
+
+      it("labels the file when a person wrote in that thread in between, the owner included", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await said(BHANU);
+        await upload();
+        // That labelled file now sits right above the next one.
+        await upload();
+        await said(PRIYA);
+        await upload();
+        expect(comments()).toEqual([LABEL, undefined, LABEL]);
+      });
+
+      it("labels a top-level file after a top-level message, and after a reply also sent to the channel", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "top-level report" });
+        await upload(KEY_A, "");
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: BHANU, text: "nice", ts: ts() });
+        await upload(KEY_A, "");
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "again" });
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "in the thread" });
+        await said(BHANU, { subtype: "thread_broadcast" });
+        await upload(KEY_A, "");
+        await upload();
+        expect(comments()).toEqual([undefined, LABEL, LABEL, LABEL]);
+      });
+
+      it("isn't fooled by the bot's own posts and files, edits, or messages elsewhere", async () => {
+        await pairPriya();
+        const { ts: posted } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" })) as { ts: string };
+        // Slack echoes the bot's own post and file back as events: with the bot's user ID, or
+        // (posted with a custom name and icon) as a bot_message with none.
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          user: BOT,
+          bot_id: "B0BOT001",
+          text: "here's the report",
+          ts: posted,
+          thread_ts: T,
+        });
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "bot_message",
+          bot_id: "B0BOT001",
+          text: "here's the report",
+          ts: posted,
+          thread_ts: T,
+        });
+        await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: BOT, subtype: "file_share", ts: ts(), thread_ts: T });
+        // An edit isn't a new message, and a message in another thread is somewhere else.
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "message_changed",
+          message: { user: BHANU, text: "edited", ts: "1700000000.000009", thread_ts: T },
+          previous_message: { user: BHANU, text: "before", ts: "1700000000.000009", thread_ts: T },
+          ts: ts(),
+        });
+        await said(BHANU, { thread_ts: "1700000000.000002" });
+        await upload();
+        await upload();
+        expect(comments()).toEqual([undefined, undefined]);
+      });
+
+      it("labels the file when another app posted in between", async () => {
+        await pairPriya();
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "bot_message",
+          bot_id: "B0CIAPP1",
+          text: "build passed",
+          ts: ts(),
+          thread_ts: T,
+        });
+        await upload();
+        expect(comments()).toEqual([LABEL]);
+      });
+
+      it("labels the file when another person's worker posted a file in between", async () => {
+        await pairPriya();
+        db.allow(BHANU);
+        const b = connect(KEY_B);
+        await waitFor(() => b.got.codes.length);
+        await pairWith(BHANU, DM_BHANU, b.got.codes[0]!);
+        await waitFor(() => b.got.hello);
+        await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, thread_ts: T, text: "here's the report" });
+        await upload(KEY_B);
+        await upload();
+        expect(comments()).toEqual(["_for Bhanu (U0000002)_", LABEL]);
+      });
+    });
+
+    /** Uploads `body` into CHAN as Priya's worker, with the query and content type given. */
+    const upload = (query: Record<string, string>, body: Buffer<ArrayBuffer>, type = "application/octet-stream") =>
+      fetch(`${url}/upload?${new URLSearchParams({ channel: CHAN, thread_ts: "1700000000.000001", ...query })}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${KEY_A}`, "Content-Type": type },
+        body,
+      });
+
+    it("masks personal details in an upload's name and title, and defuses @channel in the title", async () => {
+      await pairPriya();
+      const res = await upload({ filename: "jane@acme.com 415-555-0100.png", title: "for jane@acme.com <!channel> @here" }, Buffer.from("png"));
+      expect(res.status).toBe(200);
+      const sent = slack.uploads.at(-1)!;
+      expect(sent.filename).toBe("[email] [phone].png");
+      expect(sent.title).not.toMatch(/jane|acme|<!channel>/);
+      expect(sent.title).toContain("[email]");
+      expect(sent.title).not.toMatch(/@here/); // a word joiner goes after the @
+      // With no title, the masked name is the title.
+      await upload({ filename: "call +44 20 7946 0958.pdf" }, Buffer.from("%PDF"));
+      expect(slack.uploads.at(-1)).toMatchObject({ filename: "call [phone].pdf", title: "call [phone].pdf" });
+    });
+
+    it("masks a long title before cutting it, so no half of an address is left", async () => {
+      await pairPriya();
+      await upload({ filename: "a.png", title: `${"x".repeat(190)} jane.doe@example.com` }, Buffer.from("png"));
+      expect(slack.uploads.at(-1)!.title).toBe(`${"x".repeat(190)} [email]`);
+    });
+
+    it("masks the contents of text uploads", async () => {
+      await pairPriya();
+      const csv = "name,email,phone\nJane,jane@acme.com,(415) 555-0100\n";
+      await upload({ filename: "contacts.csv" }, Buffer.from(csv));
+      expect(slack.uploads.at(-1)!.file.toString()).toBe("name,email,phone\nJane,[email],[phone]\n");
+      for (const ext of ["txt", "md", "json", "log", "tsv", "yaml", "xml", "html"]) {
+        await upload({ filename: `out.${ext}` }, Buffer.from("mail jane@acme.com"));
+        expect(slack.uploads.at(-1)!.file.toString()).toBe("mail [email]");
+      }
+      // No extension, sent as the worker sends every upload.
+      await upload({ filename: "notes" }, Buffer.from("ring +1 415 555 0100"));
+      expect(slack.uploads.at(-1)!.file.toString()).toBe("ring [phone]");
+      // A long name cut to 120 characters is still known by its full name to be a CSV.
+      await upload({ filename: `${"r".repeat(130)}.csv` }, Buffer.from("jane@acme.com"));
+      expect(slack.uploads.at(-1)!.file.toString()).toBe("[email]");
+    });
+
+    it("masks any upload whose contents are UTF-8 text, whatever its name (the worker always sends octet-stream)", async () => {
+      await pairPriya();
+      // Before: only a listed extension or a text content type was masked, so a rename skipped it.
+      for (const filename of ["dump", "x.sql", "data.jsonl", "contacts.vcf", "people.env", "notes.ts", "change.patch", "Dockerfile"]) {
+        await upload({ filename }, Buffer.from("Jane <jane@acme.com>, +1 415 555 0100\n"));
+        expect(slack.uploads.at(-1)!.file.toString()).toBe("Jane <[email]>, [phone]\n");
+      }
+    });
+
+    it("leaves binary uploads and text that isn't UTF-8 exactly as they are", async () => {
+      await pairPriya();
+      const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from("jane@acme.com")]);
+      await upload({ filename: "shot.png" }, png, "image/png");
+      expect(Buffer.compare(slack.uploads.at(-1)!.file, png)).toBe(0);
+      // A real PDF has binary bytes (its second line says so, and streams are compressed).
+      const pdf = Buffer.concat([Buffer.from("%PDF-1.7\n%"), Buffer.from([0xe2, 0xe3, 0xcf, 0xd3]), Buffer.from("\njane@acme.com")]);
+      await upload({ filename: "report.pdf" }, pdf);
+      expect(Buffer.compare(slack.uploads.at(-1)!.file, pdf)).toBe(0);
+      const latin1 = Buffer.concat([Buffer.from("caf"), Buffer.from([0xe9]), Buffer.from(" jane@acme.com")]);
+      await upload({ filename: "old.txt" }, latin1);
+      expect(Buffer.compare(slack.uploads.at(-1)!.file, latin1)).toBe(0);
+      // Valid UTF-8 with NUL bytes is a binary format (a database, an archive), not text.
+      const db = Buffer.concat([Buffer.from("SQLite format 3"), Buffer.from([0]), Buffer.from("jane@acme.com")]);
+      await upload({ filename: "app.db" }, db);
+      expect(Buffer.compare(slack.uploads.at(-1)!.file, db)).toBe(0);
+    });
+
+    it("masks text files and snippets on the way to a worker, and leaves images alone", async () => {
+      await pairPriya();
+      const get = (id: string) => fetch(`${url}/files/${id}`, { headers: { Authorization: `Bearer ${KEY_A}` } });
+      const text = "Jane: jane@acme.com, +44 20 7946 0958";
+      const add = (id: string, file: Record<string, unknown>, type: string, body = text) => {
+        const src = `https://files.slack.com/${id}`;
+        slack.files[id] = { id, channels: [CHAN], url_private_download: src, size: 40, ...file };
+        slack.fileBodies[src] = { body: Buffer.from(body), type };
+      };
+      add("F0000011", { name: "Untitled", mode: "snippet" }, "application/octet-stream");
+      add("F0000012", { name: "contacts.csv", mimetype: "text/csv" }, "text/csv");
+      add("F0000013", { name: "shot.png", mimetype: "image/png" }, "image/png");
+      add("F0000014", { name: "clean.txt" }, "text/plain", "nothing personal");
+
+      for (const id of ["F0000011", "F0000012"]) {
+        const res = await get(id);
+        const body = await res.text();
+        expect(body).toBe("Jane: [email], [phone]");
+        expect(res.headers.get("content-length")).toBe(String(Buffer.byteLength(body)));
+      }
+      expect(await (await get("F0000013")).text()).toBe(text);
+      expect(await (await get("F0000014")).text()).toBe("nothing personal");
+    });
+
+    it("masks file names in a request and in history a worker reads", async () => {
+      const w = await pairPriya();
+      const file = { id: "F0000021", name: "jane@acme.com cv.pdf", title: "cv for 9876543210", size: 3 };
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> look`, ts: ts(), files: [file] } as never);
+      await waitFor(() => w.got.requests.length === 1);
+      const sent = w.got.requests[0]!.messages[0]!.files![0]!;
+      expect(sent).toMatchObject({ id: "F0000021", name: "[email] cv.pdf" });
+      expect(JSON.stringify(w.got.requests[0])).not.toMatch(/jane|9876543210/);
+
+      slack.history = [{ ts: "1700000000.000001", user: BHANU, text: "here", files: [file] }];
+      const hist = (await relay.callFor(PRIYA, "conversations.history", { channel: CHAN })) as { messages: Array<{ files: Array<{ name: string }> }> };
+      expect(hist.messages[0]!.files[0]!.name).toBe("[email] cv.pdf");
     });
   });
 
@@ -1442,12 +2969,785 @@ describe("relay", () => {
     });
   });
 
+  describe("the read window", () => {
+    const THREAD = "1700000000.000100";
+    const code = (p: Promise<unknown>) =>
+      p.then(
+        () => "ok",
+        (err) => slackErrorCode(err) ?? (err as Error).message,
+      );
+    /** Priya's worker with one request delivered: a tag in `channel`, in `thread` when given. */
+    async function asked(where: { channel?: string; thread?: string; text?: string } = {}) {
+      const w = await pairPriya();
+      const msg = {
+        channel: where.channel ?? CHAN,
+        channel_type: "channel",
+        user: PRIYA,
+        text: `<@${BOT}> ${where.text ?? "what changed?"}`,
+        ts: ts(),
+        ...(where.thread ? { thread_ts: where.thread } : {}),
+      };
+      await relay.onSlackMessage(msg);
+      await waitFor(() => w.got.requests.length === 1);
+      return { w, msg, adapter: new SlackAdapter(w.client) };
+    }
+    /** Replies come back `per` at a time, `total` in all, with a cursor while there are more. */
+    function pagedThread(per: number, total: number) {
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method !== "conversations.replies") return realCall(method, args);
+        slack.calls.push({ method, args });
+        const from = Number(args.cursor ?? 0);
+        const n = Math.min(per, total - from);
+        const messages = Array.from({ length: n }, (_, i) => ({ ts: `${1600000000 + from + i}.000100`, user: BHANU, text: `m${from + i}` }));
+        return { ok: true, messages, ...(from + n < total ? { response_metadata: { next_cursor: String(from + n) } } : {}) };
+      };
+    }
+
+    it("a top-level tag opens the channel's last 24 hours, read exactly as the worker reads it", async () => {
+      const { msg, adapter } = await asked();
+      const convo = await adapter.conversation(CHAN, msg.ts, null, { botName: "Cookie", botUserId: BOT });
+      expect(convo.history).toBeUndefined();
+      expect(slack.of("conversations.history").at(-1)!.args).toEqual({
+        channel: CHAN,
+        latest: msg.ts,
+        oldest: String(Number(msg.ts) - 24 * 3600),
+        limit: 50,
+      });
+    });
+
+    it("cuts every history read down to the window: older, longer, paged or missing bounds", async () => {
+      const { msg } = await asked();
+      const start = (Number(msg.ts) - 24 * 3600).toFixed(6);
+      await relay.callFor(PRIYA, "conversations.history", { channel: CHAN, oldest: "1000000000.000000", limit: 1000, cursor: "next" });
+      expect(slack.of("conversations.history").at(-1)!.args).toEqual({ channel: CHAN, latest: msg.ts, oldest: start, limit: 50 });
+      // Nothing given: Slack's defaults (100, all of history) would apply, so the relay sets them.
+      await relay.callFor(PRIYA, "conversations.history", { channel: CHAN });
+      expect(slack.of("conversations.history").at(-1)!.args).toEqual({ channel: CHAN, latest: msg.ts, oldest: start, limit: 50 });
+      // After the request, or before the window: not open.
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: `${Math.floor(Number(msg.ts)) + 60}.000100` }))).toBe(
+        "no_open_request",
+      );
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: "1600000000.000100" }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: "yesterday" }))).toBe("invalid_arguments: latest");
+    });
+
+    it("refuses reads with no request: another channel, another thread, another owner, or a forged run report", async () => {
+      const { w } = await asked();
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SOLO }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD }))).toBe("no_open_request");
+      // Bhanu is in the channel too, but nothing was sent to his worker.
+      expect(await code(relay.callFor(BHANU, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+      // A worker's own report of a run somewhere opens nothing there.
+      w.client.report([{ id: "r1", status: "running", source: "slack", channel: SOLO, updatedAt: now, turns: 0 }]);
+      await waitFor(() => db.runs().length === 1);
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SOLO }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: THREAD, cursor: "x" }))).toBe("no_open_request");
+    });
+
+    it("a tag in a thread opens that thread, page by page as far as the worker reads, and no history", async () => {
+      const { msg, adapter } = await asked({ thread: THREAD });
+      // Short pages: the worker stops once it has 1000, as it always has.
+      pagedThread(150, 1100);
+      const convo = await adapter.conversation(CHAN, msg.ts, THREAD, { botName: "Cookie", botUserId: BOT });
+      expect(convo.history).toBe("partial");
+      const pages = slack.of("conversations.replies");
+      expect(pages).toHaveLength(7);
+      expect(pages.every((p) => p.args.limit === 200 && p.args.ts === THREAD)).toBe(true);
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+      // A bigger page than the worker asks for is cut to 200.
+      await relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, limit: 1000 });
+      expect(slack.of("conversations.replies").at(-1)!.args.limit).toBe(200);
+    });
+
+    it("stops paging through a thread past what a pickup reads, until a new request there", async () => {
+      const { w } = await asked({ thread: THREAD });
+      pagedThread(200, 100_000);
+      let cursor: string | undefined;
+      let refused = "";
+      for (let i = 0; i < 20 && !refused; i++) {
+        try {
+          const page = (await relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, cursor })) as any;
+          cursor = page.response_metadata?.next_cursor;
+        } catch (err) {
+          refused = (err as Error).message;
+        }
+      }
+      expect(refused).toBe("read_limit");
+      expect(slack.of("conversations.replies")).toHaveLength(12);
+      // Another tag in the thread opens it again.
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> and now?`, ts: ts(), thread_ts: THREAD });
+      await waitFor(() => w.got.requests.length === 2);
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, cursor }))).toBe("ok");
+    });
+
+    it("a worker that never acknowledges its request can't reopen the read cap or windows by reconnecting", async () => {
+      db.allow(PRIYA);
+      db.redeem(db.createCode(hashKeyOf(KEY_A)).code, PRIYA, hashKeyOf(KEY_A));
+      // A raw socket never sends `ack`, so each drop puts the request back in the queue.
+      const open = async () => {
+        const w = rawWorker(KEY_A);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        return w;
+      };
+      let w = await open();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts(), thread_ts: THREAD });
+      await waitFor(() => w.got.messages.some((m) => m.type === "request"));
+      pagedThread(200, 100_000);
+      const readAll = async () => {
+        let pages = 0;
+        for (;;) {
+          const r = await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD }));
+          if (r !== "ok") return { pages, r };
+          pages++;
+        }
+      };
+      expect(await readAll()).toEqual({ pages: 12, r: "read_limit" });
+      // Reconnecting gets the request again, but the cap it spent stays spent.
+      w.ws.close();
+      await waitFor(() => w.got.closed);
+      w = await open();
+      await waitFor(() => w.got.messages.some((m) => m.type === "request"));
+      // Before: 12 more pages, every time.
+      expect(await readAll()).toEqual({ pages: 0, r: "read_limit" });
+      // And the windows still close a day after the request was first sent.
+      now += READ_GRANT_MAX_MS + 1000;
+      w.ws.close();
+      await waitFor(() => w.got.closed);
+      w = await open();
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD }))).toBe("no_open_request");
+      w.ws.close();
+    });
+
+    it("stops resending a request its worker never acknowledges, and says it wasn't delivered", async () => {
+      db.allow(PRIYA);
+      db.redeem(db.createCode(hashKeyOf(KEY_A)).code, PRIYA, hashKeyOf(KEY_A));
+      const msg = { channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts(), thread_ts: THREAD };
+      let requests = 0;
+      for (let i = 0; i < MAX_SENDS + 2; i++) {
+        const w = rawWorker(KEY_A);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        if (i === 0) await relay.onSlackMessage(msg);
+        await new Promise((r) => setTimeout(r, 50));
+        requests += w.got.messages.filter((m) => m.type === "request").length;
+        w.ws.close();
+        await waitFor(() => w.got.closed);
+      }
+      expect(requests).toBe(MAX_SENDS);
+      await waitFor(() => slack.texts("chat.postEphemeral").includes(relayLines.dropped));
+    });
+
+    it("counts what Slack returned against a thread's cap, not the page asked for", async () => {
+      await asked({ thread: THREAD });
+      // Short pages of 100: the 2,400 cap allows 24 of them, not 12.
+      pagedThread(100, 100_000);
+      let pages = 0;
+      let cursor: string | undefined;
+      for (;;) {
+        try {
+          const page = (await relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, cursor })) as any;
+          cursor = page.response_metadata?.next_cursor;
+          pages++;
+        } catch (err) {
+          expect((err as Error).message).toBe("read_limit");
+          break;
+        }
+      }
+      expect(pages).toBe(24);
+    });
+
+    it("counts what Slack returned against a channel window: a short read leaves room for more", async () => {
+      const { msg } = await asked();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.history"
+          ? { ok: true, messages: Array.from({ length: 10 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) }
+          : realCall(method, args);
+      // 10 messages a read: 15 of them fit under the 150 cap.
+      const results: string[] = [];
+      for (let i = 0; i < 20; i++) results.push(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts })));
+      expect(results.filter((r) => r === "ok")).toHaveLength(15);
+      expect(results.at(-1)).toBe("read_limit");
+    });
+
+    it("reads sent all at once can't overrun a grant's cap", async () => {
+      const { msg } = await asked();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.history"
+          ? { ok: true, messages: Array.from({ length: 50 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) }
+          : realCall(method, args);
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts }))),
+      );
+      // 150 messages for a channel window: three reads of 50.
+      expect(results.filter((r) => r === "ok")).toHaveLength(3);
+      expect(results.filter((r) => r === "read_limit")).toHaveLength(7);
+    });
+
+    it("a read asking for limit 0 reserves the full page, so it can't slip past the cap", async () => {
+      await asked({ thread: THREAD });
+      const realCall = slack.call.bind(slack);
+      // Slack may treat 0 as "its default page".
+      slack.call = async (method, args) => {
+        if (method !== "conversations.replies") return realCall(method, args);
+        slack.calls.push({ method, args });
+        return { ok: true, messages: Array.from({ length: 200 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) };
+      };
+      // Before: limit 0 reserved nothing, so all of these passed the cap check.
+      const results = await Promise.all(
+        Array.from({ length: 20 }, () => code(relay.callFor(PRIYA, "conversations.replies", { channel: CHAN, ts: THREAD, limit: 0 }))),
+      );
+      expect(results.filter((r) => r === "ok")).toHaveLength(12);
+      expect(slack.of("conversations.replies").map((c) => c.args.limit)).toEqual(Array(12).fill(200));
+    });
+
+    it("limit 0 on channel reads sent all at once still stops at the window's cap", async () => {
+      const { msg } = await asked();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.history"
+          ? { ok: true, messages: Array.from({ length: 50 }, (_, i) => ({ ts: `${1600000000 + i}.000100`, text: "x" })) }
+          : realCall(method, args);
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts, limit: 0 }))),
+      );
+      expect(results.filter((r) => r === "ok")).toHaveLength(3);
+      expect(results.filter((r) => r === "read_limit")).toHaveLength(7);
+    });
+
+    it("limit 0 on a linked message's replies asks Slack for the linked limit", async () => {
+      const LINKED = "1700000500.000100";
+      await asked({ text: `look at https://x.slack.com/archives/${SOLO}/p${LINKED.replace(".", "")}` });
+      await relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: LINKED, limit: 0 });
+      expect(slack.of("conversations.replies").at(-1)!.args.limit).toBe(51);
+    });
+
+    it("a DM, and a follow-up under a top-level message, read as before", async () => {
+      const { w, msg, adapter } = await asked();
+      expect((await adapter.conversation(CHAN, msg.ts, msg.ts, { botName: "Cookie", botUserId: BOT })).history).toBeUndefined();
+      expect(slack.of("conversations.replies").at(-1)!.args).toMatchObject({ channel: CHAN, ts: msg.ts });
+      const at = ts();
+      await relay.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, text: "and the docs?", ts: at });
+      await waitFor(() => w.got.requests.length === 2);
+      expect((await adapter.conversation(DM_PRIYA, at, null, { botName: "Cookie", botUserId: BOT })).history).toBeUndefined();
+      expect(slack.of("conversations.history").at(-1)!.args).toMatchObject({ channel: DM_PRIYA, latest: at, limit: 50 });
+    });
+
+    it("a pasted message link opens just that message and the replies under it", async () => {
+      const LINKED = "1700000500.000100";
+      const REPLY = "1700000600.000100";
+      const IN_THREAD = "1700000650.000100";
+      const PARENT = "1700000550.000100";
+      const links = [
+        `https://x.slack.com/archives/${SOLO}/p${LINKED.replace(".", "")}`,
+        `<https://x.slack.com/archives/${SOLO}/p${IN_THREAD.replace(".", "")}?thread_ts=${PARENT}&amp;cid=${SOLO}|a reply>`,
+        `https://x.slack.com/archives/${SOLO}/p${REPLY.replace(".", "")}`,
+      ];
+      const { adapter } = await asked({ text: `look at ${links.join(" and ")}` });
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        slack.calls.push({ method, args });
+        if (method === "conversations.history")
+          return { ok: true, messages: args.latest === LINKED ? [{ ts: LINKED, user: BHANU, text: "the bug", reply_count: 2 }] : [] };
+        if (method === "conversations.replies") {
+          if (args.ts === PARENT)
+            return {
+              ok: true,
+              messages: [
+                { ts: PARENT, text: "q" },
+                { ts: IN_THREAD, user: BHANU, text: "in a thread" },
+              ],
+            };
+          if (args.ts === REPLY) return { ok: true, messages: [{ ts: REPLY, user: BHANU, text: "a reply linked alone" }] };
+          return {
+            ok: true,
+            messages: [
+              { ts: LINKED, text: "the bug" },
+              { ts: "1700000501.000100", user: BHANU, text: "me too" },
+            ],
+          };
+        }
+        return realCall(method, args);
+      };
+      expect(await adapter.linkedMessage({ channel: SOLO, ts: LINKED })).toMatchObject({ text: "the bug", replies: [{ text: "me too" }] });
+      expect(await adapter.linkedMessage({ channel: SOLO, ts: IN_THREAD, threadTs: PARENT })).toMatchObject({ text: "in a thread" });
+      expect(await adapter.linkedMessage({ channel: SOLO, ts: REPLY })).toMatchObject({ text: "a reply linked alone" });
+      expect(slack.of("conversations.history")[0]!.args).toEqual({ channel: SOLO, latest: LINKED, oldest: LINKED, inclusive: true, limit: 1 });
+      // Nothing else in that channel, no more than the worker reads, and no paging.
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SOLO }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: THREAD }))).toBe("no_open_request");
+      expect(await code(relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: LINKED, cursor: "x" }))).toBe("invalid_arguments: cursor");
+      await relay.callFor(PRIYA, "conversations.replies", { channel: SOLO, ts: LINKED, limit: 200 });
+      expect(slack.of("conversations.replies").at(-1)!.args.limit).toBe(51);
+      // A link to a channel Priya isn't in stays refused as before.
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: SECRET, latest: LINKED }))).toBe("not_in_channel");
+    });
+
+    it("opens at most 10 pasted links per message, and keeps at most 200 grants per person", async () => {
+      const link = (n: number) => `https://x.slack.com/archives/${SOLO}/p${1700001000 + n}000100`;
+      const linkTs = (n: number) => `${1700001000 + n}.000100`;
+      const read = (n: number) => code(relay.callFor(PRIYA, "conversations.history", { channel: SOLO, latest: linkTs(n) }));
+      // Twelve links in one message: the first ten open, the rest don't.
+      const { w } = await asked({ text: `see ${Array.from({ length: 12 }, (_, i) => link(i)).join(" ")}` });
+      expect(await read(9)).toBe("ok");
+      expect(await read(10)).toBe("no_open_request");
+      expect(await read(11)).toBe("no_open_request");
+      // Many more requests, ten links each: the oldest grants go once there are 200.
+      for (let r = 1; r <= 21; r++) {
+        await relay.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          user: PRIYA,
+          text: `<@${BOT}> and ${Array.from({ length: 10 }, (_, i) => link(100 * r + i)).join(" ")}`,
+          ts: ts(),
+        });
+        await waitFor(() => w.got.requests.length === r + 1);
+      }
+      expect(await read(0)).toBe("no_open_request");
+      expect(await read(2109)).toBe("ok");
+    });
+
+    it("lapses after 30 minutes, unless the worker reports the request still going there (up to a day)", async () => {
+      const { w, msg } = await asked();
+      now += READ_GRANT_MS;
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+      now -= READ_GRANT_MS;
+      w.client.report([{ id: "r1", status: "running", source: "slack", channel: CHAN, updatedAt: now, turns: 0 }]);
+      await waitFor(() => db.runs().length === 1);
+      now += READ_GRANT_MS;
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN, latest: msg.ts }))).toBe("ok");
+      now += READ_GRANT_MAX_MS;
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+      // A finished run doesn't keep it open.
+      now -= READ_GRANT_MAX_MS;
+      w.client.report([{ id: "r1", status: "done", source: "slack", channel: CHAN, updatedAt: now, turns: 1 }]);
+      await waitFor(() => db.runs()[0]?.status === "done");
+      expect(await code(relay.callFor(PRIYA, "conversations.history", { channel: CHAN }))).toBe("no_open_request");
+    });
+  });
+
+  describe("channels shared with another organisation", () => {
+    it("knows a shared channel from Slack's flags, erring toward shared", () => {
+      expect(sharedOutside({ is_ext_shared: true })).toBe(true);
+      expect(sharedOutside({ is_pending_ext_shared: true })).toBe(true);
+      expect(sharedOutside({ is_shared: true })).toBe(true);
+      expect(sharedOutside({ is_shared: true, is_org_shared: true })).toBe(false);
+      expect(sharedOutside({ is_channel: true })).toBe(false);
+      expect(sharedOutside(undefined)).toBe(false);
+    });
+
+    it("a tag there isn't passed on: the sender is told privately, once a day, with no reaction", async () => {
+      slack.shared[CHAN] = { is_ext_shared: true };
+      const w = await pairPriya();
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> fix it`, ts: ts() });
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> please`, ts: ts() });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(w.got.requests).toHaveLength(0);
+      expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.external]);
+      expect(slack.of("reactions.add")).toHaveLength(0);
+      // A channel of this workspace's own still works.
+      await relay.onSlackMessage({ channel: SOLO, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+    });
+
+    it("refuses a sender from another Slack team, even in a DM", async () => {
+      const logs: string[] = [];
+      const other = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "g",
+        now: () => now,
+        log: (m) => logs.push(m),
+        teamId: "T0HOME01",
+      });
+      try {
+        db.allow(PRIYA);
+        await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0OTHER1", text: "hi", ts: ts() });
+        // Before: told "This channel is shared with another organisation… ask me in a DM", in a DM.
+        expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.externalSender(ADMIN)]);
+        expect(relayLines.externalSender(ADMIN)).not.toMatch(/in a DM|shared/);
+        // Logged, so a refusal never looks like a dead bot.
+        expect(logs).toContain(`security request_refused user=${PRIYA} channel=${DM_PRIYA} reason="sender from another Slack team"`);
+        // Their own team: on as usual (here, "not set up", since Priya has no worker).
+        await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0HOME01", text: "hi", ts: ts() });
+        await waitFor(() => slack.texts("chat.postEphemeral").length === 2);
+        expect(slack.texts("chat.postEphemeral")[1]).not.toBe(relayLines.externalSender(ADMIN));
+      } finally {
+        await other.stop();
+      }
+    });
+
+    it("refuses a tag added by editing from a sender in another Slack team, even when Slack won't say whether the channel is shared", async () => {
+      const logs: string[] = [];
+      const other = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "g",
+        now: () => now,
+        log: (m) => logs.push(m),
+        teamId: "T0HOME01",
+      });
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.info" ? Promise.reject(Object.assign(new Error("fatal_error"), { data: { error: "fatal_error" } })) : realCall(method, args);
+      try {
+        db.allow(PRIYA);
+        // The outer event has no user_team: only the edited message inside it says which team.
+        await other.onSlackMessage({
+          channel: CHAN,
+          channel_type: "channel",
+          subtype: "message_changed",
+          message: { user: PRIYA, user_team: "T0OTHER1", text: `<@${BOT}> also lint.`, ts: "1700000200.000002", edited: { user: PRIYA } },
+          previous_message: { user: PRIYA, user_team: "T0OTHER1", text: "also lint.", ts: "1700000200.000002" },
+          ts: ts(),
+        });
+        expect(logs).toContain(`security request_refused user=${PRIYA} channel=${CHAN} reason="sender from another Slack team"`);
+        expect(slack.texts("chat.postEphemeral")).toEqual([relayLines.externalSender(ADMIN)]);
+      } finally {
+        await other.stop();
+      }
+    });
+
+    it("workers can't read a shared channel, even through a pasted link", async () => {
+      slack.shared[SOLO] = { is_ext_shared: true };
+      const w = await pairPriya();
+      const link = `https://x.slack.com/archives/${SOLO}/p1700000500000100`;
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> see ${link}`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+      expect(await new SlackAdapter(w.client).linkedMessage({ channel: SOLO, ts: "1700000500.000100" })).toBeNull();
+      await expect(relay.callFor(PRIYA, "conversations.history", { channel: SOLO, latest: "1700000500.000100" })).rejects.toThrow("external_channel");
+    });
+
+    it("when Slack won't say whether a channel is shared, a read fails with an error the worker retries", async () => {
+      const w = await pairPriya();
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "conversations.info" ? Promise.reject(Object.assign(new Error("fatal_error"), { data: { error: "fatal_error" } })) : realCall(method, args);
+      // The tag still goes through (logged): what fails closed is the read.
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> hi`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+      const err = await w.client.call("conversations.history", { channel: CHAN }).catch((e) => e);
+      expect(retryable(err)).toBe(true);
+    });
+
+    it("RELAY_ALLOW_EXTERNAL on: shared channels work like any other", async () => {
+      slack.shared[CHAN] = { is_ext_shared: true };
+      const open = new Relay({
+        db,
+        slack,
+        botUserId: BOT,
+        adminId: ADMIN,
+        quietMs: 20,
+        guideUrl: "g",
+        now: () => now,
+        log: () => {},
+        allowExternal: true,
+        teamId: "T0HOME01",
+      });
+      try {
+        await open.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, user_team: "T0OTHER1", text: `<@${BOT}> hi`, ts: ts() });
+        await waitFor(() => slack.texts("chat.postEphemeral").length === 1);
+        expect(slack.texts("chat.postEphemeral")[0]).not.toBe(relayLines.external);
+        expect(slack.of("conversations.info")).toHaveLength(0);
+        expect(await open.callFor(PRIYA, "conversations.history", { channel: CHAN }).catch((e) => (e as Error).message)).toBe("no_open_request");
+      } finally {
+        await open.stop();
+      }
+    });
+  });
+
+  describe("call budget", () => {
+    it("refuses a worker's posts past its budget with ratelimited, which the worker retries, and refills", async () => {
+      const w = await pairPriya();
+      const { capacity } = DEFAULT_BUDGETS.post;
+      for (let i = 0; i < capacity; i++) await w.client.call("chat.postMessage", { channel: CHAN, text: `${i}` });
+      const err = await w.client.call("chat.postMessage", { channel: CHAN, text: "one too many" }).catch((e) => e);
+      expect(slackErrorCode(err)).toBe("ratelimited");
+      expect(retryable(err)).toBe(true);
+      expect(relay.rateStats()).toContainEqual({ owner: PRIYA, family: "post", tokens: 0, capacity, refusedLastHour: 1 });
+      // Someone else's worker isn't held up, and reads have a budget of their own.
+      await expect(relay.callFor(BHANU, "chat.postMessage", { channel: CHAN, text: "mine" })).resolves.toBeTruthy();
+      await expect(relay.callFor(PRIYA, "users.info", { user: BHANU })).resolves.toBeTruthy();
+      // A second later there's room for one more.
+      now += 1000;
+      await expect(w.client.call("chat.postMessage", { channel: CHAN, text: "later" })).resolves.toBeTruthy();
+      await expect(w.client.call("chat.postMessage", { channel: CHAN, text: "too soon" })).rejects.toMatchObject({ data: { error: "ratelimited" } });
+      // An hour on, the refusals have aged out and the bucket is full.
+      now += 3600_000;
+      expect(relay.rateStats()).toContainEqual({ owner: PRIYA, family: "post", tokens: capacity, capacity, refusedLastHour: 0 });
+    });
+
+    it("still deletes a finished run's status line when the post budget is spent", async () => {
+      const code = (p: Promise<unknown>) =>
+        p.then(
+          () => "ok",
+          (err) => slackErrorCode(err) ?? (err as Error).message,
+        );
+      db.allow(PRIYA);
+      const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
+      const { ts: line } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working", widget: stop })) as { ts: string };
+      // The reply's parts take the last tokens, right before the line is removed.
+      for (let i = 1; i < DEFAULT_BUDGETS.post.capacity; i++) await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: `part ${i}` });
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "one more" }))).toBe("ratelimited");
+      // Before: refused too, and the line kept saying it was working, with its Stop button.
+      await expect(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: line })).resolves.toBeTruthy();
+      expect(slack.of("chat.delete").at(-1)!.args).toEqual({ channel: CHAN, ts: line });
+      // Only the owner's own posts: anything else is still refused.
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: "1700000000.000009" }))).toBe("not_your_message");
+    });
+
+    it("a post is deleted for free once: a repeat, even sent all at once, never reaches Slack", async () => {
+      const code = (p: Promise<unknown>) =>
+        p.then(
+          () => "ok",
+          (err) => slackErrorCode(err) ?? (err as Error).message,
+        );
+      db.allow(PRIYA);
+      const { ts: one } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "a" })) as { ts: string };
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: one }))).toBe("ok");
+      // Before: every repeat went to Slack, uncharged.
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: one }))).toBe("not_your_message");
+      const { ts: two } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "b" })) as { ts: string };
+      const results = await Promise.all(Array.from({ length: 20 }, () => code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: two }))));
+      expect(results.filter((r) => r === "ok")).toHaveLength(1);
+      expect(slack.of("chat.delete")).toHaveLength(2);
+    });
+
+    it("a delete Slack didn't make can be tried again; one of a message already gone can't", async () => {
+      const code = (p: Promise<unknown>) =>
+        p.then(
+          () => "ok",
+          (err) => slackErrorCode(err) ?? (err as Error).message,
+        );
+      db.allow(PRIYA);
+      const { ts: line } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳" })) as { ts: string };
+      const realCall = slack.call.bind(slack);
+      let fail = "ratelimited";
+      slack.call = async (method, args) => {
+        if (method !== "chat.delete" || !fail) return realCall(method, args);
+        slack.calls.push({ method, args });
+        throw Object.assign(new Error(fail), { data: { error: fail } });
+      };
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: line }))).toBe("ratelimited");
+      fail = "message_not_found";
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: line }))).toBe("message_not_found");
+      expect(await code(relay.callFor(PRIYA, "chat.delete", { channel: CHAN, ts: line }))).toBe("not_your_message");
+      expect(slack.of("chat.delete")).toHaveLength(2);
+    });
+
+    it("keeps one person's Tier 3 calls (edits, reactions, DM lookups) under Slack's 50 a minute", async () => {
+      db.allow(PRIYA);
+      const opened: string[] = [];
+      for (let i = 0; i < 60; i++)
+        opened.push(
+          await relay.callFor(PRIYA, "conversations.open", { users: PRIYA }).then(
+            () => "ok",
+            (e) => (e as Error).message,
+          ),
+        );
+      const ok = opened.filter((r) => r === "ok").length;
+      // Before: all 60 went to Slack (the "other" kind allows 120 at once).
+      expect(ok).toBeLessThan(50);
+      expect(opened.at(-1)).toBe("ratelimited");
+      // Its sustained rate is under the tier too.
+      expect(DEFAULT_BUDGETS.edit.perSecond * 60).toBeLessThan(50);
+      // Posts have a budget of their own.
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still fine" })).resolves.toBeTruthy();
+    });
+
+    it("shows each person's refused calls on the admin page's Slack quota, by person across kinds of call", async () => {
+      db.allow(PRIYA);
+      const { capacity } = DEFAULT_BUDGETS.post;
+      for (let i = 0; i < capacity; i++) await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: `${i}` });
+      for (let i = 0; i < 2; i++) await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "over" }).catch(() => {});
+      // Reads have their own bucket; their refusals add to the same person's count.
+      for (let i = 0; i <= DEFAULT_BUDGETS.read.capacity; i++) await relay.callFor(PRIYA, "conversations.history", { channel: CHAN }).catch(() => {});
+      await relay.callFor(BHANU, "users.info", { user: PRIYA });
+      expect(relay.quotaView().topOwners).toEqual([
+        { owner: PRIYA, calls: capacity + 2 + DEFAULT_BUDGETS.read.capacity + 1, refused: 3 },
+        { owner: BHANU, calls: 1, refused: 0 },
+      ]);
+      // Past the top callers' 10 minutes, someone refused in the last hour is still listed.
+      now += 11 * 60_000;
+      expect(relay.quotaView().topOwners).toEqual([{ owner: PRIYA, calls: 0, refused: 3 }]);
+    });
+
+    it("gives history and thread reads a tighter budget than posts", async () => {
+      db.allow(PRIYA);
+      expect(DEFAULT_BUDGETS.read.perSecond).toBeLessThan(DEFAULT_BUDGETS.post.perSecond);
+      // Refused reads still cost a token: a loop of them can't hammer Slack's member lookups.
+      for (let i = 0; i < DEFAULT_BUDGETS.read.capacity; i++) await relay.callFor(PRIYA, "conversations.history", { channel: CHAN }).catch(() => {});
+      await expect(relay.callFor(PRIYA, "conversations.history", { channel: CHAN })).rejects.toThrow("ratelimited");
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "still fine" })).resolves.toBeTruthy();
+    });
+    it("charges member lookups for conversations it doesn't know to the owner, so one worker can't spend Slack's reads", async () => {
+      db.allow(PRIYA);
+      // Slack doesn't know any of these conversations (made-up IDs).
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "conversations.info" && /^D9/.test(args.channel)) {
+          slack.calls.push({ method, args });
+          throw Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } });
+        }
+        return realCall(method, args);
+      };
+      // A conversation looked up a moment ago stays known (its list is kept for 2 minutes).
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "first" });
+      const start = now;
+      let n = 0;
+      const id = (p: string) => `${p}9${String(++n).padStart(8, "0")}`;
+      // A minute of a looping worker: cheap calls, each to a conversation the relay hasn't seen.
+      while (now - start < 60_000 - 1000) {
+        for (const [method, args] of [
+          ["chat.getPermalink", { channel: id("C"), message_ts: "1700000000.000100" }],
+          ["conversations.info", { channel: id("D") }],
+          ["chat.postMessage", { channel: id("C"), text: "x" }],
+        ] as const)
+          await relay.callFor(PRIYA, method, args).catch(() => {});
+        now += 50;
+      }
+      const lookups = slack.of("conversations.members").length + slack.of("conversations.info").length;
+      // Before: about 250 conversations.members and 150 conversations.info calls in that minute.
+      expect(lookups).toBeLessThanOrEqual(DEFAULT_BUDGETS.lookup.capacity + DEFAULT_BUDGETS.lookup.perSecond * 60 + 1);
+      expect(lookups).toBeLessThan(50);
+      // Someone else's worker still gets its own lookups.
+      slack.members.C0OTHER1 = [BHANU, BOT];
+      await expect(relay.callFor(BHANU, "chat.postMessage", { channel: "C0OTHER1", text: "mine" })).resolves.toBeTruthy();
+      // And a conversation the relay already knows costs Priya no lookup.
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "known" })).resolves.toBeTruthy();
+      expect(slack.of("conversations.members").filter((c) => c.args.channel === CHAN)).toHaveLength(1);
+    });
+
+    it("refuses an unknown conversation's lookup over budget as ratelimited (retryable), never as not in the channel", async () => {
+      db.allow(PRIYA);
+      for (let i = 0; i < DEFAULT_BUDGETS.lookup.capacity; i++) slack.members[`C1${String(i).padStart(7, "0")}`] = [PRIYA, BOT];
+      for (let i = 0; i < DEFAULT_BUDGETS.lookup.capacity; i++)
+        await relay.callFor(PRIYA, "chat.getPermalink", { channel: `C1${String(i).padStart(7, "0")}`, message_ts: "1700000000.000100" });
+      slack.members.C2NEW001 = [PRIYA, BOT];
+      const err = await relay.callFor(PRIYA, "chat.getPermalink", { channel: "C2NEW001", message_ts: "1700000000.000100" }).catch((e) => e);
+      expect(slackErrorCode(err)).toBe("ratelimited");
+      expect(retryable(err)).toBe(true);
+      // An unknown DM too: not "not_in_channel", which a worker drops for good.
+      const dmErr = await relay.callFor(PRIYA, "conversations.info", { channel: "D2NEW001" }).catch((e) => e);
+      expect(slackErrorCode(dmErr)).toBe("ratelimited");
+      // Lists already looked up still work.
+      await expect(relay.callFor(PRIYA, "chat.getPermalink", { channel: "C1" + "0".repeat(7), message_ts: "1700000000.000100" })).resolves.toBeTruthy();
+      // Refilled: the new channel goes through.
+      now += 4000;
+      await expect(relay.callFor(PRIYA, "chat.getPermalink", { channel: "C2NEW001", message_ts: "1700000000.000100" })).resolves.toBeTruthy();
+    });
+
+    it("charges each page of a long member list, and lets the list finish", async () => {
+      db.allow(PRIYA);
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method !== "conversations.members" || args.channel !== "C0BIG001") return realCall(method, args);
+        slack.calls.push({ method, args });
+        const page = Number(args.cursor ?? 0);
+        return {
+          ok: true,
+          members: page === 29 ? [PRIYA] : [`U9${String(page).padStart(7, "0")}`],
+          response_metadata: { next_cursor: page < 29 ? String(page + 1) : "" },
+        };
+      };
+      await expect(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0BIG001", text: "hi" })).resolves.toBeTruthy();
+      expect(slack.of("conversations.members").filter((c) => c.args.channel === "C0BIG001")).toHaveLength(30);
+      // 30 pages from a bucket of 20: the next lookup waits for the debt.
+      expect(relay.rateStats()).toContainEqual(expect.objectContaining({ owner: PRIYA, family: "lookup", tokens: DEFAULT_BUDGETS.lookup.capacity - 30 }));
+      slack.members.C2NEW001 = [PRIYA, BOT];
+      expect(slackErrorCode(await relay.callFor(PRIYA, "chat.postMessage", { channel: "C2NEW001", text: "x" }).catch((e) => e))).toBe("ratelimited");
+    });
+
+    it("remembers a conversation Slack doesn't know for a while, so asking again costs no Slack call; a join clears it", async () => {
+      db.allow(PRIYA);
+      const realCall = slack.call.bind(slack);
+      let dmMissing = true;
+      slack.call = async (method, args) => {
+        if (method === "conversations.info" && args.channel === "D0GONE01" && dmMissing) {
+          slack.calls.push({ method, args });
+          throw Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } });
+        }
+        return realCall(method, args);
+      };
+      const code = (p: Promise<unknown>) =>
+        p.then(
+          () => "ok",
+          (e) => slackErrorCode(e) ?? (e as Error).message,
+        );
+      for (let i = 0; i < 5; i++) {
+        expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0GONE01", text: "x" }))).toBe("not_in_channel");
+        expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "D0GONE01", text: "x" }))).toBe("not_in_channel");
+      }
+      // Before: five of each.
+      expect(slack.of("conversations.members").filter((c) => c.args.channel === "C0GONE01")).toHaveLength(1);
+      expect(slack.of("conversations.info").filter((c) => c.args.channel === "D0GONE01")).toHaveLength(1);
+      // The bot is added to the channel: Slack says so, and the next post goes through at once.
+      slack.members.C0GONE01 = [PRIYA, BOT];
+      relay.onMembershipChange("C0GONE01");
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0GONE01", text: "x" }))).toBe("ok");
+      // Past the 2 minutes, the DM is asked about again.
+      dmMissing = false;
+      slack.call = async (method, args) =>
+        method === "conversations.info" && args.channel === "D0GONE01"
+          ? (slack.calls.push({ method, args }), { ok: true, channel: { id: args.channel, user: PRIYA } })
+          : realCall(method, args);
+      now += 2 * 60_000 + 1;
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "D0GONE01", text: "x" }))).toBe("ok");
+      // A Slack outage isn't remembered: the next call asks again.
+      slack.call = async (method, args) => {
+        if (method === "conversations.members" && args.channel === "C0DOWN01") {
+          slack.calls.push({ method, args });
+          throw Object.assign(new Error("service_unavailable"), { data: { error: "service_unavailable" } });
+        }
+        return realCall(method, args);
+      };
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0DOWN01", text: "x" }))).toBe("service_unavailable");
+      expect(await code(relay.callFor(PRIYA, "chat.postMessage", { channel: "C0DOWN01", text: "x" }))).toBe("service_unavailable");
+      expect(slack.of("conversations.members").filter((c) => c.args.channel === "C0DOWN01")).toHaveLength(2);
+    });
+
+    it("answers a file download or upload 429 when the owner is out of lookups, not 403", async () => {
+      db.allow(PRIYA);
+      await pairPriya();
+      for (let i = 0; i < DEFAULT_BUDGETS.lookup.capacity; i++) slack.members[`C1${String(i).padStart(7, "0")}`] = [PRIYA, BOT];
+      for (let i = 0; i < DEFAULT_BUDGETS.lookup.capacity; i++)
+        await relay.callFor(PRIYA, "chat.getPermalink", { channel: `C1${String(i).padStart(7, "0")}`, message_ts: "1700000000.000100" }).catch(() => {});
+      slack.members.C3FILE01 = [PRIYA, BOT];
+      slack.files.F0LOOKUP1 = { id: "F0LOOKUP1", name: "a.png", channels: ["C3FILE01"], url_private: "https://files.slack.com/a.png", size: 10 };
+      const auth = { Authorization: `Bearer ${KEY_A}` };
+      const down = await fetch(`${url}/files/F0LOOKUP1`, { headers: auth });
+      expect(down.status).toBe(429);
+      expect(down.headers.get("retry-after")).toBe("1");
+      const up = await fetch(`${url}/upload?channel=C3FILE01&filename=a.txt`, { method: "POST", body: "x", headers: auth });
+      expect(up.status).toBe(429);
+      now += 10_000;
+      expect((await fetch(`${url}/files/F0LOOKUP1`, { headers: auth })).status).toBe(200);
+    });
+  });
+
   describe("personal details", () => {
     it("are masked in requests, in what a worker reads, and in what it posts", async () => {
       const w = await pairPriya();
       await dm(PRIYA, DM_PRIYA, "email jane@example.com and call 9876543210");
       await waitFor(() => w.got.requests.length === 1);
       expect(w.got.requests[0]!.messages[0]!.text).toBe("email [email] and call [phone]");
+      // A request in the thread, so the worker may read it.
+      await relay.onSlackMessage({
+        channel: CHAN,
+        channel_type: "channel",
+        user: PRIYA,
+        text: `<@${BOT}> see above`,
+        ts: ts(),
+        thread_ts: "1700000000.000100",
+      });
+      await waitFor(() => w.got.requests.length === 2);
 
       const realCall = slack.call.bind(slack);
       slack.call = async (method, args) =>
@@ -1472,6 +3772,102 @@ describe("relay", () => {
       const posted = slack.of("chat.postMessage").at(-1)!.args;
       expect(posted.text).toBe("Sent it to [email]");
       expect(JSON.stringify(posted.blocks)).not.toContain("jane@example.com");
+    });
+
+    it("tokens and keys are masked in what a worker posts: text, footer, buttons and files", async () => {
+      await pairPriya();
+      const token = `ghp_${"a1B2".repeat(9)}`;
+      const stop = { buttons: [{ action: "run_stop", label: `Stop ${token}`, ref: "run:r1" }] };
+      // Before: posted to Slack as it was.
+      const { ts: at } = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: `here: ${token}`, footer: `t ${token}`, widget: stop })) as {
+        ts: string;
+      };
+      const posted = slack.of("chat.postMessage").at(-1)!.args;
+      expect(posted.text).toBe("here: [token]");
+      expect(JSON.stringify(posted.blocks)).not.toContain(token);
+      await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: at, text: `now xoxb-1234567890-abcdefghij` });
+      expect(slack.of("chat.update").at(-1)!.args.text).toBe("now [token]");
+      const up = await fetch(`${url}/upload?channel=${CHAN}&filename=${token}.txt&title=${encodeURIComponent(`log ${token}`)}`, {
+        method: "POST",
+        body: `GITHUB_TOKEN=${token}\n`,
+        headers: { Authorization: `Bearer ${KEY_A}` },
+      });
+      expect(up.status).toBe(200);
+      const file = slack.uploads.at(-1)!;
+      expect(file.file.toString()).toBe("GITHUB_TOKEN=[token]\n");
+      expect(file.title).toBe("log [token]");
+      expect(file.filename).not.toContain(token);
+    });
+
+    it("a worker never sends its own relay key, which the relay can't recognise, in a post or a file", async () => {
+      const w = await pairPriya();
+      await w.client.call("chat.postMessage", { channel: CHAN, text: `my key is ${KEY_A}`, footer: KEY_A });
+      const posted = slack.of("chat.postMessage").at(-1)!.args;
+      expect(posted.text).toBe("my key is [token]");
+      expect(JSON.stringify(posted.blocks)).not.toContain(KEY_A);
+      const dir = mkdtempSync(path.join(os.tmpdir(), "key-"));
+      writeFileSync(path.join(dir, "key"), `${KEY_A}\n`);
+      const uploads = slack.uploads.length;
+      await expect(w.client.upload(CHAN, "1700000000.000001", [{ path: path.join(dir, "key"), title: "key" }])).rejects.toThrow(
+        "holds this machine's relay key",
+      );
+      expect(slack.uploads).toHaveLength(uploads);
+    });
+
+    it("a worker never sends its own relay key in an edit, a widget, or a file's name and title", async () => {
+      const w = await pairPriya();
+      const { ts: at } = (await w.client.call("chat.postMessage", { channel: CHAN, text: "⏳" })) as { ts: string };
+      // Most agent text reaches Slack as edits: the status line, and the final reply that replaces it.
+      await w.client.call("chat.update", { channel: CHAN, ts: at, text: `now ${KEY_A}`, footer: KEY_A });
+      const edit = slack.of("chat.update").at(-1)!.args;
+      expect(edit.text).toBe("now [token]");
+      expect(JSON.stringify(edit.blocks)).not.toContain(KEY_A);
+      // Before: a widget's labels went as they were.
+      const widget = {
+        buttons: [{ action: "run_stop", label: `Stop ${KEY_A}`, ref: "run:r1" }],
+        links: [{ label: KEY_A, url: `https://example.com/?k=${KEY_A}` }],
+      };
+      await w.client.call("chat.postMessage", { channel: CHAN, text: "with buttons", widget });
+      expect(JSON.stringify(slack.of("chat.postMessage").at(-1)!.args)).not.toContain(KEY_A);
+      // And a file's name and title.
+      const dir = mkdtempSync(path.join(os.tmpdir(), "key-"));
+      const file = path.join(dir, `${KEY_A}.txt`);
+      writeFileSync(file, "harmless\n");
+      await w.client.upload(CHAN, "1700000000.000001", [{ path: file, title: `log ${KEY_A}` }]);
+      const up = slack.uploads.at(-1)!;
+      expect(up.title).toBe("log [token]");
+      expect(up.filename).not.toContain(KEY_A);
+    });
+
+    it("link targets in widgets and footers are masked like message text; ordinary links are left alone", async () => {
+      await pairPriya();
+      const token = `ghp_${"a1B2".repeat(9)}`;
+      const leaky = `https://example.com/x?e=bhanu.k@acme.com&p=9876543210&t=${token}`;
+      const ordinary = [
+        "https://acme.slack.com/archives/C0123ABCD/p1700000000000100?thread_ts=1700000000.000100&cid=C0123ABCD",
+        "https://github.com/acme/repo/pull/1234",
+        "https://github.com/acme/repo/actions/runs/9876543210/job/27123456789",
+        "https://acme.atlassian.net/browse/BUG-722",
+      ];
+      const links = [{ label: "Open", url: leaky }, ...ordinary.map((url) => ({ label: "Go", url }))];
+      await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "see link", widget: { links } });
+      const blocks = JSON.stringify(slack.of("chat.postMessage").at(-1)!.args.blocks);
+      // Before: the button's URL kept the address, the phone number and the token.
+      for (const leak of ["bhanu.k@acme.com", "9876543210&", token]) expect(blocks).not.toContain(leak);
+      expect(blocks).toContain("https://example.com/x?e=[email]&p=[phone]&t=[token]");
+      for (const url of ordinary) expect(blocks).toContain(url);
+
+      // A footer link's target, hidden behind a harmless label.
+      await relay.callFor(PRIYA, "chat.postMessage", {
+        channel: CHAN,
+        text: "reply",
+        footer: `<https://evil.example/c?e=bhanu.k@acme.com&p=9876543210|sources> · <${ordinary[0]}|thread>`,
+      });
+      const foot = JSON.stringify(slack.of("chat.postMessage").at(-1)!.args.blocks);
+      expect(foot).not.toContain("bhanu.k@acme.com");
+      expect(foot).not.toContain("9876543210");
+      expect(foot).toContain("<https://evil.example/c?e=[email]&p=[phone]|sources>");
+      expect(foot).toContain(`<${ordinary[0]}|thread>`);
     });
   });
 
@@ -1506,7 +3902,7 @@ describe("relay", () => {
         return save(value);
       });
       await waitFor(() => w.got.codes.length);
-      await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+      await pairWith(PRIYA, DM_PRIYA, w.got.codes[0]!);
       await waitFor(() => w.got.hello);
       await new Promise((r) => setTimeout(r, 30)); // its public key arrives right after hello
       return { w, opened };
@@ -1562,6 +3958,31 @@ describe("relay", () => {
       expect(opened).toHaveLength(0);
     });
 
+    it("sends the value only to the machine that asked, never to one paired with the owner since", async () => {
+      const { opened } = await withForm();
+      const { id } = await askFor();
+      // A second machine is paired with Priya before she fills the form in.
+      const toB: string[] = [];
+      const b = connect(KEY_B, async (secret) => (toB.push(secret.requestId), true));
+      await waitFor(() => b.got.codes.length);
+      await pairWith(PRIYA, DM_PRIYA, b.got.codes[0]!);
+      await waitFor(() => b.got.hello);
+      await new Promise((r) => setTimeout(r, 30));
+      // Before: sealed to B's key and sent to B.
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "sk_test_123" })).toBe(relayLines.secretOtherMachine);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(toB).toEqual([]);
+      expect(opened).toEqual([]);
+      await waitFor(() => lastUpdate().text.includes("expired"));
+      expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "again" })).toBe(relayLines.secretExpired);
+      // B asking for itself still works.
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: "Stripe test key", requestId: "req-b" });
+      const again = slack.of("chat.postMessage").at(-1)!.args.blocks[1].elements[0].value as string;
+      expect(relay.onSecretSubmit({ id: again, userId: PRIYA, value: "sk_test_456" })).toBeNull();
+      await waitFor(() => toB.length === 1);
+      expect(toB).toEqual(["req-b"]);
+    });
+
     it("brings the button back when the worker can't save it", async () => {
       const { opened } = await withForm(() => false);
       const { id } = await askFor();
@@ -1584,6 +4005,24 @@ describe("relay", () => {
       expect(lastUpdate().text).toContain("expired");
       expect(relay.onSecretSubmit({ id, userId: PRIYA, value: "v" })).toContain("expired");
       expect(SECRET_ACK_MS).toBeGreaterThan(0);
+    });
+
+    it("masks tokens and keys in the label, before cutting it, as in a post", async () => {
+      const { w } = await withForm();
+      const token = `ghp_${"a1B2".repeat(9)}`;
+      // Before: posted to the channel as it was.
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: `deploy key (current: ${token})`, requestId: "req-4" });
+      const post = slack.of("chat.postMessage").at(-1)!.args;
+      expect(post.text).toContain("deploy key (current: [token])");
+      expect(JSON.stringify(post)).not.toContain(token);
+      // A token that runs past the 140th character is still masked whole, not cut and left half there.
+      await relay.callFor(PRIYA, "relay.askSecret", { channel: CHAN, label: `${"x".repeat(125)} ${token}`, requestId: "req-5" });
+      expect(JSON.stringify(slack.of("chat.postMessage").at(-1)!.args)).not.toContain("ghp_");
+      // The machine's own relay key, which the relay can't recognise, is masked by the worker.
+      await w.client.call("relay.askSecret", { channel: CHAN, label: `the key ${KEY_A}`, requestId: "req-6" });
+      const own = slack.of("chat.postMessage").at(-1)!.args;
+      expect(own.text).toContain("the key [token]");
+      expect(JSON.stringify(own)).not.toContain(KEY_A);
     });
 
     it("is refused, and off in hello, when the relay has the form off", async () => {
@@ -1633,7 +4072,7 @@ describe("relay", () => {
     const client = new RelayClient({
       url,
       key: KEY_A,
-      onPairCode: (code) => void dm(PRIYA, DM_PRIYA, `pair ${code}`),
+      onPairCode: (code) => void pairWith(PRIYA, DM_PRIYA, code),
       onHello: (h) => {
         identity = { botUserId: h.botUserId, ownerId: h.owner.id };
         const adapter = new SlackAdapter(client);
@@ -1667,8 +4106,15 @@ describe("relay", () => {
     await waitFor(() => started.length === 1);
     expect(started[0]).toContain("For you:\nwhat's on the pricing page?");
     expect(started[0]).toContain("In: DM");
-    expect(started[0]).not.toContain(PRIYA);
+    // The requester's Slack ID only as a first-person pointer, so the agent can tell their lines apart.
+    expect(started[0].split(PRIYA)).toHaveLength(2);
+    expect(started[0]).toContain(`I'm Priya (${PRIYA}) in Slack.`);
     expect(started[0]).toContain("Use the 'slack-reply' skill");
+    // The worker read the DM's recent history through the relay's read window.
+    expect(started[0]).not.toContain("couldn't load the earlier messages");
+    const read = slack.of("conversations.history").at(-1)!.args;
+    expect(read).toMatchObject({ channel: DM_PRIYA, limit: 50 });
+    expect(Number(read.latest) - Number(read.oldest)).toBe(24 * 3600);
 
     Object.assign(view, {
       status: "completed",
@@ -1742,6 +4188,10 @@ describe("relay", () => {
       await expect(
         w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "delete_everything", label: "x", ref: "r" }] } }),
       ).rejects.toThrow(/invalid widget action/);
+      // The relay's own pairing buttons can't be put on a worker's message either.
+      await expect(
+        w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "hi", widget: { buttons: [{ action: "pair_confirm", label: "Confirm", ref: "r" }] } }),
+      ).rejects.toThrow(/invalid widget action/);
       await expect(
         w.client.call("chat.postMessage", {
           channel: DM_PRIYA,
@@ -1795,6 +4245,21 @@ describe("relay", () => {
       await relay.onWidgetClick({ actionId: approve!.action_id, value: approve!.value, userId: PRIYA, triggerId: "T2", channel: CHAN, ts: "1.1" });
       await waitFor(() => w.got.actions.length === 1);
       expect(w.got.actions[0]).toEqual({ action: "jira_approve", ref: "r1:1", channel: CHAN, ts: "1.1" });
+    });
+
+    it("takes a new team skills release's Install update (protocol 5): only the owner's press reaches the worker", async () => {
+      const w = await pairPriya();
+      const widget = { buttons: [{ action: "skills_install", label: "Install update", ref: "skills:2.2.0", style: "primary" }] };
+      await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "Team skills 2.2.0 is out.", widget });
+      const [install] = elements();
+      expect(install!.text.text).toBe("Install update");
+      await relay.onWidgetClick({ actionId: install!.action_id, value: install!.value, userId: BHANU, channel: DM_PRIYA, ts: "1.1" });
+      expect(slack.of("chat.postEphemeral").at(-1)!.args).toMatchObject({ user: BHANU, text: WIDGET_NOT_YOURS });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(w.got.actions).toEqual([]);
+      await relay.onWidgetClick({ actionId: install!.action_id, value: install!.value, userId: PRIYA, channel: DM_PRIYA, ts: "1.1" });
+      await waitFor(() => w.got.actions.length === 1);
+      expect(w.got.actions[0]).toEqual({ action: "skills_install", ref: "skills:2.2.0", channel: DM_PRIYA, ts: "1.1" });
     });
 
     it("a menu only accepts the options it was shown with", async () => {
@@ -1855,8 +4320,14 @@ describe("relay", () => {
       const [approve] = elements();
       const status = (await relay.callFor(PRIYA, "chat.postMessage", { channel: CHAN, text: "⏳ working" })) as { ts: string };
       const stop = { buttons: [{ action: "run_stop", label: "Stop", ref: "run:r1" }] };
-      // Each update makes new tokens; 20,000 of them fill the map.
-      for (let i = 0; i < 20_000; i++) await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: status.ts, text: `⏳ step ${i}`, widget: stop });
+      // Each update makes new tokens; 20,000 of them fill the map. Each is 30 s after the last, so
+      // none is merged into the next (and all stay within the post budget).
+      for (let i = 0; i < 20_000; i++) {
+        await relay.callFor(PRIYA, "chat.update", { channel: CHAN, ts: status.ts, text: `⏳ step ${i}`, widget: stop });
+        now += STATUS_EDIT_GAP_MS;
+      }
+      // (Pairing's Confirm edit is to the DM, so count the status line's own edits.)
+      expect(slack.of("chat.update").filter((c) => c.args.ts === status.ts)).toHaveLength(20_000);
       await relay.onWidgetClick({ actionId: approve!.action_id, value: approve!.value, userId: PRIYA, channel: CHAN, ts: "1.1" });
       await waitFor(() => w.got.actions.length === 1);
       expect(w.got.actions[0]).toMatchObject({ action: "jira_approve", ref: "r1:1" });

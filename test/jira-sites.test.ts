@@ -11,6 +11,7 @@ import { JiraSites, migrateOldJobs } from "../src/jira/sites.ts";
 import { loadConfig, type JiraConfig } from "../src/config.ts";
 import { Supervisor } from "../src/runs/supervisor.ts";
 import { Store } from "../src/store/db.ts";
+import { jiraLines } from "../src/copy/jira.ts";
 import { FakeJira, FakeSlack, FakeT3, OTHER, T0, result } from "./fixtures/jira.ts";
 
 /** The owner has a different account on each site. */
@@ -280,6 +281,16 @@ describe("several Jira sites", () => {
     expect(await sites.startFromSlack("take SHA-256 out of the hasher", { channel: "C0TEAM01", threadTs: "1.3" })).toBe(false);
   });
 
+  it("passes what the owner forwarded with `take` or a thread command on to the site's job", async () => {
+    const fwd = ["Forwarded message from Bhanu (U0000002):\n> the save button still crashes on iOS"];
+    // Before: dropped here, so the job never saw it.
+    expect(await sites.startFromSlack("take OPS-7", { channel: "C0TEAM01", threadTs: "1.1" }, fwd)).toBe(true);
+    expect(t3.started[0]!.prompt).toContain(fwd[0]);
+    const row = store.jira("site-b").findByJira("OPS-7")!;
+    // `approve` with a forward isn't a command: the site's bridge must see the forward to say so.
+    expect(await sites.slackCommand(row, "approve", fwd)).toBe(false);
+  });
+
   it("`take` still finds the site while Jira can't list projects, from the last list it gave", async () => {
     expect(await sites.startFromSlack("take SHA-256 out", { channel: "C0TEAM01", threadTs: "1.0" })).toBe(false); // lists each site's projects
     now += 2 * 3600_000; // the list is due again, and Jira can't give it
@@ -296,6 +307,20 @@ describe("several Jira sites", () => {
     await sites.onAction({ action: "jira_take", ref: "build:BUG-1:C0TEAM01:1700000000.000009" });
     expect(store.jira("site-a").findByJira("BUG-1")).toBeDefined();
     expect(store.jira("site-b").findByJira("BUG-1")).toBeUndefined();
+  });
+
+  it("Start anyway goes to the site that held the job back, not the first site", async () => {
+    // A teammate's worker picked up site-b's BUG-1; site-a's BUG-1 is free.
+    fakes["site-b"]!.say("BUG-1", OTHER, `${jiraLines.receipt("build")}\n\n---\n${jiraLines.footer(OTHER.displayName)}`);
+    now += 1_000;
+    fakes["site-b"]!.label("BUG-1", OWNER_B);
+    await pollAll();
+    expect(store.jira("site-b").findByJira("BUG-1")).toBeUndefined();
+    const ref = slack.withWidget()!.widget!.buttons![0]!.ref;
+    expect(ref).toBe("anyway:BUG-1:1");
+    await sites.onAction({ action: "jira_take", ref });
+    expect(store.jira("site-b").findByJira("BUG-1")).toBeDefined();
+    expect(store.jira("site-a").findByJira("BUG-1")).toBeUndefined();
   });
 
   it("one site failing doesn't stop the other, and the owner is told which site", async () => {

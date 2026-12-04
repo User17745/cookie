@@ -13,10 +13,11 @@ import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
-import { channelKindOf } from "../agent/prompt.ts";
-import { extractForwarded, formatLinked, parseMessageLinks } from "../slack/forwarded.ts";
+import { channelKindOf, oneLine, othersMissedLine } from "../agent/prompt.ts";
+import { extractForwarded, formatLinked, parseMessageLinks, type FileFrom } from "../slack/forwarded.ts";
 import { lines, missedList, usageReport } from "../copy/lines.ts";
 import { brand, workspaceData } from "../brand.ts";
+import { SECRET_ID, fileInside, logSafe } from "../shared/safe-path.ts";
 
 const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 /** Private values are deleted from disk after a day. */
@@ -29,6 +30,8 @@ const USAGE = /^(usage|my usage)\W*$/i;
 const FRESH = /^(new|new chat|new conversation)\W*$/i;
 /** Stands in for the request when someone only tagged the bot. Written as the person, like the rest of the prompt. */
 export const BARE_TAG = "(I only tagged you, with no message: my own message just before the tag, in the conversation above, is the request.)";
+/** Stands in for the request when someone only forwarded or linked messages, with no words of their own. */
+export const LINKED_ONLY = "(No message of my own: have a look at the messages I linked or forwarded, above.)";
 
 export interface WorkerDeps {
   slack: SlackAdapter;
@@ -78,8 +81,14 @@ export function repeat(job: () => unknown, ms: number, opts: { now?: boolean; on
 
 interface Expanded {
   msg: SlackMessage;
+  /** The owner's own words (the @mention removed). */
   text: string;
+  /** The owner's own files. */
   files: SlackFileRef[];
+  /** Messages the owner forwarded or linked, each credited and quoted: other people's words. */
+  linked: string[];
+  /** Files from those messages, with who posted them. */
+  linkedFiles: FileFrom[];
 }
 
 export class Worker {
@@ -211,9 +220,19 @@ export class Worker {
 
     const expanded = await Promise.all(messages.map((m) => this.#expand(m, botUserId)));
     const texts = expanded.map((e) => e.text).filter(Boolean);
+    const linked = expanded.flatMap((e) => e.linked);
     // Just a tag, no words or files (people often write the message, then tag the bot on its own):
-    // the request is their message right before it, which the transcript below includes.
-    if (!texts.length && !expanded.some((e) => e.files.length)) texts.push(BARE_TAG);
+    // the request is their message right before it, which the transcript below includes. Only
+    // forwarded or linked messages: those are what to look at.
+    if (!texts.length && !expanded.some((e) => e.files.length)) texts.push(linked.length ? LINKED_ONLY : BARE_TAG);
+    // One message of the owner's own and nothing linked: it may be a command (`stop`, `retry`,
+    // `usage`, a Jira or GitHub word). Words in a linked message never are.
+    const word = texts.length === 1 && !linked.length ? texts[0]! : null;
+    // A Jira command that takes words after it (`take BUG-1 …`, `send back: …`) is still one with a
+    // link or forward: it's read from the owner's own words only. What they linked is passed apart
+    // (other people's words: never the note or the reason, never on the ticket). A one-word command
+    // (`approve`, `test`) with something linked isn't one, as before (the bridge decides).
+    const jiraWord = texts.length === 1 ? texts[0]! : null;
     const requester = { id: ownerId, name: await slack.userName(ownerId) };
     const inbox = (suffix = "") =>
       path.join(workspaceData(this.#d.workspace), "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
@@ -221,24 +240,27 @@ export class Worker {
     // answer without them isn't mistaken for one that looked at them. (Context files from the
     // conversation are capped on purpose and aren't reported.)
     const missed: MissedFile[] = [];
-    const attachments = await slack.downloadFiles(
-      expanded.flatMap((e) => e.files),
-      inbox(),
-      undefined,
-      missed,
-    );
-    // Said in the prompt (PromptContext.missed), not added to the owner's words, which Jira and
-    // GitHub copy onward.
-    const missedText = missed.length ? missedList(missed) : undefined;
+    // Files from linked or forwarded messages keep who posted them, so the prompt lists them apart.
+    const attachments = await slack.downloadFiles([...expanded.flatMap((e) => e.files), ...expanded.flatMap((e) => e.linkedFiles)], inbox(), undefined, missed);
+    // Only the owner's own (no `from`): the prompt says these in the owner's voice ("files I
+    // attached"), so a teammate's file name mustn't be among them. Said in the prompt
+    // (PromptContext.missed), not added to the owner's words, which Jira and GitHub copy onward.
+    const ownMissed = missed.filter((m) => !m.from);
+    const missedText = ownMissed.length ? missedList(ownMissed) : undefined;
+    // Files from forwarded or linked messages that didn't come through: said with those messages
+    // (in their section of the prompt, never "For you" or a ticket), so the agent doesn't take
+    // "[1 attached file]" with no file for "nothing there".
+    const othersMissed = missed.filter((m) => m.from);
+    if (othersMissed.length) linked.push(othersMissedLine(othersMissed));
+    // The Slack note names only the owner's own: a teammate's file name is their text, not posted again.
     if (missedText) {
-      const list = missedText;
       await slack
-        .post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(list))
+        .post(first.channel, inThread ? anchor : last.ts, lines.filesMissed(missedText))
         .catch((err) => this.#d.log("couldn't post the missed-files note", err));
     }
     let existing = store.findByThread(first.channel, anchor);
 
-    if (existing && texts.length === 1 && RETRY.test(texts[0]!)) {
+    if (existing && word !== null && RETRY.test(word)) {
       await slack.react(last.channel, last.ts, "repeat");
       await supervisor.retry(existing);
       return;
@@ -246,7 +268,7 @@ export class Worker {
 
     // "stop" in a worker thread, or at the top level of a channel or DM where their request is
     // running (e.g. a DM conversation, whose replies come inline).
-    if (texts.length === 1 && STOP.test(texts[0]!)) {
+    if (word !== null && STOP.test(word)) {
       const target = existing ?? (!inThread ? store.runningFor(ownerId, first.channel) : undefined);
       if (target) {
         await slack.react(last.channel, last.ts, "octagonal_sign");
@@ -257,15 +279,15 @@ export class Worker {
     }
 
     // `approve`, `send back` or `test` in a Jira job's thread.
-    if (existing?.jiraKey && this.#d.jira && texts.length === 1) {
-      const done = await this.#d.jira.slackCommand(existing, texts[0]!);
+    if (existing?.jiraKey && this.#d.jira && jiraWord !== null) {
+      const done = await this.#d.jira.slackCommand(existing, jiraWord, linked);
       if (done === "done") await slack.react(last.channel, last.ts, "white_check_mark");
       if (done) return;
     }
 
     // pause / resume / rerun / ready, said on its own in a conversation that has a PR.
-    if (existing && texts.length === 1 && !attachments.length) {
-      const reply = await this.#d.command(existing, texts[0]!);
+    if (existing && word !== null && !attachments.length) {
+      const reply = await this.#d.command(existing, word);
       if (reply) {
         await slack.post(first.channel, anchorOf(existing), reply);
         return;
@@ -279,17 +301,14 @@ export class Worker {
       else if (existing.chatTs || existing.topLevel) existing = store.update(existing.id, { chatTs: null, topLevel: 0 });
       // What others posted in the thread since the bot's last reply (e.g. a teammate's feedback with
       // screenshots) only reaches the agent this way: fold it in, files included.
-      // Only this owner's worker counts as "my last reply"; another owner's worker in the same
-      // thread is context like anyone else.
-      const convo = await slack.conversation(first.channel, first.ts, anchor, this.#d.botName);
-      const mine = (c: { who: string; isBot: boolean }) => c.isBot && (c.who === this.#d.botName || c.who === `${this.#d.botName} (for ${requester.name})`);
-      const since = convo.chat.slice(convo.chat.findLastIndex(mine) + 1).filter((c) => !mine(c));
+      const convo = await slack.conversation(first.channel, first.ts, anchor, this.#me());
+      const since = this.#sinceMyReply(first.channel, convo.chat, requester);
       const sinceTs = new Set(since.map((c) => c.ts));
       const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs) && (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
       attachments.push(...(await slack.downloadFiles(sinceFiles, inbox("-thread"))));
       // A plain reply reaches the agent but stays in Slack, even while a Jira or GitHub job waits on
       // its questions: only the ✍️ Answer form copies an answer to the ticket, issue or PR.
-      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", undefined, missedText);
+      await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", undefined, missedText, linked);
       return;
     }
 
@@ -298,11 +317,11 @@ export class Worker {
     const threadTs = inThread ? anchor : last.ts;
 
     // `take BUG-123` / `test BUG-123`: a Jira job, worked on in the owner's DM.
-    if (this.#d.jira && texts.length === 1 && (await this.#d.jira.startFromSlack(texts[0]!, { channel: first.channel, threadTs }))) return;
+    if (this.#d.jira && jiraWord !== null && (await this.#d.jira.startFromSlack(jiraWord, { channel: first.channel, threadTs }, linked))) return;
 
     // "Are you on it?" at the top level while their work is running: answer with progress
     // instead of starting a new request.
-    if (!inThread && !attachments.length && isStatusQuestion(texts)) {
+    if (!inThread && !attachments.length && !linked.length && isStatusQuestion(texts)) {
       const running = store.runningFor(ownerId, first.channel);
       if (running) {
         await slack.post(first.channel, threadTs, await supervisor.progressFor(running));
@@ -311,7 +330,7 @@ export class Worker {
     }
 
     // `usage` on its own in a DM: this worker's own turn counts, time and tokens (local records only).
-    if (!inThread && first.channel_type === "im" && texts.length === 1 && USAGE.test(texts[0]!) && !attachments.length) {
+    if (!inThread && first.channel_type === "im" && word !== null && USAGE.test(word) && !attachments.length) {
       const now = this.#d.now();
       const day = 24 * 3600_000;
       await slack.post(
@@ -327,7 +346,7 @@ export class Worker {
 
     // `new` on its own, at the top level of a DM (or solo channel): the conversation in progress
     // ends here; the next message starts a new agent thread. Nothing is deleted.
-    if (!inThread && (first.channel_type === "im" || req.solo) && texts.length === 1 && FRESH.test(texts[0]!) && !attachments.length) {
+    if (!inThread && (first.channel_type === "im" || req.solo) && word !== null && FRESH.test(word) && !attachments.length) {
       const recent = store.recentDm(ownerId, first.channel, 0);
       if (recent) store.update(recent.id, { sessionClosed: 1 });
       await slack.post(first.channel, null, recent ? lines.freshStart : lines.nothingToRefresh);
@@ -342,7 +361,7 @@ export class Worker {
       if (recent) {
         const row = store.update(recent.id, { chatTs: threadTs, topLevel: 1 });
         this.#d.log(`continuing DM conversation ${row.id}`);
-        await supervisor.submitFollowUp(row, requester, texts, attachments, undefined, "slack", undefined, missedText);
+        await supervisor.submitFollowUp(row, requester, texts, attachments, undefined, "slack", undefined, missedText, linked);
         return;
       }
     }
@@ -351,7 +370,7 @@ export class Worker {
     // thread when called in one, otherwise the channel's recent history, with files downloaded
     // (newest first, up to 10, skipping anything over 20 MB).
     const kind = channelKindOf(first.channel_type);
-    const convo = await slack.conversation(first.channel, first.ts, inThread ? anchor : null, this.#d.botName);
+    const convo = await slack.conversation(first.channel, first.ts, inThread ? anchor : null, this.#me());
     const recentFiles = convo.files.filter((f) => (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
     attachments.push(...(await slack.downloadFiles(recentFiles, inbox("-chat"))));
     await supervisor.submitNew({
@@ -362,6 +381,10 @@ export class Worker {
       channelName: kind === "channel" || kind === "private_channel" ? await slack.channelName(first.channel) : undefined,
       permalink: await slack.permalink(first.channel, threadTs),
       messages: texts,
+      linked,
+      // Only forwarded or linked messages: listed by whose they are (T3's title, the Home tab), not
+      // by the placeholder every such request shares.
+      ...(texts.length === 1 && texts[0] === LINKED_ONLY && linked[0] ? { requestText: linked[0].split("\n")[0] } : {}),
       topLevel: !inThread,
       solo: !!req.solo,
       transcript: convo.chat,
@@ -397,6 +420,12 @@ export class Worker {
    */
   async receiveSecret(msg: { id: string; requestId: string; label: string; sealed: Sealed }, keys: SealKeys): Promise<boolean> {
     const { ownerId } = this.#d.identity();
+    // The id names the file below: only the relay's own format (a UUID) is taken, so `../` can't
+    // put the value anywhere else on this machine.
+    if (typeof msg.id !== "string" || !SECRET_ID.test(msg.id)) {
+      this.#d.log(`refused a private value with an unexpected id ${logSafe(msg.id)}`);
+      return false;
+    }
     const row = this.#d.store.get(msg.requestId);
     if (!row || row.requesterId !== ownerId) return false;
     let value: string;
@@ -409,7 +438,8 @@ export class Worker {
     const dir = path.join(workspaceData(this.#d.workspace), "secrets");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.sweepSecrets();
-    const file = path.join(dir, `${msg.id}.txt`);
+    const file = fileInside(dir, `${msg.id}.txt`);
+    if (!file) return false;
     writeFileSync(file, value, { mode: 0o600 });
     try {
       chmodSync(file, 0o600);
@@ -444,30 +474,63 @@ export class Worker {
     }
   }
 
-  /** One message's text with forwarded messages and pasted links folded in, credited to their authors. */
+  /** This bot, as SlackAdapter.conversation tells its own posts from other apps'. */
+  #me(): { botName: string; botUserId: string } {
+    return { botName: this.#d.botName, botUserId: this.#d.identity().botUserId };
+  }
+
+  /**
+   * What others posted in a thread since this worker's last reply. "My last reply" is found by the
+   * posts this worker recorded itself (Store.recordOwnPost), never by a name a webhook could show.
+   * A thread with none recorded (one answered before the worker kept that record) falls back to this
+   * bot's own posts labelled for this owner. After it, this bot's posts unlabelled or labelled for
+   * this owner (uploads, DM replies, the relay's own notes) are left out; another owner's worker's
+   * replies are context like anyone else's.
+   * The relay labels "for <real name> (<member ID>)", or "for <member ID>" when it has no name (older
+   * relays "for <name>"), so a label is this owner's by its member ID, which the relay alone writes: the name in it may not be the
+   * one this worker knows, and a teammate can have the same name.
+   */
+  #sinceMyReply<T extends { who: string; ts: string; ownBot: boolean }>(channel: string, chat: T[], owner: { id: string; name: string }): T[] {
+    const { botName } = this.#d;
+    const recorded = this.#d.store.ownPosts(
+      channel,
+      chat.map((c) => c.ts),
+    );
+    const oldLabel = `${botName} (for ${oneLine(owner.name)})`;
+    // "for <ID>" alone: the relay had no name for them when it posted.
+    const idLabel = `${botName} (for ${owner.id})`;
+    const forMe = (who: string) => who === oldLabel || who === idLabel || (who.startsWith(`${botName} (for `) && who.endsWith(` (${owner.id}))`));
+    const labelledMine = (c: T) => c.ownBot && (c.who === botName || forMe(c.who));
+    const last = recorded.size ? chat.findLastIndex((c) => recorded.has(c.ts)) : chat.findLastIndex(labelledMine);
+    return chat.slice(last + 1).filter((c) => !recorded.has(c.ts) && !labelledMine(c));
+  }
+
+  /**
+   * One message's own words and files, and apart from them the messages it forwarded or linked to
+   * (credited to their authors and quoted), with their files.
+   */
   async #expand(m: SlackMessage, botUserId: string): Promise<Expanded> {
     const forwarded = extractForwarded(m.attachments);
-    const files: SlackFileRef[] = [...(m.files ?? []), ...forwarded.files];
     const own = stripMention(m.text ?? "", botUserId);
+    const linked = [...forwarded.parts];
+    const linkedFiles = [...forwarded.files];
     // Skip links Slack already unfurled (they came in as attachments).
     const unfurled = new Set((m.attachments ?? []).map((a) => (a as { ts?: string })?.ts).filter(Boolean));
-    const parts: string[] = [];
     for (const link of parseMessageLinks(own)
       .filter((l) => !unfurled.has(l.ts))
       .slice(0, 10)) {
-      const linked = await this.#d.slack.linkedMessage(link);
-      if (!linked) {
-        parts.push(`(A linked Slack message in <#${link.channel}> couldn't be read: you or the bot may not be a member of that channel.)`);
+      const found = await this.#d.slack.linkedMessage(link);
+      if (!found) {
+        linked.push(`(A linked Slack message in <#${link.channel}> couldn't be read: you or the bot may not be a member of that channel.)`);
         continue;
       }
-      parts.push(formatLinked(linked.who, linked.text, linked.files.length));
-      files.push(...linked.files);
-      for (const reply of linked.replies) {
-        parts.push(formatLinked(reply.who, reply.text, reply.files.length, "Reply in that thread"));
-        files.push(...reply.files);
+      linked.push(formatLinked(found.who, found.text, found.files.length));
+      linkedFiles.push(...found.files);
+      for (const reply of found.replies) {
+        linked.push(formatLinked(reply.who, reply.text, reply.files.length, "Reply in that thread"));
+        linkedFiles.push(...reply.files);
       }
     }
-    const text = [own, forwarded.text, ...parts].filter(Boolean).join("\n\n");
-    return { msg: m, text, files };
+    return { msg: m, text: own, files: m.files ?? [], linked, linkedFiles };
   }
 }

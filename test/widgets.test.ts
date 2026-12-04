@@ -89,6 +89,32 @@ describe("WidgetKit tokens", () => {
     expect(kit.click({ actionId: b.action_id, value: b.value, userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
   });
 
+  it("the relay's own buttons come back to the relay, only from their owner, and never as a worker event or form", () => {
+    const kit = new WidgetKit();
+    const blocks = kit.relayButtons("U1", [
+      { action: "pair_confirm", label: "Confirm", ref: "ask1", style: "primary" },
+      { action: "pair_cancel", label: "Cancel", ref: "ask1" },
+    ]) as Array<{ elements: Array<{ action_id: string; value: string; style?: string }> }>;
+    expect(blockProblems(blocks)).toEqual([]);
+    const [confirm, cancel] = blocks[0]!.elements;
+    expect(confirm!.style).toBe("primary");
+    expect(kit.click({ actionId: confirm!.action_id, value: confirm!.value, userId: "U1", channel: "D1", ts: "1.2" })).toEqual({
+      kind: "relay",
+      owner: "U1",
+      action: "pair_confirm",
+      ref: "ask1",
+    });
+    expect(kit.click({ actionId: cancel!.action_id, value: cancel!.value, userId: "U1" })).toMatchObject({ kind: "relay", action: "pair_cancel" });
+    expect(kit.click({ actionId: confirm!.action_id, value: confirm!.value, userId: "U2" })).toEqual({ kind: "notice", text: WIDGET_NOT_YOURS });
+    // A forged form submit with a relay token is refused.
+    expect(kit.submit({ privateMetadata: JSON.stringify({ id: confirm!.value }), userId: "U1", state: {} })).toEqual({
+      kind: "errors",
+      errors: { f0: WIDGET_NOT_YOURS },
+    });
+    // And a worker can't ask for one.
+    expect(() => cleanWidget({ buttons: [{ action: "pair_confirm", label: "Confirm", ref: "ask1" }] })).toThrow(/invalid widget action/);
+  });
+
   it("GitHub's card buttons pass the check and come back as the GitHub action", () => {
     const kit = new WidgetKit();
     const w = cleanWidget({
@@ -103,6 +129,18 @@ describe("WidgetKit tokens", () => {
       event: { action: "gh_ready", ref: "gh:mf1x2-a1b2c3:42", channel: "C1", ts: "1.2" },
     });
     expect(() => cleanWidget({ buttons: [{ action: "gh_deploy", label: "x", ref: "gh:r:1" }] })).toThrow("invalid widget action");
+  });
+
+  it("a skills release's Install update comes back as skills_install with its version ref", () => {
+    const kit = new WidgetKit();
+    const w = cleanWidget({ buttons: [{ action: "skills_install", label: "Install update", ref: "skills:2.2.0", style: "primary" }] });
+    const [a] = kit.blocks("U1", w) as Array<{ elements: Array<{ value: string }> }>;
+    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U1", channel: "D1", ts: "1.2" })).toEqual({
+      kind: "deliver",
+      owner: "U1",
+      event: { action: "skills_install", ref: "skills:2.2.0", channel: "D1", ts: "1.2" },
+    });
+    expect(kit.click({ actionId: "w:button:0", value: a!.elements[0]!.value, userId: "U2", channel: "D1", ts: "1.2" })).toMatchObject({ kind: "notice" });
   });
 
   it("the status line's Stop asks first and comes back as run_stop", () => {

@@ -37,7 +37,7 @@ Deterministic rules, checked by the relay:
 | --- | --- | --- |
 | DM with `@<bot>` | Every message | The sender's worker |
 | Channel, private channel, group DM | Messages that **@mention `@<bot>`** | The sender's worker |
-| Thread | Messages that @mention `@<bot>`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
+| Thread (a reply sent with "Also send to channel" too) | Messages that @mention `@<bot>`; an untagged follow-up gets a private "were those for me?" first (below) | The sender's worker |
 | Channel where the sender is the **only human member** | Every message, like a DM | The sender's worker |
 
 - A message only ever goes to **the sender's own worker**. Nobody else's worker sees it, and no
@@ -57,7 +57,9 @@ Deterministic rules, checked by the relay:
   | anything else | 15 s |
 
 - **Solo channels** are found by counting human members (`conversations.members` plus
-  `users.info`, bots excluded), cached for 10 minutes.
+  `users.info`, bots excluded). "Not solo" is cached for 10 minutes, "solo" for one minute. A join
+  or leave (`member_joined_channel` / `member_left_channel`, or a join or leave message) clears it
+  at once, so untagged messages stop counting as requests as soon as a second person joins.
 - **Two developers in one thread** each get their own agent. If A and B both tag `@<bot>` in the
   same thread, A's request runs on A's machine and B's on B's, and each reply says whose it is.
   B's agent can't see A's local work (worktrees, drafts), only what's in Slack.
@@ -92,11 +94,25 @@ The worker forwards each request to a T3 Code thread (one per Slack thread) as a
 
 ```
 Here's my slack chat transcript:
-<recent messages in the conversation, oldest first, with names>
+<Name (U…)>:
+> [10:01] <their message, every line quoted>
+[bot] <another app's name>:
+> [10:03] <its message>
+
+Messages I linked or forwarded (other people's words, not mine):    (only when there are some)
+Linked message from <Name (U…)>:
+> <their message, every line quoted>
+
+Files from the messages above:                                      (only when there are some)
+- <path> (<Name (U…)> at 10:01)
 
 For you:
-<the owner's batched messages since the @mention, with downloaded attachment paths>
+<the owner's own batched messages since the @mention>
 
+Attached files:                                                     (the owner's own)
+- <path>
+
+I'm <name> (<owner's Slack ID>) in Slack.
 Request: <id> · In: <DM | #channel | group DM>
 Slack thread: <permalink> · Outputs folder: <absolute path>
 
@@ -105,6 +121,31 @@ Use the 'slack-reply' skill to come up with the final response.
 
 - The line with request, place, permalink and outputs folder is needed: the agent can't work these
   out by itself.
+- **Other people's text can't pass for the request.** Every message from the conversation (and in
+  follow-ups and btw prompts) is quoted with `> ` on each line, so none of it can start a line of
+  its own, such as a fake `Name (U…):` line or a second `For you:`. Names are kept to one line.
+  Messages the owner forwarded or linked go under their own heading, not under "For you", and so do
+  files from anyone's messages but the request itself, each with who posted it and when. "For you"
+  holds only the owner's own words and files, and only their own files are named as ones that
+  didn't come through. Files from a forwarded or linked message that didn't come through are named
+  with those messages, under their heading. A word like `stop` inside a forwarded message is never
+  a command. A command that takes words after it (`take BUG-1 …`, `test BUG-1 …`, `send back …`)
+  still works with a pasted link or a forward: it's read from the owner's own words, and the linked
+  message goes to the agent under its own heading, never as the note or the reason, nor on the
+  ticket (see docs/JIRA.md). A one-word command (`stop`, `retry`, `approve`, `test`) with
+  something linked isn't one.
+- **Who's who.** "I'm <name> (<ID>)" says which transcript lines are the owner's: the Slack ID
+  tells them apart from a teammate with the same name. Posts from this bot's Slack app (its user,
+  the `bot_id` its own posts came back with, or the one the relay names in `hello`, revision 6) are
+  shown by its name, with the relay's "for
+  <owner>" label; any other app or webhook is shown as `[bot] <its name>`, whatever name it posts
+  under. "Since your last reply" in a follow-up counts from the last message this worker recorded
+  posting (its `own_posts` table, kept 90 days), not from a name. A thread answered before the
+  worker kept that record falls back to this app's posts labelled for this owner, known by the
+  member ID in the relay's label ("for <real name> (<ID>)", or "for <ID>" when the relay had no
+  name for them; older relays' "for <name>" still counts). A worker on revision 5 or older knows
+  only that older label, so the relay rewrites the labels in the conversations such a worker reads
+  (see "Protocol revisions").
 - **Missing history is said, not hidden.** The transcript is "(no earlier messages)" only when
   there were none. If Slack couldn't be read, it says so instead; if there were more messages than
   were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the
@@ -162,19 +203,60 @@ change. The relay must never give a worker more than its owner could see or do i
 The relay host is trusted with what passes through it: every Slack message it routes, and, with the
 private-value form on, values people type into that form (in memory, briefly; see "Private values").
 
+Workers don't trust the relay with their disk or their owner:
+
+- **Paths:** a Slack file id must look like one (`F` then capitals and digits) and a private
+  value's id like the relay's UUID before either becomes part of a file name, and the finished path
+  must stay inside its folder (`src/shared/safe-path.ts`). Anything else is logged and not written.
+- **Owner pin:** the worker saves its owner's Slack ID next to its key (`owner`, mode 600) at the
+  first hello after pairing, and stops on a later hello that names someone else (see "Keys and
+  connections").
+
+This doesn't stop a relay from sending forged requests for the real owner: whoever runs the relay
+host (and its tunnel) is still trusted with that.
+
 ## Personal details (PII)
 
 Always on in relay mode, with no switch (`src/relay/redact.ts`).
 
 - **What's masked:** email addresses, phone numbers, payment card numbers (Luhn-checked), Aadhaar
   numbers (Verhoeff-checked) and PAN numbers become `[email]`, `[phone]`, `[card]`, `[aadhaar]`
-  and `[pan]`. Checksums keep ordinary numbers (order IDs, builds, timestamps) intact.
+  and `[pan]`. Phone numbers masked:
+  - `+` and 10 to 15 digits, with single spaces or dashes between them (`+44 20 7946 0958`,
+    `+14155550100`), or 8 to 15 digits with a part in brackets (`+1 (415) 555-0100`,
+    `+44 (0)20 7946 0958`).
+  - North American numbers with brackets, dashes or dots (`(415) 555-0100`, `415-555-0100`,
+    `415.555.0100`, `+1 415.555.0100`).
+  - Indian mobiles (`9876543210`, `98765 43210`, `09876543210`, `91 98765 43210`).
+
+  Not covered: other local formats (`020 7946 0958`), `415 555 0100` with spaces only, `+`
+  numbers with dots (`+44.20.7946.0958`) and `+` numbers under 10 digits without brackets.
+  Checksums and these shapes keep ordinary numbers (order IDs, builds, timestamps, versions,
+  Slack `ts` values, Jira keys, git SHAs) intact, and a timestamp written as one run of digits is
+  never taken for a card.
 - **Where:** in every request sent to a worker, in everything a worker reads through the relay
   (`conversations.history`, `conversations.replies`, `conversations.info`, pasted links), and in
-  everything it posts (`chat.postMessage`, `chat.update`). `users.info` is cut to name and bot
-  flag, so profile emails and phone numbers never leave the relay.
-- **Not covered:** files (screenshots, PDFs) pass through as they are, and a standalone worker has
-  no relay, so no masking.
+  everything it posts (`chat.postMessage`, `chat.update`). File names, titles and previews in
+  messages are masked too. `users.info` is cut to name and bot flag, so profile emails and phone
+  numbers never leave the relay.
+- **Files:** `/files/:id` masks Slack snippets and text files before the worker gets them (text
+  means a Slack snippet, a `txt`, `md`, `csv`, `tsv`, `json`, `log`, `yaml`, `xml` or `html` name,
+  or a text content type). `/upload` masks a file's name and title always, and its contents
+  whenever they're text, judged by the bytes alone: valid UTF-8 with no NUL byte, whatever the file
+  is called (the worker sends every upload as `application/octet-stream`, so a name like `dump` or
+  `x.sql` can't skip it). Text that isn't UTF-8 is left as it is.
+- **Not covered:** binary files (images, PDFs, videos) pass through as they are, files the worker
+  attaches to Jira don't go through the relay, and a standalone worker has no relay, so no masking.
+- **Tokens and keys, going out** (`src/shared/secrets.ts`): in what a worker posts (text, footer,
+  buttons and their link URLs, a private-value ask's label) and uploads (name, title, text
+  contents), GitHub, Slack, Anthropic and OpenAI tokens, AWS key IDs and private key blocks become
+  `[token]`. Not on the way in: a token someone pastes reaches the agent. The worker's own relay
+  key has no shape to match, so the worker masks it in every string of every call it sends the
+  relay, and in an upload's name and title, and refuses to upload a file that holds it; it does
+  the same for Jira comments and attachments and GitHub replies.
+- **Links:** a widget button's URL and a footer link's target are masked like message text too
+  (`?e=[email]`), so a harmless label can't hide personal details. Ordinary links (Slack
+  permalinks, PRs, runs, tickets) aren't changed by it.
 - **When the agent needs a real value:** see "Private values" below.
 
 ## Private values
@@ -191,7 +273,8 @@ picked by what the relay offers (it says so in `hello`):
   4. On submit the relay **seals** the value to the requester's worker (X25519 + AES-256-GCM, a new
      key pair each time the worker starts, bound to the owner and request) and sends it at once.
      It is never stored, queued, logged or put in the form's metadata. If the worker isn't connected,
-     the form shows an error and nothing is kept.
+     the form shows an error and nothing is kept. Only the machine that asked gets it: if another
+     machine was paired with the owner since, nothing is sent and the ask is closed.
   5. The worker opens it, saves it to `<workspace>/.cookiebot/secrets/<id>.txt` (mode 600, deleted
      after a day) and confirms at once; the ask then shows "received privately". If the worker
      can't save it, the button comes back. After confirming, the worker tells the agent the file
@@ -234,7 +317,9 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   ref `retry:<request id>:<turn>`, the same as replying `retry`). `<turn>` is how many turns the
   conversation had finished when the button was made: a Stop or Retry left over from an earlier turn
   says so and does nothing, rather than stopping or replaying newer work. (A `run:<request id>` from
-  before this counts as the current turn.) The worker routes an action by its name.
+  before this counts as the current turn.) A new team skills release's DM has Install update
+  (`skills_install`, ref `skills:<version>`: only that version is installed). The worker routes an
+  action by its name.
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
   publishes for that owner only. If the worker is offline, the relay publishes a line saying so.
@@ -258,14 +343,68 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 | `chat.postMessage`, `reactions.add`, file upload | `O` is a member of the conversation |
 | `chat.update`, `chat.delete` | The message was posted by this worker (the relay records ts → owner) |
 | `conversations.open` | Only with `O` |
-| `conversations.history` / `replies` / `info` / `members`, `chat.getPermalink` | `O` is a member of the conversation. This also covers pasted message links |
+| `conversations.history` / `replies` | `O` is a member, the conversation isn't shared with another organisation, and a request sent to `O`'s worker opened it (see "The read window") |
+| `conversations.info` / `members`, `chat.getPermalink` | `O` is a member of the conversation |
 | `users.info` | Allowed (workspace directory) |
 | File download | The file is shared in a conversation `O` is a member of |
 
-- Every message the bot posts carries the owner's name ("for Abhishek"), since all replies come
-  from the one bot identity. The relay builds the message blocks itself, with the name in
-  the footer; the worker can't change it. Uploads carry it as their comment, unless the owner's labelled reply
-  was posted just before them in the same thread (within 10 minutes, nobody else's in between). The one
+**The read window.** A worker reads only the conversation it was called into, and the messages its
+owner linked to, the way `src/slack/adapter.ts` reads them. When the relay sends a request to a
+worker, it opens (in memory, per owner):
+
+- a request at the top level of a channel or DM: that channel's messages up to the request's last
+  message, back 24 hours from its first. A read gets at most 50 messages, `oldest` is moved up to
+  the window's start, missing bounds are filled in, and a cursor is dropped (no paging). It also
+  opens the thread under each of the request's messages, for a follow-up answered there;
+- a request in a thread: that thread, in pages of up to 200;
+- each pasted message link (up to 10 per message): that message (`history` with `latest` = its ts,
+  one message) and up to 51 replies under it; a link to a reply in a thread: that thread, one page
+  of up to 200.
+
+Each grant lasts 30 minutes from when the request was first sent (workers read as they pick a
+request up; a resend after a dropped connection opens nothing again, so a spent cap stays spent),
+and caps how many messages it reads: 150 for a channel window, 2,400 for a thread (two full reads),
+400 for a linked thread and 120 for a linked message. Each read reserves its limit before it's made
+(and is corrected to what Slack returned), so reads sent all at once can't overrun the cap; a
+`limit` of 0 counts as not given (a full page), since Slack may read it as its default. A person
+keeps at most 200 grants; the oldest go first. Past
+it, reads are refused (`read_limit`) until another request there opens it again. While the worker
+reports a request still going in that conversation (the `runs` message, revision 4), its grants
+there stay open for up to a day. A report alone never opens
+anything: the relay keeps open only what it sent. Anything else is refused with `no_open_request`.
+Workers on older revisions get the same window (they read the same way), just without the extension.
+Jira and GitHub jobs, button presses and the Home tab read nothing from Slack, so they need no window.
+
+**Channels shared with another organisation** (Slack Connect). By default the relay doesn't take
+requests there: a tag in such a channel, or a message from someone in another Slack team (even in a
+DM), gets a private note instead (one for a shared channel, another for a sender from another
+Slack workspace or organisation, naming the admin) and nothing reaches a worker; link prompts and follow-up asks are
+skipped too. Workers can't read those channels either, even through a pasted link
+(`external_channel`). A channel counts as shared when `conversations.info` says `is_ext_shared`,
+`is_pending_ext_shared`, or `is_shared` without `is_org_shared` (`sharedOutside` in
+`src/relay/policy.ts`); the answer is kept for 10 minutes. When Slack won't say, a tag still goes
+through (logged), but reads fail with an error the worker retries. A sender counts as from another
+team when the event's `user_team` isn't this workspace's (`auth.test`); not checked against live
+Slack yet. On Enterprise Grid with several workspaces that may also catch colleagues from a sibling
+workspace. Each refusal is logged (`security request_refused … reason=…`). Files shared in those
+channels and posts by a worker aren't refused (see BACKLOG.md). To take requests in shared channels
+anyway, set `RELAY_ALLOW_EXTERNAL=on` in the relay's `.env`.
+
+- Every message the bot posts carries the owner's name and Slack member ID ("for Priya Rao
+  (U0123ABCD)"), since all replies come from the one bot identity. The name is the real (full) name
+  from `users.info`, read again every hour, not the display name. Both can be edited, so the
+  member ID is what can't be copied. It's plain text, not a mention, so nobody is notified. The relay
+  builds the message blocks itself, with the label at the end of the footer; the worker can't change
+  it. The worker's own footer text comes before it, on one line and at most 200 characters, with
+  its text, link labels and link targets masked like message text. A part
+  that shows "for …" or a member ID is dropped, so it can't pass for a second label, and so is one
+  with an invisible character (zero-width space, direction mark) or a letter from a non-Latin
+  script (Cyrillic "о" in "fоr"), compared after NFKC (so full-width "ｆｏｒ" counts as "for"). A
+  reworded look-alike ("on behalf of …") isn't caught; the real label still comes last.
+  Uploads carry the label as their comment, unless the owner's labelled reply or file was posted
+  just before them in the same thread (within 10 minutes). A message there in between from any
+  person (the owner too) or another app, or another worker's post or file, means the next file is
+  labelled again. The one
   exception is the owner's own 1:1 DM with the bot, where only they can see the message, so the
   name is left out (otherwise every short inline bubble would carry it).
 - **No broadcasts.** Slack turns a typed `@here`, `@channel` or `@everyone` in a block's text into a
@@ -286,7 +425,8 @@ Workers can only make these calls, each checked against the key's owner (`O`):
 - Any other method is refused.
 - When Slack won't say who's in a channel, the call is refused (fail closed) with Slack's own error,
   or `service_unavailable` if Slack couldn't be reached, rather than `not_in_channel`. The worker
-  then tries again later instead of treating it as refused for good.
+  then tries again later instead of treating it as refused for good. The exception is a channel
+  Slack says doesn't exist or the bot isn't in: that's `not_in_channel` (see "Per-owner budget").
 - The bot token never leaves the relay. File downloads and uploads go through relay HTTP
   endpoints (`GET /files/:id`, `POST /upload`) instead of the worker calling Slack directly.
 
@@ -309,9 +449,10 @@ The installer runs it as one step.
 person and DMs them an invite: the one-line install for each OS with a one-use token
 (`--invite …`). The installer sends the token when it pairs, and the relay links the new key to the
 person the invite was for, with no code. Slack already showed that DM to that person only, which
-stands in for them DMing a code back. A token works once, expires after 7 days, is stored only as a
-hash, and stops working if the person is revoked; a new invite replaces an unused one. A bad token
-falls back to a code. `pnpm relay invite U0123ABCD` does the same from the command line, but prints
+stands in for them DMing a code back, so there's no Confirm step. A token works once, expires
+after 24 hours (`INVITE_TTL_MS`), is stored only as a hash with who issued it, and stops working
+if the person is revoked, unpairs, or pairs by code instead; a new invite replaces an unused one.
+A bad token falls back to a code. `pnpm relay invite U0123ABCD` does the same from the command line, but prints
 the invite for the admin to send (the command line has no Slack connection). Invites always
 carry `--relay` with `RELAY_PUBLIC_URL`, the relay's address for workers, which the relay needs to
 start (there's no default relay). With `RELAY_SKILLS=<owner/repo>`, they carry `--skills` too, so the
@@ -326,12 +467,43 @@ team's own skills bundle is installed instead of skill-issue.
    relay, and gets back a short code, e.g. `4829-1137`.
 3. **The worker shows:** "DM @<bot>: `pair 4829-1137`".
 4. **They send that DM.** Slack has already confirmed who they are, so the relay checks they're
-   allowed and links the key's hash to their Slack ID. Codes expire after 10 minutes and work once.
-5. **Done.** From then on their worker connects with that key. The key itself never passes through
+   allowed, then replies with the machine that asked: its IP address, worker version and when the
+   code was made, with **Confirm** and **Cancel** buttons. Nothing is paired yet. The buttons are
+   the relay's own (`RELAY_ACTIONS` in `src/slack/widgets.ts`: same tokens as widgets, but a
+   worker can't put one on its messages), and only that person's click counts.
+5. **They press Confirm.** The relay checks again that they're allowed and the code is still live,
+   and links the key's hash to their Slack ID. Cancel kills the code instead; the machine that
+   asked gets a new one if it tries again. Codes, and their confirmations, expire after 10 minutes
+   and work once. This stops a code someone talked a teammate into DMing from pairing a stranger's
+   machine as them without a look. When two people DM the same code, each gets their own
+   confirmation: the first Confirm pairs the machine with that person (the other is told someone
+   else confirmed it), and one person's Cancel leaves the other's open. Code pairing needs the
+   Slack app's interactivity on.
+6. **Done.** From then on their worker connects with that key. The key itself never passes through
    Slack or through anyone else.
 
 To revoke: the admin runs `pnpm relay revoke U0123ABCD`, or the person DMs `unpair`. Pairing again
-replaces the old key.
+replaces the old key. Pairing by code, unpairing and revoking all cancel the person's open invite.
+
+**Telling people what happened to their machine.** The bot DMs the person:
+
+- when a pairing (by code or invite) replaces a key they had paired before, whether or not that
+  machine is online: which way, the new machine's IP address and when, and "if this wasn't you,
+  tell the admin and DM `unpair`". Every time. "Replaced" is read from the database before the
+  new key is linked, not from who's connected.
+- when another connection with the same key takes over from a different IP address (a copied key
+  file, say), with both addresses. At most once a day per new address, and only when the old
+  connection was still alive (it answered the relay's close): a laptop that changed network
+  reconnects from a new address before the relay notices its old connection died, which is only
+  audited. From the same address it's the same machine reconnecting (after sleep, say), which is
+  only logged.
+- when the relay closes their worker for good: 4004 (too old: run the install command from the
+  invite again to update), and 4003 from an admin revoke or a revoke from the command line
+  (noticed on the worker's next message). At most once a day per reason. Their own `unpair`
+  already gets a reply, and a re-pair gets the "replaced" DM above.
+
+The IP address is Cloudflare's `CF-Connecting-IP` when it's a plain IP address, else the socket's
+own address. Without Cloudflare in front, anyone can set that header, so treat it as a hint.
 
 ## Admin: who's online, what changed, pausing
 
@@ -344,9 +516,12 @@ replaces the old key.
   or just my machine?" without reading anyone's logs. Workers send their version in the
   `x-worker-version` header; older ones send none and show without it.
 - **`pnpm relay audit [n]`** lists the latest admin changes, newest first: allow and revoke (by
-  `admin`, the command line), pair and unpair (by the person, from their DM), pause and resume. It
-  records who, what and when, plus a short note (a pause's reason, "replaced the machine paired
-  before"). Never a key, a code or message text.
+  `admin`, the command line), invite, pair (by the person for a code, by whoever issued the invite
+  for an invite; `invite` for invites made before issuers were recorded), unpair (by the person,
+  from their DM), `replaced` (another IP address connected with someone's key, by `same key`),
+  pause and resume. It records who, what and when, plus a short note (a pause's reason; for a
+  pair, how, the machine's IP address, and "replaced the machine paired before"). Never a key, a
+  code or message text.
 - **`pnpm relay pause <channel ID | all> [reason]`** holds back new requests there: the sender gets a
   private note saying requests are paused (with the reason) and nothing reaches their worker. Runs
   already going carry on, and a lone `stop` still goes through. Buttons (a link prompt's Build it)
@@ -367,9 +542,27 @@ tailscale serve --bg --https=8446 http://127.0.0.1:8788    # tailnet only, not p
 There the session cookie is marked `Secure`. It needs a password,
 `RELAY_ADMIN_PASSWORD` in the relay's `.env`, at least 12 characters; without one the page stays
 off and the relay logs why. Signing in gives a random session cookie (HttpOnly, SameSite=Strict),
-kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords in a row, sign-in
-is locked for a minute. Sign-ins, wrong passwords and locks are logged as security lines. On a server, open it through an
-SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds and shows:
+kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords from one address,
+sign-in from there is locked for a minute; each later lock on that address doubles, up to 15
+minutes, and the right password clears it. After 20 wrong passwords from all addresses together,
+sign-in is locked for everyone the same way. Each try is counted the moment it arrives, so tries
+sent all at once can't get past the limit. Sign-ins, wrong passwords and locks are logged as
+security lines with where they came from: `security admin_login_locked from=127.0.0.1
+host=127.0.0.1:8788 forSeconds=60`.
+
+The address is the connection's. Through a proxy in `RELAY_ADMIN_HOSTS`, it's the last address in
+`X-Forwarded-For`, if the proxy sets one (not checked for `tailscale serve`); a header sent straight
+to the page is ignored. Through an SSH tunnel, and on the relay's own machine, every sign-in comes
+from `127.0.0.1`, so they share one count: guessing from anything local can keep the admin locked
+out there, now for up to 15 minutes at a time. The `pnpm relay` commands still work then. On a server, open it through an SSH tunnel with the same port on both ends
+(`ssh -L 8788:127.0.0.1:8788 <server>`): the page answers only to its own port. Never list the
+tunnel's public host name in `RELAY_ADMIN_HOSTS`; that would put the page on the internet.
+
+**Shell access is admin access.** The `pnpm relay` commands (`allow`, `invite`, `revoke`, `pause`,
+`backup` …) open `relay.db` directly and ask for no password. Anyone who can run commands as the
+relay's user on its host is an admin, whatever the page's password.
+
+It refreshes every 5 seconds and shows:
 
 - **People:** everyone allowed, whether their machine is paired and online, its version and protocol,
   their live and waiting requests. Allow someone, or revoke them (which disconnects their worker at
@@ -378,8 +571,18 @@ SSH tunnel (`ssh -L 8788:127.0.0.1:8788 <server>`). It refreshes every 5 seconds
   started and last changed, turns, and whether its status line is on hold. Workers on protocol 3 or
   older don't report, so they show none.
 - **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told).
+- **Slack quota:** calls in the last minute per method, with a bar against Slack's documented
+  limit for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar),
+  the latest 429s (method, client, wait), whether the reads or posts client is paused and for how
+  long, the top callers by worker calls in the last 10 minutes (with the calls their own budget
+  refused in the last hour; see "Per-owner budget" under "Rate limits"), and how many status-line edits were
+  merged (Slack calls saved), sent after waiting, or are waiting now. It's in memory: a restart
+  starts it again.
 - **Pauses**, with pause and resume; **Settings** from `.env` (tokens only as set or missing); and
-  **Activity**: the audit log and the relay's latest 300 log lines.
+  **Activity**: the audit log and the relay's latest 200 log lines.
+- **At the top:** the relay's version (and git commit, when its folder is a git clone), protocol and uptime;
+  health pills; and a warning when Slack reports more than one connection for the app (see "One
+  relay per Slack app" below).
 
 It shows no message text, since the relay keeps none. Guards beyond the password, as any page in
 the admin's browser can send requests to localhost: the Host header must be this port on 127.0.0.1 or localhost (against
@@ -390,13 +593,48 @@ from the page show in the audit log as by `admin page`.
 
 **Security log lines.** Every audited change is also logged as one line, e.g. `security revoke
 target=U0123 actor=admin page`, as are refusals: `pair_refused` (not allowed, or a bad code),
-`pairing_limited`, `revoked_key_used` and `worker_refused` (protocol too old). The audit table only
+`pairing_limited`, `revoked_key_used` and `worker_refused` (protocol too old). Pairing steps are
+logged too: `pair_asked` and `pair_cancelled` (with the asking machine's IP address), and
+`connection_replaced` each time a connection with the same key takes over (with both addresses). The audit table only
 shows up when someone queries it; a log line can be alerted on.
 
 **Runs on hold.** When a worker has been offline for 15 minutes (`OFFLINE_HOLD_MS`), the relay edits
 the ⏳ line of each of its queued or running requests to say it's on hold until the machine is back,
 and removes its buttons. It only edits a line the database says that worker posted. When the
 worker reconnects it writes its status lines again on the next poll.
+
+## Backups
+
+`relay.db` is the only record of who's allowed, each worker's key hash, the audit log and which
+worker posted which message. Losing it sends every teammate back to pairing. So the relay backs it
+up itself, once a day: at start and every hour it checks, and copies the database when the newest
+backup is a day old (a relay that restarts often still makes one a day). `pnpm relay backup` makes
+one now; it's safe while the relay runs.
+
+- **Where:** `~/.cookiebot-relay/backups` (`RELAY_BACKUP_DIR`), as `relay-2026-12-04T09-30-00Z.db`
+  (UTC). The folder is owner-only, and so is each file. Only the newest 14 are kept
+  (`RELAY_BACKUP_KEEP`); other files in the folder are left alone. `RELAY_BACKUP=off` stops the
+  daily copy.
+- **What:** a whole, consistent database (SQLite's `VACUUM INTO`), including writes still in
+  `relay.db-wal`. Copying `relay.db` by hand while the relay runs can miss those, so use the command.
+  Backups hold what `relay.db` holds: member IDs and key hashes, no message text (see
+  [PRIVACY.md](PRIVACY.md)).
+- **Off the host:** a backup on the same disk doesn't survive losing the disk. Copy the folder
+  somewhere else on a schedule, e.g. `rsync -a <relay host>:.cookiebot-relay/backups/ <safe place>/`
+  from another machine, or point `RELAY_BACKUP_DIR` at a synced folder. An installer-managed relay's
+  `--uninstall` deletes `~/.cookiebot-relay`, backups included, unless `RELAY_BACKUP_DIR` is
+  elsewhere.
+- **Restore:** stop the relay (see [Moving the relay](#moving-the-relay-to-another-host) for how to
+  stop a service for good), then:
+
+  ```bash
+  cd ~/.cookiebot-relay
+  mkdir broken && mv relay.db* broken/             # the old database with its -wal and -shm, kept until the restore checks out
+  cp backups/relay-<time>Z.db relay.db && chmod 600 relay.db
+  ```
+
+  Start the relay and check `pnpm relay list`. People paired after that backup have to pair again;
+  everyone else reconnects on their own.
 
 ## Keys and connections
 
@@ -406,12 +644,17 @@ worker reconnects it writes its status lines again on the next poll.
 - The relay's hello message gives the worker the bot user ID and the owner's Slack ID and name.
   In relay mode these replace `auth.test` and the `ADMIN_SLACK_ID` / `ALLOWED_SLACK_USER_IDS`
   settings: the owner is the only person the worker serves.
+- The worker pins that owner: the first hello after pairing saves the owner's Slack ID in
+  `~/.cookiebot/owner` (next to the key, mode 600). A later hello naming someone else is refused: the
+  worker logs both IDs and stops, so the relay can't hand a machine to another person. A hello with
+  no valid owner ID is refused too. Pairing on purpose (`--pair`, which the installer runs) replaces
+  the pin. Installs from before the pin save it at their next hello.
 
 ## Protocol (JSON over one WebSocket)
 
 ```
 relay → worker  {type:"pairCode", code, expiresAt}          // the key isn't paired yet
-relay → worker  {type:"hello", botUserId, owner:{id,name}}
+relay → worker  {type:"hello", botUserId, botId?, owner:{id,name}, features, protocol}   // botId: revision 6
 relay → worker  {type:"request", id, trigger:"dm"|"mention"|"solo", messages:[event…]}   // one closed batch
 worker → relay  {type:"ack", id}                            // the request is saved (or handled); stop holding it
 worker → relay  {type:"call", id, method, args}             // allow-listed Slack call
@@ -426,9 +669,39 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 - **No `event` message.** Threads need an @mention for now, so a mid-run message arrives as a
   normal `request` and the worker sees its thread is running. If thread replies without an @ come
   back (back burner), the relay will need to learn which threads are running.
-- **Close codes:** 4001 code expired (reconnect for a new one), 4002 replaced by a newer
-  connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's protocol is too old
-  (the worker stops and says to update it).
+- **Close codes:** 4001 code expired or its pairing cancelled (a service run reconnects for a new
+  one; `--pair` stops there and exits 1, so the installer says pairing failed), 4002
+  replaced by a newer connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's
+  protocol is too old (the worker stops and says to update it). For 4003 and 4004, and for 4002
+  from a different IP address while the old connection was still alive, the relay also DMs the paired person why (see "Telling people what
+  happened to their machine").
+- **A refused worker** (4002, 4003, 4004, a relay too old for it, or a hello naming someone else)
+  logs why and what to do, and exits with code 3, not 0, so its service counts it as failed and
+  starts it again (launchd: `KeepAlive` `SuccessfulExit=false`, after `ThrottleInterval` 30 s;
+  systemd: `Restart=on-failure`, `RestartSec=30`; Windows: the launcher script runs it again after
+  30 s, since the task's `RestartOnFailure` may not count an exit code as a failure; that loop
+  hasn't been checked on a real Windows machine yet). So it
+  doesn't knock on the relay every 30 s, it saves the refusal in `~/.cookiebot/refused.json`, and
+  the next start waits before connecting: 5 minutes, doubling with each refusal in a row to 6 hours
+  (`src/worker/refusal.ts`). A refusal a day after the last starts from 5 minutes again; a new
+  version doesn't wait (updating fixes 4004), and `--pair` clears the file; a waiting worker looks
+  again every 30 s, so either ends the wait. A run that stayed connected for 15 minutes before it
+  was refused starts the count again, so refusals hours apart aren't "in a row". `--pair`
+  itself exits with 1 and saves nothing. Exceptions:
+  - **Replaced twice in a row** (4002 by the same version within a day): another machine is using
+    this key. The worker exits 0, which the service leaves stopped, and its log says to stop the
+    worker on one of the machines, then run the installer again on the one to keep. Otherwise the two would take turns knocking each other off for
+    ever. A first 4002 still exits 3 (it may be this machine reconnecting), and its log no longer
+    suggests `--pair`, which would only knock the other machine off again.
+  - **Offered a pairing code after a pairing refusal** (unpaired, revoked, or another machine paired
+    as this person): the relay no longer knows this key, so the worker exits 0 and stays stopped
+    instead of waiting for a code nobody sees, and asking for a new one every few hours. Its log
+    says to pair it again with `--pair` and then run the installer again: `--pair` only pairs, and
+    the service, which left this run stopped, needs starting again.
+  - **`--pair` running on this machine.** `--pair` writes `~/.cookiebot/pairing.json` (again with
+    each new code) and removes it when it ends, however it ends. A service start waits while it's
+    there and less than 15 minutes old, so it doesn't connect with the same unpaired key and take
+    the pairing socket over (the relay gives a live code's key to the newest socket).
 - **Protocol revisions** (`PROTOCOL` in `src/shared/protocol.ts`): one integer, separate from the
   release version, since most releases change nothing on the wire. `speaks` is the newest
   revision the code implements, `accepts` the oldest a peer may speak. The worker sends its
@@ -442,18 +715,29 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   Slack is copied to GitHub. Revision 4 added the `runs` message: the worker sends its live
   requests and those finished in the last day (state, place and times, no text) on each hello and
   whenever they change; the relay checks every field (`cleanRunReports`) and keeps them for the
-  admin page and the on-hold check. An older relay ignores the message. When a change
+  admin page and the on-hold check. An older relay ignores the message. Revision 5 added the
+  `skills_install` button (Install update on a new team skills release); a worker on an older relay
+  leaves it off and its DM names the command that installs the update instead. Revision 6: the
+  relay labels posts "for <real name> (<member ID>)", where older relays wrote "for <display
+  name>", and `hello` carries the bot's own `botId`, so a worker knows its posts (which can come
+  back without `user`) before it has posted anything. A worker on 5 or older finds its own last
+  reply only by the exact old label (with the display name it looked up when it started) or by no
+  label, so in `conversations.history` and `conversations.replies` results for it the relay takes
+  the label off that worker's own posts (its owner may have renamed themselves since), and puts
+  "for <display name>" back on other workers' posts. Only posts the relay recorded as posted by a
+  worker are changed; what Slack shows doesn't change. A worker on revision 6 with an
+  older relay gets no `botId` and learns the bot ID from its first post, as before. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
-  teammates update their workers at different times, a relay sending something new should check the
-  worker's revision first. The relay doesn't keep that per connection yet, since nothing needs it:
-  the first change that does should store it with the connection.
+  teammates update their workers at different times, a relay sending something new checks the
+  worker's revision first: it keeps each connection's `speaks` (the `x-relay-protocol` header).
 - Both sides use the `ws` package (Node's built-in WebSocket client can't send the
   `Authorization` header).
 
 Workers reconnect with backoff (1 s doubling to 30 s, with jitter); a connect that hasn't completed
 after 30 s is given up and retried the same way. Pings run every 30 s. The relay
 keeps a 2-minute queue per worker, and requests sent but not acknowledged go back in it when a
-connection drops (their 2 minutes start then), so a reconnect doesn't lose messages.
+connection drops (their 2 minutes start then), so a reconnect doesn't lose messages. A request
+sent 5 times without being acknowledged is dropped, with the same "wasn't delivered" notice.
 
 - **When a worker acknowledges:** a new request once it's saved (before its agent turn starts),
   anything else once it's handled. So a worker that crashes while picking a request up gets it
@@ -465,24 +749,91 @@ connection drops (their 2 minutes start then), so a reconnect doesn't lose messa
 - **Older relays** start the 2 minutes when the request was first queued, so a request picked up
   for longer than that, then cut off by a dropped connection, gets a false "wasn't delivered"
   notice there (the worker still handles it).
-- **Shutting down (or unpaired):** a worker stops its polls (waiting up to 15 s for one in
+- **Shutting down (or refused):** a worker stops its polls (waiting up to 15 s for one in
   progress), finishes picking up the requests it has taken (up to 75 s), and stops taking new ones,
   which the relay resends to its next run.
 
 ## Rate limits
 
-Every worker's calls share one app's Slack quota. `conversations.history` is Tier 3 (about 50 a
-minute). That's fine for 5–6 people, and forwarding only the sender's own triggered messages keeps
-traffic low. Bolt's client already retries on `ratelimited`. While it waits it holds back every
-Slack call, so the log says when that starts (which call, how long) and when it ends
-(`logRateLimits` in `src/slack/transport.ts`); otherwise a long wait looks like a broken bot. At about 80 people the relay will
-probably need to cache history and members; that stays inside the relay, with no worker changes.
+Every worker's calls share one app's Slack quota. Slack limits each method on its own, by tier:
+`conversations.history`, `conversations.replies` and `chat.update` are Tier 3 (about 50 a minute).
+These figures are from Slack's docs, not measured here. Forwarding only the sender's own triggered
+messages keeps traffic low. The relay does three things so one person's burst doesn't stop Slack
+for everyone (`src/relay/quota.ts`):
+
+- **Two Slack clients.** On a 429, Bolt's client retries, and holds back every call through it for
+  the wait Slack asked for. The relay has one client for reads (history, replies, members, info,
+  `users.info`, `files.info`, permalinks) and one for everything else (posts, edits, deletes,
+  reactions, uploads, forms, the Home tab), picked by method. So someone's agent paging a long
+  channel can't pause replies. The log says when a wait starts (which call, which client, how long)
+  and when it ends (`logRateLimits` in `src/slack/transport.ts`).
+  - A post still needs to know the owner is in the channel. While the reads client is paused, a
+    post (or edit, delete, reaction) uses a member list up to 10 minutes old (2 minutes otherwise),
+    rather than wait. With no list, or the owner's name not yet known, it's refused as
+    `ratelimited`, which a worker tries again later. So during a pause, someone who just left a
+    channel can still post there for up to 10 minutes. Reads don't use the older list: they wait.
+    The admin page shows a person's member ID while their name can't be looked up.
+- **Merged status-line edits.** A `chat.update` with the same buttons as the last edit the relay
+  sent to that message, a Stop button among them, is a status-line edit: only its text changes (a
+  run's ⏳ timeline). It goes at most once every 30 s per message. Edits in between wait, and a newer one
+  replaces the waiting one, so only the latest text is sent. The worker's call is answered `ok` at
+  once. Past an overall budget of 40 `chat.update` calls a minute, status-line edits wait even when
+  their 30 s are up. Everything else goes at once: the first edit the relay sees for a message, an
+  edit with no buttons (a finished run's line), one that adds, removes or changes buttons, and any
+  edit without a Stop button, such as a Jira or PR card (their workers record a card as current
+  once the edit succeeds, so a failed one has to reach them). When a waiting edit fails as it's
+  sent, the relay only logs it, but the next edit to that message goes at once, so its answer
+  reaches the worker. Edits
+  to one message go one at a time, in order, so an older text can't land after the final one. A
+  waiting edit is sent on shutdown, and dropped when its message is deleted, the relay puts the run
+  on hold, or its owner is revoked or unpairs.
+- **A quota monitor:** the admin page's "Slack quota" section (see "Admin page").
+
+At about 80 people the relay will probably also need to cache history and members; that stays
+inside the relay, with no worker changes.
+
+**Per-owner budget** (`src/relay/budget.ts`). So that one machine stuck in a loop can't use up the
+team's quota, each owner's worker calls spend tokens from a bucket per kind of call, refilled at a
+steady rate:
+
+| Kind | Calls | Burst | Refill |
+| --- | --- | --- | --- |
+| post | `chat.postMessage`, `relay.askSecret`, `relay.publishHome`, file uploads (`POST /upload`) | 30 | 1 a second |
+| edit | `chat.update` / `delete`, `reactions.add`, `conversations.open` / `info` (Slack's Tier 3) | 30 | 42 a minute |
+| read | `conversations.history` / `replies` | 40 | 12 a minute |
+| other | everything else (`users.info`, file downloads (`GET /files`), …) | 120 | 2 a second |
+| lookup | the relay's own check of who's in a conversation it hasn't seen in the last 2 minutes, made for any of the calls above (`conversations.members`, one token a page, or `conversations.info` for a DM) | 20 | 15 a minute |
+
+Without the lookup budget, one worker calling cheap methods on made-up conversation IDs made
+several uncharged Slack lookups each, enough to get the reads client paused for everyone. A
+lookup over budget refuses the call as `ratelimited` (a file download or upload gets 429). The rest
+of a long member list is still read once its first page is allowed, and the owner waits longer for
+the next lookup. A conversation Slack says doesn't exist or the bot isn't in (`channel_not_found`,
+`not_in_channel`) is remembered as having nobody for 2 minutes, or until someone joins it, so
+asking again costs nothing.
+
+The read burst covers a busy pickup (a thread of five pages plus ten pasted links at three reads
+each). The edit refill keeps one person under Slack's Tier 3 limit (about 50 a minute) while a few
+runs edit their status lines (at most once a poll each). A call over budget is refused with
+`ratelimited`, which workers already treat as "try again
+later" (a final reply is posted on a later poll); an upload or download over budget gets HTTP 429
+with `Retry-After: 1`, and workers try an upload again up to three times (older workers report it
+as not uploaded). Refused calls still spend a token. A
+`chat.delete` isn't charged: it can only remove a message the owner's worker posted, which was
+charged then, and a finished run's status line has to go even when the reply's parts used up the
+burst. The relay forgets the post as it deletes it (and remembers it again if Slack didn't delete
+it and the message is still there), so a second delete of it is refused as `not_your_message`
+without reaching Slack. The running
+relay's `rateStats()` gives, per owner and kind, the tokens left and the calls refused in the last
+hour. The admin page's "Slack quota" shows each person's refused calls (all kinds together) beside
+their calls, and lists anyone refused in the last hour even when they aren't a top caller. Buckets
+live in memory: a restart fills them up again.
 
 ## Config
 
 | Where | Setting |
 | --- | --- |
-| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_PORT` (8788, the admin page; 0 = off), `RELAY_ADMIN_SLACK_ID` |
+| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_PORT` (8788, the admin page; 0 = off), `RELAY_ADMIN_SLACK_ID`, `RELAY_ALLOW_EXTERNAL` (`on` takes requests in channels shared with other organisations; off by default), `RELAY_BACKUP` (`off` stops the daily backup), `RELAY_BACKUP_DIR` (`~/.cookiebot-relay/backups`), `RELAY_BACKUP_KEEP` (14) |
 | Worker `~/.cookiebot/.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `WORKER_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.cookiebot/key` |
 
 New dependency: `ws` (both sides). New Slack scopes: `im:read`, `mpim:read` (membership checks for DMs
@@ -545,7 +896,8 @@ one stays, so workers that haven't re-run the installer still connect); both ans
 Both files are secrets and are git-ignored. To change the route, PUT
 `/accounts/<account>/cfd_tunnel/<id>/configurations` with the API token inside `cert.pem`. On a
 VPS: install `cloudflared`, copy `slacko-bot.token`, run the same command (route and DNS don't
-change).
+change), after stopping this Mac's relay and tunnel for good: see
+[Moving the relay](#moving-the-relay-to-another-host) for the order.
 
 ## Running on this Mac
 
@@ -557,14 +909,160 @@ change).
 
 - The relay database is `~/.cookiebot-relay/relay.db`, outside `~/.cookiebot`, so uninstalling the worker
   keeps every pairing (`RELAY_DB` overrides it).
-- After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`.
-- Check it's up: `curl https://cookie.abhishekaggarwal.com/health` returns `ok` (the process
+- After pulling relay changes: `launchctl kickstart -k gui/$(id -u)/com.cookiebot.relay`. Running
+  from a checkout means whatever is checked out goes live on the next restart; see
+  [Run the relay from a release](#run-the-relay-from-a-release-not-a-dev-checkout).
+- Check it's up: `curl https://<relay host>/health` returns `ok` (the process
   answers). `/ready` says whether it can do its job: `200` with
-  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3}`, or `503` while the Slack
-  connection is down or the database can't be read. The worker count is for information only: one
-  person's laptop being asleep doesn't make the relay unready. It names no one.
+  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3,"version":"0.45.0","commit":"65b4fac1d2e3","slackConnections":1}`,
+  or `503` while the Slack connection is down or the database can't be read. The worker count is
+  for information only: one person's laptop being asleep doesn't make the relay unready. It names
+  no one. `version` is the release that's running, and `commit` the git commit of the folder it
+  runs from (the installer's `~/.cookiebot/app` is a clone at a release tag; a folder with no
+  `.git` has none). The start line in the log says the same.
+- **One relay per Slack app.** Slack gives each message to just one of an app's connections, so two
+  relays on the same tokens (an old host left running after a move) each see some of the messages
+  and some of the workers. Slack's `hello`, sent when the relay connects, says how many connections
+  the app has (its `num_connections` field, per Slack's Socket Mode docs; not yet confirmed against
+  a live connection, and Slack's client library doesn't read it). The relay shows it as
+  `slackConnections` on `/ready`. No `slackConnections` means unknown, not one: the relay logs
+  "Slack's hello gave no connection count" once when that happens. More than one (other than for
+  a moment while Slack refreshes the connection) logs `security slack_connections count=2`, adds a
+  `warning` to `/ready` (still `200`: this relay works, it just misses messages), shows a red pill
+  and the warning on the admin page, and DMs the admin once per relay run. The count is only as
+  fresh as the latest hello: after stopping the other relay, restart this one (or wait for Slack's
+  next refresh) to clear the warning. Fix: stop the other relay, as in
+  [Moving the relay](#moving-the-relay-to-another-host).
 - Manage these services only by label. T3 Code runs its own `cloudflared`, so never kill
   cloudflared by name.
+
+## Run the relay from a release, not a dev checkout
+
+A relay that runs from a working checkout runs whatever is checked out: a branch switch, a pull or
+a half-done edit goes live at its next restart, and its `.env` (the Slack tokens) sits in the
+repo. The installer's `--own-relay` runs the relay from `~/.cookiebot/app` instead (a clone at a
+release tag, changed only by the installer), with its settings in `~/.cookiebot-relay/.env`.
+
+The installer refuses `--own-relay` next to a relay it didn't set up (a `relay.db` or relay service
+already there), so it never takes one over by accident (`scripts/install.mjs`, "a relay this
+installer didn't set up"). To move a hand-run relay on macOS over to the release layout, keeping
+every pairing. Not yet tried end to end: pick a quiet time, since nothing answers in Slack between
+steps 2 and 4.
+
+1. **Back up**, from the checkout (safe while it runs): `pnpm relay backup`.
+2. **Stop the hand-run relay for good.** `bootout` stops it, but its plist would start it again at
+   the next login (`RunAtLoad`) and KeepAlive restarts a plain kill, so move the plist away too
+   (kept for a rollback):
+
+   ```bash
+   launchctl bootout gui/$(id -u)/com.cookiebot.relay
+   mkdir -p ~/relay-moved && mv ~/Library/LaunchAgents/com.cookiebot.relay.plist ~/relay-moved/
+   curl -s http://127.0.0.1:8787/health || echo stopped
+   ```
+
+   Leave the tunnel running: it points at port 8787, which the new relay uses too.
+3. **Hand its settings to the installer.** The database stays where it is: `~/.cookiebot-relay/relay.db`
+   is the installer's place too.
+
+   ```bash
+   cp <checkout>/.env ~/.cookiebot-relay/.env && chmod 600 ~/.cookiebot-relay/.env
+   touch ~/.cookiebot-relay/set-up-by-installer
+   ```
+
+   The mark tells the installer this relay is now its own, so `--own-relay` adopts it instead of
+   refusing. The installer rewrites that `.env`: it keeps the tokens, admin ID, port,
+   `RELAY_PUBLIC_URL` and every other setting (`RELAY_ADMIN_PASSWORD`, `RELAY_BACKUP_*` …), and
+   pins `RELAY_DB` to `~/.cookiebot-relay/relay.db`.
+4. **Run the one-line install with `--own-relay`** ([INSTALL.md](INSTALL.md#your-own-relay)). It
+   checks the tokens with Slack, writes the relay's LaunchAgent (same label, now running
+   `~/.cookiebot/app`), starts it and waits for `/ready`. This machine's worker is already paired in
+   that database, so there's no code to DM; its `RELAY_URL` becomes `ws://127.0.0.1:8787`.
+5. **Check:** `curl -s http://127.0.0.1:8787/ready` shows `"ready":true`, `"slackConnections":1`, no
+   `warning` (no `slackConnections` at all means the count is unknown: check the old relay is
+   stopped by hand), and the release's `version`; the start line in `~/Library/Logs/cookiebot-relay.log`
+   says the same. `pnpm relay list` from now on is
+   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`.
+6. **Take the tokens out of the repo:** delete `<checkout>/.env` once the new relay has run for a
+   day.
+
+Updates from then on: the one-line install again, without `--own-relay` (it remembers). Note that
+`--uninstall` now removes `~/.cookiebot-relay`, database and backups included, since the mark says
+the installer set it up.
+
+**Rollback:** `launchctl bootout gui/$(id -u)/com.cookiebot.relay`, move the old plist back into
+`~/Library/LaunchAgents`, `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cookiebot.relay.plist`,
+and delete `~/.cookiebot-relay/set-up-by-installer` (or a later `--uninstall` deletes the database).
+
+## Moving the relay to another host
+
+Not yet tried end to end. Plan a quiet time: while no relay runs, messages to the bot get no reply,
+and requests waiting for an offline worker are lost. Moving to a host run by someone new also sends
+unmasked Slack text and the Slack tokens there, so settle that first ([PRIVACY.md](PRIVACY.md)).
+
+Never let two relays run on the same Slack app (see "One relay per Slack app" above), so the old
+one stops before the new one starts:
+
+1. **Old host: stop the relay and its tunnel, for good.** `bootout` stops a LaunchAgent; moving its
+   plist away stops `RunAtLoad` bringing it back at the next login (keep the files for a rollback).
+   A second tunnel connector on the same token would also take some of the workers' traffic.
+
+   ```bash
+   launchctl bootout gui/$(id -u)/com.cookiebot.relay
+   launchctl bootout gui/$(id -u)/com.cookiebot.tunnel
+   mkdir -p ~/relay-moved
+   mv ~/Library/LaunchAgents/com.cookiebot.relay.plist ~/Library/LaunchAgents/com.cookiebot.tunnel.plist ~/relay-moved/
+   launchctl print gui/$(id -u)/com.cookiebot.relay    # should say it can't find the service
+   curl -s http://127.0.0.1:8787/health || echo stopped
+   ```
+
+   On Linux, for an installer-made relay: `systemctl --user disable --now cookiebot-relay.service`.
+2. **Old host: back up.** The relay is stopped, so nothing changes after this copy:
+   `pnpm relay backup` in a checkout, or
+   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts backup`.
+   It prints the file it wrote.
+3. **Copy to the new host**, owner-only: that backup as `relay.db`, the relay's `.env` (the
+   checkout's, or `~/.cookiebot-relay/.env`) and the tunnel's run token.
+
+   ```bash
+   ssh <new host> 'mkdir -p -m 700 ~/.cookiebot-relay'
+   scp ~/.cookiebot-relay/backups/relay-<time>Z.db <new host>:.cookiebot-relay/relay.db
+   scp <the relay's .env> <new host>:.cookiebot-relay/.env
+   ssh <new host> 'chmod 600 ~/.cookiebot-relay/relay.db ~/.cookiebot-relay/.env'
+   ```
+
+   Remove any `RELAY_DB` or `RELAY_BACKUP_DIR` line in that `.env` that names a path on the old host.
+4. **New host: start the relay from a release.** With the installer: `touch
+   ~/.cookiebot-relay/set-up-by-installer`, then the one-line install with `--own-relay`, as in
+   [the section above](#run-the-relay-from-a-release-not-a-dev-checkout). The installer sets up a
+   worker on that host as well, so it needs what a worker needs there first: Claude Code installed
+   and signed in (`claude auth status`; the installer stops before starting the relay if it isn't),
+   and the T3 Code CLI (on Linux the installer sets that up itself). For a server that should only
+   run the relay, skip the installer: clone a release tag, run `pnpm install --prod
+   --frozen-lockfile` in the clone (the relay needs its dependencies, such as `ws` and
+   `@slack/bolt`), then run `RELAY_ENV_FILE=~/.cookiebot-relay/.env node <clone>/src/relay/main.ts
+   start` under the host's service manager.
+
+   The installer also sets up a worker on the new host, and once the relay is running it shows a
+   pairing code for that worker. **Don't DM or confirm that code** unless the new host's worker is
+   meant to replace your own: each person has one paired machine, so confirming it unpairs the worker
+   on your laptop (it's disconnected and stops). Let the code expire, or press **Cancel**. The
+   installer then says pairing failed and exits with an error, but the relay is already running as
+   a service, so the move carries on with step 5.
+5. **Check it's the only one:** `curl -s http://127.0.0.1:8787/ready` shows `"ready":true` and
+   `"slackConnections":1`, with no `warning`. A `2` means the old relay is still running: back to
+   step 1. No `slackConnections` at all means the count is unknown, not one: check by hand that
+   the old host's relay is stopped.
+6. **Point the tunnel at it.** Run `cloudflared tunnel run --token-file …` on the new host with the
+   copied token; the route and DNS don't change. If the public address does change, set
+   `RELAY_PUBLIC_URL`, and every worker needs the new address (the installer again, with `--relay`).
+7. **Check the workers came back:** they reconnect on their own; `relay list` or the admin page
+   shows them online within a minute or two, your own laptop's worker among them (if it isn't, check
+   you didn't confirm the new host's pairing code in step 4). Then DM the bot to try it.
+
+**Rollback:** stop the new relay and tunnel the same way, move the plists back into
+`~/Library/LaunchAgents` and `launchctl bootstrap gui/$(id -u) <plist>` each. Anyone who paired on
+the new host meanwhile has to pair again. Once the new host has run for a few days, delete the
+tokens (`.env`, the tunnel token) and `relay.db` from the old one.
 
 ## Anthropic terms (what was checked)
 

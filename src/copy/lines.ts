@@ -132,9 +132,21 @@ export const lines = {
   },
   draftFollowUp: (who: string, label: string | null) =>
     `${who} the draft change${label ? ` (${label})` : ""} is still waiting here. Want me to finalize it (full checks, then a PR), or keep iterating?`,
-  /** The daily skills check installed a newer release (src/worker/skills-update.ts). */
+  /** The daily skills check found a newer release; the Install update button is under it (src/worker/skills-update.ts). */
+  /** With the Install update button; the command too, since a button can expire and no second DM comes. */
+  skillsAvailable: (from: string, to: string, repo: string, notes: string, command: string) =>
+    `Team skills ${to} is out (you have ${from}), from ${repo}. Have a look at the <${notes}|release notes>, then press Install update if you want it. If the button has expired, run \`${command}\` on this machine.`,
+  /** The same, when the relay can't show the button yet: the command that installs it. */
+  skillsAvailableRun: (from: string, to: string, repo: string, notes: string, command: string) =>
+    `Team skills ${to} is out (you have ${from}), from ${repo}. Have a look at the <${notes}|release notes>. To install it, run \`${command}\` on this machine.`,
+  skillsInstallButton: "Install update",
+  /** The owner pressed Install update and it went in. */
   skillsUpdated: (from: string, to: string, repo: string) =>
     `Updated your team skills to ${to} (was ${from}), from ${repo}. Agent threads already open keep the old copy; new ones get the update.`,
+  skillsInstalling: (to: string) => `⏳ Installing team skills ${to}.`,
+  skillsInstallFailed: (to: string) => `Couldn't install team skills ${to}. The worker's log says why. Press Install update to try again.`,
+  skillsAlreadyInstalled: (have: string) => `You already have team skills ${have}. Nothing to install.`,
+  skillsInstallBusy: "Already installing. I'll say here when it's done.",
   prMerged: (who: string, prUrl: string) => `${who} your change was merged 🎉 (<${prUrl}|pull request>).`,
   prClosed: (who: string, prUrl: string) =>
     `${who} heads-up: the <${prUrl}|pull request> was closed without merging. Reply here if you'd like me to pick it up again.`,
@@ -220,10 +232,35 @@ export function missedList(missed: ReadonlyArray<{ name: string; reason: keyof t
   return [...shown, ...(missed.length > 8 ? [`${missed.length - 8} more`] : [])].join(", ");
 }
 
+/**
+ * A time Slack shows in each reader's own time zone (e.g. "Today at 10:42"), with a UTC fallback
+ * for clients that can't.
+ */
+export function slackTime(ms: number): string {
+  const utc = `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  return `<!date^${Math.floor(ms / 1000)}^{date_short_pretty} at {time}|${utc}>`;
+}
+
+/** What the relay knows about a worker's machine, for the pairing and "replaced" messages. */
+export interface MachineInfo {
+  /** The address it connected from, or "unknown". */
+  ip: string;
+  version?: string;
+}
+
 /** What the relay says. These come from the shared Slack app, not from anyone's worker. */
 export const relayLines = {
+  /**
+   * Whose worker posted a message: the person's real name and their Slack member ID, as plain text
+   * (an ID can't be copied by renaming yourself, and plain text notifies nobody).
+   */
+  forOwner: (name: string, id: string) => (name && name !== id ? `for ${name} (${id})` : `for ${id}`),
   paused: (reason?: string) =>
     `New requests are paused here for now${reason ? ` (${reason})` : ""}, so I haven't passed this on. Work already running carries on, and \`stop\` still works. Try again later.`,
+  external: `This channel is shared with another organisation, so I haven't passed this on. Ask me in one of this workspace's own channels, or in a DM.`,
+  /** A sender whose Slack team isn't this workspace's (a guest from elsewhere, or on Enterprise Grid a sibling workspace). */
+  externalSender: (admin: string) =>
+    `You're in another Slack workspace or organisation, so I haven't passed this on. If you work here, ask <@${admin}> about it.`,
   homeOffline: `Your agent's machine is offline, so there's nothing to show yet. This tab fills in once it's back.`,
   linkPrompt: (key: string) => `You linked *${key}*. Hand it to your agent?`,
   linkBuild: "Build it",
@@ -250,15 +287,49 @@ export const relayLines = {
   get badCode() {
     return `That code didn't work. Codes work once and expire after 10 minutes; restart your ${brand.name} to get a new one.`;
   },
+  /** The reply to `pair NNNN-NNNN`: which machine asked, and Confirm / Cancel. Nothing is paired yet. */
+  pairAsk: (code: string, m: MachineInfo & { madeAt: number }, admin: string) =>
+    [
+      `A machine asked to pair with your account using code \`${code}\`:`,
+      `• IP address: ${m.ip}`,
+      `• ${brand.name} version: ${m.version ?? "not given"}`,
+      `• Code made: ${slackTime(m.madeAt)}`,
+      `Confirm only if that's the machine you just set up. If it isn't, press Cancel and tell <@${admin}>.`,
+    ].join("\n"),
+  pairConfirm: "Confirm",
+  pairCancel: "Cancel",
+  pairAskConfirmed: "Confirmed. Pairing that machine with you.",
+  /** Two people DMed the same code: the other one confirmed it first. */
+  pairAskTakenByOther: (admin: string) =>
+    `Someone else confirmed this code first, so that machine is paired with them, not you. If it's your machine, tell <@${admin}>.`,
+  pairAskCancelled: (admin: string) =>
+    `Cancelled. That code won't work any more, and that machine isn't paired with you. If you didn't ask for it, tell <@${admin}>.`,
+  get pairAskExpired() {
+    return `That pairing request expired. Restart your ${brand.name} to get a new code.`;
+  },
+  /** A different machine was paired as the person (by code or invite), replacing the one they had. */
+  machineReplaced: (m: MachineInfo & { at: number; via: "code" | "invite" }, admin: string) =>
+    `A different machine was just paired with your account (by ${m.via}, from IP address ${m.ip}, ${slackTime(m.at)}). It replaced the one you had paired before, which is now disconnected. If this wasn't you, tell <@${admin}> and DM me \`unpair\`.`,
+  /** Another connection with the same key took over from a different address. */
+  connectionReplaced: (m: MachineInfo & { at: number; previousIp: string }, admin: string) =>
+    `Another machine connected with your ${brand.name} key (from IP address ${m.ip}, ${slackTime(m.at)}), so the one on ${m.previousIp} was disconnected. If this wasn't you, tell <@${admin}> and DM me \`unpair\`.`,
+  /** The relay refused a worker whose protocol revision is too old (close code 4004). */
+  closedOutdated: (guide: string) =>
+    `Your ${brand.name} was disconnected: its version is too old for this relay. To update it, run the install command from your invite again (or see ${guide}).`,
+  /** The person was removed from the list while their worker was connected (4003). */
+  closedRevoked: (admin: string) => `Your ${brand.name} was disconnected: you were removed from its list. Ask <@${admin}> if that's a mistake.`,
+  /** The person's pairing was removed from outside the running relay while connected (4003). */
+  closedUnpaired: (admin: string) =>
+    `Your ${brand.name} was disconnected: its pairing was removed. If you didn't do that, tell <@${admin}>. To pair again, ask them for a new invite.`,
   /**
    * The invite DM: the one-line install for each OS, carrying a one-use token that pairs the
    * machine as the person it was sent to, with this relay's address (there's no default relay) and
    * the team's skills repo when it has its own.
    */
-  invite: (o: { token: string; scriptBase: string; relayUrl?: string; skills?: string; days: number }) => {
+  invite: (o: { token: string; scriptBase: string; relayUrl?: string; skills?: string; hours: number }) => {
     const args = `--invite ${o.token}${o.relayUrl ? ` --relay ${o.relayUrl}` : ""}${o.skills ? ` --skills ${o.skills}` : ""}`;
     return [
-      `You're invited to ${brand.name}: it runs what you ask me on your own machine, with your own Claude seat. To set it up, run this in a terminal. It pairs that machine with you, works once, and expires in ${o.days} days.`,
+      `You're invited to ${brand.name}: it runs what you ask me on your own machine, with your own Claude seat. To set it up, run this in a terminal. It pairs that machine with you, works once, and expires in ${o.hours} hours.`,
       `*macOS / Linux:*\n\`\`\`curl -fsSL ${o.scriptBase}/install.sh | sh -s -- ${args}\`\`\``,
       `*Windows (PowerShell):*\n\`\`\`$env:INSTALL_ARGS="${args}"; irm ${o.scriptBase}/install.ps1 | iex\`\`\``,
       "Don't share this message: anyone who runs it gets paired as you.",
@@ -295,10 +366,17 @@ export const relayLines = {
   secretNotYours: "Only the person who asked for this can answer it.",
   secretEmpty: "Please enter a value.",
   secretBusy: "Still sending the last one. Please wait a moment.",
+  secretOtherMachine: "This was asked for by a machine that isn't paired with you any more, so it wasn't sent. Ask again from the one you use now.",
   get secretOffline() {
     return `Your ${brand.name} isn't connected right now, so this wasn't sent. Try again once it's running.`;
   },
   get followUpExpired() {
     return `That question has expired or was already answered. Tag @${brand.handle} if you want me on it.`;
   },
+  /** On /ready and the admin page while Slack reports more connections for the app than this relay's. */
+  extraConnections: (n: number) =>
+    `Slack reports ${n} connections for this app: another relay may be running with the same tokens, and each gets only some messages.`,
+  /** DMed to the relay's admin, once per relay run, when that's first seen. */
+  extraConnectionsDm: (n: number) =>
+    `Heads up: Slack reports ${n} connections for this app, so another relay may be running with the same tokens. Slack gives each message to only one of them, so people will miss replies. Stop the other one (docs/RELAY.md, "Moving the relay to another host").`,
 } as const;

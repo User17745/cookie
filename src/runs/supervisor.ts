@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { Config } from "../config.ts";
-import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext } from "../agent/prompt.ts";
+import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext, type PromptFile } from "../agent/prompt.ts";
 import { RESULT_TAG, parseAgentReply, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
 import { SIGNATURE_REACTION, addStep, clipStep, lines, missedList, renderTimeline } from "../copy/lines.ts";
@@ -44,6 +44,10 @@ export interface NewRequestInput {
   channelName?: string;
   permalink?: string;
   messages: string[];
+  /** Messages the owner forwarded or linked, credited and quoted (see PromptContext.linked). */
+  linked?: string[];
+  /** What the request is listed as (its T3 thread's title, the Home tab); its messages by default. */
+  requestText?: string;
   /** True when the request came as top-level messages rather than in a thread. */
   topLevel?: boolean;
   /** The requester was the only person in the channel (bots aside): replies follow the DM rules. */
@@ -52,8 +56,8 @@ export interface NewRequestInput {
   transcript?: Array<{ who: string; text: string }>;
   /** The transcript is cut short or couldn't be read (see PromptContext). */
   history?: "partial" | "unavailable";
-  /** Local paths of files attached to the message(s). */
-  attachments?: string[];
+  /** Downloaded files: the owner's own, and others' with who posted them (see PromptFile). */
+  attachments?: PromptFile[];
   /** A ready-made first prompt (Jira jobs), built once the request id and outputs folder exist. */
   prompt?: (ctx: PromptContext) => string;
   /** Jira jobs: the ticket, the kind of job, and the `jira` CLI profile (site) it's on. */
@@ -346,9 +350,10 @@ export class Supervisor {
       history: input.history,
       attachments: input.attachments,
       missed: input.missed,
+      linked: input.linked,
     });
     const prompt = input.prompt ? input.prompt(ctx) : buildInitialPrompt(ctx);
-    row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.messages.join("\n") });
+    row = store.update(id, { pendingPrompt: prompt, lastPrompt: prompt, requestText: input.requestText ?? input.messages.join("\n") });
     await this.#queueNotice(row);
     await this.pump();
     return store.get(id)!;
@@ -363,7 +368,7 @@ export class Supervisor {
     row: RequestRow,
     requester: Requester,
     messages: string[],
-    attachments?: string[],
+    attachments?: PromptFile[],
     since?: Array<{ who: string; text: string }>,
     /**
      * "github": a /cook comment; "jira": a Jira message (the owner, so it still joins the turn);
@@ -374,6 +379,8 @@ export class Supervisor {
     custom?: (ctx: PromptContext) => string,
     /** The owner's attachments that didn't come through, already listed. */
     missed?: string,
+    /** Messages the owner forwarded or linked, credited and quoted (see PromptContext.linked). */
+    linked?: string[],
   ): Promise<void> {
     const { store, slack, t3 } = this.#d;
     // The turn is still being handed to T3 (e.g. its thread is being created): wait, so this
@@ -381,27 +388,29 @@ export class Supervisor {
     const starting = this.#starting.get(row.id);
     if (starting) {
       await starting;
-      return this.submitFollowUp(store.get(row.id)!, requester, messages, attachments, since, source, custom, missed);
+      return this.submitFollowUp(store.get(row.id)!, requester, messages, attachments, since, source, custom, missed, linked);
     }
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
       if (source !== "github") this.#d.hooks.ownerJoined?.(row.id, source === "slack" ? messages : undefined);
     };
-    const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs, missed });
+    const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs, missed, linked });
     const prompt = custom ? custom(ctx) : buildFollowUpPrompt(ctx);
+    // Just the owner's own words: no files, nothing missing, no forwarded or linked messages.
+    const wordsOnly = !custom && !attachments?.length && !missed && !linked?.length;
 
     if (row.status === "running" && row.t3ThreadId) {
       // A pure check-in ("how's it going?") gets the progress line and goes no further.
-      if (!custom && !attachments?.length && !missed && isStatusQuestion(messages)) {
+      if (wordsOnly && isStatusQuestion(messages)) {
         await slack.post(row.channel, anchorOf(row), await this.#progressLine(row));
         return;
       }
       // A question while the agent is busy gets a quick answer from a side agent ("btw"); anything
-      // that changes the work, or comes with files, waits for the busy agent.
-      if (!custom && !attachments?.length && !missed && (await this.#btw(row, messages, since))) return;
+      // that changes the work, or comes with files or linked messages, waits for the busy agent.
+      if (wordsOnly && (await this.#btw(row, messages, since))) return;
       const current = store.get(row.id)!;
-      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source, custom, missed);
+      if (current.status !== "running") return this.submitFollowUp(current, requester, messages, attachments, since, source, custom, missed, linked);
       joined();
       // Counted before the send, so a poll that ends the current turn meanwhile keeps following it.
       store.update(row.id, { pendingTurns: current.pendingTurns + 1, lastPrompt: prompt, followUpAt: this.#d.now() });

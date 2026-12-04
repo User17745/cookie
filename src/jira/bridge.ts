@@ -12,10 +12,11 @@ import { redactText } from "../relay/redact.ts";
 import { retryable } from "../slack/transport.ts";
 import { brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
-import { mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
+import { fileHoldsOwnSecret, looksSecret, maskSecrets } from "../shared/secrets.ts";
+import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
-import { eventsFor, isQaStatus, type JiraEvent, type JobMode } from "./events.ts";
-import { buildJiraFollowUp, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
+import { eventsFor, isQaStatus, otherLiveJob, type JiraEvent, type JobMode } from "./events.ts";
+import { buildJiraFollowUp, buildJiraLinked, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
 import { answerText, answerWidget, type HomeSpec, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { card, failedChecks, homeSpec, signOffWidget, testWidget, type HomeItem } from "./widgets.ts";
 
@@ -79,11 +80,17 @@ const DOWN_AFTER_MS = 5 * 60_000;
 /** `take BUG-123 …` / `test BUG-123 …`: the key in capitals, so "test utf-8 handling" isn't one. */
 const TAKE = /^(take|test)\s+([A-Z][A-Z0-9_]+-\d+)\b[\s:,.-]*([\s\S]*)$/;
 const TAKE_WORD = /^(?:take|test)\s/i;
+/** `anyway` first in the note of a `take` / `test`: start even though a teammate's agent has the ticket. */
+const ANYWAY = /^anyway\b[\s:,.-]*([\s\S]*)$/i;
 const APPROVE = /^approve\W*$/i;
 /** `send back`, optionally with a reason: `send back: the button is still hidden`. */
 const SEND_BACK = /^send\s+back\b(?:\s*[:,-]\s*|\s+(?:because\s+)?)?([\s\S]*)$/i;
 const TEST = /^(?:test|test it|qa)\W*$/i;
 const REMIND_MS = 3600_000;
+/** A Jira error saying what was asked for isn't there (HTTP 404: already deleted, say). */
+const GONE = /\b404\b/;
+/** The start of a private key block, which masking per piece of a comment can't cover. */
+const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 /** How often the worker tells the relay which Jira links to prompt about (it forgets on restart). */
 const LINKS_EVERY_MS = 10 * 60_000;
 /** How long the list of projects the login can see is kept (with no JIRA_PROJECTS). */
@@ -340,14 +347,18 @@ export class JiraBridge {
             );
             return;
           }
-          await this.startJob({ issue, instruction: ev.text, via: "Jira" });
+          await this.#startUnlessTaken({ issue, instruction: ev.text, via: "Jira" });
         });
         return;
       }
       case "untrigger": {
         const row = this.#j.findByJira(ev.key);
+        // Before it's unwatched: nothing can go on the ticket after that.
+        await this.#closeQuestions(ev.key);
         this.#j.setJiraState(`unwatched:${ev.key}`, "1");
         if (!row) return;
+        // Nobody works on it now: no receipt says otherwise.
+        for (const job of this.#j.jiraJobs(ev.key)) await this.#dropReceipt(job, ev.key);
         await this.#stopAll(ev.key);
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unlabeled(ev.key, config.trigger));
         await this.#retireAll(ev.key);
@@ -368,8 +379,17 @@ export class JiraBridge {
         // Comments go to the job waiting on its questions, if one is; else the latest job.
         const waiting = this.#unwatched(ev.key) ? undefined : this.#j.jiraJobs(ev.key).find((r) => r.status === "needs_input");
         const row = waiting ?? this.#watched(ev.key);
-        if (!row) return;
         const url = this.#commentUrl(ev.key, ev.id);
+        const me = await this.#whoami();
+        // The owner's own hand-over, edited by someone else: not acted on, and the owner is told why
+        // (in the job's thread, or by DM when the ticket has no job yet).
+        if (ev.addressed && ev.editedBy && ev.by.accountId === me.accountId) {
+          const line = jiraLines.editedTrigger(ev.key, url, ev.editedBy.displayName || "someone");
+          if (row) await this.#d.slack.post(row.channel, row.threadTs, line);
+          else await this.#dmOwner(line);
+          return;
+        }
+        if (!row) return;
         const who = ev.by.displayName || "someone";
         if (ev.restricted) {
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.restrictedComment(who, url));
@@ -378,19 +398,31 @@ export class JiraBridge {
         // Masked here, before it leaves the worker (the relay masks again).
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.comment(who, this.#clean(ev.text), url));
         if (row.status !== "needs_input") return;
+        // Edited by someone other than its writer (or the owner): the words may not be the writer's.
+        if (ev.editedBy) {
+          await this.#d.slack.post(row.channel, row.threadTs, jiraLines.editedNotUsed(who, ev.editedBy.displayName || "someone"));
+          return;
+        }
+        // Starts with the trigger word, whoever wrote it: a request for the writer's own agent (a
+        // teammate's worker reads the same comment), never an answer to this job's questions.
+        if (ev.addressed) {
+          await this.#d.slack.post(row.channel, row.threadTs, jiraLines.handedOverNotAnswer(who));
+          return;
+        }
         // Only the reporter (who the questions were addressed to) or the owner may resume the agent,
         // once per round of questions: the job leaves needs_input as soon as the answer is sent. Not
         // the assignee: anyone who can assign can make themselves the assignee.
-        const me = await this.#whoami();
         const allowed = [issue.reporter?.accountId, me.accountId].filter(Boolean);
         if (!allowed.includes(ev.by.accountId)) {
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.notAnAnswer(who));
           return;
         }
         const requester = await this.#requester();
+        // The reporter's words are quoted as theirs; the owner's go as the owner's own, unnamed.
+        const by = ev.by.accountId === me.accountId ? undefined : who;
         store.update(row.id, { jiraPost: 1 });
         await this.#d.supervisor.submitFollowUp(row, requester, [ev.text], undefined, undefined, "jira", (ctx) =>
-          buildJiraFollowUp(ev.key, [{ who, text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
+          buildJiraFollowUp(ev.key, [{ ...(by ? { who: by } : {}), text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
         );
         await this.#d.slack.post(row.channel, row.threadTs, jiraLines.sentAsAnswer);
         await this.#closeAsk(row.id, jiraLines.answered);
@@ -458,13 +490,7 @@ export class JiraBridge {
    * Starts a job on a ticket: a thread in the owner's DM, the agent's first prompt, a receipt on
    * the ticket, and the start move. `origin` is the Slack thread where `take` / `test` was typed.
    */
-  async startJob(opts: {
-    issue: JiraIssue;
-    mode?: JobMode;
-    instruction: string;
-    via: "Jira" | "Slack";
-    origin?: { channel: string; threadTs: string };
-  }): Promise<RequestRow> {
+  async startJob(opts: StartOpts): Promise<RequestRow> {
     const { issue, mode: m } = opts;
     const { config } = this.#d;
     await this.#whoami();
@@ -490,6 +516,7 @@ export class JiraBridge {
       jiraKey: issue.key,
       jiraMode: m,
       jiraProfile: this.#d.profile,
+      linked: opts.linked,
       prompt: (ctx) =>
         buildTicketPrompt(
           {
@@ -521,6 +548,10 @@ export class JiraBridge {
       // Deleted once the questions or the result are posted (see #dropReceipt).
       this.#j.setJiraState(`receipt:${row.id}`, id);
       extra.push(jiraLines.receiptPosted);
+      // The first turn may have ended already (T3 couldn't start it): its end came before there was
+      // a receipt to delete, so it goes now, or teammates would be told the ticket is taken.
+      const after = this.#d.store.get(row.id);
+      if (after && after.status !== "running" && after.status !== "queued") await this.#dropReceipt(after, issue.key);
     } catch (err) {
       extra.push(`couldn't comment on the ticket: ${errText(err)}`);
     }
@@ -531,21 +562,108 @@ export class JiraBridge {
   }
 
   /**
-   * `take BUG-123` / `test BUG-123` typed to the bot in Slack. True when it was one (handled,
-   * including when it couldn't start); false for anything else.
+   * Starts a job (see startJob) unless another teammate's agent already has a live job on the ticket
+   * (its "Picked up" receipt or questions are there, with no result after them). Then nothing starts:
+   * the owner is told whose agent has it, with a Start anyway button (or how to type it). `force`
+   * skips the check, and so does a job of the owner's own on the ticket (they're already on it, say
+   * after Start anyway, and now want its test job). Undefined when it didn't start. Run under #oneStart.
    */
-  async startFromSlack(text: string, origin: { channel: string; threadTs: string }): Promise<boolean> {
+  async #startUnlessTaken(opts: StartOpts & { force?: boolean }): Promise<RequestRow | undefined> {
+    const { issue } = opts;
+    if (!opts.force && !this.#j.findByJira(issue.key)) {
+      const me = await this.#whoami();
+      // Read now, not from the poll: a teammate's receipt may be seconds old. Can't read: start (a
+      // second job is better than none, and the check is a courtesy, not a lock).
+      const comments = await this.#d.jira.comments(issue.key).catch((err) => {
+        this.#d.log(`couldn't check ${issue.key} for a teammate's job`, err);
+        return [];
+      });
+      const other = otherLiveJob(comments, me.accountId, this.#d.now());
+      if (other) {
+        await this.#offerAnyway(opts, other.displayName || "someone");
+        return undefined;
+      }
+    }
+    await this.#retire(`anywayMsg:${issue.key}`);
+    this.#j.setJiraState(`anyway:${issue.key}`, "");
+    return this.startJob(opts);
+  }
+
+  /** "Already with <name>'s agent", with a Start anyway button that starts this same job. */
+  async #offerAnyway(opts: StartOpts, name: string): Promise<void> {
+    const key = opts.issue.key;
+    const seq = (Number(parseJson<PendingStart>(this.#j.jiraState(`anyway:${key}`))?.seq) || 0) + 1;
+    // Kept masked, as other Slack text kept here is; startJob masks again (it changes nothing).
+    const pending: PendingStart = {
+      seq,
+      via: opts.via,
+      instruction: this.#clean(opts.instruction),
+      ...(opts.linked?.length ? { linked: opts.linked } : {}),
+      ...(opts.mode ? { mode: opts.mode } : {}),
+      ...(opts.origin ? { origin: opts.origin } : {}),
+    };
+    this.#j.setJiraState(`anyway:${key}`, JSON.stringify(pending));
+    await this.#retire(`anywayMsg:${key}`);
+    const where = opts.origin ?? { channel: await this.#d.slack.openDm(this.#d.ownerId()), threadTs: null };
+    if (!where.channel) return;
+    const widget: Widget = { buttons: [{ action: "jira_take", label: jiraLines.startAnyway, ref: `anyway:${key}:${seq}`, style: "primary" }] };
+    await this.#postW(where.channel, where.threadTs, jiraLines.taken(key, this.#url(key), name, this.#w()), widget, `anywayMsg:${key}`);
+  }
+
+  /** True when this bridge offered the Start anyway on that button (`anyway:KEY:seq`). */
+  ownsAnyway(ref: string): boolean {
+    return !!this.#j.jiraState(`anyway:${ref.split(":")[1] ?? ""}`);
+  }
+
+  /** The Start anyway button: the job that was held back, unless it's out of date or a job has started since. */
+  async #startAnyway(key: string, seq: number): Promise<void> {
+    await this.#oneStart(key, async () => {
+      const pending = parseJson<PendingStart>(this.#j.jiraState(`anyway:${key}`));
+      const tell = async (line: string) => {
+        const dm = await this.#d.slack.openDm(this.#d.ownerId());
+        if (dm) await this.#d.slack.post(dm, null, line);
+      };
+      // A job of the kind held back has started since (by any other way): this offer is done with.
+      const started = pending && (pending.mode ? this.#job(key, pending.mode) : this.#j.findByJira(key));
+      if (!pending || pending.seq !== seq || started) {
+        await tell(jiraLines.staleAnyway);
+        return;
+      }
+      // Started first, then the offer is done with: if it can't start, the button stays to try again.
+      try {
+        this.#j.setJiraState(`unwatched:${key}`, "");
+        const issue = await this.#d.jira.issue(key);
+        await this.startJob({ issue, mode: pending.mode, instruction: pending.instruction, linked: pending.linked, via: pending.via, origin: pending.origin });
+      } catch (err) {
+        this.#d.log(`couldn't start ${key} anyway`, err);
+        await tell(jiraLines.anywayFailed(key, errText(err)));
+        return;
+      }
+      this.#j.setJiraState(`anyway:${key}`, "");
+      await this.#retire(`anywayMsg:${key}`, jiraLines.startedAnyway);
+    });
+  }
+
+  /**
+   * `take BUG-123` / `test BUG-123` typed to the bot in Slack. True when it was one (handled,
+   * including when it couldn't start); false for anything else. `text` is the owner's own words;
+   * `linked` the messages they linked or forwarded with it (other people's words, credited and
+   * quoted), which go to the agent in a section of their own and never on the ticket.
+   */
+  async startFromSlack(text: string, origin: { channel: string; threadTs: string }, linked: string[] = []): Promise<boolean> {
     const m = takeCommand(text);
     if (!m) return false;
     const key = m[2]!;
     const want: JobMode = m[1] === "test" ? "test" : "build";
-    const note = m[3]!.trim();
+    // `take BUG-123 anyway …`: start even though a teammate's agent has the ticket (no buttons to click).
+    const anyway = ANYWAY.exec(m[3]!.trim());
+    const note = (anyway ? anyway[1]! : m[3]!).trim();
     // One at a time per ticket (from any thread): a second `take` waits, then finds the first one's
     // job, so two can't both start one. Claimed before the project check, which may ask Jira.
     return this.#oneStart(key, async () => {
       // Not a watched project: an ordinary request ("take SHA-256 out of the hasher"), for the agent.
       if (!(await this.watches(key.split("-")[0]!))) return false;
-      return this.#startFromSlack(key, want, note, origin);
+      return this.#startFromSlack(key, want, note, origin, linked, !!anyway);
     });
   }
 
@@ -565,7 +683,14 @@ export class JiraBridge {
     }
   }
 
-  async #startFromSlack(key: string, want: JobMode, note: string, origin: { channel: string; threadTs: string }): Promise<boolean> {
+  async #startFromSlack(
+    key: string,
+    want: JobMode,
+    note: string,
+    origin: { channel: string; threadTs: string },
+    linked: string[],
+    force = false,
+  ): Promise<boolean> {
     const { store } = this.#d;
     this.#j.setJiraState(`unwatched:${key}`, "");
     const existing = this.#job(key, want);
@@ -576,12 +701,26 @@ export class JiraBridge {
         const blocked = this.#testBlocked(key, existing);
         if (blocked) await say(blocked);
         else {
-          await this.#retest(existing, note);
+          await this.#retest(existing, note, linked);
           await say(jiraLines.retesting(key, existing.permalink ?? undefined));
         }
         return true;
       }
-      await say(jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined, !!note));
+      await say(jiraLines.alreadyRunning(key, want, existing.permalink ?? undefined, note ? "note" : linked.length ? "linked" : undefined));
+      // Only something forwarded or linked, no words of their own: to the agent, nothing on the ticket.
+      if (!note && linked.length) {
+        await this.#d.supervisor.submitFollowUp(
+          existing,
+          await this.#requester(),
+          [],
+          undefined,
+          undefined,
+          "jira",
+          (ctx) => buildJiraLinked(key, ctx),
+          undefined,
+          linked,
+        );
+      }
       if (note) {
         // On the ticket too, so people there see what the reply answers.
         try {
@@ -590,8 +729,17 @@ export class JiraBridge {
           await say(jiraLines.postFailed(key, errText(err)));
         }
         store.update(existing.id, { jiraPost: 1 });
-        await this.#d.supervisor.submitFollowUp(existing, await this.#requester(), [note], undefined, undefined, "jira", (ctx) =>
-          buildJiraFollowUp(key, [{ text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
+        // What they linked goes to the agent with the note, but stays off the ticket.
+        await this.#d.supervisor.submitFollowUp(
+          existing,
+          await this.#requester(),
+          [note],
+          undefined,
+          undefined,
+          "jira",
+          (ctx) => buildJiraFollowUp(key, [{ text: this.#clean(note) }], ctx, { from: "Slack", answer: false }),
+          undefined,
+          linked.length ? linked : undefined,
         );
       }
       return true;
@@ -609,7 +757,7 @@ export class JiraBridge {
       await this.#d.slack.post(origin.channel, origin.threadTs, jiraLines.notFound(key, errText(err)));
       return true;
     }
-    await this.startJob({ issue, mode: want, instruction: note, via: "Slack", origin });
+    await this.#startUnlessTaken({ issue, mode: want, instruction: note, linked, via: "Slack", origin, force });
     return true;
   }
 
@@ -625,12 +773,14 @@ export class JiraBridge {
    * - Sign-off (`approve`, `send back`) only in a test job's thread; in a build thread it points there.
    * - `test` in a build thread starts the test job, or re-tests in it; in an idle test thread it re-tests.
    */
-  async slackCommand(row: RequestRow, text: string): Promise<"done" | "refused" | false> {
+  async slackCommand(row: RequestRow, text: string, linked: readonly string[] = []): Promise<"done" | "refused" | false> {
     if (!row.jiraKey || row.status === "needs_input") return false;
     const key = row.jiraKey;
     const t = text.trim();
-    const signOff = APPROVE.test(t) || SEND_BACK.test(t);
-    const test = TEST.test(t);
+    // With a link or forward, only `send back` is still one (its reason is the owner's own words;
+    // what they linked stays in Slack). `approve` or `test` with one goes to the agent, as before.
+    const signOff = (APPROVE.test(t) && !linked.length) || SEND_BACK.test(t);
+    const test = TEST.test(t) && !linked.length;
     if (!signOff && !test) return false;
     const say = (line: string) => this.#d.slack.post(row.channel, row.threadTs, line);
     if (this.#unwatched(key)) {
@@ -646,7 +796,8 @@ export class JiraBridge {
         return "refused";
       }
       const reason = APPROVE.test(t) ? undefined : SEND_BACK.exec(t)![1]!.trim() || undefined;
-      return (await this.verdict(row, APPROVE.test(t), reason)) ? "done" : "refused";
+      // What they linked with a `send back` goes with the report to the build job (never the ticket).
+      return (await this.verdict(row, APPROVE.test(t), reason, undefined, linked)) ? "done" : "refused";
     }
     // One at a time per ticket with every other start (see #starts); looked up again once it's this
     // one's turn, so a `test BUG-1` typed elsewhere at the same time finds this test job, or this the other's.
@@ -665,7 +816,7 @@ export class JiraBridge {
         return "done";
       }
       const issue = await this.#d.jira.issue(key);
-      await this.startJob({ issue, mode: "test", instruction: "", via: "Slack", origin: { channel: row.channel, threadTs: row.threadTs } });
+      await this.#startUnlessTaken({ issue, mode: "test", instruction: "", via: "Slack", origin: { channel: row.channel, threadTs: row.threadTs } });
       return "done";
     });
   }
@@ -681,8 +832,11 @@ export class JiraBridge {
     return null;
   }
 
-  /** The test job tests again, against the build job's current PR. The old result is void. */
-  async #retest(testJob: RequestRow, note: string): Promise<void> {
+  /**
+   * The test job tests again, against the build job's current PR. The old result is void. `linked`:
+   * what the owner forwarded or linked with `test KEY`, for the agent only.
+   */
+  async #retest(testJob: RequestRow, note: string, linked: readonly string[] = []): Promise<void> {
     const key = testJob.jiraKey!;
     const requester = await this.#requester();
     const prUrl = this.#j.findByJira(key, "build")?.prUrl ?? undefined;
@@ -690,8 +844,16 @@ export class JiraBridge {
     await this.#retire(`signoff:${testJob.id}`, jiraLines.retestVoid);
     this.#cancelReminder(key);
     await this.#retire(`testMsg:${key}`, jiraLines.testStarted);
-    await this.#d.supervisor.submitFollowUp(testJob, requester, [note || "Test it again"], undefined, undefined, "jira", (ctx) =>
-      buildRetest(key, this.#d.profile, prUrl, ctx, note && this.#clean(note)),
+    await this.#d.supervisor.submitFollowUp(
+      testJob,
+      requester,
+      [note || "Test it again"],
+      undefined,
+      undefined,
+      "jira",
+      (ctx) => buildRetest(key, this.#d.profile, prUrl, ctx, note && this.#clean(note)),
+      undefined,
+      linked.length ? [...linked] : undefined,
     );
     await this.#refresh(key);
   }
@@ -731,8 +893,11 @@ export class JiraBridge {
   }
 
   /** The owner's sign-off on a test job: comment it on the ticket and make the pass or fail move. */
-  /** True when it was signed off; false when it couldn't be (the reason is posted). */
-  async verdict(row: RequestRow, pass: boolean, reason?: string, seq?: number): Promise<boolean> {
+  /**
+   * True when it was signed off; false when it couldn't be (the reason is posted). `linked`: what the
+   * owner forwarded or linked with a `send back`, which goes with the report to the build job only.
+   */
+  async verdict(row: RequestRow, pass: boolean, reason?: string, seq?: number, linked: readonly string[] = []): Promise<boolean> {
     // Buttons, typed replies and Jira comments can sign off at the same time: every check below runs
     // on the stored row, and the sign-off is claimed before the first await, so exactly one wins.
     row = this.#d.store.get(row.id) ?? row;
@@ -775,14 +940,17 @@ export class JiraBridge {
     this.#signing.add(row.id);
     try {
       // The reason is kept masked, as other Slack text kept here is, until the sign-off is done.
-      return await this.#signOff(row, left ?? { seq: qaSeq, pass, ...(reason ? { reason: this.#clean(reason) } : {}) }, !left);
+      return await this.#signOff(row, left ?? { seq: qaSeq, pass, ...(reason ? { reason: this.#clean(reason) } : {}) }, !left, linked);
     } finally {
       this.#signing.delete(row.id);
     }
   }
 
-  /** The sign-off itself (see verdict): the comment unless it's on the ticket already, then each step left. */
-  async #signOff(row: RequestRow, s: VerdictSteps, comment: boolean): Promise<boolean> {
+  /**
+   * The sign-off itself (see verdict): the comment unless it's on the ticket already, then each step
+   * left. `linked` goes with the report to the build job (not kept for a sign-off finished later).
+   */
+  async #signOff(row: RequestRow, s: VerdictSteps, comment: boolean, linked: readonly string[] = []): Promise<boolean> {
     const key = row.jiraKey!;
     const { pass, reason } = s;
     const save = () => this.#j.setJiraState(`verdict:${row.id}`, JSON.stringify(s));
@@ -819,8 +987,16 @@ export class JiraBridge {
         this.#j.setJiraState(`sentBack:${build.id}`, "1");
         // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
         const merged = build.prState === "MERGED" || build.prState === "CLOSED";
-        await this.#d.supervisor.submitFollowUp(build, requester, [report], undefined, undefined, "jira", (ctx) =>
-          buildSentBack(key, report, ctx, reason, merged ? (build.prUrl ?? undefined) : undefined),
+        await this.#d.supervisor.submitFollowUp(
+          build,
+          requester,
+          [report],
+          undefined,
+          undefined,
+          "jira",
+          (ctx) => buildSentBack(key, report, ctx, reason, merged ? (build.prUrl ?? undefined) : undefined),
+          undefined,
+          linked.length ? [...linked] : undefined,
         );
         s.sentBack = true;
         save();
@@ -842,6 +1018,9 @@ export class JiraBridge {
     const status = info.result?.status;
     // The turn has ended, so any earlier round of questions is over; a new one opens below, if any.
     if (key) await this.#closeAsk(row.id);
+    // Stopped or failed with nothing for the ticket: the receipt goes, so teammates aren't told for
+    // a week that the ticket is still with this agent. (A retry starts a turn without one.)
+    if (key && !info.result && !info.auto) await this.#dropReceipt(row, key);
     // Automatic turns (the GitHub integration's review and CI fixes) stay off the ticket.
     if (!key || !info.result || info.auto || this.#unwatched(key)) return;
     // What goes on the ticket: replies to turns Jira started (and the job's first turn), answers to
@@ -867,10 +1046,16 @@ export class JiraBridge {
         if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };
       }
       await this.#comment(key, doc, row.requesterName, row.prUrl);
+      // Questions on the ticket wait for answers until the next reply (see #closeQuestions).
+      this.#j.setJiraState(`questions:${row.id}`, status === "needs_input" ? "1" : "");
       await this.#dropReceipt(row, key);
-      if (info.media.length) {
-        await jira.upload(key, info.media).catch((err) => extra.push(`couldn't attach the files: ${errText(err)}`));
-        if (!extra.length) extra.push(`${info.media.length} file${info.media.length === 1 ? "" : "s"} attached`);
+      // Never a file holding this machine's relay key: whoever has it can connect as the owner.
+      const media = info.media.filter((f) => !fileHoldsOwnSecret(f));
+      if (media.length < info.media.length) extra.push(jiraLines.keyFileLeftOut(info.media.length - media.length));
+      if (media.length) {
+        const before = extra.length;
+        await jira.upload(key, media).catch((err) => extra.push(`couldn't attach the files: ${errText(err)}`));
+        if (extra.length === before) extra.push(`${media.length} file${media.length === 1 ? "" : "s"} attached`);
       }
       // Work began (it didn't stop to ask first): the start move, then the PR move.
       if (status !== "needs_input") {
@@ -886,6 +1071,8 @@ export class JiraBridge {
       if (fixedAfterSendBack) this.#j.setJiraState(`sentBack:${row.id}`, "");
       else if (status === "done" && this.#j.jiraState(`sentBack:${row.id}`) === "1") extra.push(jiraLines.fixNotOnOpenPr);
     } catch (err) {
+      // The receipt is kept: Jira is likely down, so deleting it would fail too, and the next reply
+      // that posts takes it.
       await this.#d.slack.post(row.channel, row.threadTs, jiraLines.postFailed(key, errText(err)));
       return;
     }
@@ -1152,6 +1339,7 @@ export class JiraBridge {
         const key = this.#rowOf(ev.ref)?.jiraKey;
         if (!key) return;
         const row = this.#j.findByJira(key);
+        await this.#closeQuestions(key);
         this.#j.setJiraState(`unwatched:${key}`, "1");
         await this.#stopAll(key);
         if (row) await this.#d.slack.post(row.channel, row.threadTs, jiraLines.unfollowedByYou(key));
@@ -1169,6 +1357,12 @@ export class JiraBridge {
         return;
       }
       case "jira_take": {
+        // Start anyway (`anyway:KEY:seq`), on the worker's own "already with <name>'s agent" message.
+        if (ev.ref.startsWith("anyway:")) {
+          const [, key, seq] = ev.ref.split(":");
+          if (key) await this.#startAnyway(key, Number(seq));
+          return;
+        }
         // From a pasted-link prompt: `mode:KEY:channel:ts`, made by the relay from the owner's own message.
         const [m, key, channel, ts] = ev.ref.split(":");
         if (!key || !channel || !ts) return;
@@ -1322,6 +1516,24 @@ export class JiraBridge {
     return { waiting, running, recent };
   }
 
+  /**
+   * The owner stopped following a ticket while a job's questions are its last word there: says on
+   * the ticket that nobody waits for answers now. Otherwise those questions would read as a live job,
+   * and hold back a teammate's `take` for a week (see otherLiveJob). Best effort: a failure is logged.
+   */
+  async #closeQuestions(key: string): Promise<void> {
+    // Its questions are still the job's last word on the ticket, answered or not (an answered job
+    // that's stopped now posts nothing more).
+    const waiting = this.#j.jiraJobs(key).find((r) => this.#j.jiraState(`questions:${r.id}`) === "1");
+    if (!waiting || this.#unwatched(key)) return;
+    try {
+      await this.#comment(key, toAdf(jiraLines.questionsClosed), waiting.requesterName);
+      this.#j.setJiraState(`questions:${waiting.id}`, "");
+    } catch (err) {
+      this.#d.log(`couldn't close the questions on ${key}`, err);
+    }
+  }
+
   /** Stops every running or queued job on a ticket. */
   async #stopAll(key: string): Promise<void> {
     for (const r of this.#j.jiraJobs(key)) if (r.status === "running" || r.status === "queued") await this.#d.supervisor.stop(r);
@@ -1333,20 +1545,34 @@ export class JiraBridge {
   async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null): Promise<string> {
     // The last line of defence: nothing is posted on a ticket the owner stopped following.
     if (this.#unwatched(key)) throw new Error("you stopped following this ticket");
-    const id = await this.#d.jira.comment(key, withAdfFooter(doc, jiraLines.footer(owner, prUrl)));
+    // Tokens and keys (this machine's relay key among them) are masked: everyone who can see the
+    // ticket would read them. Masked, not refused, so a false match can't hold back a whole result.
+    // Masked piece by piece, keeping the formatting; when a token or key spans pieces (a private key
+    // block is a line per piece), the whole comment is masked as plain text instead.
+    const text = adfToText(doc);
+    const masked = mapAdfText(doc, (t) => maskSecrets(t));
+    const safe = looksSecret(adfToText(masked)) || PRIVATE_KEY.test(text) ? toAdf(maskSecrets(text)) : masked;
+    const id = await this.#d.jira.comment(key, withAdfFooter(safe, jiraLines.footer(owner, prUrl)));
     this.#j.markJiraSeen(`comment:${id}`);
     return id;
   }
 
   /**
    * Deletes the job's "Picked up…" receipt once something more useful (questions or the result) is
-   * on the ticket. Tried once: a receipt that can't be deleted just stays.
+   * on the ticket, or the job ends without one. Forgotten once it's deleted, or found already gone;
+   * any other failure (Jira down) keeps it, for the next turn's end or reply to try again. Until
+   * then teammates are told the ticket is still with this agent (see otherLiveJob).
    */
   async #dropReceipt(row: RequestRow, key: string): Promise<void> {
     const id = this.#j.jiraState(`receipt:${row.id}`);
     if (!id) return;
+    try {
+      await this.#d.jira.deleteComment(key, id);
+    } catch (err) {
+      this.#d.log(`couldn't delete the receipt on ${key}`, err);
+      if (!GONE.test(errText(err))) return;
+    }
     this.#j.setJiraState(`receipt:${row.id}`, "");
-    await this.#d.jira.deleteComment(key, id).catch((err) => this.#d.log(`couldn't delete the receipt on ${key}`, err));
   }
 
   /** Makes a move by transition or status name. Returns a short line saying what happened (never throws for a refused move). */
@@ -1390,6 +1616,29 @@ function triggerWords(trigger: string): string[] {
 
 /** A sign-off in progress, saved once its comment is on the ticket: the verdict, and the steps done. */
 type VerdictSteps = { seq: string; pass: boolean; reason?: string; moved?: boolean; sentBack?: boolean };
+
+/** What starts a job (see startJob). `origin` is the Slack thread where `take` / `test` was typed. */
+type StartOpts = {
+  issue: JiraIssue;
+  mode?: JobMode;
+  instruction: string;
+  /** Messages the owner linked or forwarded with `take` / `test` (for the agent, never the ticket). */
+  linked?: string[];
+  via: "Jira" | "Slack";
+  origin?: { channel: string; threadTs: string };
+};
+
+/** A job held back because a teammate's agent has the ticket, kept until Start anyway (`seq`: its offer). */
+type PendingStart = Omit<StartOpts, "issue"> & { seq: number };
+
+/** JSON kept in the Jira state, or undefined when there's none or it doesn't parse. */
+function parseJson<T>(raw: string | undefined): T | undefined {
+  try {
+    return raw ? (JSON.parse(raw) as T) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** The saved sign-off still to finish for this result (`seq`), if there is one. */
 function unfinished(raw: string | undefined, seq: string): VerdictSteps | undefined {

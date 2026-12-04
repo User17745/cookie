@@ -16,8 +16,11 @@ export const jiraLines = {
   /** In the Slack thread where `take` / `test` was typed. */
   startedElsewhere: (key: string, permalink: string | undefined) =>
     `On it: ${key} is being worked on in ${permalink ? `<${permalink}|your DM with me>` : "your DM with me"}, where the ticket's comments are copied.`,
-  alreadyRunning: (key: string, m: string, permalink: string | undefined, noted = false) =>
-    `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}.${noted ? " I've passed your note to it." : ""}`,
+  /** `passed`: what was handed to the job with it (the owner's note, or only what they forwarded or linked). */
+  alreadyRunning: (key: string, m: string, permalink: string | undefined, passed?: "note" | "linked") =>
+    `${key} already has a ${mode(m)} job: ${permalink ? `<${permalink}|here>` : "in your DM with me"}.${
+      passed === "note" ? " I've passed your note to it." : passed === "linked" ? " I've passed what you forwarded to it." : ""
+    }`,
   whichSite: (key: string, profiles: string[]) =>
     `${key.split("-")[0]} is on more than one of your Jira sites (jira profiles ${profiles.join(", ")}), so I haven't picked one. Hand ${key} over on the ticket itself (the label or a comment), or narrow JIRA_PROFILE.`,
   notFound: (key: string, why: string) => `I couldn't open ${key} in Jira: ${why}`,
@@ -28,6 +31,25 @@ export const jiraLines = {
   restrictedComment: (who: string, url: string) => `💬 *Jira* · ${who} left a restricted comment. <${url}|Open it in Jira>.`,
   sentAsAnswer: "↪️ Sent to the agent as an answer.",
   notAnAnswer: (who: string) => `Not sent to the agent: from Jira, only the reporter or you can answer its questions. Reply here to pass on what ${who} said.`,
+  /** A comment that starts with the trigger word is a request for its writer's own agent, never an answer. */
+  handedOverNotAnswer: (who: string) =>
+    `Not sent to the agent: ${who} started it with \`@${brand.handle}\`, so it's a request for their own agent, not an answer. Reply here to pass it on.`,
+  /** Someone other than its writer (and you) edited the comment: its words may not be theirs. */
+  editedNotUsed: (who: string, editor: string) =>
+    `Not sent to the agent: ${editor} edited ${who}'s comment, so it isn't taken as a request or an answer. Reply here to pass it on.`,
+  editedTrigger: (key: string, url: string, editor: string) =>
+    `⚠️ Your \`@${brand.handle}\` comment on ${link(url, key)} was edited by ${editor}, so I didn't act on it. Comment again, or say \`take ${key}\` here.`,
+  /** Another teammate's agent has a job on the ticket (its receipt or questions are there, with no result yet). */
+  taken: (key: string, url: string, name: string, buttons: boolean) =>
+    `🤝 ${link(url, key)} is already with ${name}'s agent, so I haven't started. ${
+      buttons ? "Start anyway if you both mean to work on it." : `To start anyway, say \`take ${key} anyway\` (or \`test ${key} anyway\`).`
+    }`,
+  startAnyway: "Start anyway",
+  startedAnyway: "_Started anyway._",
+  staleAnyway: "That offer is out of date: the ticket was started since, or a newer offer replaced it.",
+  anywayFailed: (key: string, why: string) => `⚠️ I couldn't start ${key}: ${why}. Click Start anyway again to retry.`,
+  /** Files left off the ticket because they hold this machine's relay key. */
+  keyFileLeftOut: (n: number) => `${n} file${n === 1 ? "" : "s"} left off: ${n === 1 ? "it holds" : "they hold"} this machine's relay key`,
   moved: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}.`,
   movedToQa: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}. Reply \`test\` here to have it tested.`,
   closedNow: (key: string, to: string) => `🔀 ${key} is now *${to}* (closed). I've stopped following it; nothing more goes on the ticket.`,
@@ -137,6 +159,8 @@ export const jiraLines = {
   receipt: (m: string | undefined) =>
     m === "test" ? "Picked up for testing. The results will be posted here." : "Picked up. Questions, if any, and the result will be posted here.",
   questionsIntro: "has a few questions before going ahead:",
+  /** Ends a round of questions nobody will pick up: the owner stopped following the ticket. */
+  questionsClosed: "No longer waiting for answers to the questions above: this ticket isn't being worked on now.",
   slackAnswer: (who: string, text: string) => `Answer from ${who} (in Slack):\n\n${text}`,
   slackNote: (who: string, text: string) => `From ${who} (in Slack):\n\n${text}`,
   prComment: (state: "MERGED" | "CLOSED", url: string) => (state === "MERGED" ? `PR merged: ${url}` : `PR closed without merging: ${url}`),

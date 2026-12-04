@@ -53,6 +53,18 @@ describe("decide: when Slacko acts", () => {
     expect(await decide(msg({ channel_type: "im", subtype: "file_share", files: [{ id: "F1" }] }), ctx())).toMatchObject({ kind: "collect" });
   });
 
+  it("takes a tagged thread reply sent with 'Also send to channel' as a request in that thread", async () => {
+    const broadcast = msg({ subtype: "thread_broadcast", thread_ts: "99.000001", ts: "100.000002", text: `<@${BOT}> please check this` });
+    expect(await decide(broadcast, ctx())).toEqual({ kind: "collect", key: "C1:99.000001:U1", trigger: "mention", first: true });
+    // Untagged, it's a thread reply like any other: ignored.
+    expect(await decide({ ...broadcast, text: "fyi everyone" }, ctx())).toEqual({ kind: "ignore" });
+    // It joins the sender's open batch in that thread.
+    expect(await decide({ ...broadcast, text: "and the header" }, ctx({ hasOpenBatch: (k) => k === "C1:99.000001:U1" }))).toMatchObject({
+      kind: "collect",
+      first: false,
+    });
+  });
+
   it("just reacts to a thanks, and takes a bare mention as a request", async () => {
     expect(await decide(msg({ channel_type: "im", text: "thanks!" }), ctx())).toEqual({ kind: "thanks" });
     expect(await decide(msg({ text: `<@${BOT}>` }), ctx())).toMatchObject({ kind: "collect", trigger: "mention" });

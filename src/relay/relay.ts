@@ -3,11 +3,15 @@
 // See docs/RELAY.md. The Slack connection is passed in (src/relay/index.ts), so tests can use a fake.
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
+import { isIP } from "node:net";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { type RelayDb, securityLine, hashKey, INVITE_TTL_MS } from "./db.ts";
-import { PolicyError, vetCall } from "./policy.ts";
-import { redactDeep, redactText, slimUser } from "./redact.ts";
+import { PolicyError, sharedOutside, vetCall, type ReadGrant } from "./policy.ts";
+import { CallBudget, type BucketSpec, type BucketStats, type CallFamily } from "./budget.ts";
+import { parseMessageLinks } from "../slack/forwarded.ts";
+import { maskSecrets } from "../shared/secrets.ts";
+import { isTextFile, redactDeep, redactFileBody, redactFileName, redactText, redactUploadBody, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
@@ -18,6 +22,7 @@ import {
   pickMessage,
   PROTOCOL,
   PROTOCOL_HEADER,
+  REVISION,
   VERSION_HEADER,
   INVITE_HEADER,
   type RelayToWorker,
@@ -27,10 +32,13 @@ import {
   type WorkerToRelay,
 } from "../shared/protocol.ts";
 import { defuseBroadcasts, footerOf, withFooter, withWidget } from "../slack/blocks.ts";
-import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type WidgetEvent } from "../slack/widgets.ts";
+import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
+import { SlackQuota, StatusEdits, clientFor, type QuotaView, type SlackClientName } from "./quota.ts";
+import { VERSION } from "../version.ts";
+import type { ConnectionsStatus } from "./connections.ts";
 
 /** The relay's Slack connection (Bolt's client in production, a fake in tests). */
 export interface RelaySlack {
@@ -44,6 +52,8 @@ export interface RelayOptions {
   db: RelayDb;
   slack: RelaySlack;
   botUserId: string;
+  /** This bot's bot ID (auth.test's bot_id), told to workers in hello so they know their own posts. */
+  botId?: string;
   /** Always allowed; named in "ask … to add you". */
   adminId: string;
   /** Base wait for a person's next message (adapted per message; see quietWindowFor). */
@@ -73,8 +83,22 @@ export interface RelayOptions {
    * On by default; needs interactivity on (and, for the Home tab, the app_home_opened event).
    */
   widgets?: boolean;
+  /**
+   * Take requests in channels shared with another organisation (Slack Connect). Off by default:
+   * a tag there gets a private note instead, and workers can't read those channels.
+   * RELAY_ALLOW_EXTERNAL=on in the relay's .env turns it on.
+   */
+  allowExternal?: boolean;
+  /** This workspace's team ID (auth.test): a message from someone in another team counts as external. */
+  teamId?: string;
+  /** Per-owner budgets for worker calls (src/relay/budget.ts). Defaults to DEFAULT_BUDGETS. */
+  budgets?: Record<CallFamily, BucketSpec>;
   /** True while the Slack Socket Mode connection is up (for /ready). Defaults to always up. */
   slackConnected?: () => boolean;
+  /** How many Socket Mode connections Slack reports for the app, and a warning when that's too many (connections.ts). */
+  slackConnections?: () => ConnectionsStatus;
+  /** What's running, for /ready and the admin page: the release version and, when its folder is a git clone, the commit. */
+  build?: { version: string; commit?: string };
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
 }
@@ -85,10 +109,22 @@ export interface Readiness {
   checks: { slack: boolean; db: boolean };
   /** Not part of `ready`: one person's machine being asleep doesn't make the relay unready. */
   workersConnected: number;
+  /** The relay's release version, and the git commit of the folder it runs from, when known. */
+  version: string;
+  commit?: string;
+  /** Socket Mode connections Slack reported for the app in its latest hello (1 is this relay alone). */
+  slackConnections?: number;
+  /** Something to look at that doesn't stop the relay working, e.g. a second relay on the same app. */
+  warning?: string;
 }
 
 /** A queued request waits this long for its worker to (re)connect. */
 export const QUEUE_TTL_MS = 2 * 60_000;
+/**
+ * Most times one request is sent to its worker without being acknowledged (each dropped connection
+ * sends it again). Past it, it's dropped, as if its worker never came back.
+ */
+export const MAX_SENDS = 5;
 /** An untagged reply this soon after the sender's worker last posted in the thread gets the follow-up ask. */
 export const FOLLOW_UP_WINDOW_MS = 5 * 60_000;
 /** An unanswered follow-up ask lapses after this long; no answer means no action. */
@@ -107,9 +143,51 @@ export const SECRET_MAX_CHARS = 3000;
 /** Someone other than the bot is addressed: a user, a user group, @here, @channel or @everyone. */
 const ADDRESSES_OTHERS = (botUserId: string) => new RegExp(`<@(?!${botUserId}>)[UW][A-Z0-9]+>|<!(here|channel|everyone)\\b|<!subteam\\^`);
 const MEMBERS_TTL_MS = 2 * 60_000;
+/** The oldest member list used while Slack has the reads client paused (see #memberIds). */
+const STALE_MEMBERS_MS = 10 * 60_000;
+/** Slack's own error for a rate limit, which a worker treats as "try again later" (see retryable()). */
+const ratelimitedError = () => Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+/** Slack's answers for a conversation that doesn't exist or the bot can't see: remembered as having nobody (see #memberIds). */
+const NO_SUCH_CONVERSATION = new Set(["channel_not_found", "not_in_channel"]);
 /** How long a worker is offline before its runs' status lines are marked on hold. */
 export const OFFLINE_HOLD_MS = 15 * 60_000;
+/** How long a channel's "not solo" is remembered. */
 const SOLO_TTL_MS = 10 * 60_000;
+/** How long the relay remembers whether a channel is shared with another organisation. */
+const EXTERNAL_TTL_MS = 10 * 60_000;
+/**
+ * A request opens its conversation (and the messages it links to) for its worker to read for this
+ * long. Workers read when they pick a request up, which is usually at once.
+ */
+export const READ_GRANT_MS = 30 * 60_000;
+/** While the worker reports the request still going (`runs`, revision 4), up to this long. */
+export const READ_GRANT_MAX_MS = 24 * 3600_000;
+/** Most messages one grant lets a worker read: a channel window (3 reads of 50), a thread (two reads of 1000+), a link. */
+const GRANT_CAP = { history: 150, thread: 2400, linkedThread: 400, message: 120 } as const;
+/** Most pasted links per message that open a read (the worker reads up to 10). */
+const MAX_LINKS = 10;
+/** Most read grants kept per owner; the oldest go first. */
+const MAX_GRANTS = 200;
+/** How long a channel's "solo" is trusted before the members are read again. */
+const SOLO_RECHECK_MS = 60_000;
+/** How long a person's name is used before it's read from Slack again (they can change it). */
+const NAME_TTL_MS = 60 * 60_000;
+/** The most of a worker's own footer text shown before the relay's label. */
+const FOOTER_MAX = 200;
+/** A footer part that says "for …", which could pass for the relay's label: dropped. */
+const LOOKS_LIKE_LABEL = /(?:^|[^\p{L}\p{N}])for(?![\p{L}\p{N}])/iu;
+/**
+ * What a footer part may not hold, since it could hide a fake label from the checks above: an
+ * invisible format character (zero-width space or joiner, direction marks), or a letter from
+ * another script that can look like a Latin one (Cyrillic "о" in "fоr").
+ */
+const DISGUISE = /[\p{Cf}]|(?![\p{Script=Latin}])\p{L}/u;
+/** Something shaped like a Slack member ID, which only the relay's label may show. */
+const MEMBER_ID = /(?<![A-Za-z0-9])[UW][A-Z0-9]{6,}(?![A-Za-z0-9])/;
+/** Message subtypes that are a new post (not an edit, deletion or join), from a person or an app. */
+const NEW_POST_SUBTYPES = new Set([undefined, "bot_message", "file_share", "me_message", "thread_broadcast"]);
+/** Message subtypes Slack posts when someone joins or leaves a conversation. */
+const MEMBERSHIP_SUBTYPES = new Set(["channel_join", "channel_leave", "group_join", "group_leave"]);
 const PING_MS = 30_000;
 /** On shutdown, how long to wait for batches still being sent before closing worker connections. */
 const STOP_WAIT_MS = 10_000;
@@ -125,6 +203,8 @@ const TS = /^\d{10}\.\d{6}$/;
 const ownDm = (channel: string) => channel.startsWith("D");
 const PAIR = /^\s*pair\s+(\d{4}-\d{4})\s*$/i;
 const UNPAIR = /^\s*unpair\s*$/i;
+/** Why #fromOutside refuses a sender whose Slack team isn't this workspace's. */
+const SENDER_OUTSIDE = "sender from another Slack team";
 /** The worker's own stop words (src/worker/worker.ts): these pass a pause. */
 const STOP_WORD = /^(please )?(stop|cancel)( it| this| now)?\W*$/i;
 
@@ -132,6 +212,8 @@ interface Conn {
   ws: WebSocket;
   keyHash: string;
   owner: string;
+  /** The address it connected from (see #clientIp), to tell a reconnect from another machine. */
+  ip: string;
   alive: boolean;
   /** Requests sent on this connection but not yet acknowledged, by request id. */
   unacked: Map<string, Held>;
@@ -139,6 +221,8 @@ interface Conn {
   publicKey?: string;
   /** Why the relay is closing this connection, when it's the relay's doing (for the roster). */
   closeWhy?: string;
+  /** The protocol revision the worker speaks (its header), so what's new is only sent to workers that read it. */
+  protocol: number;
 }
 
 /** What a worker said about itself when it connected (headers), for the admin's roster. */
@@ -158,6 +242,61 @@ function closeReason(code: number): string {
   return `closed (code ${code})`;
 }
 
+/**
+ * A Slack name made safe for the label: no formatting, links, separators or line breaks, and no
+ * @here-style broadcast. Empty when nothing is left.
+ */
+function plainName(name: string): string {
+  return defuseBroadcasts(
+    name
+      .replace(/[<>&*_~`|·()\p{Cc}]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80),
+  );
+}
+
+/**
+ * A worker's own footer text (model, T3 thread link), made safe to show before the relay's label.
+ * Each " · " part is kept on one line, with mentions removed, and its text, link labels and link
+ * targets masked like message text (a target is shown to anyone who hovers or clicks it).
+ * A part whose visible text says "for …" or shows a member ID is dropped, so it can't pass for a
+ * second owner label; so is one with invisible characters or letters from a non-Latin script,
+ * which could disguise either. Parts past FOOTER_MAX characters are left off whole (cutting one could
+ * break a link).
+ */
+function cleanFooter(footer: string): string {
+  let out = "";
+  for (const raw of footer.split("·")) {
+    const one = raw
+      .replace(/<@[UW][A-Z0-9]+(?:\|[^>]*)?>/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    // What Slack shows: a link's label, or its target when it has none. Compared in NFKC form, so
+    // full-width or styled letters ("ｆｏｒ") read as the plain ones they look like.
+    const visible = one
+      .replace(/<[^|>]*\|([^>]*)>/g, "$1")
+      .replace(/<([^>]*)>/g, "$1")
+      .normalize("NFKC");
+    if (!visible || DISGUISE.test(visible) || LOOKS_LIKE_LABEL.test(visible) || MEMBER_ID.test(visible)) continue;
+    const part = defuseBroadcasts(
+      one.replace(/<(?!mailto:|tel:)([^|>]+)\|([^>]*)>|[^<]+|</gi, (m, target?: string, label?: string) =>
+        target === undefined ? redactText(m) : `<${redactText(target)}|${redactText(label ?? "")}>`,
+      ),
+    );
+    const next = out ? `${out} · ${part}` : part;
+    if (next.length > FOOTER_MAX) break;
+    out = next;
+  }
+  return out;
+}
+
+/** Whether a worker's widget has a run's Stop button: only a run's status line does. */
+function hasStopButton(widget: unknown): boolean {
+  const buttons = (widget as { buttons?: unknown } | undefined)?.buttons;
+  return Array.isArray(buttons) && buttons.some((b) => (b as { action?: unknown } | null)?.action === "run_stop");
+}
+
 /** A private value a worker asked its owner for. Holds no value: only where the ask is. */
 interface SecretAsk {
   owner: string;
@@ -167,6 +306,8 @@ interface SecretAsk {
   /** The ask message (with the button). */
   ts: string;
   expiresAt: number;
+  /** The key of the machine that asked: the value goes only to that machine, not one paired since. */
+  keyHash: string | undefined;
   /** Set while a sealed value is on its way to the worker. */
   sending?: NodeJS.Timeout;
 }
@@ -174,6 +315,22 @@ interface SecretAsk {
 interface Held {
   req: WorkerRequest;
   at: number;
+  /** Times it was sent to a worker; its reads are opened on the first only (see #sendRequest). */
+  sends?: number;
+}
+
+/** A `pair NNNN-NNNN` DM waiting for its Confirm or Cancel. Nothing is paired until Confirm. */
+interface PairAsk {
+  /** Who DMed the code: the only person whose click counts. */
+  user: string;
+  code: string;
+  /** The key the code was shown for; Confirm pairs only that key. */
+  keyHash: string;
+  /** The code's own expiry: the ask lapses with it. */
+  expiresAt: number;
+  /** The DM with the buttons, edited once it's answered or lapses. */
+  channel: string;
+  ts?: string;
 }
 
 /** A follow-up ask waiting for the sender's Yes or No. */
@@ -185,9 +342,16 @@ interface PendingAsk {
   expiresAt: number;
 }
 
+/** What a worker may read, and when the relay allowed it (see ReadGrant in policy.ts). */
+interface HeldGrant {
+  channel: string;
+  grant: ReadGrant;
+  at: number;
+}
+
 export class Relay {
-  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">> &
-    Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs">;
+  readonly #o: Required<Omit<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs" | "teamId" | "budgets" | "botId">> &
+    Pick<RelayOptions, "iconUrl" | "signatureEmoji" | "displayName" | "reactionDelayMs" | "teamId" | "budgets" | "botId">;
   readonly #wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   /** Live worker connections, by owner's Slack ID. */
   readonly #conns = new Map<string, Conn>();
@@ -195,14 +359,21 @@ export class Relay {
   readonly #pairing = new Map<string, WebSocket>();
   /** For each waiting socket: stops its pairing wait (timer and close listener) once it's paired. */
   readonly #pairingDone = new WeakMap<WebSocket, () => void>();
-  /** What each waiting socket said about itself, used once it's paired. */
-  readonly #pairingPeer = new WeakMap<WebSocket, PeerInfo>();
+  /**
+   * What the latest socket for each key waiting to pair said about itself, by key hash: shown in
+   * the pairing confirmation, and used once it's paired. Kept while the key has a live code.
+   */
+  readonly #codePeers = new Map<string, PeerInfo>();
+  /** Pairing confirmations waiting for Confirm or Cancel, by random id (the buttons' ref). */
+  readonly #pairAsks = new Map<string, PairAsk>();
   /** Requests waiting for a worker to connect, by owner. */
   readonly #queue = new Map<string, Held[]>();
   readonly #members = new Map<string, { ids: Set<string>; at: number }>();
   readonly #solo = new Map<string, { value: boolean; at: number }>();
   readonly #isBot = new Map<string, boolean>();
-  readonly #names = new Map<string, string>();
+  /** People's real names from users.info, and when each was read (see #name). */
+  /** Per person: their real name (for labels), the name as relays before revision 6 labelled with (`shown`), and when it was read. */
+  readonly #names = new Map<string, { name: string; shown: string; at: number }>();
   /** The last labelled message per thread (`${channel}:${thread_ts}`): whose it was, and when. */
   readonly #lastLabel = new Map<string, { owner: string; at: number }>();
   /** "Not set up" / "offline" notices already sent today: `${user}:${kind}:${day}`. */
@@ -230,23 +401,57 @@ export class Relay {
   readonly #linkPrompted = new Set<string>();
   /** Slack event IDs already handled (Slack can deliver one event more than once). */
   readonly #events: SeenEvents;
+  /** What each owner's worker may read, by owner: opened by the requests sent to it. */
+  readonly #grants = new Map<string, HeldGrant[]>();
+  /** Whether a channel is shared with another organisation, as Slack last said. */
+  readonly #external = new Map<string, { value: boolean; at: number }>();
+  /** Each owner's budget for worker calls. */
+  readonly #budget: CallBudget;
   #timers: NodeJS.Timeout[] = [];
   #persona: { username?: string; icon_url?: string } | null;
   /** The bot's own emoji; dropped (falls back to :+1:) once Slack says the workspace doesn't have it. */
   #signatureEmoji: string | undefined;
+  /** Every Slack call the relay makes and Slack's 429s, for the admin page (src/relay/quota.ts). */
+  readonly #quota: SlackQuota;
+  /** Status-line edits waiting to be merged into the next one. */
+  readonly #edits: StatusEdits;
 
   constructor(opts: RelayOptions) {
+    const now = opts.now ?? Date.now;
+    const quota = new SlackQuota(now);
+    this.#quota = quota;
     this.#o = {
-      now: Date.now,
+      now,
       log: (m, e) => console.log(`[relay] ${m}`, e ?? ""),
       followUpAsk: true,
       secretForm: true,
       widgets: true,
+      allowExternal: false,
       slackConnected: () => true,
+      slackConnections: () => ({}),
+      build: { version: VERSION },
       invite: { scriptBase: DEFAULT_SCRIPT_BASE },
       ...opts,
+      // Every call is counted on its way out, whoever makes it.
+      slack: {
+        call: (method, args) => {
+          quota.called(method);
+          return opts.slack.call(method, args);
+        },
+        upload: (args) => {
+          quota.called("files.uploadV2");
+          return opts.slack.upload(args);
+        },
+        fetchFile: (url) => opts.slack.fetchFile(url),
+      },
     };
+    this.#edits = new StatusEdits({
+      now,
+      updatesLastMinute: () => quota.lastMinute("chat.update"),
+      onError: (key, err) => this.#o.log(`a merged status edit to ${key} failed`, slackErrorCode(err) ?? err),
+    });
     this.#kit = new WidgetKit(this.#o.now);
+    this.#budget = new CallBudget(this.#o.now, opts.budgets);
     this.#events = new SeenEvents(this.#o.now);
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
     this.#signatureEmoji = opts.signatureEmoji;
@@ -273,6 +478,7 @@ export class Relay {
     server.on("request", (req, res) => void this.#onHttp(req, res));
     this.#timers.push(setInterval(() => this.#ping(), PING_MS));
     this.#timers.push(setInterval(() => void this.sweep(), 10_000));
+    this.#timers.push(setInterval(() => void this.#edits.flush(), 5_000));
   }
 
   /**
@@ -286,11 +492,11 @@ export class Relay {
     // Untagged messages are only ever asked about, never sent; on shutdown they're dropped.
     this.#maybe.discardAll();
     // A channel batch checks who's in the channel before it's sent, so it isn't sent yet: wait for it.
-    if (this.#delivering.size) {
-      let timer: NodeJS.Timeout | undefined;
-      await Promise.race([Promise.allSettled([...this.#delivering]), new Promise((r) => (timer = setTimeout(r, maxWaitMs)))]);
-      clearTimeout(timer);
-    }
+    // Status-line edits still waiting are sent too, so no line is left on an older text.
+    const sending = [...this.#delivering, this.#edits.flush(true)];
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([Promise.allSettled(sending), new Promise((r) => (timer = setTimeout(r, maxWaitMs)))]);
+    clearTimeout(timer);
     for (const c of this.#conns.values()) c.ws.close(1001);
     for (const ws of this.#pairing.values()) ws.close(1001);
     this.#wss.close();
@@ -300,7 +506,16 @@ export class Relay {
   readiness(): Readiness {
     const slack = this.#o.slackConnected();
     const db = this.#o.db.ping();
-    return { ready: slack && db, checks: { slack, db }, workersConnected: this.#conns.size };
+    const { count, warning } = this.#o.slackConnections();
+    return {
+      ready: slack && db,
+      checks: { slack, db },
+      workersConnected: this.#conns.size,
+      version: this.#o.build.version,
+      ...(this.#o.build.commit ? { commit: this.#o.build.commit } : {}),
+      ...(count !== undefined ? { slackConnections: count } : {}),
+      ...(warning ? { warning } : {}),
+    };
   }
 
   // ---- Admin page (src/relay/admin.ts) --------------------------------------------------------
@@ -331,8 +546,33 @@ export class Relay {
     };
   }
 
-  /** A person's display name (cached), for the admin page. */
-  nameOf(user: string): Promise<string> {
+  /**
+   * Each owner's budget for worker calls, per kind of call (post, read, other): tokens left now and
+   * calls refused in the last hour. Read-only, for the admin page. Owners with full buckets and no
+   * recent refusals may be left out.
+   */
+  rateStats(): BucketStats[] {
+    return this.#budget.stats();
+  }
+
+  /**
+   * Slack calls, 429s, merged status edits and each owner's calls refused by their budget, for the
+   * admin page's "Slack quota". No text.
+   */
+  quotaView(): QuotaView {
+    const refused = new Map<string, number>();
+    for (const b of this.rateStats()) if (b.refusedLastHour) refused.set(b.owner, (refused.get(b.owner) ?? 0) + b.refusedLastHour);
+    return this.#quota.view(this.#edits.stats(), refused);
+  }
+
+  /** Slack answered 429 on one of the relay's clients (main.ts reports it from Bolt's event). */
+  rateLimited(client: SlackClientName, method: string, retrySec: number): void {
+    this.#quota.rateLimited(client, method, retrySec);
+  }
+
+  /** A person's real name from Slack (cached for an hour), for the admin page. Their ID while Slack has reads paused, so the page doesn't hang. */
+  async nameOf(user: string): Promise<string> {
+    if (!this.#names.has(user) && this.#quota.paused("reads")) return user;
     return this.#name(user);
   }
 
@@ -349,13 +589,18 @@ export class Relay {
     return true;
   }
 
-  /** Revokes a person and closes their worker's connection now (the command line can't reach it). */
+  /**
+   * Revokes a person and closes their worker's connection now (the command line can't reach it),
+   * telling them why.
+   */
   revoke(user: string, actor: string): void {
     this.#o.db.revoke(user, actor);
+    this.#edits.dropOwner(user);
     const conn = this.#conns.get(user);
     if (conn) {
       conn.closeWhy = "key revoked";
       conn.ws.close(CLOSE.revoked, "key revoked");
+      void this.#dmOnce(user, "closed-revoked", relayLines.closedRevoked(this.#o.adminId));
     }
   }
 
@@ -387,6 +632,9 @@ export class Relay {
       // Too old to talk to: refused before pairing or delivery, with a close code the worker reports.
       if (speaks < PROTOCOL.accepts) {
         this.#o.log(securityLine("worker_refused", { reason: `protocol ${speaks} is older than ${PROTOCOL.accepts}` }));
+        // A paired person's worker stops for good on this, so they're told what to do about it.
+        const owner = this.#o.db.ownerOf(hashKey(key));
+        if (owner) void this.#dmOnce(owner, "closed-outdated", relayLines.closedOutdated(this.#o.guideUrl));
         return void ws.close(CLOSE.outdated, `protocol ${speaks} is too old; this relay accepts ${PROTOCOL.accepts} and up`);
       }
       const v = req.headers[VERSION_HEADER];
@@ -397,10 +645,16 @@ export class Relay {
     });
   }
 
+  /**
+   * The address a worker connected from. Behind the Cloudflare tunnel every connection comes from
+   * localhost, and Cloudflare passes the real one. It's shown to people (pairing confirmations,
+   * "replaced" DMs), so a header that isn't a plain IP address is ignored, never shown.
+   */
   #clientIp(req: IncomingMessage): string {
-    // Behind the Cloudflare tunnel every connection comes from localhost; Cloudflare passes the real one.
-    const cf = req.headers["cf-connecting-ip"];
-    return (Array.isArray(cf) ? cf[0] : cf) || req.socket.remoteAddress || "unknown";
+    const raw = req.headers["cf-connecting-ip"];
+    const cf = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+    if (cf && isIP(cf)) return cf;
+    return req.socket.remoteAddress || "unknown";
   }
 
   #onWorker(ws: WebSocket, keyHash: string, peer: PeerInfo, invite?: string): void {
@@ -411,7 +665,8 @@ export class Relay {
     // An invite pairs the key at once. A bad one falls back to a code (and counts as an attempt).
     if (invite) {
       const r = this.#o.db.redeemInvite(invite, keyHash);
-      if (r.ok) return void this.#pairedByInvite(ws, keyHash, r.user, peer);
+      // The invite DM went only to that person, so it pairs with no Confirm step.
+      if (r.ok) return void this.#paired(r.user, keyHash, { via: "invite", actor: r.actor ?? "invite", replaced: r.replaced, peer, ws, channel: r.user });
       this.#o.log(securityLine("invite_refused", { reason: r.reason }));
     }
 
@@ -436,7 +691,7 @@ export class Relay {
     const now = this.#o.now();
     const old = this.#pairing.get(keyHash);
     this.#pairing.set(keyHash, ws);
-    this.#pairingPeer.set(ws, peer);
+    this.#codePeers.set(keyHash, peer);
     if (old && old !== ws) old.close(CLOSE.replaced, "a newer pairing attempt took over");
     this.#send(ws, { type: "pairCode", code, expiresAt, botHandle: brand.handle });
     const expiry = setTimeout(() => {
@@ -465,17 +720,21 @@ export class Relay {
     if (ws.readyState !== WebSocket.OPEN) return;
     // One live connection per key: a second one replaces the first.
     const old = this.#conns.get(owner);
-    const conn: Conn = { ws, keyHash, owner, alive: true, unacked: new Map() };
+    const conn: Conn = { ws, keyHash, owner, ip: peer?.ip ?? "unknown", alive: true, unacked: new Map(), protocol: peer?.protocol ?? 1 };
     this.#send(ws, {
       type: "hello",
       botUserId: this.#o.botUserId,
       botHandle: brand.handle,
+      ...(this.#o.botId ? { botId: this.#o.botId } : {}),
       owner: { id: owner, name },
       features: { secretForm: !!this.#o.secretForm, widgets: !!this.#o.widgets },
       protocol: PROTOCOL.speaks,
     });
     this.#conns.set(owner, conn);
     if (old) {
+      // A connection the relay is already closing (its machine was just re-paired) was dealt with
+      // there; otherwise it's the same key connecting again, from this machine or another one.
+      if (!old.closeWhy && old.keyHash === keyHash) this.#sameKeyReplaced(owner, old, conn.ip);
       old.closeWhy = "replaced by a newer connection";
       old.ws.close(CLOSE.replaced, "replaced by a newer connection");
     }
@@ -493,7 +752,8 @@ export class Relay {
   #onWorkerClose(conn: Conn, code = 1006): void {
     if (this.#conns.get(conn.owner) === conn) {
       this.#conns.delete(conn.owner);
-      // A replaced connection isn't recorded: the one that replaced it is the live one.
+      // A replaced connection isn't recorded in the roster: the one that replaced it is the live one
+      // (#sameKeyReplaced records the replacement itself).
       this.#o.db.workerDisconnected(conn.owner, conn.closeWhy ?? closeReason(code));
     }
     // Anything sent on this connection but not acknowledged goes back in the queue, to be
@@ -507,6 +767,27 @@ export class Relay {
       this.#flushQueue(conn.owner);
     }
     this.#o.log(`worker disconnected for ${conn.owner}`);
+  }
+
+  /**
+   * A second connection with the same key took over from another. From the same address it's the
+   * same machine reconnecting (e.g. after sleep): only logged. From another address it's either the
+   * same machine on a new network (Wi-Fi to tethering, a VPN) whose old connection died without the
+   * relay noticing yet, or another machine holding this person's key (a copied key file, or
+   * malware). Audited either way; the person is told (at most once a day per new address) only when
+   * the old connection was still there: it answers the relay's close, which a dead one can't.
+   */
+  #sameKeyReplaced(owner: string, old: Conn, ip: string): void {
+    const previousIp = old.ip;
+    this.#o.log(securityLine("connection_replaced", { user: owner, ip, previous_ip: previousIp }));
+    if (ip === previousIp) return;
+    this.#o.db.audit("replaced", owner, "same key", `a connection from ${ip} replaced one from ${previousIp}`);
+    const at = this.#o.now();
+    old.ws.once("close", (code) => {
+      // Its machine echoed the close: it was alive. A dead socket closes as 1006 (no close frame).
+      if (code !== CLOSE.replaced) return;
+      void this.#dmOnce(owner, `replaced-${ip}`, relayLines.connectionReplaced({ ip, previousIp, at }, this.#o.adminId));
+    });
   }
 
   #ping(): void {
@@ -534,6 +815,12 @@ export class Relay {
   #stillValid(conn: Conn): boolean {
     if (this.#o.db.ownerOf(conn.keyHash) === conn.owner) return true;
     this.#o.log(securityLine("revoked_key_used", { user: conn.owner }));
+    // Not closed by this relay yet: the change came from outside it (`pnpm relay revoke`), so the
+    // person hasn't been told.
+    if (!conn.closeWhy) {
+      const text = this.#o.db.isAllowed(conn.owner) ? relayLines.closedUnpaired(this.#o.adminId) : relayLines.closedRevoked(this.#o.adminId);
+      void this.#dmOnce(conn.owner, "closed-revoked", text);
+    }
     conn.closeWhy = "key revoked";
     conn.ws.close(CLOSE.revoked, "key revoked");
     return false;
@@ -571,53 +858,102 @@ export class Relay {
 
   /** Checks a worker's call against its owner, then makes it. Public for tests. */
   async callFor(owner: string, method: string, args: unknown): Promise<unknown> {
+    this.#quota.calledFor(owner);
+    // Over budget: refused as Slack would, so the worker tries again later (see budget.ts). A delete
+    // isn't charged: it can only remove a message the owner's worker posted (vetCall checks), once
+    // (below), so it was paid for then, and a finished run's status line must go even after a reply
+    // spent the budget.
+    if (method !== "chat.delete" && !this.#budget.take(owner, method)) throw new PolicyError("ratelimited");
     if (method === "relay.askSecret") return this.#askSecret(owner, args);
     if (method === "relay.publishHome") return this.#publishHome(owner, args);
     if (method === "relay.watchLinks") return this.#watchLinks(owner, args);
+    // A post must not queue behind the reads client while Slack has it paused: the worker tries again.
+    if (clientFor(method) === "posts" && !this.#names.has(owner) && this.#quota.paused("reads")) throw new PolicyError("ratelimited");
     const name = await this.#name(owner);
     const vetted = await vetCall(method, args, {
       owner: { id: owner, name },
-      isMember: (channel) => this.isMember(owner, channel),
+      isMember: (channel) => this.isMember(owner, channel, clientFor(method) === "posts", owner),
       postOwner: (channel, ts) => this.#o.db.postOwner(channel, ts),
+      reads: (channel) => this.#reads(owner, channel),
+      isExternal: (channel) => this.#isExternal(channel),
     });
-    if (vetted.method === "chat.postMessage" || vetted.method === "chat.update") {
-      const { footer, widget, ...rest } = vetted.args;
-      // Buttons only when they're on; tokens are made fresh for each post or edit. An edit without a
-      // widget removes the buttons (that's how a worker retires them).
-      const controls = this.#o.widgets && widget ? this.#kit.blocks(owner, widget as Widget) : [];
-      // Personal details are masked on the way out too, so an agent can't post them to Slack, and
-      // an @here or @channel the agent copied from somewhere doesn't ping the whole channel.
-      rest.text = defuseBroadcasts(redactText(String(rest.text)));
-      // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
-      // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
-      const label = ownDm(String(rest.channel)) ? undefined : `for ${name}`;
-      const foot = footerOf(typeof footer === "string" ? defuseBroadcasts(footer) : undefined, label);
-      let res;
-      let shown = controls;
-      try {
-        res = await this.#post(vetted.method, { ...rest, blocks: withWidget(withFooter(String(rest.text), foot), controls) });
-      } catch (err) {
-        // If Slack ever rejects a table or a widget, send the reply as plain text rather than lose it.
-        if (!/invalid_blocks/.test(slackErrorCode(err) ?? "")) throw err;
-        this.#o.log(`Slack rejected the message blocks (${slackErrorCode(err)}); sending without tables or buttons`);
-        res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot, { tables: false }) });
-        shown = [];
-      }
-      // The buttons this message showed before are now only reachable from a form left open.
-      const at = vetted.method === "chat.postMessage" ? res?.ts : rest.ts;
-      if (at) this.#kit.shown(`${rest.channel}:${at}`, shown);
-      if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
-      this.#noteReply(owner, String(rest.channel), vetted.method === "chat.postMessage" ? res?.ts : String(rest.ts), rest.thread_ts as string | undefined);
-      if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
-      return res;
+    if (vetted.method === "chat.update") {
+      // A run's status-line edit (same buttons as the last one, Stop among them, new text) may wait
+      // and be merged into the next one; anything else goes at once (see StatusEdits). A kept edit
+      // is answered with ok at once: the worker's call doesn't wait 30 s, and its text will be
+      // shown, or replaced by a newer one. Cards (Jira, GitHub) are never kept: their workers record
+      // a card as current once the edit succeeds, so a failed send has to reach them.
+      const { widget } = vetted.args;
+      const key = `${vetted.args.channel}:${vetted.args.ts}`;
+      const res = await this.#edits.submit(key, owner, hasStopButton(widget) ? JSON.stringify(widget) : null, () => this.#postFor(owner, vetted));
+      return res ?? { ok: true, channel: vetted.args.channel, ts: vetted.args.ts };
     }
-    const res = await this.#o.slack.call(vetted.method, vetted.args);
+    if (vetted.method === "chat.postMessage") return this.#postFor(owner, vetted);
+    // A free delete is for one post, once: it's forgotten now, before anything is awaited, so a
+    // repeat (even one sent at the same time) is refused here and never reaches Slack.
+    const del = vetted.method === "chat.delete" ? { channel: String(vetted.args.channel), ts: String(vetted.args.ts) } : null;
+    if (del && !this.#o.db.forgetPost(del.channel, del.ts, owner)) throw new PolicyError("not_your_message");
+    let res;
+    try {
+      res = await this.#o.slack.call(vetted.method, vetted.args);
+    } catch (err) {
+      // Not deleted, and the message is still there: it can be tried again.
+      if (del && slackErrorCode(err) !== "message_not_found") this.#o.db.recordPost(del.channel, del.ts, owner);
+      throw err;
+    } finally {
+      // A read was charged its limit up front (vetCall): now it counts what Slack returned (none on an error).
+      if (vetted.grant) vetted.grant.served += (Array.isArray(res?.messages) ? res.messages.length : 0) - (vetted.reserved ?? 0);
+    }
     if (vetted.method === "conversations.open" && res?.channel?.id) this.#o.db.recordDm(res.channel.id, owner);
-    // A deleted message (a finished run's status line) shows no buttons any more.
-    if (vetted.method === "chat.delete") this.#kit.shown(`${vetted.args.channel}:${vetted.args.ts}`, []);
+    // A deleted message (a finished run's status line) shows no buttons any more, and an edit still
+    // waiting for it is dropped.
+    if (vetted.method === "chat.delete") {
+      this.#kit.shown(`${vetted.args.channel}:${vetted.args.ts}`, []);
+      this.#edits.drop(`${vetted.args.channel}:${vetted.args.ts}`);
+    }
     // What a worker reads from Slack has personal details masked; profiles are cut to name and bot flag.
     if (vetted.method === "users.info") return slimUser(res);
-    return redactDeep(res);
+    const out = redactDeep(res);
+    if (vetted.method === "conversations.history" || vetted.method === "conversations.replies")
+      await this.#labelForOldWorker(owner, String(vetted.args.channel), out);
+    return out;
+  }
+
+  /**
+   * Sends a worker's vetted chat.postMessage or chat.update: buttons, the "for <name> (<ID>)" label and
+   * masking are added here, at send time, so an edit merged into a later one mints no button tokens.
+   */
+  async #postFor(owner: string, vetted: { method: string; args: Record<string, unknown>; recordPost?: boolean }) {
+    const { footer, widget, ...rest } = vetted.args;
+    // Buttons only when they're on; tokens are made fresh for each post or edit. An edit without a
+    // widget removes the buttons (that's how a worker retires them).
+    const controls = this.#o.widgets && widget ? this.#kit.blocks(owner, widget as Widget) : [];
+    // Personal details, tokens and keys are masked on the way out too, so an agent can't post them
+    // to Slack, and an @here or @channel the agent copied from somewhere doesn't ping the whole channel.
+    rest.text = defuseBroadcasts(redactText(maskSecrets(String(rest.text))));
+    // The relay adds whose worker this is; the worker can't remove or change it. Not needed in the
+    // owner's own DM with the bot (vetCall checked it's theirs): only they can see it.
+    // The worker's own footer comes first, cleaned so it can't hold personal details or a fake label.
+    const label = ownDm(String(rest.channel)) ? undefined : await this.#label(owner);
+    const foot = footerOf(typeof footer === "string" ? cleanFooter(maskSecrets(footer)) : undefined, label);
+    let res;
+    let shown = controls;
+    try {
+      res = await this.#post(vetted.method, { ...rest, blocks: withWidget(withFooter(String(rest.text), foot), controls) });
+    } catch (err) {
+      // If Slack ever rejects a table or a widget, send the reply as plain text rather than lose it.
+      if (!/invalid_blocks/.test(slackErrorCode(err) ?? "")) throw err;
+      this.#o.log(`Slack rejected the message blocks (${slackErrorCode(err)}); sending without tables or buttons`);
+      res = await this.#post(vetted.method, { ...rest, blocks: withFooter(String(rest.text), foot, { tables: false }) });
+      shown = [];
+    }
+    // The buttons this message showed before are now only reachable from a form left open.
+    const at = vetted.method === "chat.postMessage" ? res?.ts : rest.ts;
+    if (at) this.#kit.shown(`${rest.channel}:${at}`, shown);
+    if (vetted.recordPost && res?.ts) this.#o.db.recordPost(String(rest.channel), res.ts, owner);
+    this.#noteReply(owner, String(rest.channel), vetted.method === "chat.postMessage" ? res?.ts : String(rest.ts), rest.thread_ts as string | undefined);
+    if (label && vetted.method === "chat.postMessage") this.#lastLabel.set(`${rest.channel}:${rest.thread_ts ?? ""}`, { owner, at: this.#o.now() });
+    return res;
   }
 
   async #post(method: string, args: Record<string, unknown>) {
@@ -636,50 +972,180 @@ export class Relay {
 
   /**
    * True when `user` is a member of the conversation. Throws (see #memberIds) when Slack won't say
-   * who's in a channel, so the call is refused with an error the worker can retry.
+   * who's in a channel, so the call is refused with an error the worker can retry. `forPost`: the
+   * check is for a call through the posts client, which mustn't wait while Slack has reads paused.
+   * `payer`: the owner whose worker call needs the check. A lookup Slack has to answer (nothing
+   * known or cached) is charged to their "lookup" budget, and refused as `ratelimited` when it's
+   * spent, so one worker calling into new conversations can't use up Slack's reads for everyone.
    */
-  async isMember(user: string, channel: string): Promise<boolean> {
+  async isMember(user: string, channel: string, forPost = false, payer?: string): Promise<boolean> {
     if (!CONVERSATION.test(channel)) return false;
     if (channel.startsWith("D")) {
       const known = this.#o.db.dmUser(channel);
       if (known) return known === user;
+      // A DM Slack said it doesn't know (or the bot isn't in) is remembered as nobody's for a while.
+      const missing = this.#members.get(channel);
+      if (missing && this.#o.now() - missing.at < MEMBERS_TTL_MS) return false;
+      if (forPost && this.#quota.paused("reads")) throw ratelimitedError();
+      this.#chargeLookup(payer);
       try {
         const info = await this.#o.slack.call("conversations.info", { channel });
         const other = info?.channel?.user as string | undefined;
         if (other) this.#o.db.recordDm(channel, other);
         return other === user;
-      } catch {
+      } catch (err) {
+        if (NO_SUCH_CONVERSATION.has(slackErrorCode(err) ?? "")) this.#members.set(channel, { ids: new Set(), at: this.#o.now() });
         return false;
       }
     }
-    return (await this.#memberIds(channel)).has(user);
+    return (await this.#memberIds(channel, forPost, payer)).has(user);
   }
 
-  async #memberIds(channel: string): Promise<Set<string>> {
+  /** Charges one member lookup to `payer`'s budget (see isMember); throws `ratelimited` when it's spent. */
+  #chargeLookup(payer: string | undefined): void {
+    if (payer && !this.#budget.takeFrom(payer, "lookup")) throw ratelimitedError();
+  }
+
+  /** Who's in a channel. `payer`: whose budget a lookup is charged to, one token a page (see isMember). */
+  async #memberIds(channel: string, forPost = false, payer?: string): Promise<Set<string>> {
     const hit = this.#members.get(channel);
     if (hit && this.#o.now() - hit.at < MEMBERS_TTL_MS) return hit.ids;
+    // While Slack has the reads client paused, a post uses a list up to STALE_MEMBERS_MS old rather
+    // than wait behind it; with none, the worker is told to try again (ratelimited). Reads just wait.
+    if (forPost && this.#quota.paused("reads")) {
+      if (hit && this.#o.now() - hit.at < STALE_MEMBERS_MS) return hit.ids;
+      throw ratelimitedError();
+    }
+    // The first page needs a token; the rest of a long list is charged even past zero (it can't
+    // stop halfway), and the owner waits longer for their next lookup.
+    this.#chargeLookup(payer);
     const ids = new Set<string>();
     try {
       let cursor: string | undefined;
       do {
+        if (cursor && payer) this.#budget.takeFrom(payer, "lookup", true);
         const res = await this.#o.slack.call("conversations.members", { channel, limit: 200, cursor });
         for (const id of res?.members ?? []) ids.add(id);
         cursor = res?.response_metadata?.next_cursor || undefined;
       } while (cursor && ids.size < 5000);
     } catch (err) {
-      // Can't read it: nobody counts as a member (fail closed), and nothing is cached. The error is
-      // Slack's own (or service_unavailable when Slack couldn't be reached), not not_in_channel, so
-      // a worker tries its reply again later instead of dropping it as refused for good.
+      // A channel Slack says doesn't exist, or the bot isn't in, has nobody for now: remembered like
+      // a member list, so asking again costs nothing (a join clears it: see onMembershipChange).
       const code = slackErrorCode(err) ?? "service_unavailable";
+      if (NO_SUCH_CONVERSATION.has(code)) {
+        this.#members.set(channel, { ids, at: this.#o.now() });
+        return ids;
+      }
+      // Can't read it for now: nobody counts as a member (fail closed), and nothing is cached. The
+      // error is Slack's own (or service_unavailable when Slack couldn't be reached), not
+      // not_in_channel, so a worker tries its reply again later instead of dropping it as refused.
       throw Object.assign(new Error(code), { data: { error: code } });
     }
     this.#members.set(channel, { ids, at: this.#o.now() });
     return ids;
   }
 
+  // ---- What a worker may read ------------------------------------------------------------------
+  // A worker reads only what a request sent to it opened: the conversation it was called into, and
+  // the messages its owner linked to. See docs/RELAY.md, "Slack calls: the allow-list".
+
+  /**
+   * Opens what the worker reads to pick this request up, mirroring src/worker/worker.ts and
+   * src/slack/adapter.ts: a request in a thread opens that thread; one at the top level opens the
+   * last 24 hours of the channel before it, and the thread under each of its messages (a follow-up
+   * to a request answered there). Each pasted message link opens that message (or its thread).
+   * Sending a request again opens them again, from the start.
+   */
+  #grantReads(owner: string, messages: SlackMessage[]): void {
+    const first = messages[0];
+    const last = messages.at(-1);
+    if (!first || !last) return;
+    const add: Array<{ channel: string; grant: ReadGrant }> = [];
+    const open = (kind: ReadGrant["kind"], ts: string, cap: number, more: Partial<ReadGrant> = {}) => ({ kind, ts, served: 0, cap, ...more });
+    const inThread = !!first.thread_ts && first.thread_ts !== first.ts;
+    if (inThread) add.push({ channel: first.channel, grant: open("thread", first.thread_ts!, GRANT_CAP.thread, { paging: true }) });
+    else {
+      add.push({ channel: first.channel, grant: open("history", last.ts, GRANT_CAP.history, { from: first.ts }) });
+      for (const m of messages) add.push({ channel: m.channel, grant: open("thread", m.ts, GRANT_CAP.thread, { paging: true }) });
+    }
+    for (const m of messages) {
+      for (const link of parseMessageLinks(m.text ?? "").slice(0, MAX_LINKS)) {
+        add.push({
+          channel: link.channel,
+          grant: link.threadTs ? open("thread", link.threadTs, GRANT_CAP.linkedThread) : open("message", link.ts, GRANT_CAP.message),
+        });
+      }
+    }
+    const at = this.#o.now();
+    const same = (a: HeldGrant, b: { channel: string; grant: ReadGrant }) =>
+      a.channel === b.channel && a.grant.kind === b.grant.kind && a.grant.ts === b.grant.ts && !!a.grant.paging === !!b.grant.paging;
+    const kept = (this.#grants.get(owner) ?? []).filter((h) => !add.some((n) => same(h, n)));
+    this.#grants.set(owner, [...kept, ...add.map((n) => ({ ...n, at }))].slice(-MAX_GRANTS));
+  }
+
+  /**
+   * What the owner's worker may read in a conversation now: grants from the last READ_GRANT_MS, or
+   * up to READ_GRANT_MAX_MS while the worker reports a request there still going. A report alone
+   * never opens anything: it only keeps open what a request sent to the worker opened.
+   */
+  #reads(owner: string, channel: string): ReadGrant[] {
+    const now = this.#o.now();
+    const here = (this.#grants.get(owner) ?? []).filter((h) => h.channel === channel && now - h.at < READ_GRANT_MAX_MS);
+    if (!here.length) return [];
+    const live = here.some((h) => now - h.at >= READ_GRANT_MS) && this.#o.db.hasLiveRun(owner, channel);
+    return here.filter((h) => now - h.at < READ_GRANT_MS || live).map((h) => h.grant);
+  }
+
+  /**
+   * True when a conversation is shared with another organisation and the relay doesn't take those
+   * (RELAY_ALLOW_EXTERNAL). A 1:1 DM with the bot is never external here. Throws (a code the worker
+   * retries) when Slack won't say, so a worker's read fails closed.
+   */
+  async #isExternal(channel: string): Promise<boolean> {
+    if (this.#o.allowExternal || channel.startsWith("D")) return false;
+    const hit = this.#external.get(channel);
+    if (hit && this.#o.now() - hit.at < EXTERNAL_TTL_MS) return hit.value;
+    let info;
+    try {
+      info = await this.#o.slack.call("conversations.info", { channel });
+    } catch (err) {
+      const code = slackErrorCode(err) ?? "service_unavailable";
+      throw Object.assign(new Error(code), { data: { error: code } });
+    }
+    const value = sharedOutside(info?.channel);
+    this.#external.set(channel, { value, at: this.#o.now() });
+    return value;
+  }
+
+  /**
+   * Why a message comes from outside this workspace, or null when it doesn't (or the relay takes
+   * those): its sender is in another Slack team (`user_team`), or its channel is shared with another
+   * organisation. When Slack won't say what the channel is, the message counts as from inside
+   * (logged): a worker still can't read that channel until Slack answers.
+   */
+  async #fromOutside(event: Record<string, unknown>, m: SlackMessage): Promise<string | null> {
+    if (this.#o.allowExternal) return null;
+    const raw = (event.subtype === "message_changed" && event.message && typeof event.message === "object" ? event.message : event) as Record<string, unknown>;
+    const team = raw.user_team;
+    if (this.#o.teamId && typeof team === "string" && team && team !== this.#o.teamId) return SENDER_OUTSIDE;
+    if (m.channel_type === "im") return null;
+    const shared = await this.#isExternal(m.channel).catch((err) => {
+      this.#o.log("couldn't tell whether a channel is shared outside the workspace", slackErrorCode(err) ?? err);
+      return false;
+    });
+    return shared ? "channel shared with another organisation" : null;
+  }
+
+  /**
+   * True when the channel has exactly one human member. "Not solo" is kept for 10 minutes; "solo"
+   * only for a minute, since a wrong "solo" turns everyone's untagged chatter into requests. A
+   * join or leave clears both at once (see onMembershipChange).
+   */
   async #isSolo(channel: string): Promise<boolean> {
     const hit = this.#solo.get(channel);
-    if (hit && this.#o.now() - hit.at < SOLO_TTL_MS) return hit.value;
+    if (hit && this.#o.now() - hit.at < (hit.value ? SOLO_RECHECK_MS : SOLO_TTL_MS)) return hit.value;
+    // Count from a fresh member list, not one cached for the membership checks.
+    this.#members.delete(channel);
     let humans = 0;
     // Members unreadable: not solo (a tag is needed), as before.
     for (const id of await this.#memberIds(channel).catch(() => new Set<string>())) {
@@ -696,21 +1162,96 @@ export class Relay {
     return value;
   }
 
+  /**
+   * A person's real name from Slack, not their display name (which anyone can set to a colleague's).
+   * Read again after an hour; if Slack can't be reached, the last name known, then their member ID.
+   */
   async #name(user: string): Promise<string> {
     const hit = this.#names.get(user);
-    if (hit) return hit;
+    // While Slack has the reads client paused, a known name is used even past its hour, so a post
+    // doesn't wait behind the pause for a label.
+    if (hit && (this.#o.now() - hit.at < NAME_TTL_MS || this.#quota.paused("reads"))) return hit.name;
     try {
       const res = await this.#o.slack.call("users.info", { user });
-      const p = res?.user?.profile;
-      const name = p?.display_name || p?.real_name || res?.user?.name || user;
-      this.#names.set(user, name);
+      const u = res?.user;
+      const name = plainName(u?.profile?.real_name || u?.real_name || u?.name || "") || user;
+      const shown = u?.profile?.display_name || u?.profile?.real_name || u?.name || user;
+      this.#names.set(user, { name, shown, at: this.#o.now() });
       return name;
     } catch {
-      return user;
+      return hit?.name ?? user;
+    }
+  }
+
+  /** "for <real name> (<member ID>)": the label on everything a worker posts outside its owner's DM. */
+  async #label(user: string): Promise<string> {
+    return relayLines.forOwner(await this.#name(user), user);
+  }
+
+  /**
+   * For a worker older than revision 6, puts the label on worker posts in a conversation it read
+   * back the way that worker can match it. Such a worker finds its own last reply only by its label
+   * ("for <display name>", the name it looked up when it started) or by no label at all; with the
+   * new label it would take a whole thread, its own replies included, for "what others posted
+   * since". So its own posts lose the label (the name it cached may be out of date: its owner can
+   * rename themselves), and other owners' posts get "for <display name>", as relays before this one
+   * wrote it. Only posts the relay recorded as a worker's are changed (anyone's webhook can write a
+   * footer); what Slack shows stays as it is. `res` is the result about to go to the worker,
+   * changed in place.
+   */
+  async #labelForOldWorker(owner: string, channel: string, res: unknown): Promise<void> {
+    const conn = this.#conns.get(owner);
+    const messages = (res as { messages?: unknown } | null)?.messages;
+    if (!conn || conn.protocol >= REVISION.ownerIdLabel || !Array.isArray(messages)) return;
+    for (const m of messages as Array<{ ts?: unknown; blocks?: unknown }>) {
+      if (typeof m?.ts !== "string" || !Array.isArray(m.blocks)) continue;
+      const poster = this.#o.db.postOwner(channel, m.ts);
+      // The footer an older worker reads: the last element of the last context block.
+      const footer = (m.blocks as Array<{ type?: string; elements?: Array<{ text?: unknown }> }>)
+        .filter((b) => b?.type === "context")
+        .at(-1)
+        ?.elements?.at(-1);
+      const text = footer?.text;
+      if (!footer || !poster || typeof text !== "string") continue;
+      // The relay's label: "for <name> (<ID>)", or "for <ID>" when it had no name for them.
+      if (!(text.endsWith(` (${poster})`) || text === `for ${poster}` || text.endsWith(` · for ${poster}`))) continue;
+      if (poster === owner) {
+        footer.text = text.replace(/(?:^| · )for [^·]*$/, "");
+        continue;
+      }
+      await this.#name(poster);
+      const shown = this.#names.get(poster)?.shown ?? poster;
+      footer.text = text.replace(/(^|· )for [^·]*$/, (_m, lead: string) => `${lead}for ${shown}`);
     }
   }
 
   // ---- Slack events -----------------------------------------------------------------------------
+
+  /**
+   * Someone joined or left a conversation (Slack's member_joined_channel / member_left_channel
+   * events, or a join or leave message): forget its members and whether it's solo, so a second
+   * person's arrival stops untagged messages counting as requests at once.
+   */
+  onMembershipChange(channel: string): void {
+    this.#solo.delete(channel);
+    this.#members.delete(channel);
+  }
+
+  /**
+   * A person or another app posted (not an edit, and not this bot's own post): the last labelled
+   * post in that place is no longer right above the next upload, so the upload needs its own label.
+   * A reply also sent to the channel lands in both the thread and the channel. Workers' posts and
+   * uploads go through the relay and update #lastLabel themselves.
+   */
+  #forgetLabelAbove(m: SlackMessage): void {
+    // A post this relay made can echo back without the bot's user ID (with a custom name and
+    // icon); it's known by its recorded ts. One whose echo beats the record only adds a label.
+    const otherApp = !!m.bot_id && m.user !== this.#o.botUserId && NEW_POST_SUBTYPES.has(m.subtype) && !this.#o.db.postOwner(m.channel, m.ts);
+    if (!otherApp && !isFromPerson(m, this.#o.botUserId)) return;
+    const inThread = !!m.thread_ts && m.thread_ts !== m.ts;
+    this.#lastLabel.delete(`${m.channel}:${inThread ? m.thread_ts : ""}`);
+    if (m.subtype === "thread_broadcast") this.#lastLabel.delete(`${m.channel}:`);
+  }
 
   /**
    * Every message event from Slack comes through here. `eventId` is Slack's `event_id` from the
@@ -718,6 +1259,9 @@ export class Relay {
    */
   async onSlackMessage(event: Record<string, unknown>, eventId?: string): Promise<void> {
     if (!this.#events.first(eventId)) return this.#o.log("duplicate Slack event dropped", eventId);
+    // Slack apps made before the member_joined_channel subscription still get these.
+    if (MEMBERSHIP_SUBTYPES.has(String(event.subtype)) && typeof event.channel === "string") this.onMembershipChange(event.channel);
+    this.#forgetLabelAbove(pickMessage(event));
     // A tag added by editing counts as sent now, except where every message already reached
     // the bot when first sent (DMs and channels where the sender is the only human).
     const edited = mentionAddedByEdit(event, this.#o.botUserId);
@@ -733,9 +1277,22 @@ export class Relay {
     }
     const d = await decide(m, { botUserId: this.#o.botUserId, hasOpenBatch: (k) => this.#batcher.has(k), isSolo: (c) => this.#isSolo(c) });
     if (d.kind === "ignore") {
+      // Only someone set up gets a link prompt or a follow-up ask, and not from outside the workspace.
+      if (!this.#o.db.isAllowed(m.user!) || !this.#o.db.hasKey(m.user!) || (await this.#fromOutside(event, m))) return;
       // A pasted Jira link gets a private prompt instead of the follow-up ask, not both.
       if (await this.#linkPrompt(m)) return;
       return this.#maybeFollowUp(m);
+    }
+    // A channel shared with another organisation (or a sender from one): not passed on, said privately.
+    const outside = await this.#fromOutside(event, m);
+    if (outside) {
+      this.#o.log(securityLine("request_refused", { user: m.user ?? "", channel: m.channel, reason: outside }));
+      if (d.kind === "collect") {
+        // Said for what's really outside: the sender's team, or the channel (a DM never is).
+        const sender = outside === SENDER_OUTSIDE;
+        await this.#noticeOnce(m.user!, sender ? "external-sender" : "external", m, sender ? relayLines.externalSender(this.#o.adminId) : relayLines.external);
+      }
+      return;
     }
     // A tag settles it: untagged messages waiting to be asked about, or an open ask, are dropped.
     // The worker reads the whole thread anyway, so nothing the person wrote is lost.
@@ -856,9 +1413,10 @@ export class Relay {
     const channel = typeof a.channel === "string" && CONVERSATION.test(a.channel) ? a.channel : "";
     const thread = typeof a.thread_ts === "string" && TS.test(a.thread_ts) ? a.thread_ts : undefined;
     const requestId = typeof a.requestId === "string" && /^[\w.:-]{1,100}$/.test(a.requestId) ? a.requestId : "";
-    const label = defuseBroadcasts(redactText(typeof a.label === "string" ? a.label.replace(/\s+/g, " ").trim().slice(0, 140) : ""));
+    // Masked as a post's text is (tokens and keys too), then cut, so the cut can't leave half a token.
+    const label = defuseBroadcasts(redactText(maskSecrets(typeof a.label === "string" ? a.label.replace(/\s+/g, " ").trim() : ""))).slice(0, 140);
     if (!channel || !requestId || !label) throw new PolicyError("invalid_arguments");
-    if (!(await this.isMember(owner, channel))) throw new PolicyError("not_in_channel");
+    if (!(await this.isMember(owner, channel, false, owner))) throw new PolicyError("not_in_channel");
     const id = randomUUID();
     const res = await this.#o.slack.call("chat.postMessage", {
       channel,
@@ -870,7 +1428,15 @@ export class Relay {
     });
     if (!res?.ts) throw new PolicyError("post_failed");
     this.#o.db.recordPost(channel, res.ts, owner);
-    this.#secretAsks.set(id, { owner, requestId, label, channel, ts: res.ts, expiresAt: this.#o.now() + SECRET_TTL_MS });
+    this.#secretAsks.set(id, {
+      owner,
+      requestId,
+      label,
+      channel,
+      ts: res.ts,
+      expiresAt: this.#o.now() + SECRET_TTL_MS,
+      keyHash: this.#conns.get(owner)?.keyHash,
+    });
     return { ok: true, ts: res.ts };
   }
 
@@ -940,6 +1506,16 @@ export class Relay {
     if (ask.sending) return relayLines.secretBusy;
     const conn = this.#conns.get(ask.owner);
     if (!conn?.publicKey || !this.#stillValid(conn)) return relayLines.secretOffline;
+    // Another machine was paired with the owner since this was asked: it never asked, so it gets
+    // nothing. The ask is closed; the machine they use now asks again if it needs the value.
+    if (conn.keyHash !== ask.keyHash) {
+      this.#secretAsks.delete(submit.id);
+      const text = relayLines.secretLapsed(ask.label);
+      void this.#o.slack
+        .call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] })
+        .catch(() => {});
+      return relayLines.secretOtherMachine;
+    }
     const sealed = seal(conn.publicKey, submit.value, sealAad(ask.owner, ask.requestId));
     if (!this.#send(conn.ws, { type: "secret", id: submit.id, requestId: ask.requestId, label: ask.label, sealed })) return relayLines.secretOffline;
     ask.sending = setTimeout(() => void this.#onSecretAck(ask.owner, submit.id, false), SECRET_ACK_MS);
@@ -992,6 +1568,11 @@ export class Relay {
   async onWidgetClick(c: { actionId: string; value?: string; userId: string; triggerId?: string; channel?: string; ts?: string }): Promise<boolean> {
     const out = this.#kit.click(c);
     if (!out) return true; // a link button: Slack opened the page
+    // The relay's own buttons (pairing Confirm / Cancel) never go to a worker.
+    if (out.kind === "relay") {
+      await this.#onPairAnswer(out.action, out.ref, out.owner, c);
+      return true;
+    }
     if (out.kind === "form") {
       await this.#o.slack
         .call("views.open", { trigger_id: c.triggerId, view: out.view })
@@ -1174,7 +1755,10 @@ export class Relay {
   }
 
   #sendRequest(conn: Conn, held: Held): boolean {
+    // Opened first: the worker reads the conversation as soon as the request arrives.
+    if (!held.sends) this.#grantReads(conn.owner, held.req.messages);
     if (!this.#send(conn.ws, { type: "request", ...held.req })) return false;
+    held.sends = (held.sends ?? 0) + 1;
     conn.unacked.set(held.req.id, held);
     return true;
   }
@@ -1186,7 +1770,8 @@ export class Relay {
     this.#queue.delete(owner);
     const now = this.#o.now();
     for (const held of items) {
-      if (now - held.at > QUEUE_TTL_MS) void this.#notice(owner, held.req.messages.at(-1)!, relayLines.dropped);
+      // Waited too long, or sent too often without being acknowledged.
+      if (now - held.at > QUEUE_TTL_MS || (held.sends ?? 0) >= MAX_SENDS) void this.#notice(owner, held.req.messages.at(-1)!, relayLines.dropped);
       else if (!this.#sendRequest(conn, held)) this.#queue.set(owner, [...(this.#queue.get(owner) ?? []), held]);
     }
   }
@@ -1205,6 +1790,13 @@ export class Relay {
       if (this.#askFor.get(ask.key) === id) this.#askFor.delete(ask.key);
     }
     for (const [k, at] of this.#lastReply) if (now - at > FOLLOW_UP_WINDOW_MS) this.#lastReply.delete(k);
+    // Pairing confirmations lapse with their code; the buttons go, and the DM says so.
+    for (const [id, ask] of this.#pairAsks) {
+      if (ask.expiresAt >= now) continue;
+      this.#pairAsks.delete(id);
+      await this.#settlePairAsk(ask, relayLines.pairAskExpired);
+    }
+    for (const k of this.#codePeers.keys()) if (!this.#pairing.has(k) && !this.#o.db.liveCode(k)) this.#codePeers.delete(k);
     for (const [id, ask] of this.#secretAsks) {
       if (ask.expiresAt > now || ask.sending) continue;
       this.#secretAsks.delete(id);
@@ -1216,6 +1808,14 @@ export class Relay {
     // Post → thread entries only matter while a run may still update its posts. A hard cap keeps
     // the map small; losing an entry only means one status update doesn't extend the window.
     if (this.#postThread.size > 10_000) this.#postThread.clear();
+    for (const [owner, held] of this.#grants) {
+      const keep = held.filter((h) => now - h.at < READ_GRANT_MAX_MS);
+      if (keep.length) this.#grants.set(owner, keep);
+      else this.#grants.delete(owner);
+    }
+    for (const [channel, hit] of this.#external) if (now - hit.at >= EXTERNAL_TTL_MS) this.#external.delete(channel);
+    this.#budget.sweep();
+    await this.#edits.flush();
     await this.#holdOfflineRuns(now);
     // The queue is changed before any notice is sent: a request queued while a notice is on its way
     // must not be overwritten by this pass's older copy of the queue.
@@ -1240,7 +1840,9 @@ export class Relay {
       this.#o.db.markHeld(r.owner, r.id);
       if (this.#conns.has(r.owner) || this.#o.db.postOwner(r.channel, r.statusTs) !== r.owner) continue;
       try {
-        const label = ownDm(r.channel) ? "" : `for ${await this.#name(r.owner)}`;
+        const label = ownDm(r.channel) ? "" : await this.#label(r.owner);
+        // An edit still waiting would put the old line back over "on hold".
+        this.#edits.drop(`${r.channel}:${r.statusTs}`);
         await this.#o.slack.call("chat.update", { channel: r.channel, ts: r.statusTs, text: relayLines.onHold, blocks: withFooter(relayLines.onHold, label) });
         // Its Stop and Open in T3 buttons went with the edit.
         this.#kit.shown(`${r.channel}:${r.statusTs}`, []);
@@ -1249,6 +1851,19 @@ export class Relay {
         this.#o.log(`couldn't put ${r.owner}'s run ${r.id} on hold`, slackErrorCode(err) ?? err);
       }
     }
+  }
+
+  /** A DM from the bot to the person. Never throws: a failed DM mustn't stop what sent it. */
+  async #dm(user: string, text: string, channel = user): Promise<void> {
+    await this.#o.slack.call("chat.postMessage", { channel, text }).catch((err) => this.#o.log("DM failed", slackErrorCode(err) ?? err));
+  }
+
+  /** A DM sent at most once a day per person and `kind` (e.g. why their worker was disconnected). */
+  async #dmOnce(user: string, kind: string, text: string): Promise<void> {
+    const key = `${user}:${kind}:${new Date(this.#o.now()).toISOString().slice(0, 10)}`;
+    if (this.#noticed.has(key)) return;
+    this.#noticed.add(key);
+    await this.#dm(user, text);
   }
 
   async #noticeOnce(user: string, kind: string, where: SlackMessage, text: string): Promise<void> {
@@ -1272,49 +1887,151 @@ export class Relay {
     await this.#o.slack.call("chat.postMessage", { channel: m.channel, text }).catch((err) => this.#o.log("reply failed", slackErrorCode(err) ?? err));
   }
 
+  /**
+   * `pair NNNN-NNNN` in a DM. Nothing is paired yet: the reply says which machine asked (its
+   * address, version, and when the code was made) with Confirm and Cancel buttons only this person
+   * can use. That stops a code someone else talked them into sending from pairing a stranger's
+   * machine as them without a look.
+   */
   async #pair(m: SlackMessage, code: string): Promise<void> {
     const user = m.user!;
     if (!this.#o.db.isAllowed(user)) {
       this.#o.log(securityLine("pair_refused", { user, reason: "not allowed" }));
       return this.#reply(m, relayLines.notAllowed(this.#o.adminId));
     }
-    const r = this.#o.db.redeem(code, user);
-    if (!r.ok) {
-      this.#o.log(securityLine("pair_refused", { user, reason: `${r.reason} code` }));
+    const c = this.#o.db.peekCode(code);
+    if (!c.ok) {
+      this.#o.log(securityLine("pair_refused", { user, reason: `${c.reason} code` }));
       return this.#reply(m, relayLines.badCode);
     }
-    // Pairing again replaces the old key: close the old machine's connection.
-    const old = this.#conns.get(user);
-    const replaced = !!old && old.keyHash !== r.keyHash;
-    if (replaced) {
-      old!.closeWhy = "a different machine was paired";
-      old!.ws.close(CLOSE.revoked, "paired a different machine");
-    }
-    this.#o.db.audit("pair", user, user, replaced ? "replaced the machine paired before" : undefined);
-    const ws = this.#pairing.get(r.keyHash);
-    this.#pairing.delete(r.keyHash);
-    this.#o.log(`paired ${user}`);
-    await this.#reply(m, relayLines.paired);
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      this.#pairingDone.get(ws)?.();
-      await this.#connectOwner(ws, r.keyHash, user, this.#pairingPeer.get(ws));
+    const peer = this.#codePeers.get(c.keyHash);
+    const ip = peer?.ip ?? "unknown";
+    const id = randomUUID();
+    const ask: PairAsk = { user, code, keyHash: c.keyHash, expiresAt: c.expiresAt, channel: m.channel };
+    this.#pairAsks.set(id, ask);
+    const text = relayLines.pairAsk(code, { ip, version: peer?.version, madeAt: c.createdAt }, this.#o.adminId);
+    const buttons = this.#kit.relayButtons(user, [
+      { action: "pair_confirm", label: relayLines.pairConfirm, ref: id, style: "primary" },
+      { action: "pair_cancel", label: relayLines.pairCancel, ref: id },
+    ]);
+    this.#o.log(securityLine("pair_asked", { user, ip }));
+    try {
+      const res = await this.#o.slack.call("chat.postMessage", {
+        channel: m.channel,
+        text,
+        blocks: [{ type: "section", text: { type: "mrkdwn", text } }, ...buttons],
+      });
+      ask.ts = res?.ts;
+      if (ask.ts) this.#kit.shown(`${m.channel}:${ask.ts}`, buttons);
+    } catch (err) {
+      // Never shown, so nobody can answer it.
+      this.#pairAsks.delete(id);
+      this.#o.log("pairing confirmation failed", slackErrorCode(err) ?? err);
     }
   }
 
-  /** A worker came with a good invite: it's paired as the person invited (see `invite`). */
-  async #pairedByInvite(ws: WebSocket, keyHash: string, user: string, peer: PeerInfo): Promise<void> {
-    const old = this.#conns.get(user);
-    const replaced = !!old && old.keyHash !== keyHash;
-    if (replaced) {
-      old!.closeWhy = "a different machine was paired";
-      old!.ws.close(CLOSE.revoked, "paired a different machine");
+  /** Confirm or Cancel on a pairing confirmation. The kit has checked the click is its owner's. */
+  async #onPairAnswer(action: RelayAction, id: string, user: string, c: { userId: string; channel?: string; triggerId?: string }): Promise<void> {
+    const ask = this.#pairAsks.get(id);
+    if (!ask || ask.user !== user) return this.#widgetNotice(c.userId, c.channel, c.triggerId, relayLines.pairAskExpired);
+    // Taken before anything is awaited, so a double click can't act twice. Any other confirmation
+    // of theirs for the same code (the code DMed twice) goes with it: only one answer counts, so a
+    // Cancel on the other can't say "not paired" about a machine this Confirm just paired. Someone
+    // else's confirmation for the code (they DMed it too) is theirs to answer: see `others`.
+    this.#pairAsks.delete(id);
+    const all = [ask];
+    for (const [other, a] of this.#pairAsks)
+      if (a.code === ask.code && a.user === user) {
+        this.#pairAsks.delete(other);
+        all.push(a);
+      }
+    /** Removes other people's open confirmations for this code, to settle them too. */
+    const others = () => {
+      const found: PairAsk[] = [];
+      for (const [other, a] of this.#pairAsks)
+        if (a.code === ask.code) {
+          this.#pairAsks.delete(other);
+          found.push(a);
+        }
+      return found;
+    };
+    const settle = async (text: string, also: PairAsk[] = []) => void (await Promise.all([...all, ...also].map((a) => this.#settlePairAsk(a, text))));
+    if (ask.expiresAt < this.#o.now()) return settle(relayLines.pairAskExpired, others());
+    const peer = this.#codePeers.get(ask.keyHash);
+    const ip = peer?.ip ?? "unknown";
+    if (action === "pair_cancel") {
+      this.#o.log(securityLine("pair_cancelled", { user, ip }));
+      // Someone else also has this code open: their answer still counts, so the code and the machine
+      // waiting on it stay as they are. Only this person's confirmation goes.
+      if ([...this.#pairAsks.values()].some((a) => a.code === ask.code)) return settle(relayLines.pairAskCancelled(this.#o.adminId));
+      this.#o.db.dropCode(ask.code);
+      // The machine that asked stops waiting on that code; if it tries again, it gets a new one.
+      this.#pairing.get(ask.keyHash)?.close(CLOSE.unpaired, "pairing cancelled");
+      return settle(relayLines.pairAskCancelled(this.#o.adminId));
     }
-    this.#o.db.audit("pair", user, user, `by invite${replaced ? "; replaced the machine paired before" : ""}`);
-    this.#o.log(`paired ${user} by invite`);
+    // Checked again: the admin may have revoked them since they sent the code.
+    if (!this.#o.db.isAllowed(user)) {
+      this.#o.log(securityLine("pair_refused", { user, reason: "not allowed" }));
+      return settle(relayLines.notAllowed(this.#o.adminId));
+    }
+    const r = this.#o.db.redeem(ask.code, user, ask.keyHash);
+    if (!r.ok) {
+      this.#o.log(securityLine("pair_refused", { user, reason: `${r.reason} code` }));
+      return settle(relayLines.badCode, others());
+    }
+    // The pairing socket is taken now, before anything is awaited: if the machine reconnects while
+    // Slack is slow, that new connection is the live one, and this socket mustn't replace it later.
+    const ws = this.#pairing.get(r.keyHash);
+    this.#pairing.delete(r.keyHash);
+    if (ws && ws.readyState === WebSocket.OPEN) this.#pairingDone.get(ws)?.();
+    const lost = others();
+    await settle(relayLines.pairAskConfirmed);
+    // Anyone else who DMed this code: it's used, and the machine isn't theirs now.
+    await Promise.all(lost.map((a) => this.#settlePairAsk(a, relayLines.pairAskTakenByOther(this.#o.adminId))));
+    await this.#paired(user, r.keyHash, { via: "code", actor: user, replaced: r.replaced, peer, ws, channel: ask.channel });
+  }
+
+  /** Replaces a pairing confirmation's text and removes its buttons. */
+  async #settlePairAsk(ask: PairAsk, text: string): Promise<void> {
+    if (!ask.ts) return;
+    this.#kit.shown(`${ask.channel}:${ask.ts}`, []);
     await this.#o.slack
-      .call("chat.postMessage", { channel: user, text: relayLines.paired })
-      .catch((err) => this.#o.log("reply failed", slackErrorCode(err) ?? err));
-    await this.#connectOwner(ws, keyHash, user, peer);
+      .call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] })
+      .catch((err) => this.#o.log("couldn't update the pairing confirmation", slackErrorCode(err) ?? err));
+  }
+
+  /**
+   * A key was just paired to `user`, by a confirmed code or an invite. Closes the machine it
+   * replaced (if that one is online), audits it with who did it and from where, tells the person
+   * when it replaced a machine paired before (online or not), and connects the new worker.
+   * `actor`: the person for a code, the invite's issuer for an invite. `channel`: where "Paired" goes.
+   */
+  async #paired(
+    user: string,
+    keyHash: string,
+    o: { via: "code" | "invite"; actor: string; replaced: boolean; peer?: PeerInfo; ws?: WebSocket; channel: string },
+  ): Promise<void> {
+    const ip = o.peer?.ip ?? "unknown";
+    this.#codePeers.delete(keyHash);
+    const old = this.#conns.get(user);
+    if (old && old.keyHash !== keyHash) {
+      old.closeWhy = "a different machine was paired";
+      old.ws.close(CLOSE.revoked, "paired a different machine");
+    }
+    const detail = [`by ${o.via}`, `from ${ip}`, ...(o.replaced ? ["replaced the machine paired before"] : [])].join("; ");
+    this.#o.db.audit("pair", user, o.actor, detail);
+    this.#o.log(`paired ${user} by ${o.via}`);
+    // Every time, not once a day: each one is a different machine taking over this person's account.
+    if (o.replaced) await this.#dm(user, relayLines.machineReplaced({ ip, version: o.peer?.version, at: this.#o.now(), via: o.via }, this.#o.adminId));
+    await this.#dm(user, relayLines.paired, o.channel);
+    // Not when the same machine has connected again since (a new socket for the same key): that one
+    // is live, and this socket, maybe dead on the worker's side, mustn't replace it.
+    const live = this.#conns.get(user);
+    if (live && live.keyHash === keyHash && live.ws !== o.ws && live.ws.readyState === WebSocket.OPEN) {
+      o.ws?.close(1000, "connected again");
+      return;
+    }
+    if (o.ws && o.ws.readyState === WebSocket.OPEN) await this.#connectOwner(o.ws, keyHash, user, o.peer);
   }
 
   /**
@@ -1324,14 +2041,14 @@ export class Relay {
    */
   async invite(user: string, actor: string): Promise<boolean> {
     this.#o.db.allow(user, actor);
-    const { token } = this.#o.db.createInvite(user);
+    const { token } = this.#o.db.createInvite(user, actor);
     this.#o.db.audit("invite", user, actor);
     const text = relayLines.invite({
       token,
       scriptBase: this.#o.invite.scriptBase,
       relayUrl: this.#o.invite.relayUrl,
       skills: this.#o.invite.skills,
-      days: Math.round(INVITE_TTL_MS / 86_400_000),
+      hours: Math.round(INVITE_TTL_MS / 3_600_000),
     });
     try {
       await this.#o.slack.call("chat.postMessage", { channel: user, text });
@@ -1345,6 +2062,7 @@ export class Relay {
   async #unpair(m: SlackMessage): Promise<void> {
     const user = m.user!;
     const had = this.#o.db.unpair(user);
+    this.#edits.dropOwner(user);
     if (had) this.#o.db.audit("unpair", user, user);
     const conn = this.#conns.get(user);
     if (conn) {
@@ -1388,9 +2106,21 @@ export class Relay {
     }
   }
 
+  /**
+   * Counts a file call for the owner and charges it to their budget, as callFor does for the rest.
+   * Over budget: answers 429 `ratelimited` (try again in a second) and returns false.
+   */
+  #charge(owner: string, method: string, res: ServerResponse): boolean {
+    this.#quota.calledFor(owner);
+    if (this.#budget.take(owner, method)) return true;
+    res.writeHead(429, { "Retry-After": "1" }).end("ratelimited");
+    return false;
+  }
+
   /** GET /files/:id — a file shared in a conversation the owner is a member of. */
   async #download(owner: string, id: string, res: ServerResponse): Promise<void> {
     if (!/^F[A-Z0-9]{6,}$/.test(id)) return void res.writeHead(400).end("bad file id");
+    if (!this.#charge(owner, "files.info", res)) return;
     const info = await this.#o.slack.call("files.info", { file: id }).catch(() => null);
     const f = info?.file as Record<string, any> | undefined;
     if (!f) return void res.writeHead(404).end("not found");
@@ -1403,8 +2133,16 @@ export class Relay {
       ...Object.keys(shares.private ?? {}),
     ]);
     let allowed = false;
+    let limited = false;
     // A conversation whose members can't be read doesn't count; another one the file is in may.
-    for (const c of where) if ((allowed = await this.isMember(owner, c).catch(() => false))) break;
+    // Out of lookups (or Slack's reads paused) and in none known: try again shortly, not "not yours".
+    const member = (c: string) =>
+      this.isMember(owner, c, false, owner).catch((err) => {
+        limited ||= slackErrorCode(err) === "ratelimited";
+        return false;
+      });
+    for (const c of where) if ((allowed = await member(c))) break;
+    if (!allowed && limited) return void res.writeHead(429, { "Retry-After": "1" }).end("ratelimited");
     if (!allowed) return void res.writeHead(403).end("not shared with you");
     if ((f.size ?? 0) > MAX_FILE) return void res.writeHead(413).end("too large");
     const src = String(f.url_private_download ?? f.url_private ?? "");
@@ -1419,8 +2157,11 @@ export class Relay {
     const up = await this.#o.slack.fetchFile(src);
     const type = up.headers.get("content-type") ?? "application/octet-stream";
     if (!up.ok || type.startsWith("text/html")) return void res.writeHead(502).end("couldn't fetch the file");
-    const body = Buffer.from(await up.arrayBuffer());
-    if (body.length > MAX_FILE) return void res.writeHead(413).end("too large");
+    const raw = Buffer.from(await up.arrayBuffer());
+    if (raw.length > MAX_FILE) return void res.writeHead(413).end("too large");
+    // A snippet or text file is masked like message text; images, PDFs and other binary files aren't.
+    const text = isTextFile({ name: f.name, mode: f.mode, mimetype: f.mimetype || type });
+    const body = text ? redactFileBody(raw) : raw;
     res.writeHead(200, { "Content-Type": type, "Content-Length": body.length }).end(body);
   }
 
@@ -1429,7 +2170,14 @@ export class Relay {
     const channel = url.searchParams.get("channel") ?? "";
     const threadTs = url.searchParams.get("thread_ts") || undefined;
     if (!CONVERSATION.test(channel) || (threadTs && !TS.test(threadTs))) return void res.writeHead(400).end("bad channel or thread");
-    if (!(await this.isMember(owner, channel))) return void res.writeHead(403).end("not_in_channel");
+    if (!this.#charge(owner, "files.uploadV2", res)) return;
+    // Out of lookups (or Slack's reads paused): try again shortly, as for an upload over budget.
+    const member = await this.isMember(owner, channel, false, owner).catch((err) => {
+      if (slackErrorCode(err) === "ratelimited") return "ratelimited" as const;
+      throw err;
+    });
+    if (member === "ratelimited") return void res.writeHead(429, { "Retry-After": "1" }).end("ratelimited");
+    if (!member) return void res.writeHead(403).end("not_in_channel");
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
@@ -1437,20 +2185,34 @@ export class Relay {
       if (size > MAX_FILE) return void res.writeHead(413).end("too large");
       chunks.push(chunk as Buffer);
     }
-    const filename = (url.searchParams.get("filename") ?? "file").replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "file";
-    const title = (url.searchParams.get("title") ?? filename).slice(0, 200);
+    // Personal details are masked on the way out, as in chat.postMessage: in the file's name and
+    // title always, and in its contents when they're text (see redactUploadBody), whatever the
+    // file is called: the name is the worker's choice, so it can't decide whether masking runs.
+    // Masked before anything is cut or cleaned up: cleaning turns an "@" into "_" and would hide an
+    // address, and cutting could leave half of one.
+    const asked = url.searchParams.get("filename") ?? "file";
+    const filename =
+      redactFileName(maskSecrets(asked))
+        .replace(/[^\w.\- [\]]+/g, "_")
+        .slice(0, 120) || "file";
+    const title = defuseBroadcasts(redactText(maskSecrets(url.searchParams.get("title") ?? filename))).slice(0, 200);
+    const file = redactUploadBody(Buffer.concat(chunks));
     // Files carry the owner's name too, unless the message right above them already does: the
-    // owner's own labelled reply, posted moments ago in this thread with nobody else's in between.
-    const last = this.#lastLabel.get(`${channel}:${threadTs ?? ""}`);
+    // owner's own labelled reply or file, posted moments ago in this thread with nobody's message
+    // in between (a person's message clears it: see #forgetLabelAbove).
+    const place = `${channel}:${threadTs ?? ""}`;
+    const last = this.#lastLabel.get(place);
     const covered = ownDm(channel) || (last?.owner === owner && this.#o.now() - last.at < LABEL_COVERS_MS);
     await this.#o.slack.upload({
       channel_id: channel,
       thread_ts: threadTs,
-      file: Buffer.concat(chunks),
+      file,
       filename,
       title,
-      ...(covered ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }),
+      ...(covered ? {} : { initial_comment: `_${await this.#label(owner)}_` }),
     });
+    // A labelled file is now the labelled post right above the next one.
+    if (!covered) this.#lastLabel.set(place, { owner, at: this.#o.now() });
     res.writeHead(200).end("ok");
   }
 }

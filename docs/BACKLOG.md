@@ -13,8 +13,6 @@ any of them would be re-implemented, not ported, because of its licence.
 - **Daily digest.** Jira and GitHub should share one summary, not have one each (see `JIRA.md`,
   "Not in this version").
 - **Soft limits.** Not specified yet; Switch has them.
-- **Masking text files** that come in as attachments, not only message text.
-- **Pairing confirmation.** Not specified yet; Switch has it.
 - **T3 approvals and interrupt** from Slack. These are blocked until the `t3` CLI supports them.
 
 From v0.30.0 (Jira on every `jira` CLI profile):
@@ -34,10 +32,54 @@ From the install work (v0.37.0), on the back burner:
   `scripts/install.mjs`, and `DEFAULT_SCRIPT_BASE` for invites). That arguably breaks the "no
   owner-specific names" rule. Kept for now. One way out: a placeholder default, with invites
   always carrying `--relay` (set `RELAY_PUBLIC_URL`).
-- **Automatic updates** (of the app; the team skills update themselves daily since v0.43.0,
-  `src/worker/skills-update.ts`). Releases exist now (`v0.36.0` on). What's missing is an updater the
-  restart doesn't kill: on Linux `systemctl restart` ends every process in the worker's cgroup, so
+- **Automatic updates** (of the app; for the team skills, the worker DMs the owner about a new
+  release daily and installs it when they press Install update, `src/worker/skills-update.ts`).
+  Releases exist now (`v0.36.0` on). What's missing is an updater the restart doesn't kill: on Linux `systemctl restart` ends every process in the worker's cgroup, so
   it needs its own unit (`systemd-run --user`), and an equivalent on macOS and Windows.
+
+From the rollout hardening (v0.45.0), left out on purpose or not checked live:
+
+- **Requests the relay signs.** The worker now pins its owner and refuses odd file and private-value
+  ids, but a relay could still forge a request for the real owner. Also open: widget actions with no
+  owner check on the worker, a `RELAY_URL` that must be TLS, and checking the worker's public key.
+- **Pairing leftovers.** A live code isn't dropped when the same key pairs by invite; Allow on the
+  admin page invites someone already paired; `relay invite` prints the token; `#pairAttempts` is
+  never pruned; the pairing rate limit and the IP shown come from `CF-Connecting-IP`, trusted from
+  any caller (only non-addresses are rejected); unacknowledged requests go to the machine that
+  replaced the old one; a revoke while the worker is offline sends no DM.
+- **Worker IP addresses** are now kept in audit rows, security log lines and DMs (PRIVACY.md). This
+  is a new personal detail and needs the owner's sign-off.
+- **Masking gaps:** a forwarded message's `author_subname`, `attachments[].footer`, `mailto:`/`tel:`
+  values under `url`, lowercase PAN, binary files, text that isn't UTF-8, files the worker attaches
+  to Jira, and the phone formats RELAY.md lists as not covered. The prompt's PII note and the skills
+  don't yet say text files are masked.
+- **Skills supply chain:** releases have no checksum or signature, upstream skills aren't pinned
+  before team skills 2.3.0, releases have no CI gate, `install.sh` is served from `main`, npm installs run without a lockfile,
+  and the installer doesn't confirm a `RELAY_SKILLS` repo. An Install update button from before a
+  relay restart says it has expired, and no second DM comes for that version (the DM names the
+  install command for that case).
+- **Skill text to match the prompts** (agent-skills repo): `slack-reply` 1.4.0 and
+  `jira-build-support` / `jira-test-support` 1.2.0 cover the requester's lines and other people's
+  words as data, in team skills 2.3.0 (to be tagged once the agent-skills branch merges), which
+  also pins the upstream skills (`frontend-design`, `sentry-cli`) to commit SHAs. Still to
+  do: `github-pr-support` should say never to run a PR's code during an automatic review.
+- **Jira with teammates:** the footer filter still hides teammates' worker comments from Slack, the
+  shared label only triggers for whoever added it first, the reporter is read at poll time, and
+  files the agent attaches get no content check.
+- **GitHub automatic reviews:** no fork check, installation tokens aren't narrowed to the repo, and
+  two workers can each review a PR when a team auto-assigns reviewers.
+- **Not checked against live Slack or GitHub:** `num_connections` in Socket Mode's hello (a dead
+  socket may raise a false "second relay" alert), `user_team` and the shared-channel flags, Slack's
+  method tiers on the quota page, whether this bot's posts carry its `user`, the GraphQL fields
+  and `user-review-requested:@me` behind automatic reviews, how Windows' Task Scheduler treats
+  exit code 3, and whether a worker's answer to the relay's close (which decides the "another machine
+  connected with your key" DM) gets through the Cloudflare tunnel.
+- **Not run:** the runbooks for moving the relay and for the release layout.
+- **Budgets are per person:** each person's Tier 3 refill is under Slack's limit, but several busy
+  workers together can still go over it for the whole app.
+- **Admin page:** the session cookie isn't scoped to the port, assets are read per request, and the
+  recent log isn't masked.
+- **Standalone mode** has no tests for the solo re-check and member events.
 
 ## Known gaps (low severity)
 
@@ -68,6 +110,16 @@ can't post in any more (left or archived). The card, pings and automatic fixes s
 **GitHub own-PR enrolment** (#46). If the worker stops during the hand-over of a `/cook` on your
 own PR, the PR isn't enrolled for watching. The fix is to enrol before the origin is saved, but that
 changes when every own-PR `/cook` enrols.
+
+**Relay read window and budget**:
+
+- Channels shared with another organisation are refused for requests and reads, not for posts or
+  files: a worker can still post, react, upload, or download a file shared there, in one its owner
+  is in.
+- The "another Slack team" check compares the sender's team with the relay's own, so on Enterprise
+  Grid it may refuse colleagues from a sibling workspace (`RELAY_ALLOW_EXTERNAL=on` lifts it).
+- Budgets and read grants live in memory: a relay restart fills buckets and forgets grants, so a worker
+  picking up a request across the restart gets an "unavailable" transcript for it.
 
 **Long replies split across messages** (#46):
 

@@ -30,9 +30,20 @@ export const WIDGET_ACTIONS = [
   "run_stop",
   // A failure message's Retry (src/runs/supervisor.ts): the same as replying `retry`, for that turn only.
   "run_retry",
+  // A new team skills release's Install update (src/worker/skills-update.ts; protocol revision 5,
+  // see REVISION.skillsButton). Ref `skills:<version>`: only that version is installed.
+  "skills_install",
   "dismiss",
 ] as const;
 export type WidgetAction = (typeof WIDGET_ACTIONS)[number];
+
+/**
+ * Buttons only the relay itself shows (the pairing Confirm / Cancel). Not in WIDGET_ACTIONS, so a
+ * worker can't put one on its messages, and a click never reaches a worker: the relay handles it.
+ */
+export const RELAY_ACTIONS = ["pair_confirm", "pair_cancel"] as const;
+export type RelayAction = (typeof RELAY_ACTIONS)[number];
+const isRelayAction = (a: string): a is RelayAction => (RELAY_ACTIONS as readonly string[]).includes(a);
 
 /** A form a button opens. Values come back keyed by field id. */
 export interface WidgetForm {
@@ -104,6 +115,8 @@ export interface WidgetEvent {
 /** What the kit wants done after a click. */
 export type ClickOutcome =
   | { kind: "deliver"; owner: string; event: WidgetEvent }
+  /** One of the relay's own buttons, clicked by its owner: the relay acts on it itself. */
+  | { kind: "relay"; owner: string; action: RelayAction; ref: string }
   | { kind: "form"; view: Record<string, unknown> }
   | { kind: "notice"; text: string };
 
@@ -144,7 +157,7 @@ const plain = (text: string, n: number) => ({ type: "plain_text", text: cut(text
 
 interface Token {
   owner: string;
-  action: WidgetAction;
+  action: WidgetAction | RelayAction;
   ref: string;
   form?: WidgetForm;
   /** Menu option values, so a forged value can't be sent. */
@@ -156,7 +169,7 @@ interface Token {
 
 /**
  * Checks a widget a worker sent (anything it sends is untrusted) and returns it cleaned, or throws.
- * `mask` runs over every piece of text shown, as the relay masks message text.
+ * `mask` runs over every piece of text shown, and every link's URL, as the relay masks message text.
  */
 export function cleanWidget(raw: unknown, mask: (s: string) => string = (s) => s): Widget {
   if (!raw || typeof raw !== "object") throw new Error("invalid widget");
@@ -225,7 +238,9 @@ export function cleanWidget(raw: unknown, mask: (s: string) => string = (s) => s
     .slice(0, 5)
     .map((l) => {
       const o = (l ?? {}) as Record<string, unknown>;
-      const url = typeof o.url === "string" && URL_OK.test(o.url) && o.url.length <= LIMITS.url ? o.url : null;
+      // Masked like message text (an address or token in a query string goes too), then checked.
+      const masked = typeof o.url === "string" ? mask(o.url) : "";
+      const url = URL_OK.test(masked) && masked.length <= LIMITS.url ? masked : null;
       return url ? { label: text(o.label, LIMITS.buttonText) ?? "Open", url } : null;
     })
     .filter((l): l is WidgetLink => !!l);
@@ -360,6 +375,21 @@ export class WidgetKit {
   }
 
   /**
+   * An actions block of the relay's own buttons (RELAY_ACTIONS), usable only by `owner`. Same
+   * tokens and routing as a worker's buttons; a click comes back from `click` as `kind: "relay"`.
+   */
+  relayButtons(owner: string, buttons: Array<{ action: RelayAction; label: string; ref: string; style?: "primary" | "danger" }>): unknown[] {
+    const elements = buttons.map((b, n) => ({
+      type: "button",
+      action_id: `w:button:${n}`,
+      text: plain(b.label, LIMITS.buttonText),
+      value: this.#token({ owner, action: b.action, ref: b.ref }),
+      ...(b.style ? { style: b.style } : {}),
+    }));
+    return elements.length ? [{ type: "actions", elements }] : [];
+  }
+
+  /**
    * A click on a widget button or menu. `value` is the element's value (a button's token, or a menu
    * option's `token|index`); link buttons have none and need nothing done.
    */
@@ -369,14 +399,16 @@ export class WidgetKit {
     const t = this.#live(id!);
     if (typeof t === "string") return { kind: "notice", text: t };
     if (t.owner !== c.userId) return { kind: "notice", text: WIDGET_NOT_YOURS };
+    const action = t.action;
+    if (isRelayAction(action)) return { kind: "relay", owner: t.owner, action, ref: t.ref };
     const where = { ...(c.channel ? { channel: c.channel } : {}), ...(c.ts ? { ts: c.ts } : {}) };
     if (t.values) {
       const value = t.values[Number(index)];
       if (value === undefined) return { kind: "notice", text: WIDGET_EXPIRED };
-      return { kind: "deliver", owner: t.owner, event: { action: t.action, ref: t.ref, value, ...where } };
+      return { kind: "deliver", owner: t.owner, event: { action, ref: t.ref, value, ...where } };
     }
     if (t.form) return { kind: "form", view: this.#formView(id!, t.form, where) };
-    return { kind: "deliver", owner: t.owner, event: { action: t.action, ref: t.ref, ...where } };
+    return { kind: "deliver", owner: t.owner, event: { action, ref: t.ref, ...where } };
   }
 
   /** A widget form was submitted. Returns the event to deliver, or field errors to show. */
@@ -395,7 +427,9 @@ export class WidgetKit {
     // Errors show on a field of the form that was open.
     const first = Object.keys(s.state)[0] ?? "f0";
     if (typeof t === "string") return { kind: "errors", errors: { [first]: t } };
-    if (t.owner !== s.userId || !t.form) return { kind: "errors", errors: { [first]: WIDGET_NOT_YOURS } };
+    const action = t.action;
+    // The relay's own buttons never open a form.
+    if (t.owner !== s.userId || !t.form || isRelayAction(action)) return { kind: "errors", errors: { [first]: WIDGET_NOT_YOURS } };
     const values: Record<string, string> = {};
     for (const f of t.form.fields) {
       const cell = s.state[f.id]?.v;
@@ -407,7 +441,7 @@ export class WidgetKit {
     return {
       kind: "deliver",
       owner: t.owner,
-      event: { action: t.action, ref: t.ref, values, ...(meta.channel ? { channel: meta.channel } : {}), ...(meta.ts ? { ts: meta.ts } : {}) },
+      event: { action, ref: t.ref, values, ...(meta.channel ? { channel: meta.channel } : {}), ...(meta.ts ? { ts: meta.ts } : {}) },
     };
   }
 

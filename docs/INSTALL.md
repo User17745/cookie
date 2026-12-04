@@ -15,7 +15,7 @@ Setting Cookie up for yourself, with no team relay to join? See
    `pnpm relay invite <your member ID>`), and the bot DMs you an invite. It holds the install
    command for your OS with a one-use token, so the install pairs you by itself: there's no code
    to DM. Run it as it is, and don't share it: anyone who runs it gets paired as you. It expires
-   after 7 days; ask again for a new one.
+   after 24 hours, and pairing by code or unpairing cancels it; ask again for a new one.
 
    Without an invite, the admin can still allow you with `pnpm relay allow <your member ID>`
    (Slack: your profile, then "⋮", then "Copy member ID"), and you pair with a code (see Pairing).
@@ -90,13 +90,24 @@ says so). `--skills <owner/repo>` installs another repo's latest release instead
 way (e.g. your team's fork of skill-issue); invites carry it when the relay sets `RELAY_SKILLS`.
 `--no-skills` skips the step.
 
-The worker then keeps them current: once a day (and each time it starts) it looks for a newer
-release of the same repo and, when there is one, installs it the same way, with no questions, and
-DMs you which version went in. Agent threads already open keep the old copy of a skill; new ones get
-the update. A skill the installer put in is replaced as it is, so a change you made to one by hand is
-lost; your own skills (same name, installed by you) stay as they are. It only runs where the
-installer installed the skills (not after `--no-skills`), and `SKILLS_AUTO_UPDATE=off` in
-`~/.cookiebot/.env` turns it off.
+The worker then tells you about new versions, but installs nothing by itself: once a day (and each
+time it starts) it looks for a newer release of the same repo and, when there is one, DMs you once
+for that version, with the repo, a link to its release notes and an **Install update** button.
+Pressing it installs exactly that version (never a later one you haven't seen), the same way the
+installer does, and says in the DM's thread how it went. Until your relay is updated (it needs
+protocol revision 5), and with a standalone worker, the DM has no button and names the command to run
+instead: the installer again (`node ~/.cookiebot/app/scripts/install.mjs`; the DM gives the full path),
+which installs the latest release, keeps your settings and restarts the worker. If `node` isn't
+found, use the installer's own Node as in [doctor](#somethings-not-working-doctor). After a relay
+restart, the button on an older DM says it has expired; the DM with the button names that command
+too, so run it then.
+
+Agent threads already open keep the old copy of a skill; new ones get the update. A skill the
+installer put in is replaced as it is, so a change you made to one by hand is lost; your own skills
+(same name, installed by you) stay as they are. The check only runs where the installer installed the
+skills (not after `--no-skills`), and `SKILLS_AUTO_UPDATE=off` in `~/.cookiebot/.env` turns it off.
+Any other value, including the `on` of older versions (which installed updates unattended), now means
+the DM and button.
 
 ## Your own relay
 
@@ -114,7 +125,7 @@ $env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745
 
 **The Slack app.** The installer shows these steps when the relay has no tokens yet:
 
-1. [Create the app](https://api.slack.com/apps?new_app=1&manifest_yaml=display_information%3A%0A%20%20name%3A%20Cookie%0A%20%20description%3A%20Passes%20each%20teammate's%20requests%20to%20their%20own%20coding%20agent%20and%20posts%20back%20its%20answer%2C%20PRs%2C%20screenshots%20and%20walkthroughs.%0A%20%20background_color%3A%20%22%238b5a2b%22%0Afeatures%3A%0A%20%20app_home%3A%0A%20%20%20%20home_tab_enabled%3A%20true%0A%20%20%20%20messages_tab_enabled%3A%20true%0A%20%20%20%20messages_tab_read_only_enabled%3A%20false%0A%20%20bot_user%3A%0A%20%20%20%20display_name%3A%20cook%0A%20%20%20%20always_online%3A%20true%0Aoauth_config%3A%0A%20%20scopes%3A%0A%20%20%20%20bot%3A%0A%20%20%20%20%20%20-%20chat%3Awrite%0A%20%20%20%20%20%20-%20chat%3Awrite.customize%0A%20%20%20%20%20%20-%20reactions%3Awrite%0A%20%20%20%20%20%20-%20files%3Awrite%0A%20%20%20%20%20%20-%20files%3Aread%0A%20%20%20%20%20%20-%20users%3Aread%0A%20%20%20%20%20%20-%20channels%3Aread%0A%20%20%20%20%20%20-%20groups%3Aread%0A%20%20%20%20%20%20-%20im%3Aread%0A%20%20%20%20%20%20-%20mpim%3Aread%0A%20%20%20%20%20%20-%20channels%3Ahistory%0A%20%20%20%20%20%20-%20groups%3Ahistory%0A%20%20%20%20%20%20-%20im%3Ahistory%0A%20%20%20%20%20%20-%20im%3Awrite%0A%20%20%20%20%20%20-%20mpim%3Ahistory%0Asettings%3A%0A%20%20event_subscriptions%3A%0A%20%20%20%20bot_events%3A%0A%20%20%20%20%20%20-%20message.channels%0A%20%20%20%20%20%20-%20message.groups%0A%20%20%20%20%20%20-%20message.im%0A%20%20%20%20%20%20-%20message.mpim%0A%20%20%20%20%20%20-%20app_home_opened%0A%20%20interactivity%3A%0A%20%20%20%20is_enabled%3A%20true%0A%20%20org_deploy_enabled%3A%20false%0A%20%20socket_mode_enabled%3A%20true%0A%20%20token_rotation_enabled%3A%20false%0A)
+1. [Create the app](https://api.slack.com/apps?new_app=1&manifest_yaml=display_information%3A%0A%20%20name%3A%20Cookie%0A%20%20description%3A%20Passes%20each%20teammate's%20requests%20to%20their%20own%20coding%20agent%20and%20posts%20back%20its%20answer%2C%20PRs%2C%20screenshots%20and%20walkthroughs.%0A%20%20background_color%3A%20%22%238b5a2b%22%0Afeatures%3A%0A%20%20app_home%3A%0A%20%20%20%20home_tab_enabled%3A%20true%0A%20%20%20%20messages_tab_enabled%3A%20true%0A%20%20%20%20messages_tab_read_only_enabled%3A%20false%0A%20%20bot_user%3A%0A%20%20%20%20display_name%3A%20cook%0A%20%20%20%20always_online%3A%20true%0Aoauth_config%3A%0A%20%20scopes%3A%0A%20%20%20%20bot%3A%0A%20%20%20%20%20%20-%20chat%3Awrite%0A%20%20%20%20%20%20-%20chat%3Awrite.customize%0A%20%20%20%20%20%20-%20reactions%3Awrite%0A%20%20%20%20%20%20-%20files%3Awrite%0A%20%20%20%20%20%20-%20files%3Aread%0A%20%20%20%20%20%20-%20users%3Aread%0A%20%20%20%20%20%20-%20channels%3Aread%0A%20%20%20%20%20%20-%20groups%3Aread%0A%20%20%20%20%20%20-%20im%3Aread%0A%20%20%20%20%20%20-%20mpim%3Aread%0A%20%20%20%20%20%20-%20channels%3Ahistory%0A%20%20%20%20%20%20-%20groups%3Ahistory%0A%20%20%20%20%20%20-%20im%3Ahistory%0A%20%20%20%20%20%20-%20im%3Awrite%0A%20%20%20%20%20%20-%20mpim%3Ahistory%0Asettings%3A%0A%20%20event_subscriptions%3A%0A%20%20%20%20bot_events%3A%0A%20%20%20%20%20%20-%20message.channels%0A%20%20%20%20%20%20-%20message.groups%0A%20%20%20%20%20%20-%20message.im%0A%20%20%20%20%20%20-%20message.mpim%0A%20%20%20%20%20%20-%20member_joined_channel%0A%20%20%20%20%20%20-%20member_left_channel%0A%20%20%20%20%20%20-%20app_home_opened%0A%20%20interactivity%3A%0A%20%20%20%20is_enabled%3A%20true%0A%20%20org_deploy_enabled%3A%20false%0A%20%20socket_mode_enabled%3A%20true%0A%20%20token_rotation_enabled%3A%20false%0A)
    (pick your workspace, then Create: this link fills in the settings from `slack-manifest.yaml`).
 2. **Install App → Install to Workspace → Allow**, and copy the **Bot User OAuth Token** (`xoxb-…`).
 3. **Basic Information → App-Level Tokens → Generate Token and Scopes**: any name, the
@@ -125,6 +136,11 @@ If your workspace needs an admin to approve new apps, Slack asks them first. One
 for any number of relays over time, but only one relay can use it at once: Slack hands each
 message to just one of the app's connections.
 
+**An app made earlier** may lack the `member_joined_channel` and `member_left_channel` events. Add
+them under **Event Subscriptions → Subscribe to bot events**, then reinstall when Slack asks. They
+let the relay see at once that a channel has a second person in it. Without them it still notices
+within a minute.
+
 **What the installer does with them.** At a terminal it asks for the three values, without
 showing them, and checks them with Slack. Without a terminal (`--yes`, or an agent's shell), it
 writes `~/.cookiebot-relay/.env` with them blank and stops: fill them in there and run the
@@ -134,6 +150,12 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 
 - **Settings and data:** `~/.cookiebot-relay/` (`.env`, readable only by you, and `relay.db`).
   The port is 8787; if something else uses it, set `RELAY_PORT` there and run the install again.
+- **Channels shared with another organisation** (Slack Connect): the relay doesn't take requests
+  there; whoever tags the bot is told privately. To allow them, add `RELAY_ALLOW_EXTERNAL=on` to
+  that `.env` and restart the relay (see RELAY.md, "Channels shared with another organisation").
+- **Backups:** the relay copies `relay.db` to `~/.cookiebot-relay/backups` once a day and keeps
+  the newest 14. Copy that folder off the machine now and then; `--uninstall` deletes it. See
+  [RELAY.md](RELAY.md#backups) for settings and how to restore.
 - **Logs:** `~/Library/Logs/cookiebot-relay.log` (macOS), `journalctl --user -u cookiebot-relay -f`
   (Linux), `%USERPROFILE%\.cookiebot-relay\relay.log` (Windows).
 - **Updating:** the same one-line install, without `--own-relay`: it remembers, and restarts the
@@ -142,7 +164,9 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`
   (also `allow`, `invite`, `revoke` with a member ID).
 - A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
-  and says so, and `--uninstall` doesn't touch it.
+  and says so, and `--uninstall` doesn't touch it. To move a hand-run relay over to the
+  installer, keeping its pairings, see
+  [RELAY.md](RELAY.md#run-the-relay-from-a-release-not-a-dev-checkout).
 
 ### Adding teammates
 
@@ -175,7 +199,7 @@ My invite command (from Cookie's DM; leave empty if I don't have one):
 My workspace folder (where my repos are; leave empty for the default):
 <e.g. ~/code>
 
-Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack.
+Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack and confirming it.
 ```
 
 The invite's token goes to your agent's model provider with the prompt. It works once and the
@@ -208,8 +232,10 @@ agent uses it straight away, but if you'd rather not, leave it out and pair with
    that file themselves (never paste tokens into the chat), then run it again.
    It can take several minutes, so run it where you can read its output as it comes.
 4. **Pairing without an invite:** the install prints `DM @<bot>: pair XXXX-XXXX` and waits. Show
-   the person that line exactly, and ask them to send it as a DM to the bot in Slack. The code
-   expires after 10 minutes; if it does, run the install again for a new one.
+   the person that line exactly, and ask them to send it as a DM to the bot in Slack, then press
+   **Confirm** on the bot's reply if the machine it describes is this one. The code expires after
+   10 minutes; if it does (or they press Cancel), the install stops and says pairing failed: run
+   it again for a new code.
 5. **If it stops**, it prints what's wrong and the one thing to do next. Do it if you can, or ask
    the person when only they can (signing in, sudo's password, installing the T3 app), then run
    the install again. Running it again is always safe.
@@ -242,6 +268,25 @@ an `AGENTS.md` saying which repo is which, where worktrees go, and which test ac
 to use. Your existing projects folder is usually the right choice. You can change it later in
 `~/.cookiebot/.env` (`WORKER_WORKSPACE`) and restart the worker.
 
+## Agent access
+
+Your agent runs with the permissions T3 Code gives new threads: **Settings > Default permissions**
+in T3 Code (a project can override it). Cookie doesn't change it, and the `t3` CLI can't set it per
+thread.
+
+- **Full access** (`full-access`, T3's built-in default): the agent runs commands and edits files
+  without asking, as you, with your `gh`, `jira`, SSH and cloud logins. Requests carry other
+  people's text: the Slack conversation, messages you link, files, tickets and PRs. Cookie quotes
+  that text and keeps it apart from your request, but a model can still be talked into something
+  by text written to trick it. With full access, nothing stops it before it acts.
+- **Supervised** (`approval-required`): the agent asks before it runs a command. The run waits,
+  and Cookie posts "✋ I need something from you…" in the Slack thread with a link to approve it in
+  T3 Code. You can't approve from Slack itself. Slower, but you see each command first.
+
+Pick the one you're comfortable with. `doctor` looks at the newest T3 thread in your workspace and
+warns while it runs with Full access. With no threads yet, or output it can't read, it says it
+can't tell.
+
 ## Pairing
 
 With an invite, there's nothing to do: the install pairs you, and the bot DMs you "Paired".
@@ -252,9 +297,17 @@ Without one, during install you'll see something like:
 DM @<bot>: pair 4829-1137
 ```
 
-Send exactly that as a DM to the bot in Slack. The installer carries on once the relay confirms.
-Codes expire after 10 minutes. Your key stays on your machine (`~/.cookiebot/key`); nobody else
-sees it.
+Send exactly that as a DM to the bot in Slack. The bot replies with the machine that asked (its
+IP address, version and when the code was made) and **Confirm** / **Cancel** buttons. Press
+Confirm only if that's the machine you're setting up; nothing is paired before you do. If you
+didn't ask for it (someone sent you a code to DM, say), press Cancel and tell the admin. The
+installer carries on once you confirm. Codes expire after 10 minutes. Your key stays on your
+machine (`~/.cookiebot/key`); nobody else sees it.
+
+The bot also DMs you when a different machine is paired as you, or another machine connects with
+your key, with its IP address and when. If that wasn't you, tell the admin and DM the bot
+`unpair`. When the relay disconnects your worker for good (it's too old for the relay, or your
+pairing was removed), the bot DMs you why and what to do, at most once a day.
 
 An invite that's expired or was already used falls back to a code. If pairing fails, check the
 admin has allowed you, then re-pair:
@@ -269,6 +322,27 @@ $env:WORKER_ENV_FILE="$env:USERPROFILE\.cookiebot\.env"; node "$env:USERPROFILE\
 
 Then run the installer again to set up the service. Running it again is always safe; it backs up
 your old `.env` first and keeps the settings you added.
+
+The worker remembers whose it is (`~/.cookiebot/owner`, saved at pairing). If the relay ever says
+it belongs to someone else, the worker stops and its log says `the relay says this machine belongs
+to …, but it was paired to …`. If that's right (you're handing the machine over), pair again as
+above; if not, tell whoever runs the relay.
+
+**The relay refused the worker** (unpaired or revoked, another machine with the same key, or a
+worker too old for the relay): the worker's log says why and what to do, on a line starting
+`stopping:`. The service starts it again, and it waits before reconnecting (5 minutes, longer each
+time it's refused in a row) with a line starting `waiting … before connecting`. Pairing again
+(`--pair`, above) or, for a worker too old for the relay, updating (the install command) fixes it,
+and the waiting worker connects within 30 seconds. While `--pair` runs, the service waits for it
+rather than connect with the same key. A machine the relay no longer knows (you paired another
+machine, or were unpaired) stops for good on its next try, and the service leaves it stopped. Pair
+it again with `--pair` (above), then run the installer again to start it: `--pair` only pairs.
+
+Another machine with the same key (a copied `~/.cookiebot`): each connection replaces the other.
+The first time, the worker restarts after a wait; replaced again, it stays stopped, with a log line
+saying another machine is using this key. Stop the worker on one of them, then run the installer
+again on the one you keep to start it (`--pair` won't help: it would only knock the other one off
+again).
 
 ## Updating
 
@@ -294,6 +368,9 @@ With a GitHub App, Cookie's comments on GitHub show as the App instead of you (s
 node ~/.cookiebot/app/scripts/install.mjs --github-app-id <app id> --github-app-key ~/Downloads/<app>.private-key.pem
 ```
 
+- **Each teammate uses their own App, or none.** Never copy someone else's key: it can post,
+  edit and close things in every repo the App is installed on, as the App, in anyone's name (see
+  GITHUB.md, "One App per person").
 - It checks with GitHub that the key belongs to that App, copies the key to
   `~/.cookiebot/github-app.pem` (readable only by you), and writes `GITHUB_APP_ID` and
   `GITHUB_APP_KEY_FILE`. You can delete the downloaded file afterwards.
@@ -321,7 +398,7 @@ PATH="$HOME/.cookiebot/node/bin:$PATH" node ~/.cookiebot/app/src/index.ts --doct
 It checks this machine's worker and changes nothing: the version, the workspace folder, the key
 (and that only you can read it), the relay (up, and connected to Slack), whether this key is paired
 and a worker is connected with it now, the background service, T3 Code (running, and the workspace is
-a project), the team skills, which `jira` profiles and projects Jira is watching, and the `gh` and
+a project), the permissions your agent's threads run with (see [Agent access](#agent-access)), the team skills, which `jira` profiles and projects Jira is watching, and the `gh` and
 `jira` logins it uses. Anything that isn't right comes
 with the one thing to do next:
 
@@ -346,7 +423,7 @@ node ~/.cookiebot/app/src/index.ts --cleanup --days 30  # keep a month
 ```
 
 Two folders grow with every request, both in `.cookiebot/` inside your workspace: `inbox/` (files
-downloaded from Slack for the agent, **not masked**) and `runs/<request>/` (each request's outputs
+downloaded from Slack for the agent; text files are masked, images and PDFs **aren't**) and `runs/<request>/` (each request's outputs
 folder). Folders of yours in the workspace itself are never touched. `cleanup` lists
 what hasn't changed in 14 days (or `--days`), with sizes, and removes it only with `--yes`. A
 request that's still queued or running keeps its folder, and nothing in Slack, Jira, GitHub or T3 is

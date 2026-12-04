@@ -116,11 +116,14 @@ function showError(text) {
 
 function drawHealth(s) {
   const r = s.relay;
-  $("version").textContent = `v${r.version} · protocol ${r.protocol.speaks} (accepts ${r.protocol.accepts}+) · up ${span(s.now - r.startedAt)}`;
+  $("version").textContent =
+    `v${r.version}${r.commit ? ` (${r.commit})` : ""} · protocol ${r.protocol.speaks} (accepts ${r.protocol.accepts}+) · up ${span(s.now - r.startedAt)}`;
   const online = s.people.filter((p) => p.connected).length;
   const live = s.runs.filter((x) => ACTIVE.has(x.status)).length;
   const pills = [
     pill(r.checks.slack ? "Slack connected" : "Slack disconnected", r.checks.slack ? "ok" : "bad"),
+    // Slack reports more connections for the app than this relay's: another relay may be taking messages.
+    r.warning ? pill(`${r.slackConnections} Slack connections`, "bad") : null,
     pill(r.checks.db ? "Database OK" : "Database error", r.checks.db ? "ok" : "bad"),
     pill(`${online} of ${s.people.length} workers online`, online ? "ok" : ""),
     pill(`${live} live request${live === 1 ? "" : "s"}`, live ? "ok" : ""),
@@ -129,6 +132,8 @@ function drawHealth(s) {
     r.pairingWaiting ? pill(`${r.pairingWaiting} pairing`, "warn") : null,
   ];
   $("health").replaceChildren(...pills.filter(Boolean));
+  $("warning").textContent = r.warning ?? "";
+  $("warning").hidden = !r.warning;
 }
 
 function drawPeople(s) {
@@ -251,6 +256,52 @@ function drawPauses(s) {
   );
 }
 
+/** The "Slack quota" section: per-method bars (a <meter>, since the CSP allows no inline styles). */
+function drawQuota(s) {
+  const q = s.quota;
+  const paused = q.paused.map((p) => `${p.client} paused for another ${span(p.until - s.now)}`);
+  const pause = $("quota-pause");
+  pause.textContent = paused.length ? `Paused now: ${paused.join(", ")}.` : "Nothing is paused.";
+  pause.className = paused.length ? "quota-paused" : "muted";
+  fill(
+    $("quota-methods"),
+    ["Method", "Client", "Tier", "Last minute", ""],
+    q.methods.map((m) => [
+      el("td", { class: "id", text: m.method }),
+      m.client,
+      m.tier ? String(m.tier) : "",
+      m.limit ? `${m.lastMinute} of about ${m.limit}` : String(m.lastMinute),
+      m.limit
+        ? el("meter", {
+            min: 0,
+            max: m.limit,
+            low: m.limit * 0.6,
+            high: m.limit * 0.85,
+            optimum: 0,
+            value: Math.min(m.lastMinute, m.limit),
+            title: `${m.lastMinute} of about ${m.limit} a minute`,
+          })
+        : "",
+    ]),
+    "No Slack calls in the last minute.",
+  );
+  fill(
+    $("quota-limits"),
+    ["When", "Method", "Client", "Wait"],
+    q.recentLimits.map((r) => [el("span", { title: stamp(r.at) }, ago(r.at, s.now)), el("td", { class: "id", text: r.method }), r.client, `${r.retrySec} s`]),
+    "No rate limits since the relay started.",
+  );
+  fill(
+    $("quota-owners"),
+    ["Person", "Calls", "Refused (last hour)"],
+    q.topOwners.map((o) => [person(o.owner), String(o.calls), o.refused ? String(o.refused) : ""]),
+    "No worker calls in the last 10 minutes.",
+  );
+  const e = q.edits;
+  $("quota-edits").textContent =
+    `Status-line edits: ${e.saved} merged into a later one (Slack calls saved), ${e.delayed} sent after waiting, ${e.waiting} waiting now.`;
+}
+
 function drawSettings(s) {
   fill(
     $("settings-table"),
@@ -286,6 +337,7 @@ function draw(s) {
   drawRuns(s);
   drawHeld(s);
   drawPauses(s);
+  drawQuota(s);
   drawSettings(s);
   drawActivity(s);
   $("updated").textContent = `Updated ${new Date(s.now).toLocaleTimeString()}`;

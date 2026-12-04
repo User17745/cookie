@@ -375,3 +375,16 @@ button.primary:hover {
   margin: 14px 0 0;
   font-size: 12px;
 }
+
+/* Slack quota: a bar per method (a <meter>, colored by the browser: low, high, over). */
+#quota meter {
+  width: 160px;
+  max-width: 40vw;
+  height: 12px;
+}
+.quota-paused {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn);
+}

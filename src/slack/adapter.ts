@@ -1,18 +1,20 @@
 import { mkdirSync } from "node:fs";
-import path from "node:path";
 import type { SlackPort } from "../runs/supervisor.ts";
-import type { SlackFileRef } from "../shared/protocol.ts";
+import { BOT_ID, type SlackFileRef } from "../shared/protocol.ts";
 import { SIGNATURE_REACTION } from "../copy/lines.ts";
 import { slackErrorCode, type SlackTransport } from "./transport.ts";
 import { brand } from "../brand.ts";
+import { SLACK_FILE_ID, fileInside, logSafe } from "../shared/safe-path.ts";
 import type { HomeSpec, Widget } from "./widgets.ts";
+import { oneLine, type PromptFile } from "../agent/prompt.ts";
+import { slackTime, type FileFrom } from "./forwarded.ts";
 
 /** A message someone linked to, with the replies under it when it starts a thread. */
 export interface LinkedMessage {
   who: string;
   text: string;
-  files: SlackFileRef[];
-  replies: Array<{ who: string; text: string; files: SlackFileRef[] }>;
+  files: FileFrom[];
+  replies: Array<{ who: string; text: string; files: FileFrom[] }>;
 }
 
 /** At most this many files are downloaded per batch, each up to MAX_DOWNLOAD bytes. */
@@ -23,19 +25,33 @@ export const MAX_DOWNLOAD = 50 * 1024 * 1024;
 export interface MissedFile {
   name: string;
   reason: "too_large" | "limit" | "failed";
+  /** Who posted it, for a file from someone else's message (as given to downloadFiles). */
+  from?: string;
 }
 
 export interface ChatLine {
   who: string;
   text: string;
   ts: string;
-  isBot: boolean;
+  /** Posted by this bot (the relay's Slack app), for any owner's worker. Other apps don't count. */
+  ownBot: boolean;
+}
+
+/** Who this bot is, for telling its own posts from other apps' and webhooks'. */
+export interface BotSelf {
+  /** Its name, as transcripts show its posts. */
+  botName: string;
+  /** Its Slack user ID (from the relay's hello). "" until known, and then nothing counts as its own. */
+  botUserId: string;
 }
 
 interface RawMessage {
   ts?: string;
   user?: string;
   bot_id?: string;
+  /** The app or webhook's own name, as Slack shows it. */
+  username?: string;
+  bot_profile?: { name?: string };
   subtype?: string;
   text?: string;
   files?: SlackFileRef[];
@@ -44,8 +60,9 @@ interface RawMessage {
 }
 
 /**
- * Who a bot post is from, for transcripts. Every the bot reply comes from the one Slack app, so
- * the relay's "for <name>" footer is what tells two owners' workers apart in a shared thread.
+ * Who one of this bot's own posts is from, for transcripts. Every worker's reply comes from the one
+ * Slack app, so the relay's "for <name>" footer is what tells two owners' workers apart in a shared
+ * thread. Only for posts already known to be this bot's: anyone's webhook can add a footer.
  */
 export function botAuthor(m: RawMessage, botName: string): string {
   const footer = m.blocks
@@ -54,7 +71,16 @@ export function botAuthor(m: RawMessage, botName: string): string {
     .map((e) => e.text ?? "")
     .at(-1);
   const owner = footer?.match(/(?:^|· )for ([^·]+)$/)?.[1]?.trim();
-  return owner ? `${botName} (for ${owner})` : botName;
+  // Room for the relay's label in full: a real name of up to 80 characters, then the member ID.
+  return owner ? `${botName} (for ${oneLine(owner, 120)})` : botName;
+}
+
+/**
+ * Who another app's or webhook's post is from: its own name, marked as a bot. The "[bot]" prefix
+ * keeps a name it chose from passing for a person ("Name (U…)") or for this bot's own replies.
+ */
+export function otherBotAuthor(m: RawMessage): string {
+  return `[bot] ${oneLine(m.bot_profile?.name || m.username || "an app", 60)}`;
 }
 
 /** The Slack calls a worker makes, on top of a transport (its own Slack app, or the relay). */
@@ -64,14 +90,34 @@ export class SlackAdapter implements SlackPort {
   readonly #isBot = new Map<string, boolean>();
   /** Custom emoji used for SIGNATURE_REACTION; dropped if the workspace doesn't have it. */
   #signatureEmoji: string | undefined;
+  /** The bot_id Slack gave this bot's own posts (learnt from what post() returns). */
+  readonly #ownBotIds = new Set<string>();
 
   #reactionDelayMs: () => number;
+  #onPosted: (channel: string, ts: string) => void;
 
-  /** `reactionDelayMs`: pause before each reaction so it doesn't feel instant (default none). */
-  constructor(transport: SlackTransport, opts: { signatureEmoji?: string; reactionDelayMs?: () => number } = {}) {
+  /**
+   * `reactionDelayMs`: pause before each reaction so it doesn't feel instant (default none).
+   * `onPosted`: told the channel and ts of every message this worker posts, so it can later tell its
+   * own replies from anyone else's (Store.recordOwnPost).
+   */
+  constructor(
+    transport: SlackTransport,
+    opts: { signatureEmoji?: string; reactionDelayMs?: () => number; onPosted?: (channel: string, ts: string) => void } = {},
+  ) {
     this.#t = transport;
     this.#signatureEmoji = opts.signatureEmoji;
     this.#reactionDelayMs = opts.reactionDelayMs ?? (() => 0);
+    this.#onPosted = opts.onPosted ?? (() => {});
+  }
+
+  /**
+   * Learns this bot's own bot ID without posting first (the relay's hello, or auth.test in
+   * standalone mode): its posts under a custom name can come back with only a bot_id, and after a
+   * restart nothing has been posted yet to learn it from. Anything not shaped like a bot ID is ignored.
+   */
+  knowOwnBot(botId: string | undefined): void {
+    if (botId && BOT_ID.test(botId)) this.#ownBotIds.add(botId);
   }
 
   /** `widget`: buttons, a menu or links under the message (only when the transport offers widgets). */
@@ -83,7 +129,17 @@ export class SlackAdapter implements SlackPort {
       ...(opts.footer ? { footer: opts.footer } : {}),
       ...(opts.widget ? { widget: opts.widget } : {}),
     });
-    return res?.ts as string | undefined;
+    const botId = res?.message?.bot_id;
+    if (typeof botId === "string" && botId) this.#ownBotIds.add(botId);
+    const ts = res?.ts as string | undefined;
+    if (ts) {
+      try {
+        this.#onPosted(channel, ts);
+      } catch (err) {
+        console.warn(`${brand.tag} couldn't record a post`, (err as Error).message);
+      }
+    }
+    return ts;
   }
 
   async askSecret(channel: string, threadTs: string, label: string, requestId: string) {
@@ -149,35 +205,45 @@ export class SlackAdapter implements SlackPort {
   }
 
   /**
-   * Downloads files into `destDir` and returns their local paths. Skips anything over `maxBytes`
-   * and stops after 10 files. Each file left out is added to `missed`, when given, with the reason,
-   * so the person and the agent can be told (see "attachment receipts" in docs/RELAY.md).
+   * Downloads files into `destDir` and returns their local paths, each with the `from` (who posted
+   * it) it came with, if any. Skips anything over `maxBytes` and stops after 10 files. Each file left
+   * out is added to `missed`, when given, with the reason (and its `from`), so the person and the agent can be told
+   * (see "attachment receipts" in docs/RELAY.md).
+   * A file whose id isn't a Slack file id (in relay mode the relay sends them) is refused, logged
+   * and counted as failed, never written: the id becomes part of the path, and `../` in it could
+   * write anywhere this user can.
    */
-  async downloadFiles(files: SlackFileRef[], destDir: string, maxBytes = MAX_DOWNLOAD, missed?: MissedFile[]): Promise<string[]> {
+  async downloadFiles(files: Array<SlackFileRef & { from?: string }>, destDir: string, maxBytes = MAX_DOWNLOAD, missed?: MissedFile[]): Promise<PromptFile[]> {
     if (!files.length) return [];
     mkdirSync(destDir, { recursive: true });
-    const saved: string[] = [];
+    const saved: PromptFile[] = [];
     for (const [i, f] of files.entries()) {
-      const name = f.name ?? f.id;
+      const name = String(f.name ?? f.id);
+      const skip = (reason: MissedFile["reason"]) => missed?.push(f.from ? { name, reason, from: f.from } : { name, reason });
       if (i >= MAX_DOWNLOADS) {
-        missed?.push({ name, reason: "limit" });
+        skip("limit");
         continue;
       }
       if ((f.size ?? 0) > maxBytes) {
-        missed?.push({ name, reason: "too_large" });
+        skip("too_large");
         continue;
       }
       const safe = name.replace(/[^\w.\- ]+/g, "_").slice(0, 120);
-      const file = path.join(destDir, `${f.id}-${safe}`);
+      const file = typeof f.id === "string" && SLACK_FILE_ID.test(f.id) ? fileInside(destDir, `${f.id}-${safe}`) : null;
+      if (!file) {
+        console.warn(`${brand.tag} refused a file with an unexpected id ${logSafe(f.id)}; not saved`);
+        skip("failed");
+        continue;
+      }
       try {
-        if (await this.#t.download(f, file)) saved.push(file);
+        if (await this.#t.download(f, file)) saved.push(f.from ? { path: file, from: f.from } : { path: file });
         else {
           console.warn(`${brand.tag} couldn't download ${name}`);
-          missed?.push({ name, reason: "failed" });
+          skip("failed");
         }
       } catch (err) {
         console.warn(`${brand.tag} download failed for ${name}`, (err as Error).message);
-        missed?.push({ name, reason: "failed" });
+        skip("failed");
       }
     }
     return saved;
@@ -248,6 +314,7 @@ export class SlackAdapter implements SlackPort {
    * The conversation the bot was called into, for the agent to read: the whole thread when called
    * in a thread, otherwise the channel's recent history (last 50 messages within 24 hours). Each
    * line carries the time, the author (name and Slack ID) and file names; files are returned too.
+   * Only posts from `me` (this bot) count as `ownBot`; other apps and webhooks are named as bots.
    * `history` says when that isn't everything: "partial" when there were more messages than were
    * read, "unavailable" when Slack couldn't be read at all (so an empty `chat` isn't taken to mean
    * an empty conversation).
@@ -256,8 +323,8 @@ export class SlackAdapter implements SlackPort {
     channel: string,
     beforeTs: string,
     threadTs: string | null,
-    botName: string,
-  ): Promise<{ chat: ChatLine[]; files: Array<SlackFileRef & { from: string; msgTs: string }>; history?: "partial" | "unavailable" }> {
+    me: BotSelf,
+  ): Promise<{ chat: ChatLine[]; files: Array<FileFrom & { msgTs: string }>; history?: "partial" | "unavailable" }> {
     try {
       const read: { messages: RawMessage[]; more: boolean } = threadTs
         ? await this.#allReplies(channel, threadTs)
@@ -273,12 +340,13 @@ export class SlackAdapter implements SlackPort {
       const raw = read.messages;
       const messages = raw.filter((m) => m.ts && Number(m.ts) < Number(beforeTs)).sort((x, y) => Number(x.ts) - Number(y.ts));
       const chat: ChatLine[] = [];
-      const files: Array<SlackFileRef & { from: string; msgTs: string }> = [];
+      const files: Array<FileFrom & { msgTs: string }> = [];
       for (const m of messages) {
         if (m.subtype && !["bot_message", "thread_broadcast", "file_share", "me_message"].includes(m.subtype)) continue;
         // The Slack ID keeps two people with the same name apart.
-        const who = m.bot_id ? botAuthor(m, botName) : m.user ? `${await this.userName(m.user)} (${m.user})` : "someone";
-        const time = new Date(Number(m.ts) * 1000).toTimeString().slice(0, 5);
+        const ownBot = this.#isOwnBot(m, me);
+        const who = ownBot ? botAuthor(m, me.botName) : m.bot_id ? otherBotAuthor(m) : m.user ? await this.#person(m.user) : "someone";
+        const time = slackTime(m.ts!);
         const mfiles = m.files ?? [];
         const names = mfiles.map((f) => f.name ?? f.id);
         const text = (m.text ?? "").trim();
@@ -286,7 +354,7 @@ export class SlackAdapter implements SlackPort {
         // Channel history leaves out thread replies, so a question answered in its thread would look
         // unanswered. Say a thread exists (not shown) so the agent doesn't answer it again.
         const thread = !threadTs && m.reply_count ? ` [${m.reply_count} ${m.reply_count === 1 ? "reply" : "replies"} in its thread, not shown]` : "";
-        chat.push({ who, text: `[${time}] ${text}${names.length ? ` [files: ${names.join(", ")}]` : ""}${thread}`, ts: m.ts!, isBot: !!m.bot_id });
+        chat.push({ who, text: `[${time}] ${text}${names.length ? ` [files: ${names.join(", ")}]` : ""}${thread}`, ts: m.ts!, ownBot });
         for (const f of mfiles) files.push({ ...f, from: `${who} at ${time}`, msgTs: m.ts! });
       }
       return { chat, files, ...(read.more ? { history: "partial" as const } : {}) };
@@ -296,16 +364,29 @@ export class SlackAdapter implements SlackPort {
   }
 
   /**
+   * True for a post from this bot: from its Slack user (replies, and files it uploaded), or with the
+   * bot_id its own posts came back with. Anything that can't be checked counts as another app's.
+   */
+  #isOwnBot(m: RawMessage, me: BotSelf): boolean {
+    return (!!me.botUserId && m.user === me.botUserId) || (!!m.bot_id && this.#ownBotIds.has(m.bot_id));
+  }
+
+  /** A person as transcripts name them: display name on one line, and their Slack ID. */
+  async #person(userId: string): Promise<string> {
+    return `${oneLine(await this.userName(userId))} (${userId})`;
+  }
+
+  /**
    * A message someone linked to (a pasted Slack message link): its author, text and files, plus
    * the replies under it when it starts a thread (up to 50). Null when it can't be read, e.g. in
    * relay mode when the owner isn't a member of that channel.
    */
   async linkedMessage(link: { channel: string; ts: string; threadTs?: string }): Promise<LinkedMessage | null> {
-    const toLinked = async (m: RawMessage) => ({
-      who: m.user ? `${await this.userName(m.user)} (${m.user})` : m.bot_id ? "a bot" : "someone",
-      text: m.text ?? "",
-      files: m.files ?? [],
-    });
+    const toLinked = async (m: RawMessage) => {
+      const who = m.bot_id ? otherBotAuthor(m) : m.user ? await this.#person(m.user) : "someone";
+      const from = m.ts ? `${who} at ${slackTime(m.ts)}` : who;
+      return { who, text: m.text ?? "", files: (m.files ?? []).map((f) => ({ ...f, from })) };
+    };
     const find = (res: { messages?: RawMessage[] } | undefined, ts: string) => res?.messages?.find((m) => m.ts === ts);
     try {
       const { channel, ts, threadTs } = link;

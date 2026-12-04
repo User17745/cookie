@@ -10,8 +10,11 @@ import type { RunReport } from "../shared/protocol.ts";
 /** Pairing codes work once and expire after this long. */
 export const CODE_TTL_MS = 10 * 60_000;
 
-/** Invites (`relay invite`) work once and expire after this long. */
-export const INVITE_TTL_MS = 7 * 24 * 3600_000;
+/**
+ * Invites (`relay invite`) work once and expire after this long. Short, because an unused invite
+ * pairs whoever runs it as the person it was for.
+ */
+export const INVITE_TTL_MS = 24 * 3600_000;
 
 /** One-way hash of a worker key. Only the hash is stored. */
 export function hashKey(key: string): string {
@@ -42,7 +45,16 @@ export function securityLine(action: string, fields: Record<string, string>): st
   return ["security", action, ...parts].join(" ");
 }
 
-export type RedeemResult = { ok: true; keyHash: string } | { ok: false; reason: "unknown" | "expired" | "used" };
+/** `replaced`: the person already had a different key paired, which this pairing replaced. */
+export type RedeemResult = { ok: true; keyHash: string; replaced: boolean } | { ok: false; reason: "unknown" | "expired" | "used" };
+
+/** `actor`: who issued the invite (null for invites made before this was recorded). */
+export type InviteRedeemResult =
+  | { ok: true; user: string; actor: string | null; replaced: boolean }
+  | { ok: false; reason: "unknown" | "used" | "expired" | "not allowed" };
+
+/** A live code, looked at without using it: which key it's for and when it was made. */
+export type CodePeek = { ok: true; keyHash: string; createdAt: number; expiresAt: number } | { ok: false; reason: "unknown" | "expired" | "used" };
 
 export class RelayDb {
   readonly #db: DatabaseSync;
@@ -64,8 +76,11 @@ export class RelayDb {
     // Invites: a one-use token the admin's invite DMs to one person. A worker that connects with it
     // pairs as that person, with no code to DM back. Only the token's hash is stored.
     this.#db.exec(
-      `CREATE TABLE IF NOT EXISTS invites (tokenHash TEXT PRIMARY KEY, user TEXT NOT NULL, expiresAt INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);`,
+      `CREATE TABLE IF NOT EXISTS invites (tokenHash TEXT PRIMARY KEY, user TEXT NOT NULL, expiresAt INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, actor TEXT);`,
     );
+    // Who issued each invite, for the pair's audit row. Older databases get the column added.
+    const inviteColumns = this.#db.prepare(`PRAGMA table_info(invites)`).all() as Array<{ name: string }>;
+    if (!inviteColumns.some((c) => c.name === "actor")) this.#db.exec(`ALTER TABLE invites ADD COLUMN actor TEXT;`);
     // Which owner's worker posted a message: only that worker may edit or delete it.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS posts (channel TEXT NOT NULL, ts TEXT NOT NULL, user TEXT NOT NULL, PRIMARY KEY (channel, ts));`);
     // DM channels with the bot, learned from events and conversations.open: channel → the person.
@@ -148,16 +163,22 @@ export class RelayDb {
     this.#db.prepare(`UPDATE runs SET heldAt = ? WHERE owner = ? AND id = ?`).run(this.#now(), owner, id);
   }
 
+  /** True when the owner's worker last reported a request still going (queued, running or waiting) in this conversation. */
+  hasLiveRun(owner: string, channel: string): boolean {
+    return !!this.#db
+      .prepare(`SELECT 1 FROM runs WHERE owner = ? AND channel = ? AND status IN ('queued','running','needs_input') LIMIT 1`)
+      .get(owner, channel);
+  }
+
   /** `actor`: who did it ("admin" for the command line, else a Slack ID). */
   allow(user: string, actor?: string): void {
     const added = Number(this.#db.prepare(`INSERT OR IGNORE INTO allowed (user, addedAt) VALUES (?, ?)`).run(user, this.#now()).changes) > 0;
     if (added && actor) this.audit("allow", user, actor);
   }
 
-  /** Removes the person from the list and drops their key. */
+  /** Removes the person from the list and drops their key and open invites. */
   revoke(user: string, actor?: string): void {
     this.#db.prepare(`DELETE FROM allowed WHERE user = ?`).run(user);
-    this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
     this.unpair(user);
     if (actor) this.audit("revoke", user, actor);
   }
@@ -274,10 +295,12 @@ export class RelayDb {
     ).map((r) => ({ user: r.user, paired: !!r.paired }));
   }
 
-  /** Drops the person's key. Returns true if they had one. */
+  /** Drops the person's key and cancels their open invites. Returns true if they had a key. */
   unpair(user: string): boolean {
     // Their worker's reports go too: nothing of theirs is shown once they've no paired machine.
     this.#db.prepare(`DELETE FROM runs WHERE owner = ?`).run(user);
+    // An unused invite would pair a machine as them again, so it goes too.
+    this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
     return Number(this.#db.prepare(`DELETE FROM keys WHERE user = ?`).run(user).changes) > 0;
   }
 
@@ -318,34 +341,59 @@ export class RelayDb {
     return (this.#db.prepare(`SELECT COUNT(*) AS n FROM codes WHERE used = 0 AND expiresAt >= ?`).get(this.#now()) as { n: number }).n;
   }
 
-  /**
-   * Links the code's key to `user` (whose identity Slack confirmed, since they sent the code in a
-   * DM). Pairing again replaces the person's old key. The caller checks they're allowed.
-   */
-  redeem(code: string, user: string): RedeemResult {
+  /** A code's state without using it: for the "is this your machine?" step before pairing. */
+  peekCode(code: string): CodePeek {
     const row = this.#db.prepare(`SELECT keyHash, expiresAt, used FROM codes WHERE code = ?`).get(code) as
       | { keyHash: string; expiresAt: number; used: number }
       | undefined;
     if (!row) return { ok: false, reason: "unknown" };
     if (row.used) return { ok: false, reason: "used" };
     if (row.expiresAt < this.#now()) return { ok: false, reason: "expired" };
+    return { ok: true, keyHash: row.keyHash, createdAt: row.expiresAt - CODE_TTL_MS, expiresAt: row.expiresAt };
+  }
+
+  /** Kills a code (the person pressed Cancel): it can't be used again, and its key gets a new one. */
+  dropCode(code: string): void {
+    this.#db.prepare(`DELETE FROM codes WHERE code = ?`).run(code);
+  }
+
+  /** True when the person has a key paired other than `keyHash`, so pairing `keyHash` replaces it. */
+  #hasOtherKey(user: string, keyHash: string): boolean {
+    return !!this.#db.prepare(`SELECT 1 FROM keys WHERE user = ? AND keyHash != ?`).get(user, keyHash);
+  }
+
+  /**
+   * Links the code's key to `user` (whose identity Slack confirmed: they sent the code in a DM and
+   * pressed Confirm). Pairing again replaces the person's old key, and cancels their open invites.
+   * `keyHash`, when given, must be the key the code was shown for. The caller checks they're allowed.
+   */
+  redeem(code: string, user: string, keyHash?: string): RedeemResult {
+    const peek = this.peekCode(code);
+    if (!peek.ok) return peek;
+    if (keyHash !== undefined && peek.keyHash !== keyHash) return { ok: false, reason: "unknown" };
+    // Read before the old key is dropped: it says whether a machine paired before is being replaced,
+    // whether or not that machine is online now.
+    const replaced = this.#hasOtherKey(user, peek.keyHash);
     this.#db.prepare(`UPDATE codes SET used = 1 WHERE code = ?`).run(code);
     // A key belongs to one person: drop it from anyone else, then (re)link it to this person.
-    this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(row.keyHash, user);
-    this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(user, row.keyHash, this.#now());
-    return { ok: true, keyHash: row.keyHash };
+    this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(peek.keyHash, user);
+    this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(user, peek.keyHash, this.#now());
+    // They're paired now: an invite still open would pair another machine as them.
+    this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
+    return { ok: true, keyHash: peek.keyHash, replaced };
   }
 
   /**
    * A new invite for an allowed person: a one-use token, replacing any unused one they had. The
-   * token itself is returned once, to send to them; only its hash is kept.
+   * token itself is returned once, to send to them; only its hash is kept, with who issued it
+   * (`actor`: "admin" for the command line, "admin page", or a Slack ID).
    */
-  createInvite(user: string): { token: string; expiresAt: number } {
+  createInvite(user: string, actor: string): { token: string; expiresAt: number } {
     const now = this.#now();
     this.#db.prepare(`DELETE FROM invites WHERE user = ? OR expiresAt < ?`).run(user, now);
     const token = randomBytes(24).toString("base64url");
     const expiresAt = now + INVITE_TTL_MS;
-    this.#db.prepare(`INSERT INTO invites (tokenHash, user, expiresAt) VALUES (?, ?, ?)`).run(hashKey(token), user, expiresAt);
+    this.#db.prepare(`INSERT INTO invites (tokenHash, user, expiresAt, actor) VALUES (?, ?, ?, ?)`).run(hashKey(token), user, expiresAt, actor);
     return { token, expiresAt };
   }
 
@@ -354,22 +402,28 @@ export class RelayDb {
    * DM, so holding it stands in for DMing a code. Works once, before it expires, while they're
    * still allowed. Pairing replaces their old key, as with a code.
    */
-  redeemInvite(token: string, keyHash: string): { ok: true; user: string } | { ok: false; reason: "unknown" | "used" | "expired" | "not allowed" } {
-    const row = this.#db.prepare(`SELECT user, expiresAt, used FROM invites WHERE tokenHash = ?`).get(hashKey(token)) as
-      | { user: string; expiresAt: number; used: number }
+  redeemInvite(token: string, keyHash: string): InviteRedeemResult {
+    const row = this.#db.prepare(`SELECT user, expiresAt, used, actor FROM invites WHERE tokenHash = ?`).get(hashKey(token)) as
+      | { user: string; expiresAt: number; used: number; actor: string | null }
       | undefined;
     if (!row) return { ok: false, reason: "unknown" };
     if (row.used) return { ok: false, reason: "used" };
     if (row.expiresAt < this.#now()) return { ok: false, reason: "expired" };
     if (!this.isAllowed(row.user)) return { ok: false, reason: "not allowed" };
+    const replaced = this.#hasOtherKey(row.user, keyHash);
     this.#db.prepare(`UPDATE invites SET used = 1 WHERE tokenHash = ?`).run(hashKey(token));
     this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(keyHash, row.user);
     this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(row.user, keyHash, this.#now());
-    return { ok: true, user: row.user };
+    return { ok: true, user: row.user, actor: row.actor ?? null, replaced };
   }
 
   recordPost(channel: string, ts: string, user: string): void {
     this.#db.prepare(`INSERT OR REPLACE INTO posts (channel, ts, user) VALUES (?, ?, ?)`).run(channel, ts, user);
+  }
+
+  /** Forgets a post of `user`'s (it's being deleted). False when there was none to forget. */
+  forgetPost(channel: string, ts: string, user: string): boolean {
+    return Number(this.#db.prepare(`DELETE FROM posts WHERE channel = ? AND ts = ? AND user = ?`).run(channel, ts, user).changes) > 0;
   }
 
   postOwner(channel: string, ts: string): string | undefined {
@@ -392,6 +446,15 @@ export class RelayDb {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Writes a consistent copy of the whole database to `file` (which must not exist yet), with
+   * SQLite's `VACUUM INTO`: it includes rows still in the write-ahead log, and other connections
+   * keep reading and writing meanwhile. See src/relay/backup.ts.
+   */
+  backupTo(file: string): void {
+    this.#db.prepare(`VACUUM INTO ?`).run(file);
   }
 
   close(): void {
