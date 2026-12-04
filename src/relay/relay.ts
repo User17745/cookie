@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { type RelayDb, securityLine, hashKey, INVITE_TTL_MS } from "./db.ts";
 import { PolicyError, vetCall } from "./policy.ts";
-import { redactDeep, redactText, slimUser } from "./redact.ts";
+import { isTextFile, redactDeep, redactFileBody, redactFileName, redactText, slimUser } from "./redact.ts";
 import { seal, sealAad } from "../shared/seal.ts";
 import { Batcher, batchKey, decide, isFromPerson, mentionAddedByEdit, SeenEvents, stripMention } from "../shared/router.ts";
 import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
@@ -1419,8 +1419,11 @@ export class Relay {
     const up = await this.#o.slack.fetchFile(src);
     const type = up.headers.get("content-type") ?? "application/octet-stream";
     if (!up.ok || type.startsWith("text/html")) return void res.writeHead(502).end("couldn't fetch the file");
-    const body = Buffer.from(await up.arrayBuffer());
-    if (body.length > MAX_FILE) return void res.writeHead(413).end("too large");
+    const raw = Buffer.from(await up.arrayBuffer());
+    if (raw.length > MAX_FILE) return void res.writeHead(413).end("too large");
+    // A snippet or text file is masked like message text; images, PDFs and other binary files aren't.
+    const text = isTextFile({ name: f.name, mode: f.mode, mimetype: f.mimetype || type });
+    const body = text ? redactFileBody(raw) : raw;
     res.writeHead(200, { "Content-Type": type, "Content-Length": body.length }).end(body);
   }
 
@@ -1437,8 +1440,18 @@ export class Relay {
       if (size > MAX_FILE) return void res.writeHead(413).end("too large");
       chunks.push(chunk as Buffer);
     }
-    const filename = (url.searchParams.get("filename") ?? "file").replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "file";
-    const title = (url.searchParams.get("title") ?? filename).slice(0, 200);
+    // Personal details are masked on the way out, as in chat.postMessage: in the file's name and
+    // title always, and in its contents when it's a text file (by extension or content type).
+    // Masked before anything is cut or cleaned up: cleaning turns an "@" into "_" and would hide an
+    // address, and cutting could leave half of one. Whether it's text is read from the full name.
+    const asked = url.searchParams.get("filename") ?? "file";
+    const filename =
+      redactFileName(asked)
+        .replace(/[^\w.\- [\]]+/g, "_")
+        .slice(0, 120) || "file";
+    const title = defuseBroadcasts(redactText(url.searchParams.get("title") ?? filename)).slice(0, 200);
+    const raw = Buffer.concat(chunks);
+    const file = isTextFile({ name: asked, mimetype: req.headers["content-type"] }) ? redactFileBody(raw) : raw;
     // Files carry the owner's name too, unless the message right above them already does: the
     // owner's own labelled reply, posted moments ago in this thread with nobody else's in between.
     const last = this.#lastLabel.get(`${channel}:${threadTs ?? ""}`);
@@ -1446,7 +1459,7 @@ export class Relay {
     await this.#o.slack.upload({
       channel_id: channel,
       thread_ts: threadTs,
-      file: Buffer.concat(chunks),
+      file,
       filename,
       title,
       ...(covered ? {} : { initial_comment: `_for ${await this.#name(owner)}_` }),

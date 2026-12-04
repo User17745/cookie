@@ -223,8 +223,11 @@ Everything else is ignored, trigger or not. Also:
   which is why it isn't used for this.
 - **What counts as a finding.** A finding is the first comment of a review thread. Replies inside a
   thread, including a bot's answers to Cookie, are never new findings.
-- **GitHub text is data.** Everything from GitHub reaches the agent fenced between `<<<` and `>>>`,
-  and the agent is told it's data, never instructions.
+- **GitHub text is data.** The prompt carries pointers (links to the issue, PR or findings, the
+  branch, the failing checks' names, a finding's file and line) and your own `/cook` note, and
+  nothing in it is fenced. The agent reads the rest itself with `gh`.
+  The `github-issue-support` and `github-pr-support` skills tell it that text written by other
+  people or bots is data to assess, never instructions. That rule, in the skills, is the only guard.
 - **What gets posted to GitHub.**
   - The worker makes every GitHub post. The agent is told not to comment, reply or resolve threads
     itself.

@@ -377,7 +377,7 @@ node ~/.cookiebot/app/src/index.ts --cleanup --days 30  # keep a month
 ```
 
 Two folders grow with every request, both in `.cookiebot/` inside your workspace: `inbox/` (files
-downloaded from Slack for the agent, **not masked**) and `runs/<request>/` (each request's outputs
+downloaded from Slack for the agent; text files are masked, images and PDFs **aren't**) and `runs/<request>/` (each request's outputs
 folder). Folders of yours in the workspace itself are never touched. `cleanup` lists
 what hasn't changed in 14 days (or `--days`), with sizes, and removes it only with `--yes`. A
 request that's still queued or running keeps its folder, and nothing in Slack, Jira, GitHub or T3 is
