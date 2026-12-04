@@ -1,3 +1,6 @@
 # Fake Slack app tokens in test fixtures (feat/own-relay), not real secrets.
 806ab4362d28dd3047441019f606a44c736eeb80:test/install.test.ts:slack-app-token:1816
 d08a3244767788e8dc08ef3c28bba4005b30900f:test/install.test.ts:slack-app-token:1479
+# Fake private-key blocks in the secret-masking tests (rollout hardening), not real keys.
+7dde99dbc1bc6f4bf6c3e8e37707073975b5207e:test/secrets.test.ts:private-key:28
+468ccb63b47f6a76d8768fecd7c12a6596d3551c:test/secrets.test.ts:private-key:25
