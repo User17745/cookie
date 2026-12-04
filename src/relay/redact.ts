@@ -41,9 +41,10 @@ const DIGITS = new RegExp(String.raw`${START}\+?\d(?:[ -]?\d){9,18}${END}`, "g")
 const INTL_BRACKETED = new RegExp(String.raw`${START}\+[1-9]\d{0,2}[ -]?\(\d{1,4}\)(?:[ -]?\d){5,12}${END}`, "g");
 // A North American number: (415) 555-0100, 415-555-0100, 415.555.0100, +1 415.555.0100 or
 // 1 (415) 555-0100. The area code and exchange start with 2 to 9, as real ones do, so an ID such
-// as 123-456-7890 is left alone.
+// as 123-456-7890 is left alone. Its length is fixed, so a number after a space is something else
+// ("415-555-0100 24/7").
 const NANP = new RegExp(
-  String.raw`${START}(?:\+1[ .-]?|1[ -])?(?:\([2-9]\d{2}\)[ -]?[2-9]\d{2}[ .-]|[2-9]\d{2}-[2-9]\d{2}-|[2-9]\d{2}\.[2-9]\d{2}\.)\d{4}${END}`,
+  String.raw`${START}(?:\+1[ .-]?|1[ -])?(?:\([2-9]\d{2}\)[ -]?[2-9]\d{2}[ .-]|[2-9]\d{2}-[2-9]\d{2}-|[2-9]\d{2}\.[2-9]\d{2}\.)\d{4}(?![\w@]|[.-]?\d)`,
   "g",
 );
 
@@ -68,7 +69,7 @@ function isPhoneLength(match: string): boolean {
 /** What a run of digits is, by length and checksum, or null for an ordinary number. */
 function classifyDigits(match: string): string | null {
   const d = match.replace(/\D/g, "");
-  if (d.length >= 13 && d.length <= 19 && cardNetwork(d) && luhnValid(d)) return MASK.card;
+  if (d.length >= 13 && d.length <= 19 && !isTimestamp(match) && luhnValid(d)) return MASK.card;
   if (d.length === 12 && verhoeffValid(d)) return MASK.aadhaar;
   if (match.startsWith("+") && d.length >= 10 && d.length <= 15) return MASK.phone;
   // Indian mobile numbers: 10 digits from 6 to 9, or with a leading 0 or 91.
@@ -77,12 +78,13 @@ function classifyDigits(match: string): string | null {
 }
 
 /**
- * Card numbers start with a network's digits: 3 (Amex, Diners, JCB), 4 (Visa), 5 (Mastercard),
- * 6 (Discover, RuPay) or 22 to 27 (newer Mastercard). This keeps epoch milliseconds (which start
- * with 1) and compact timestamps such as 20261204101530 in logs from passing as cards.
+ * A timestamp written as one unbroken run of digits, common in logs: epoch milliseconds
+ * (1700000000123, 13 digits from 1) or a compact date and time (20261204101530, 14 digits from 19
+ * or 20). One in ten passes the card checksum by chance, so these are never cards. Card numbers
+ * of those lengths start otherwise (Visa's 13 digits start with 4).
  */
-function cardNetwork(d: string): boolean {
-  return /^[3-6]|^2[2-7]/.test(d);
+function isTimestamp(match: string): boolean {
+  return /^1\d{12}$|^(?:19|20)\d{12}$/.test(match);
 }
 
 function luhnValid(d: string): boolean {

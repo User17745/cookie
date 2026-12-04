@@ -17,6 +17,13 @@ describe("redactText", () => {
   it("masks card numbers only when the checksum is valid", () => {
     expect(redactText("card 4111 1111 1111 1111 ok")).toBe(`card ${MASK.card} ok`);
     expect(redactText("card 4111-1111-1111-1112")).toBe("card 4111-1111-1111-1112");
+    // Any network, whatever its first digits (an 81 RuPay range here).
+    expect(redactText("card 8100 0000 0000 0002")).toBe(`card ${MASK.card}`);
+  });
+
+  it("doesn't take a timestamp that happens to pass the card checksum for a card", () => {
+    expect(redactText("at 1731571200004 ms")).toBe("at 1731571200004 ms");
+    expect(redactText("run 20261204101533 done")).toBe("run 20261204101533 done");
   });
 
   it("masks Aadhaar numbers only when the checksum is valid", () => {
@@ -69,6 +76,8 @@ describe("redactText", () => {
     expect(redactText("Ring me (+44 20 7946 0958)")).toBe(`Ring me (${MASK.phone})`);
     expect(redactText("Phone:9876543210")).toBe(`Phone:${MASK.phone}`);
     expect(redactText("tel: 415.555.0100, or email")).toBe(`tel: ${MASK.phone}, or email`);
+    expect(redactText("call 415-555-0100 24/7")).toBe(`call ${MASK.phone} 24/7`);
+    expect(redactText("(415) 555-0100 9am to 5pm")).toBe(`${MASK.phone} 9am to 5pm`);
     expect(redactText("a,415-555-0100,b")).toBe(`a,${MASK.phone},b`);
   });
 
@@ -89,7 +98,6 @@ describe("redactText", () => {
     ["an ISO timestamp", "2026-12-04T10:15:30Z"],
     ["a clock time", "12:30:45"],
     ["epoch milliseconds", "at 1700000000123 ms"],
-    ["Luhn-valid epoch milliseconds", "at 1731571200004 ms"],
     ["a compact timestamp", "20261204101530"],
     ["a number with an invalid area code", "123-456-7890"],
     ["a bracketed invalid area code", "(123) 456-7890"],
