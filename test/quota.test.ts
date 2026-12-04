@@ -77,30 +77,30 @@ describe("SlackQuota", () => {
     q.calledFor("U2");
     q.calledFor("U2");
     expect(q.view(noEdits).topOwners).toEqual([
-      { owner: "U2", calls: 2, refused: 0 },
-      { owner: "U1", calls: 1, refused: 0 },
+      { owner: "U2", calls: 2, refused: 0, refusedBy: {} },
+      { owner: "U1", calls: 1, refused: 0, refusedBy: {} },
     ]);
     now += 1;
-    expect(q.view(noEdits).topOwners).toEqual([{ owner: "U2", calls: 2, refused: 0 }]);
+    expect(q.view(noEdits).topOwners).toEqual([{ owner: "U2", calls: 2, refused: 0, refusedBy: {} }]);
   });
 
-  it("lists the calls each owner's budget refused, and anyone with refusals even outside the top callers", () => {
+  it("lists the calls each owner's budget refused, by kind, and anyone with refusals even outside the top callers", () => {
     const now = 1_000_000;
     const q = new SlackQuota(() => now);
     // Twelve busy owners: only the top 10 are listed, unless their budget refused some of their calls.
     for (let i = 0; i < 12; i++) for (let n = 0; n <= i; n++) q.calledFor(`U${String(i).padStart(2, "0")}`);
     const refused = new Map([
-      ["U11", 3], // the busiest
-      ["U00", 2], // the quietest, outside the top 10
-      ["U99", 5], // refused an hour ago, no calls in the last 10 minutes
-      ["U05", 0], // nothing refused
+      ["U11", { read: 2, lookup: 1 }], // the busiest
+      ["U00", { post: 2 }], // the quietest, outside the top 10
+      ["U99", { read: 5 }], // refused an hour ago, no calls in the last 10 minutes
+      ["U05", { read: 0 }], // nothing refused
     ]);
     const top = q.view(noEdits, refused).topOwners;
-    expect(top[0]).toEqual({ owner: "U11", calls: 12, refused: 3 });
+    expect(top[0]).toEqual({ owner: "U11", calls: 12, refused: 3, refusedBy: { read: 2, lookup: 1 } });
     expect(top.map((o) => o.owner)).toEqual(["U11", "U10", "U09", "U08", "U07", "U06", "U05", "U04", "U03", "U02", "U00", "U99"]);
-    expect(top.find((o) => o.owner === "U00")).toEqual({ owner: "U00", calls: 1, refused: 2 });
-    expect(top.find((o) => o.owner === "U99")).toEqual({ owner: "U99", calls: 0, refused: 5 });
-    expect(top.find((o) => o.owner === "U05")).toEqual({ owner: "U05", calls: 6, refused: 0 });
+    expect(top.find((o) => o.owner === "U00")).toEqual({ owner: "U00", calls: 1, refused: 2, refusedBy: { post: 2 } });
+    expect(top.find((o) => o.owner === "U99")).toEqual({ owner: "U99", calls: 0, refused: 5, refusedBy: { read: 5 } });
+    expect(top.find((o) => o.owner === "U05")).toEqual({ owner: "U05", calls: 6, refused: 0, refusedBy: {} });
     expect(top.some((o) => o.owner === "U01")).toBe(false);
     // Without the budget's counts, the list is the top 10 as before.
     expect(q.view(noEdits).topOwners).toHaveLength(10);

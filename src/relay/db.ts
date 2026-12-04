@@ -16,6 +16,28 @@ export const CODE_TTL_MS = 10 * 60_000;
  */
 export const INVITE_TTL_MS = 24 * 3600_000;
 
+/**
+ * How long a write waits for another connection's lock (the running relay and a `pnpm relay`
+ * command share relay.db) before it fails with "database is locked".
+ */
+export const BUSY_TIMEOUT_MS = 5000;
+
+/** The newest events kept in relay.db (request outcomes, security lines, 429s); older ones are pruned. */
+export const EVENTS_KEPT = 1000;
+
+/** What an event is about: a request's outcome, a security line, or a Slack 429. */
+export type EventKind = "request" | "security" | "rate_limit";
+
+/** One stored event (see RelayDb.recordEvent). No message text. */
+export interface EventRow {
+  at: number;
+  kind: EventKind;
+  user: string | null;
+  channel: string | null;
+  requestId: string | null;
+  detail: string | null;
+}
+
 /** One-way hash of a worker key. Only the hash is stored. */
 export function hashKey(key: string): string {
   return createHash("sha256").update(key).digest("hex");
@@ -30,10 +52,16 @@ export function ago(ms: number, now = Date.now()): string {
   return `${Math.round(s / 86400)} days ago`;
 }
 
-/** One roster line: who, paired or not, online or since when, why it went, and which version. */
-export function rosterLine(r: ReturnType<RelayDb["roster"]>[number], now = Date.now()): string {
+/**
+ * One roster line: who, paired or not, online or since when, why it went, and which version.
+ * `staleAfterMs`: a worker recorded as online that the relay hasn't heard from for this long is
+ * shown as in doubt (the relay that recorded it may have stopped).
+ */
+export function rosterLine(r: ReturnType<RelayDb["roster"]>[number], now = Date.now(), staleAfterMs = Infinity): string {
   const version = r.version ? ` · v${r.version}` : "";
   if (!r.paired) return `${r.user}  not paired`;
+  if (r.online && r.lastSeen !== null && now - r.lastSeen > staleAfterMs)
+    return `${r.user}  online? relay hasn't heard from it since ${ago(r.lastSeen, now)} (is the relay running?)${version}`;
   if (r.online) return `${r.user}  online since ${ago(r.since!, now)}${version}`;
   if (r.lastSeen === null) return `${r.user}  paired · never connected to this relay`;
   return `${r.user}  offline · last seen ${ago(r.lastSeen, now)}${r.closeReason ? ` (${r.closeReason})` : ""}${version}`;
@@ -67,6 +95,8 @@ export class RelayDb {
     this.#db = new DatabaseSync(file);
     this.#now = now;
     this.#log = log;
+    // Set first, so even switching to WAL waits for a lock rather than failing at once.
+    this.#db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
     this.#db.exec(`PRAGMA journal_mode = WAL;`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS allowed (user TEXT PRIMARY KEY, addedAt INTEGER NOT NULL);`);
     this.#db.exec(`CREATE TABLE IF NOT EXISTS keys (user TEXT PRIMARY KEY, keyHash TEXT NOT NULL UNIQUE, pairedAt INTEGER NOT NULL);`);
@@ -102,6 +132,49 @@ export class RelayDb {
     this.#db.exec(
       `CREATE TABLE IF NOT EXISTS runs (owner TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, channel TEXT NOT NULL, statusTs TEXT, startedAt INTEGER, updatedAt INTEGER NOT NULL, turns INTEGER NOT NULL, link TEXT, reportedAt INTEGER NOT NULL, heldAt INTEGER, PRIMARY KEY (owner, id));`,
     );
+    // What happened to each request, security lines and Slack's 429s, so a restart doesn't erase
+    // them (see recordEvent). IDs, outcomes and times only: never message text. Kept to EVENTS_KEPT rows.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS events (at INTEGER NOT NULL, kind TEXT NOT NULL, user TEXT, channel TEXT, requestId TEXT, detail TEXT);`);
+  }
+
+  // ---- Events: request outcomes, security lines, rate limits ---------------------------------------
+
+  /**
+   * Records one event. `kind`: "request" (detail is the outcome, e.g. "delivered" or "paused"),
+   * "security" (detail is a security line without its "security " prefix) or "rate_limit".
+   * Never pass message text: `detail` is a short key=value note or an outcome word.
+   */
+  recordEvent(e: { kind: EventKind; user?: string; channel?: string; requestId?: string; detail?: string }): void {
+    this.#db
+      .prepare(`INSERT INTO events (at, kind, user, channel, requestId, detail) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(this.#now(), e.kind, e.user ?? null, e.channel ?? null, e.requestId ?? null, e.detail?.slice(0, 300) ?? null);
+  }
+
+  /**
+   * Records a `security …` log line (see securityLine) as a "security" event; any other line is
+   * ignored. Its `user=` or `target=` field, when it's a member ID, is kept as the event's user.
+   * Network addresses (`ip=`, `previous_ip=`, `from=`) stay in the log only: the events table doesn't
+   * keep them (see docs/PRIVACY.md). The audit table's pair and replaced-connection notes still hold
+   * a worker's address.
+   */
+  recordSecurityLine(line: string): void {
+    if (!line.startsWith("security ")) return;
+    const detail = line
+      .slice("security ".length)
+      .replace(/ (?:ip|previous_ip|from)=(?:"(?:[^"\\]|\\.)*"|\S*)/g, "")
+      .trim();
+    const user = /(?:^| )(?:user|target)=([UW][A-Z0-9]{6,})(?: |$)/.exec(detail)?.[1];
+    this.recordEvent({ kind: "security", ...(user ? { user } : {}), detail });
+  }
+
+  /** The latest events, newest first. */
+  events(limit = 200): EventRow[] {
+    return this.#db.prepare(`SELECT at, kind, user, channel, requestId, detail FROM events ORDER BY rowid DESC LIMIT ?`).all(limit) as never;
+  }
+
+  /** Keeps only the newest `keep` events. */
+  pruneEvents(keep = EVENTS_KEPT): void {
+    this.#db.prepare(`DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY rowid DESC LIMIT ?)`).run(keep);
   }
 
   // ---- Run reports -----------------------------------------------------------------------------
@@ -159,6 +232,19 @@ export class RelayDb {
       .all(offlineBefore) as never;
   }
 
+  /**
+   * Deletes run reports last reported before `before`, except those of owners `keep` says yes to
+   * (a connected worker only reports when something changes, so its old reports are still true).
+   * @returns how many were deleted
+   */
+  dropRunsReportedBefore(before: number, keep: (owner: string) => boolean): number {
+    const old = this.#db.prepare(`SELECT owner, id FROM runs WHERE reportedAt < ?`).all(before) as Array<{ owner: string; id: string }>;
+    const del = this.#db.prepare(`DELETE FROM runs WHERE owner = ? AND id = ?`);
+    let n = 0;
+    for (const r of old) if (!keep(r.owner)) n += Number(del.run(r.owner, r.id).changes);
+    return n;
+  }
+
   markHeld(owner: string, id: string): void {
     this.#db.prepare(`UPDATE runs SET heldAt = ? WHERE owner = ? AND id = ?`).run(this.#now(), owner, id);
   }
@@ -170,17 +256,44 @@ export class RelayDb {
       .get(owner, channel);
   }
 
-  /** `actor`: who did it ("admin" for the command line, else a Slack ID). */
-  allow(user: string, actor?: string): void {
-    const added = Number(this.#db.prepare(`INSERT OR IGNORE INTO allowed (user, addedAt) VALUES (?, ?)`).run(user, this.#now()).changes) > 0;
-    if (added && actor) this.audit("allow", user, actor);
+  /**
+   * Runs `fn` as one transaction: all of its writes happen, or (when it throws) none do.
+   * Not nestable: `fn` mustn't call `transaction` again.
+   */
+  transaction<T>(fn: () => T): T {
+    this.#db.exec("BEGIN");
+    try {
+      const result = fn();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      this.#db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
-  /** Removes the person from the list and drops their key and open invites. */
-  revoke(user: string, actor?: string): void {
-    this.#db.prepare(`DELETE FROM allowed WHERE user = ?`).run(user);
-    this.unpair(user);
-    if (actor) this.audit("revoke", user, actor);
+  /**
+   * `actor`: who did it ("admin" for the command line, else a Slack ID). Returns true when the
+   * person was added now, false when they were already on the list (nothing is audited then).
+   */
+  allow(user: string, actor?: string): boolean {
+    const added = Number(this.#db.prepare(`INSERT OR IGNORE INTO allowed (user, addedAt) VALUES (?, ?)`).run(user, this.#now()).changes) > 0;
+    if (added && actor) this.audit("allow", user, actor);
+    return added;
+  }
+
+  /**
+   * Removes the person from the list and drops their key and invites. Returns true (and audits it)
+   * when it removed anything at all: their place on the list, a key or an invite. False when there
+   * was nothing of theirs (nothing is audited then).
+   */
+  revoke(user: string, actor?: string): boolean {
+    const listed = Number(this.#db.prepare(`DELETE FROM allowed WHERE user = ?`).run(user).changes) > 0;
+    const invited = Number(this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user).changes) > 0;
+    const keyed = this.unpair(user);
+    const removed = listed || invited || keyed;
+    if (removed && actor) this.audit("revoke", user, actor);
+    return removed;
   }
 
   // ---- Audit trail ------------------------------------------------------------------------------
@@ -258,12 +371,17 @@ export class RelayDb {
 
   // ---- Intake pauses ----------------------------------------------------------------------------
 
-  /** Holds back new requests in a channel, or everywhere ("*"). Runs already going carry on. */
-  pause(scope: string, reason: string | undefined, actor: string): void {
+  /**
+   * Holds back new requests in a channel, or everywhere ("*"). Runs already going carry on.
+   * Returns true when that scope was paused already (its reason is replaced).
+   */
+  pause(scope: string, reason: string | undefined, actor: string): boolean {
+    const replaced = !!this.#db.prepare(`SELECT 1 FROM pauses WHERE scope = ?`).get(scope);
     this.#db
       .prepare(`INSERT INTO pauses (scope, reason, at) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET reason = excluded.reason, at = excluded.at`)
       .run(scope, reason ?? null, this.#now());
     this.audit("pause", scope, actor, reason);
+    return replaced;
   }
 
   /** Returns false when it wasn't paused. */
@@ -384,13 +502,14 @@ export class RelayDb {
   }
 
   /**
-   * A new invite for an allowed person: a one-use token, replacing any unused one they had. The
-   * token itself is returned once, to send to them; only its hash is kept, with who issued it
+   * A new invite for an allowed person: a one-use token. Their other unused invites stay valid (a
+   * second click or a resend mustn't break a link they already have) until one of them is used.
+   * The token itself is returned once, to send to them; only its hash is kept, with who issued it
    * (`actor`: "admin" for the command line, "admin page", or a Slack ID).
    */
   createInvite(user: string, actor: string): { token: string; expiresAt: number } {
     const now = this.#now();
-    this.#db.prepare(`DELETE FROM invites WHERE user = ? OR expiresAt < ?`).run(user, now);
+    this.#db.prepare(`DELETE FROM invites WHERE expiresAt < ?`).run(now);
     const token = randomBytes(24).toString("base64url");
     const expiresAt = now + INVITE_TTL_MS;
     this.#db.prepare(`INSERT INTO invites (tokenHash, user, expiresAt, actor) VALUES (?, ?, ?, ?)`).run(hashKey(token), user, expiresAt, actor);
@@ -412,9 +531,17 @@ export class RelayDb {
     if (!this.isAllowed(row.user)) return { ok: false, reason: "not allowed" };
     const replaced = this.#hasOtherKey(row.user, keyHash);
     this.#db.prepare(`UPDATE invites SET used = 1 WHERE tokenHash = ?`).run(hashKey(token));
+    // Their other invites go: once paired, one still open would pair another machine as them. This
+    // one stays, marked used, so trying it again is refused as "used".
+    this.#db.prepare(`DELETE FROM invites WHERE user = ? AND tokenHash != ?`).run(row.user, hashKey(token));
     this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(keyHash, row.user);
     this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(row.user, keyHash, this.#now());
     return { ok: true, user: row.user, actor: row.actor ?? null, replaced };
+  }
+
+  /** Unused, unexpired invites (who for, when each expires, who issued it), soonest to expire first. Never the tokens. */
+  pendingInvites(): Array<{ user: string; expiresAt: number; actor: string | null }> {
+    return this.#db.prepare(`SELECT user, expiresAt, actor FROM invites WHERE used = 0 AND expiresAt >= ? ORDER BY expiresAt`).all(this.#now()) as never;
   }
 
   recordPost(channel: string, ts: string, user: string): void {

@@ -109,10 +109,68 @@ function removeStalePartials(dir: string): void {
   }
 }
 
+/** How backups stand, for the admin page. */
+export interface BackupView {
+  /** The daily backup is on (RELAY_BACKUP isn't off). */
+  enabled: boolean;
+  /** When the newest backup in the folder was taken (daily or `pnpm relay backup`), or null for none. */
+  lastOkAt: number | null;
+  /** Why the daily backup last failed, when it hasn't worked since; null otherwise. */
+  lastError: string | null;
+  lastErrorAt: number | null;
+  /** Backups in the folder now. */
+  kept: number;
+}
+
+/**
+ * The running relay's backup status: the last failure of the daily backup, and what's in the backup
+ * folder. In memory; the folder itself says when the last one worked. A later daily backup that
+ * works clears the failure (succeeded). `pnpm relay backup` runs in its own process and can't reach
+ * this, so a backup in the folder newer than the failure (by its name, to the second) hides it too.
+ */
+export class BackupStatus {
+  readonly #o: { enabled: boolean; dir: string };
+  #error: { at: number; message: string } | null = null;
+
+  constructor(o: { enabled: boolean; dir: string }) {
+    this.#o = o;
+  }
+
+  /** A backup worked. */
+  succeeded(): void {
+    this.#error = null;
+  }
+
+  /** A backup failed at `at`. */
+  failed(at: number, err: unknown): void {
+    this.#error = { at, message: err instanceof Error ? err.message : String(err) };
+  }
+
+  view(): BackupView {
+    let names: string[] = [];
+    try {
+      names = listBackups(this.#o.dir);
+    } catch {
+      // The folder can't be read: nothing to count.
+    }
+    const newest = names.at(-1);
+    const lastOkAt = newest === undefined ? null : backupTime(newest)!;
+    const error = this.#error && (lastOkAt === null || lastOkAt <= this.#error.at) ? this.#error : null;
+    return {
+      enabled: this.#o.enabled,
+      lastOkAt,
+      lastError: error?.message ?? null,
+      lastErrorAt: error?.at ?? null,
+      kept: names.length,
+    };
+  }
+}
+
 /**
  * The running relay's daily backup: checks at once and then every hour, and backs up when the
  * newest backup is a day old. Checking (rather than a plain 24-hour timer) means a relay that
  * restarts often still backs up once a day, and doesn't push older copies out with every start.
+ * `status`, when given, is told how each backup went (for the admin page).
  * @returns a function that stops the checks
  */
 export function scheduleBackups(o: {
@@ -120,6 +178,7 @@ export function scheduleBackups(o: {
   dir: string;
   keep: number;
   log: (line: string, err?: unknown) => void;
+  status?: BackupStatus;
   now?: () => number;
   checkMs?: number;
 }): () => void {
@@ -128,8 +187,10 @@ export function scheduleBackups(o: {
     try {
       if (!backupDue(o.dir, now())) return;
       const { file, removed } = backupNow({ db: o.db, dir: o.dir, keep: o.keep, now: now() });
+      o.status?.succeeded();
       o.log(`backed up the database to ${file}${removed.length ? ` (removed ${removed.length} older)` : ""}`);
     } catch (err) {
+      o.status?.failed(now(), err);
       o.log(`couldn't back up the database to ${o.dir}`, err);
     }
   };

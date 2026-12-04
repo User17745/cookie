@@ -53,7 +53,7 @@ import readline from "node:readline/promises";
 import { Writable } from "node:stream";
 import { parseEnv } from "node:util";
 import { fileURLToPath } from "node:url";
-import { createPrivateKey } from "node:crypto";
+import { createPrivateKey, randomBytes } from "node:crypto";
 import { SLUG, brand } from "../src/brand.ts";
 import { GithubApp } from "../src/github/app.ts";
 
@@ -1263,11 +1263,24 @@ export async function install(opts) {
   log(`  Uninstall: "${nodePath}" "${path.join(appDir, "scripts", "install.mjs")}" --uninstall`);
   if (ownRelay) {
     const relayLog = servicePaths(platform, home, "relay").log;
+    const relayEnvFile = path.join(relayHome, ".env");
+    const relayEnv = fs.existsSync(relayEnvFile) ? parseEnv(fs.readFileSync(relayEnvFile, "utf8")) : {};
+    const adminPort = relayAdminPort(relayEnv.RELAY_ADMIN_PORT);
+    const adminCmd = relayAdminCommand(platform, nodePath, appDir, home);
     log(`\nYour relay runs on this machine.`);
-    log(`  Settings: ${path.join(relayHome, ".env")}`);
+    log(`  Settings: ${relayEnvFile}`);
     log(`  Logs:     ${relayLog}`);
-    log(`  Admin:    ${relayAdminCommand(platform, nodePath, appDir, home)} list   (or allow / invite / revoke <member ID>)`);
-    log(`  It listens on this machine only, so it's yours alone. To add teammates, see "Adding teammates" in ${GUIDE_URL}`);
+    if (adminPort === undefined) log(`  Admin page: off, RELAY_ADMIN_PORT in ${relayEnvFile} isn't a port (0-65535)`);
+    else if (adminPort > 0) {
+      log(`  Admin page: http://127.0.0.1:${adminPort} (on this machine only)`);
+      log(`    Its password is RELAY_ADMIN_PASSWORD in ${relayEnvFile}.`);
+    } else log(`  Admin page: off (RELAY_ADMIN_PORT in ${relayEnvFile})`);
+    log(`  Admin commands: ${adminCmd} <command>`);
+    for (const c of RELAY_ADMIN_COMMANDS) log(`    ${c}`);
+    if (isLoopback(String(relayEnv.RELAY_PUBLIC_URL ?? "").trim() || ownRelayUrl)) {
+      log(`  It listens on this machine only, so it's yours alone: invites, including those sent from the admin page,`);
+      log(`  won't work for teammates until RELAY_PUBLIC_URL is the relay's public address. See "Adding teammates" in ${GUIDE_URL}`);
+    }
   }
   return 0;
 }
@@ -1567,7 +1580,7 @@ export async function uninstall(o) {
     `  Left in place: the skills (your agents may use them), Claude Code, gh and your other tools, and T3 Code unless it was the one the installer set up in ${workerDir}.`,
   );
   if (ownRelay) log("  Left in place: your Slack app (delete it at https://api.slack.com/apps if you like).");
-  else log(`  This machine's pairing stops working with its key gone; your admin can remove you: pnpm relay revoke <your Slack member ID>.`);
+  else log(`  This machine's pairing stops working with its key gone; your admin can remove you (Revoke on the relay's admin page, or its revoke command).`);
   if (!ownRelay && fs.existsSync(relayHome)) log(`  Left in place: the relay in ${relayHome} (this installer didn't set it up).`);
   return failed ? 1 : 0;
 }
@@ -1788,7 +1801,45 @@ function warn(/** @type {(line: string) => void} */ log, /** @type {string} */ m
 // ---------------------------------------------------------------------------------------------
 
 /** The relay settings the installer writes; any other line in the relay's .env is kept. */
-export const RELAY_MANAGED = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "RELAY_ADMIN_SLACK_ID", "RELAY_PORT", "RELAY_PUBLIC_URL", "RELAY_DB"];
+export const RELAY_MANAGED = [
+  "SLACK_BOT_TOKEN",
+  "SLACK_APP_TOKEN",
+  "RELAY_ADMIN_SLACK_ID",
+  "RELAY_ADMIN_PASSWORD",
+  "RELAY_PORT",
+  "RELAY_PUBLIC_URL",
+  "RELAY_DB",
+];
+/** The admin page's port when RELAY_ADMIN_PORT isn't set (as src/relay/main.ts). */
+export const DEFAULT_RELAY_ADMIN_PORT = 8788;
+/** The shortest admin password the relay accepts, after trimming spaces (as src/relay/admin.ts). */
+export const MIN_RELAY_ADMIN_PASSWORD = 12;
+
+/**
+ * RELAY_ADMIN_PORT as the relay reads it (adminPortFrom in src/relay/admin.ts): unset is
+ * DEFAULT_RELAY_ADMIN_PORT, 0 is off, a whole number up to 65535 is the port; anything else is
+ * undefined (the relay then keeps the page off).
+ * @param {string | undefined} raw
+ * @returns {number | undefined}
+ */
+export function relayAdminPort(raw) {
+  const v = String(raw ?? "").trim();
+  if (!v) return DEFAULT_RELAY_ADMIN_PORT;
+  return /^\d{1,5}$/.test(v) && Number(v) <= 65535 ? Number(v) : undefined;
+}
+/** The relay's admin commands, as typed after relayAdminCommand(…). */
+export const RELAY_ADMIN_COMMANDS = [
+  "list",
+  "allow <member ID>",
+  "invite <member ID>",
+  "revoke <member ID>",
+  "audit [n]",
+  "pause <channel ID | all> [reason]",
+  "resume <channel ID | all>",
+  "backup",
+  "status",
+  "help",
+];
 /** What each value the relay needs looks like, and where to find it. */
 export const RELAY_VALUES = [
   { key: "SLACK_BOT_TOKEN", re: /^xoxb-[\w-]+$/, ask: "Bot User OAuth Token (xoxb-…, OAuth & Permissions)" },
@@ -1834,15 +1885,17 @@ export function slackAppSteps(link) {
  * Contents of the relay's .env. It holds the Slack app's tokens, so it's written owner-only.
  * RELAY_PUBLIC_URL (the address invites carry) keeps a value set by hand, e.g. a tunnel's.
  * RELAY_DB is pinned to the relay's own home, so it never opens another relay's database.
- * @param {{ values: Record<string, string>, port: number, db: string, publicUrl?: string, kept?: string[] }} o
+ * `adminPasswordLine` is the RELAY_ADMIN_PASSWORD line (from relayAdminPassword), left out when there's none.
+ * @param {{ values: Record<string, string>, port: number, db: string, publicUrl?: string, adminPasswordLine?: string, kept?: string[] }} o
  */
-export function relayEnvContent({ values, port, db, publicUrl, kept = [] }) {
+export function relayEnvContent({ values, port, db, publicUrl, adminPasswordLine, kept = [] }) {
   return [
     "# Written by scripts/install.mjs for the relay on this machine (--own-relay). Holds the Slack",
     "# app's tokens: keep it private. Re-run the installer after changing them.",
     `SLACK_BOT_TOKEN=${values.SLACK_BOT_TOKEN ?? ""}`,
     `SLACK_APP_TOKEN=${values.SLACK_APP_TOKEN ?? ""}`,
     `RELAY_ADMIN_SLACK_ID=${values.RELAY_ADMIN_SLACK_ID ?? ""}`,
+    ...(adminPasswordLine ? ["# The admin page's password (12+ characters). Change it here, then restart the relay.", adminPasswordLine] : []),
     `RELAY_PORT=${port}`,
     `RELAY_DB=${envValue(db)}`,
     "# The address invites give teammates. This machine's own address works only for this machine:",
@@ -1851,6 +1904,27 @@ export function relayEnvContent({ values, port, db, publicUrl, kept = [] }) {
     ...(kept.length ? ["", "# Kept from the previous file:", ...kept] : []),
     "",
   ].join("\n");
+}
+
+/**
+ * The RELAY_ADMIN_PASSWORD line for the relay's .env: the old file's own line when its password is
+ * long enough (kept as it was, so re-installs never change it), else a new random one,
+ * double-quoted (base64url has no `#` or quotes, so it reads back the same). `replaced`: the old
+ * file had a value the relay can't use (shorter than 12 characters as the relay reads it, e.g. cut
+ * at an unquoted #), so the page was off with it; the new one replaces it, and the summary says so.
+ * @param {string | undefined} oldContent the relay's .env as it was, if there was one
+ * @returns {{ line: string, created: boolean, replaced: boolean }}
+ */
+export function relayAdminPassword(oldContent) {
+  const old = oldContent ? parseEnv(oldContent).RELAY_ADMIN_PASSWORD : undefined;
+  // Measured trimmed, as the relay measures it: spaces around a short one don't make it long enough.
+  if (oldContent && old && old.trim().length >= MIN_RELAY_ADMIN_PASSWORD) {
+    const lines = oldContent.split(/\r?\n/).filter((l) => /^\s*(?:export\s+)?RELAY_ADMIN_PASSWORD\s*=/.test(l));
+    // The last one is the one that counts, as when the relay reads the file.
+    const line = lines.at(-1);
+    if (line) return { line, created: false, replaced: false };
+  }
+  return { line: `RELAY_ADMIN_PASSWORD="${randomBytes(18).toString("base64url")}"`, created: true, replaced: Boolean(old?.trim()) };
 }
 
 /**
@@ -1926,21 +2000,29 @@ async function prepareOwnRelay(o) {
   const { home, platform, dry, log } = o;
   const dir = relayDir(home);
   const envFile = path.join(dir, ".env");
-  const old = fs.existsSync(envFile) ? parseEnv(fs.readFileSync(envFile, "utf8")) : {};
+  const oldContent = fs.existsSync(envFile) ? fs.readFileSync(envFile, "utf8") : undefined;
+  const old = oldContent ? parseEnv(oldContent) : {};
   /** @type {Record<string, string>} */
   const values = Object.fromEntries(RELAY_VALUES.map((v) => [v.key, String(old[v.key] ?? "").trim()]));
   const port = Number(old.RELAY_PORT) || DEFAULT_RELAY_PORT;
-  const kept = fs.existsSync(envFile)
-    ? fs
-        .readFileSync(envFile, "utf8")
-        .split(/\r?\n/)
-        .filter((line) => {
-          const key = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line)?.[1];
-          return !!key && !RELAY_MANAGED.includes(key);
-        })
+  // The admin page's password: kept when it's long enough, else a new one (decided once, so every
+  // write below has the same one).
+  const adminPassword = relayAdminPassword(oldContent);
+  const kept = oldContent
+    ? oldContent.split(/\r?\n/).filter((line) => {
+        const key = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line)?.[1];
+        return !!key && !RELAY_MANAGED.includes(key);
+      })
     : [];
   const save = () => {
-    const content = relayEnvContent({ values, port, db: path.join(dir, "relay.db"), publicUrl: String(old.RELAY_PUBLIC_URL ?? "").trim() || undefined, kept });
+    const content = relayEnvContent({
+      values,
+      port,
+      db: path.join(dir, "relay.db"),
+      publicUrl: String(old.RELAY_PUBLIC_URL ?? "").trim() || undefined,
+      adminPasswordLine: adminPassword.line,
+      kept,
+    });
     if (dry) return log(`  [dry-run] would write ${envFile} (owner-only)`);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (platform !== "win32") fs.chmodSync(dir, 0o700);
@@ -1949,6 +2031,11 @@ async function prepareOwnRelay(o) {
     fs.writeFileSync(envFile, content, { mode: 0o600 });
     if (platform !== "win32") fs.chmodSync(envFile, 0o600);
     log(`  wrote ${envFile}`);
+    if (adminPassword.replaced)
+      log(
+        `  the admin page password in ${envFile} was shorter than ${MIN_RELAY_ADMIN_PASSWORD} characters as the relay reads it (a # starts a comment unless the value is in quotes), so the page was off; set a new one (RELAY_ADMIN_PASSWORD there)`,
+      );
+    else if (adminPassword.created) log(`  set a new admin page password (RELAY_ADMIN_PASSWORD in ${envFile})`);
   };
   /** Asks for one value, hidden, until it looks right (three tries). */
   const askFor = async (/** @type {typeof RELAY_VALUES[number]} */ v) => {
@@ -2143,6 +2230,20 @@ async function launchdStart(o) {
     res = await o.act("launchctl", ["bootstrap", `gui/${o.uid}`, o.file]);
   }
   return res;
+}
+
+/**
+ * Whether an address points at this machine only (localhost, 127.x, ::1), so other machines can't use it.
+ * @param {string} address e.g. ws://127.0.0.1:8787
+ */
+export function isLoopback(address) {
+  let host;
+  try {
+    host = new URL(address).hostname;
+  } catch {
+    return false;
+  }
+  return host === "localhost" || host === "[::1]" || /^127\./.test(host);
 }
 
 /** The relay's admin command line (allow, invite, list…), with its settings file. */

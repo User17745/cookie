@@ -11,13 +11,14 @@ In Slack you tag the bot by the app's bot name, written `@<bot>` below.
 Setting Cookie up for yourself, with no team relay to join? See
 [Your own relay](#your-own-relay): the same install with `--own-relay`, plus a Slack app of your own.
 
-1. **Get an invite.** Ask the admin: they allow you on the admin page (or run
-   `pnpm relay invite <your member ID>`), and the bot DMs you an invite. It holds the install
+1. **Get an invite.** Ask the admin: they allow you on the admin page and the bot DMs you an
+   invite (if that DM fails, or they use the `invite <your member ID>` admin command instead, the
+   admin sends it to you themselves). It holds the install
    command for your OS with a one-use token, so the install pairs you by itself: there's no code
    to DM. Run it as it is, and don't share it: anyone who runs it gets paired as you. It expires
    after 24 hours, and pairing by code or unpairing cancels it; ask again for a new one.
 
-   Without an invite, the admin can still allow you with `pnpm relay allow <your member ID>`
+   Without an invite, the admin can still allow you with the `allow <your member ID>` admin command
    (Slack: your profile, then "⋮", then "Copy member ID"), and you pair with a code (see Pairing).
    You also need your relay's address from them: there's no default relay. Tagging the bot before
    you're set up shows it too.
@@ -160,9 +161,21 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
   (Linux), `%USERPROFILE%\.cookiebot-relay\relay.log` (Windows).
 - **Updating:** the same one-line install, without `--own-relay`: it remembers, and restarts the
   relay on the new version too.
-- **Admin commands:** the summary prints the command, e.g.
+- **Admin page:** the installer turns it on. When the relay's `.env` has no `RELAY_ADMIN_PASSWORD`
+  (or one shorter than 12 characters), it writes a random one there; one you set yourself is kept as
+  it is. The summary prints the address and where the password is:
+  `Admin page: http://127.0.0.1:8788 (on this machine only)`. Open it in a browser on this machine
+  and sign in with `RELAY_ADMIN_PASSWORD` from `~/.cookiebot-relay/.env`. To change the password,
+  edit that line and run the install again, which restarts the relay; `RELAY_ADMIN_PORT=0` there
+  turns the page off. To open it from
+  another device, see [RELAY.md](RELAY.md#admin-page).
+- **Admin commands:** the summary prints the command form and the commands, e.g.
   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`
-  (also `allow`, `invite`, `revoke` with a member ID).
+  (on Windows, `$env:RELAY_ENV_FILE="…"; & node "…\main.ts" list`). It lists `list`,
+  `allow <member ID>`, `invite <member ID>`, `revoke <member ID>`, `audit [n]`,
+  `pause <channel ID | all> [reason]`, `resume <channel ID | all>`, `backup`, `status` (is the
+  relay up?) and `help`. The relay's own messages (usage, "Undo: … resume …") print the same form. `list` and `audit` take `--json`; `revoke` and
+  `pause all` ask first in a terminal (`--yes` skips that). See [RELAY.md](RELAY.md#admin-commands).
 - A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
   and says so, and `--uninstall` doesn't touch it. To move a hand-run relay over to the
   installer, keeping its pairings, see
@@ -173,9 +186,10 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 Your relay listens on this machine only (`ws://127.0.0.1:8787`). For teammates to reach it, give
 it a public HTTPS address with a tunnel to `localhost:8787` (for example Cloudflare Tunnel or
 `tailscale funnel`), set `RELAY_PUBLIC_URL` in `~/.cookiebot-relay/.env` to that address, and
-run the install again (until then, invites carry this machine's own address, which teammates
-can't use). Then invite each teammate with the admin command's `invite <member ID>`:
-it prints a message with their install command to send them. Your own worker keeps using the
+run the install again (until then, invites, including those sent from the admin page, carry this
+machine's own address, which teammates can't use). Then invite each teammate: Allow on the admin
+page DMs them their install command (if the DM fails, the page shows it for you to send), or the
+admin command's `invite <member ID>` prints it for you to send them. Your own worker keeps using the
 relay on this machine. [HOSTING.md](HOSTING.md) has the tunnel steps and how to check it from
 outside; [RELAY.md](RELAY.md) says how the relay works.
 
@@ -464,4 +478,4 @@ want to keep first.
 It leaves alone what's yours: a workspace folder outside `~/.cookiebot` (with the worker's
 `cookiebot.db` and its `.cookiebot` folder there; delete them if you like), the skills (your agents
 may use them), Claude Code, T3 Code and your other tools. The pairing stops working once the key is
-gone; your admin removes it with `pnpm relay revoke <your Slack member ID>`.
+gone; your admin can remove you (Revoke on the relay's admin page, or its revoke command).

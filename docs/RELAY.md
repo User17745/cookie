@@ -450,12 +450,18 @@ person and DMs them an invite: the one-line install for each OS with a one-use t
 person the invite was for, with no code. Slack already showed that DM to that person only, which
 stands in for them DMing a code back, so there's no Confirm step. A token works once, expires
 after 24 hours (`INVITE_TTL_MS`), is stored only as a hash with who issued it, and stops working
-if the person is revoked, unpairs, or pairs by code instead; a new invite replaces an unused one.
-A bad token falls back to a code. `pnpm relay invite U0123ABCD` does the same from the command line, but prints
-the invite for the admin to send (the command line has no Slack connection). Invites always
+once the person pairs (with any of their invites or a code), unpairs or is revoked. A new invite
+doesn't cancel an earlier unused one: each stays valid until one of these, or until it expires. To
+kill an invite that went to the wrong place or leaked, revoke the person (then allow them again).
+A bad token falls back to a code. If the DM fails (Slack's error is shown), the page shows the
+invite for the admin to copy and send themselves; that answer is the only place the token appears.
+`pnpm relay invite U0123ABCD` does the same from the command line, but always prints the invite for
+the admin to send (the command line has no Slack connection). Invites always
 carry `--relay` with `RELAY_PUBLIC_URL`, the relay's address for workers, which the relay needs to
 start (there's no default relay). With `RELAY_SKILLS=<owner/repo>`, they carry `--skills` too, so the
-team's own skills bundle is installed instead of skill-issue.
+team's own skills bundle is installed instead of skill-issue. While `RELAY_PUBLIC_URL` is a loopback
+address (`127.0.0.1`, `localhost`, `[::1]`), invites work only for a worker on the relay's own
+machine; the admin page says so. Set it to the relay's public address before inviting teammates.
 
 **With a code:**
 
@@ -481,7 +487,9 @@ team's own skills bundle is installed instead of skill-issue.
 6. **Done.** From then on their worker connects with that key. The key itself never passes through
    Slack or through anyone else.
 
-To revoke: the admin runs `pnpm relay revoke U0123ABCD`, or the person DMs `unpair`. Pairing again
+To revoke: the admin clicks Revoke on the admin page or runs `pnpm relay revoke U0123ABCD`, or the
+person DMs `unpair`. The relay's own admin (`RELAY_ADMIN_SLACK_ID`) can't be revoked: change that
+setting instead. Pairing again
 replaces the old key. Pairing by code, unpairing and revoking all cancel the person's open invite.
 
 **Telling people what happened to their machine.** The bot DMs the person:
@@ -498,104 +506,234 @@ replaces the old key. Pairing by code, unpairing and revoking all cancel the per
   only logged.
 - when the relay closes their worker for good: 4004 (too old: run the install command from the
   invite again to update), and 4003 from an admin revoke or a revoke from the command line
-  (noticed on the worker's next message). At most once a day per reason. Their own `unpair`
+  (noticed at the relay's next ping, within 30 s, or the worker's next message, whichever comes
+  first). At most once a day per reason. Their own `unpair`
   already gets a reply, and a re-pair gets the "replaced" DM above.
 
 The IP address is Cloudflare's `CF-Connecting-IP` when it's a plain IP address, else the socket's
 own address. Without Cloudflare in front, anyone can set that header, so treat it as a hint.
 
-## Admin: who's online, what changed, pausing
+## Admin commands
 
-- **`pnpm relay list`** shows everyone allowed, one line each: `not paired`, `online since 3 min ago
-  · v0.28.0`, or `offline · last seen 2 h ago (the connection dropped (network or sleep)) · v0.27.0`.
-  The running relay records each worker's connection in `relay.db` (the `workers` table: online,
-  since, last pong, version, protocol, why it closed). Close reasons: the worker stopped, the
-  connection dropped, stopped answering pings, replaced by a newer connection, key revoked, unpaired
-  by its owner, a different machine was paired, the relay restarted. It answers "is the relay down,
-  or just my machine?" without reading anyone's logs. Workers send their version in the
-  `x-worker-version` header; older ones send none and show without it.
-- **`pnpm relay audit [n]`** lists the latest admin changes, newest first: allow and revoke (by
-  `admin`, the command line), invite, pair (by the person for a code, by whoever issued the invite
-  for an invite; `invite` for invites made before issuers were recorded), unpair (by the person,
-  from their DM), `replaced` (another IP address connected with someone's key, by `same key`),
-  pause and resume. It records who, what and when, plus a short note (a pause's reason; for a
-  pair, how, the machine's IP address, and "replaced the machine paired before"). Never a key, a
-  code or message text.
-- **`pnpm relay pause <channel ID | all> [reason]`** holds back new requests there: the sender gets a
-  private note saying requests are paused (with the reason) and nothing reaches their worker. Runs
-  already going carry on, and a lone `stop` still goes through. Buttons (a link prompt's Build it)
-  aren't held back. **`pnpm relay resume <channel ID | all>`** undoes it. No pairing, allow-list
-  entry or run is touched, so it's safe to use while sorting out a noisy channel.
+`pnpm relay <command>` in these docs is the form for a relay run from a checkout. For a relay the
+installer set up (`--own-relay`), use the form its summary prints instead, which names the relay's
+settings file:
+
+```sh
+RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts <command>
+```
+
+On Windows: `$env:RELAY_ENV_FILE="$env:USERPROFILE\.cookiebot-relay\.env"; & node "$env:USERPROFILE\.cookiebot\app\src\relay\main.ts" <command>`.
+`help` lists them all, with the database they use.
+
+| Command | What it does |
+| --- | --- |
+| `start` | Runs the relay |
+| `status` | Asks the relay on this machine (`127.0.0.1:RELAY_PORT`, its `/ready`) whether it's up and ready |
+| `allow <U…>` | Lets someone pair a worker with a code |
+| `invite <U…>` | Allows someone and prints an invite for the admin to DM them (pairs with no code) |
+| `revoke <U…> [--yes]` | Removes someone and their paired machine |
+| `list [--json]` | Who's allowed, paired and online, and what's paused |
+| `audit [n] [--json]` | The latest n admin changes (default 50, at most 1000), times in UTC |
+| `pause <C…\|all> [reason] [--yes]` | Holds back new Slack requests in a channel, or everywhere |
+| `resume <C…\|all>` | Lets new requests through again |
+| `backup` | Copies `relay.db` into the backup folder now |
+| `help` | The list above |
+
+- Member and channel IDs can be pasted as mentions or Slack links.
+- Arguments are checked before anything is opened. A missing database is refused, not created:
+  `No relay database at <path>. Start the relay once, or set RELAY_DB.` (`backup` says the same
+  in its own words.)
+- In a terminal, `revoke` and `pause all` ask first; `--yes` skips the question. From a script (no
+  terminal) they go ahead.
+- Changes print which database they used, are logged as security lines to stderr, and show in the
+  audit log as by `admin`.
+- `status` prints `up on 127.0.0.1:8787 · v… · ready` (or `not ready (slack not working)`), and
+  exits 1 only when nothing answers like a relay. `status --json` prints
+  `{ up, ready, version, commit?, checks?, error? }` instead, with the same exit codes.
+
+**`list`** shows everyone allowed, one line each:
+
+- `not paired`, or `paired · never connected to this relay`;
+- `online since 3 min ago · v0.28.0`;
+- `online? relay hasn't heard from it since 5 min ago (is the relay running?)`: `relay.db` says
+  the worker is online, but the relay, which pings each worker every 30 s and records the answer,
+  hasn't heard from it for two pings. Usually the relay has stopped; check with `status`;
+- `offline · last seen 2 h ago (the connection dropped (network or sleep)) · v0.27.0`.
+
+The running relay records each worker's connection in `relay.db` (the `workers` table: online,
+since, last pong, version, protocol, why it closed). Close reasons: the worker stopped, the
+connection dropped, stopped answering pings, replaced by a newer connection, key revoked, unpaired
+by its owner, a different machine was paired, the relay restarted, the relay stopped. It answers "is the relay down,
+or just my machine?" without reading anyone's logs. Workers send their version in the
+`x-worker-version` header; older ones send none and show without it. `list --json` gives the same
+rows with times as ISO strings and a `stale` flag (the `online?` case), plus the pauses.
+
+**`audit`** lists the latest admin changes, newest first: `allow` and `revoke` (by `admin`, the
+command line, or `admin page`), `invite`, `pair` (by the person for a code, by whoever issued the
+invite for an invite; `invite` for invites made before issuers were recorded), `unpair` (by the
+person, from their DM), `replaced` (another IP address connected with someone's key, by `same
+key`), `pause`, `resume`, and `drop` (a waiting request dropped from the admin page). It records
+who, what and when, plus a short note (a pause's reason; a drop's request ID; for a pair, how, the
+machine's IP address, and "replaced the machine paired before"). Never a key, a code or message
+text. `audit --json` gives the rows with ISO times.
+
+**`pause`** holds back new Slack requests in a channel, or everywhere with `all`. Only Slack
+messages are held: a request there is refused, not queued, and the sender gets a private note that
+requests are paused (with the reason), so nothing reaches their worker; they try again after a
+`resume`. Runs already going carry on, and a lone `stop` still goes through. Buttons (a link
+prompt's Build it, widgets) aren't held back, and neither are Jira or GitHub jobs, which workers
+pick up themselves. Pausing a channel that's already paused updates the reason. **`resume`** undoes
+it, and says when a pause on everything still holds the channel back. No pairing, allow-list entry
+or run is touched, so it's safe to use while sorting out a noisy channel.
 
 ## Admin page
 
-The relay serves a page at `http://127.0.0.1:8788` (`RELAY_ADMIN_PORT`; `0` turns it off), on its
-own port and on this machine only, so the tunnel never reaches it. To open it from your other
-devices, serve it on your tailnet and list that host name (with its port) in `RELAY_ADMIN_HOSTS`:
+The relay serves a page for all of the above, with allow, revoke, pause, resume and drop.
+
+**Quick start**, on the relay's machine:
+
+1. Set `RELAY_ADMIN_PASSWORD` in the relay's `.env`: at least 12 characters, in quotes if it has a
+   `#` (else the rest reads as a comment). Use single quotes if it has a `"` or a `\`: inside double
+   quotes a `\"` ends the value and `\n` becomes a new line. A single-quoted value can't contain a
+   `'`. An `--own-relay` install writes a random one.
+2. Restart the relay. Without a usable password the page stays off and the relay logs why.
+3. Open `http://127.0.0.1:8788` and sign in.
+
+The port is `RELAY_ADMIN_PORT` (8788; `0` turns the page off). The page has its own port and
+listens on `127.0.0.1` only, so the tunnel never reaches it.
+
+**From another device.** Either serve it on your tailnet and list that host name in
+`RELAY_ADMIN_HOSTS` (commas between several):
 
 ```bash
 tailscale serve --bg --https=8446 http://127.0.0.1:8788    # tailnet only, not public
-# .env: RELAY_ADMIN_HOSTS=<machine>.<tailnet>.ts.net:8446
+# .env: RELAY_ADMIN_HOSTS=machine.tailnet.ts.net:8446
 ```
 
-There the session cookie is marked `Secure`. It needs a password,
-`RELAY_ADMIN_PASSWORD` in the relay's `.env`, at least 12 characters; without one the page stays
-off and the relay logs why. Signing in gives a random session cookie (HttpOnly, SameSite=Strict),
-kept in memory for 12 hours, so a restart signs you out. After 5 wrong passwords from one address,
-sign-in from there is locked for a minute; each later lock on that address doubles, up to 15
-minutes, and the right password clears it. After 20 wrong passwords from all addresses together,
-sign-in is locked for everyone the same way. Each try is counted the moment it arrives, so tries
-sent all at once can't get past the limit. Sign-ins, wrong passwords and locks are logged as
-security lines with where they came from: `security admin_login_locked from=127.0.0.1
-host=127.0.0.1:8788 forSeconds=60`.
+The name must match the browser's `Host` exactly: with its port, except on 443, where it's listed
+bare (`RELAY_ADMIN_HOSTS=machine.tailnet.ts.net` for `tailscale serve --bg --https=443 …`). A
+wrong host gets a plain-text 421 saying which addresses the page answers to. Or, on a server, use
+an SSH tunnel with the same port on both ends (`ssh -L 8788:127.0.0.1:8788 <server>`), then open
+`http://127.0.0.1:8788`: the page answers only to its own port. Never list the tunnel's public host
+name in `RELAY_ADMIN_HOSTS`; that would put the page on the internet.
 
-The address is the connection's. Through a proxy in `RELAY_ADMIN_HOSTS`, it's the last address in
-`X-Forwarded-For`, if the proxy sets one (not checked for `tailscale serve`); a header sent straight
-to the page is ignored. Through an SSH tunnel, and on the relay's own machine, every sign-in comes
-from `127.0.0.1`, so they share one count: guessing from anything local can keep the admin locked
-out there, now for up to 15 minutes at a time. The `pnpm relay` commands still work then. On a server, open it through an SSH tunnel with the same port on both ends
-(`ssh -L 8788:127.0.0.1:8788 <server>`): the page answers only to its own port. Never list the
-tunnel's public host name in `RELAY_ADMIN_HOSTS`; that would put the page on the internet.
+**Signing in.** Signing in gives a random session cookie (HttpOnly, SameSite=Strict; `Secure`
+through a host in `RELAY_ADMIN_HOSTS`), kept in memory for 12 hours, so a restart signs you out.
 
-**Shell access is admin access.** The `pnpm relay` commands (`allow`, `invite`, `revoke`, `pause`,
+- **Per address:** after 5 wrong passwords from one address, sign-in from there is locked for a
+  minute. Each later lock on that address lasts twice as long as the one before, up to 15 minutes.
+  The right password doesn't lift a lock: wait for it to end. A sign-in that works after that
+  resets the address's count and its doubling. Wrong tries are forgotten after 15 quiet minutes,
+  and the doubling after a quiet day.
+- **Everyone:** after 20 wrong passwords from all addresses together, except tries straight from
+  the relay's machine, sign-in is locked for everyone but that machine for a minute, doubling the
+  same way (up to 15 minutes, forgotten after a quiet day). A try is straight from the machine
+  when it's to `127.0.0.1` or `localhost`, from a loopback address, and carries none of the headers
+  a proxy adds (`X-Forwarded-For`, `X-Forwarded-Host`, `Forwarded`, `Tailscale-…`). Those tries
+  neither count toward the lock for everyone nor wait for it, so guesses from elsewhere can't lock
+  the admin out of the relay's own machine. A proxy that passes on a local `Host` still counts if
+  it adds one of those headers. One that adds none and keeps the local `Host` (`ssh -L`, socat, a
+  TCP-mode tunnel) can't be told from the machine itself: its tries skip the lock for everyone, and
+  only the shared `127.0.0.1` count below limits them.
+- A wrong password says how many tries are left from your address and how long its next lock
+  would be; it never says how close the lock for everyone is.
+- Each try is counted the moment it arrives, so tries sent all at once can't get past the limit.
+
+The address is the connection's. Through a proxy on the relay's machine (any sign-in that isn't
+straight from it, as above), it's the last address in `X-Forwarded-For`, if the proxy sets one (not
+checked for `tailscale serve`); the header is ignored on a connection from another machine. Through
+an SSH tunnel, and on the relay's own machine, every sign-in that carries no proxy header comes from
+`127.0.0.1`, so they share one count: guessing from anything local can keep the admin locked out
+there, for up to 15 minutes at a time. The admin commands still work then. A local caller can also
+add a made-up `X-Forwarded-For` to each try and get a fresh count of 5 every time. Those tries count
+toward the lock for everyone, so they can lock out everyone who signs in through a proxy, for up to
+15 minutes at a time. The lock for everyone still caps how fast anyone can guess, and the relay's
+own machine is never locked out by it.
+
+**Shell access is admin access.** The admin commands (`allow`, `invite`, `revoke`, `pause`,
 `backup` …) open `relay.db` directly and ask for no password. Anyone who can run commands as the
 relay's user on its host is an admin, whatever the page's password.
 
-It refreshes every 5 seconds and shows:
+**What it shows.** The page reads the relay's state every 5 seconds while its tab is visible (5
+seconds after the last read finished), and at once when the tab is shown again. Its sections:
 
-- **People:** everyone allowed, whether their machine is paired and online, its version and protocol,
-  their live and waiting requests. Allow someone, or revoke them (which disconnects their worker at
-  once, unlike `pnpm relay revoke`, which runs in another process).
+- **At the top:** the relay's version (and git commit, when its folder is a git clone), protocol and
+  uptime; health pills; and a warning when Slack reports more than one connection for the app (see
+  "One relay per Slack app" below).
+- **People:** everyone allowed, whether their machine is paired and connected now, its version and
+  protocol, their live and waiting requests. Allow someone (which DMs them an invite, see "With an
+  invite" above), or revoke them (which closes their worker at once). The relay's own admin can't be
+  revoked. A worker still connected after a revoke from the command line shows until the relay
+  closes it (at its next ping, within 30 s). Requests a disconnected worker last reported as live
+  are counted apart from live ones, since they may be out of date.
 - **Requests:** what each worker reports (protocol 4, below): state, Slack or Jira, where, when it
   started and last changed, turns, and whether its status line is on hold. Workers on protocol 3 or
-  older don't report, so they show none.
-- **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told).
+  older don't report, so they show none. Reports not updated for a day are deleted, unless their
+  worker is connected.
+- **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told, and
+  the drop is audited).
+- **Pauses**, with pause and resume (see `pause` above).
 - **Slack quota:** calls in the last minute per method, with a bar against Slack's documented
   limit for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar),
   the latest 429s (method, client, wait), whether the reads or posts client is paused and for how
   long, the top callers by worker calls in the last 10 minutes (with the calls their own budget
-  refused in the last hour; see "Per-owner budget" under "Rate limits"), and how many status-line edits were
-  merged (Slack calls saved), sent after waiting, or are waiting now. It's in memory: a restart
-  starts it again.
-- **Pauses**, with pause and resume; **Settings** from `.env` (tokens only as set or missing); and
-  **Activity**: the audit log and the relay's latest 200 log lines.
-- **At the top:** the relay's version (and git commit, when its folder is a git clone), protocol and uptime;
-  health pills; and a warning when Slack reports more than one connection for the app (see "One
-  relay per Slack app" below).
+  refused in the last hour; see "Per-owner budget" under "Rate limits"), and how many
+  status-line edits were merged (Slack calls saved), sent after waiting, or are waiting now. It's in
+  memory: a restart starts it again.
+- **Settings** from `.env` (tokens and the password only as set or missing).
+- **Activity:** the audit log (the latest 100 changes) and the relay's latest 200 log lines.
+
+The state the page reads (`GET /api/state`) also carries open invites (who for, when each expires,
+who issued it; never the token), each worker's recent disconnections, the latest request outcomes
+and security events, and how backups stand (below).
+
+**Request outcomes and events.** The relay keeps a short history in `relay.db`'s `events` table,
+so it survives a restart. Member IDs, channel IDs, request IDs, outcomes and times; never message
+text, and no network addresses (those stay in the log). The newest 1000 rows are kept (pruned
+every 10 s); the page reads the latest 200.
+
+- **Request outcomes**, one per step: `delivered`, `queued` (the worker is offline), `not_set_up`,
+  `paused`, `expired` (waited 2 minutes), `dropped_unacked` (sent 5 times without an
+  acknowledgement), `dropped_by_admin`, `dropped_revoked`. Each is logged too: `request
+  outcome=delivered user=U0123ABCD channel=C0123ABCD id=<request id>`.
+- **Security lines** the relay can be held to: refused pairings by people on the list, pairing
+  steps, replaced connections, a revoked key used, admin page sign-ins and locks for everyone, and
+  Slack's connection count. Lines anyone can cause without being allowed are only logged, so they
+  can't push the rest out: `worker_refused`, `invite_refused`, `pairing_limited`,
+  `request_refused` (from another organisation), `pair_refused` from someone not on the list,
+  `admin_login_refused`, a lock on one address and `admin_wrong_host`. In the same way,
+  `not_set_up` is kept once a day per person (with its notice) but logged every time. Audited
+  changes are in the audit log, not here.
+- **Slack 429s:** `client=posts method=chat.update retry_sec=30`.
+
+**Worker disconnections.** For each person, the relay counts their worker's disconnections in the
+last day and keeps the latest 5 with the reason (`worker disconnected for U0123ABCD: <reason>
+(code N)` in the log; a connection replaced by a newer one isn't counted). It's in memory: a
+restart starts it again.
+
+**Backups.** Whether the daily backup is on, when the newest backup in the folder was made, how
+many are kept, and the last failure since the relay started (cleared by a later success).
 
 It shows no message text, since the relay keeps none. Guards beyond the password, as any page in
-the admin's browser can send requests to localhost: the Host header must be this port on 127.0.0.1 or localhost (against
-DNS rebinding); changes must be JSON POSTs with an `x-relay-admin: 1` header from the page's own
-origin (another site can't send that header without a CORS preflight, which is never allowed);
-the page adds text only with `textContent`, under a CSP that allows only its own script. Changes
-from the page show in the audit log as by `admin page`.
+the admin's browser can send requests to localhost: the Host header must be this port on
+127.0.0.1 or localhost, or a host in `RELAY_ADMIN_HOSTS` (against DNS rebinding); changes must be
+JSON POSTs with an `x-relay-admin: 1` header from the page's own origin (another site can't send
+that header without a CORS preflight, which is never allowed); the page adds text only with
+`textContent`, under a CSP that allows only its own script. Changes from the page show in the audit
+log as by `admin page`.
 
 **Security log lines.** Every audited change is also logged as one line, e.g. `security revoke
-target=U0123 actor=admin page`, as are refusals: `pair_refused` (not allowed, or a bad code),
-`pairing_limited`, `revoked_key_used` and `worker_refused` (protocol too old). Pairing steps are
-logged too: `pair_asked` and `pair_cancelled` (with the asking machine's IP address), and
-`connection_replaced` each time a connection with the same key takes over (with both addresses). The audit table only
-shows up when someone queries it; a log line can be alerted on.
+target=U0123ABCD actor="admin page"` (a value with a space is quoted), as are refusals:
+`pair_refused` (not allowed, or a bad code), `pairing_limited`, `revoked_key_used`,
+`request_refused` (a channel shared with another organisation) and `worker_refused` (protocol too
+old). Pairing steps are logged too: `pair_asked` and `pair_cancelled` (with the asking machine's IP
+address), and `connection_replaced` each time a connection with the same key takes over (with both
+addresses). The admin page logs `admin_login`, `admin_login_refused`, `admin_wrong_host` and
+`admin_login_locked`, with where the try came from: `security admin_login_locked from=127.0.0.1
+host=127.0.0.1:8788 forSeconds=60`, or `security admin_login_locked scope=everyone forSeconds=60`
+for the lock on everyone. The audit table only shows up when someone queries it; a log line can be
+alerted on.
 
 **Runs on hold.** When a worker has been offline for 15 minutes (`OFFLINE_HOLD_MS`), the relay edits
 the ⏳ line of each of its queued or running requests to say it's on hold until the machine is back,
@@ -824,16 +962,42 @@ burst. The relay forgets the post as it deletes it (and remembers it again if Sl
 it and the message is still there), so a second delete of it is refused as `not_your_message`
 without reaching Slack. The running
 relay's `rateStats()` gives, per owner and kind, the tokens left and the calls refused in the last
-hour. The admin page's "Slack quota" shows each person's refused calls (all kinds together) beside
-their calls, and lists anyone refused in the last hour even when they aren't a top caller. Buckets
+hour. The admin page's "Slack quota" shows each person's refused calls beside their calls, as a total
+with the split by kind, e.g. `3 (2 post, 1 read)` (`refusedBy` in `/api/state`), and lists anyone refused in the last
+hour even when they aren't a top caller. A call refused by the budget isn't counted among the calls. Buckets
 live in memory: a restart fills them up again.
 
 ## Config
 
-| Where | Setting |
-| --- | --- |
-| Relay `.env` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `RELAY_PORT` (8787), `RELAY_ADMIN_PORT` (8788, the admin page; 0 = off), `RELAY_ADMIN_SLACK_ID`, `RELAY_ALLOW_EXTERNAL` (`on` takes requests in channels shared with other organisations; off by default), `RELAY_BACKUP` (`off` stops the daily backup), `RELAY_BACKUP_DIR` (`~/.cookiebot-relay/backups`), `RELAY_BACKUP_KEEP` (14) |
-| Worker `~/.cookiebot/.env` | `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `WORKER_WORKSPACE`, `T3_BIN`. No Slack tokens; the key lives in `~/.cookiebot/key` |
+The relay reads its settings from its `.env` (they win over the shell). Required ones stop
+`pnpm relay start` with `Missing <name> in .env` when they're empty.
+
+| Setting | Default | What |
+| --- | --- | --- |
+| `SLACK_BOT_TOKEN` | required | The bot token (`xoxb-…`). Shown on the admin page only as set or missing |
+| `SLACK_APP_TOKEN` | required | The app-level token for Socket Mode (`xapp-…`, `connections:write`) |
+| `RELAY_ADMIN_SLACK_ID` | required | The admin's member ID: always allowed, named in "ask … to add you", can't be revoked |
+| `RELAY_PUBLIC_URL` | required | The relay's address for workers, carried by invites as `--relay`. A loopback address works for this machine only |
+| `RELAY_PORT` | 8787 | The worker endpoint, on 127.0.0.1 (the tunnel points here). `status` asks this port |
+| `RELAY_ADMIN_PORT` | 8788 | The admin page, on 127.0.0.1; `0` turns it off |
+| `RELAY_ADMIN_PASSWORD` | none (page off) | The admin page's password, 12+ characters; quoted if it has a `#`, in single quotes if it has a `"` or `\`. `--own-relay` writes one |
+| `RELAY_ADMIN_HOSTS` | none | Host names the page also answers to over HTTPS, commas between; with `:port` unless it's 443 |
+| `RELAY_DB` | `~/.cookiebot-relay/relay.db` | The database; the admin commands use it too |
+| `RELAY_SKILLS` | none (skill-issue) | A skills repo (`owner/repo`) for invites to install, as `--skills` |
+| `RELAY_SCRIPT_BASE` | This project's GitHub repo (`https://raw.githubusercontent.com/<owner>/<repo>/main`) | Where invites fetch `install.sh` / `install.ps1` from |
+| `RELAY_GUIDE_URL` | the install guide on GitHub | The setup guide linked in "not set up" notices |
+| `RELAY_ALLOW_EXTERNAL` | off | `on` takes requests in channels shared with other organisations |
+| `RELAY_BACKUP` | daily | `off` stops the daily backup (`backup` still works) |
+| `RELAY_BACKUP_DIR` | `~/.cookiebot-relay/backups` | Where backups go |
+| `RELAY_BACKUP_KEEP` | 14 | How many backups are kept |
+| `BOT_NAME`, `BOT_HANDLE`, `BOT_DISPLAY_NAME`, `BOT_ICON_URL`, `BOT_EMOJI` | see `.env.example` | How the bot names itself in messages (the handle defaults to the Slack app's bot username) |
+| `BURST_QUIET_MS` | 15000 | Base wait for more messages before a batch closes |
+
+`RELAY_ENV_FILE` names the `.env` to read (default: the checkout's `.env`; the installer's relay
+uses `~/.cookiebot-relay/.env`). It's read from the shell, so it can't be set inside a `.env`.
+
+The worker's `~/.cookiebot/.env`: `RELAY_URL`, `AGENT_MODEL` (default Opus 5.5), `WORKER_WORKSPACE`,
+`T3_BIN`. No Slack tokens; the key lives in `~/.cookiebot/key`.
 
 New dependency: `ws` (both sides). New Slack scopes: `im:read`, `mpim:read` (membership checks for DMs
 and group DMs), so the app must be reinstalled from the updated manifest.

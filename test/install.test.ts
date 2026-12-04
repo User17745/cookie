@@ -2,6 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseEnv } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 // The installer is plain JavaScript (no type declarations, and tsconfig has no allowJs).
 // @ts-expect-error TS7016: implicit any for a .mjs module is fine in this test.
@@ -35,6 +36,10 @@ const {
   relayEnvContent,
   checkSlackApp,
   relayAdminCommand,
+  relayAdminPassword,
+  relayAdminPort,
+  DEFAULT_RELAY_ADMIN_PORT,
+  isLoopback,
   RELAY_MARK,
 } = installer;
 
@@ -1871,6 +1876,181 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     expect(fs.existsSync(relayEnv(handRun))).toBe(true);
     expect(theirs.output).toContain("Left in place: the relay in");
     expect(theirs.calls.some((c) => c.args.includes("cookiebot-relay.service"))).toBe(false);
+  });
+
+  describe("the admin page's password", () => {
+    const quiet = { portFree: async () => true, sleep: async () => {} };
+    const passwordOf = (home: string) => parseEnv(fs.readFileSync(relayEnv(home), "utf8")).RELAY_ADMIN_PASSWORD ?? "";
+
+    it("is made when missing: random, 24+ characters, double-quoted, and never shown or passed on a command line", async () => {
+      const home = tempHome();
+      fill(home);
+      const { code, output, calls } = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(code, output).toBe(0);
+      expect(fs.readFileSync(relayEnv(home), "utf8")).toMatch(/^RELAY_ADMIN_PASSWORD="[A-Za-z0-9_-]{24,}"$/m);
+      const password = passwordOf(home);
+      expect(password.length).toBeGreaterThanOrEqual(24);
+      expect(output).not.toContain(password);
+      expect(JSON.stringify(calls)).not.toContain(password);
+      // The summary says where it is, and the page's address.
+      expect(output).toContain(`RELAY_ADMIN_PASSWORD in ${relayEnv(home)}`);
+      expect(output).toContain("http://127.0.0.1:8788");
+      expect(output).toContain("set a new admin page password");
+      // Another machine's install gets another one.
+      const other = tempHome();
+      fill(other);
+      await runInstall("darwin", other, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(passwordOf(other)).not.toBe(password);
+    });
+
+    it("is kept when present, as written, and re-installs leave the file as it was", async () => {
+      const home = tempHome();
+      fill(home, "RELAY_ADMIN_PASSWORD='correct horse # battery'\n");
+      const first = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(first.code, first.output).toBe(0);
+      expect(passwordOf(home)).toBe("correct horse # battery");
+      expect(first.output).not.toContain("correct horse");
+      expect(first.output).not.toContain("set a new admin page password");
+      // Only one line for it (it isn't also carried over as a kept line).
+      expect(fs.readFileSync(relayEnv(home), "utf8").match(/RELAY_ADMIN_PASSWORD=/g)).toHaveLength(1);
+      const after = fs.readFileSync(relayEnv(home), "utf8");
+      await runInstall("darwin", home, ["--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(fs.readFileSync(relayEnv(home), "utf8")).toBe(after);
+    });
+
+    it("a generated one is kept by the next install too", async () => {
+      const home = tempHome();
+      fill(home);
+      await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      const made = fs.readFileSync(relayEnv(home), "utf8");
+      const again = await runInstall("darwin", home, ["--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(again.code, again.output).toBe(0);
+      expect(fs.readFileSync(relayEnv(home), "utf8")).toBe(made);
+      expect(again.output).not.toContain("set a new admin page password");
+    });
+
+    it("is replaced when shorter than the relay accepts (12 characters)", async () => {
+      const home = tempHome();
+      fill(home, "RELAY_ADMIN_PASSWORD=short1234\n");
+      const { code, output } = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(code, output).toBe(0);
+      const content = fs.readFileSync(relayEnv(home), "utf8");
+      expect(content).not.toContain("short1234");
+      expect(content.match(/RELAY_ADMIN_PASSWORD=/g)).toHaveLength(1);
+      expect(passwordOf(home)).toMatch(/^[A-Za-z0-9_-]{24,}$/);
+      expect(output).toContain("was shorter than 12 characters as the relay reads it");
+    });
+
+    it("is written even when the install stops for the Slack app's values, and kept once they're filled in", async () => {
+      const home = tempHome();
+      const stopped = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(stopped.code).toBe(1);
+      const password = passwordOf(home);
+      expect(password).toMatch(/^[A-Za-z0-9_-]{24,}$/);
+      expect(stopped.output).not.toContain(password);
+      // Filled in by hand, as the person would: the tokens change, the password stays.
+      const filled = fs
+        .readFileSync(relayEnv(home), "utf8")
+        .replace(/^SLACK_BOT_TOKEN=$/m, `SLACK_BOT_TOKEN=${BOT}`)
+        .replace(/^SLACK_APP_TOKEN=$/m, `SLACK_APP_TOKEN=${APPTOKEN}`)
+        .replace(/^RELAY_ADMIN_SLACK_ID=$/m, `RELAY_ADMIN_SLACK_ID=${ADMIN}`);
+      fs.writeFileSync(relayEnv(home), filled);
+      const again = await runInstall("darwin", home, ["--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(again.code, again.output).toBe(0);
+      expect(passwordOf(home)).toBe(password);
+      expect(again.output).not.toContain(password);
+    });
+
+    it("a dry run writes no password", async () => {
+      const home = tempHome();
+      fill(home);
+      const before = fs.readFileSync(relayEnv(home), "utf8");
+      const { output } = await runInstall("darwin", home, ["--own-relay", "--yes", "--dry-run"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+      expect(fs.readFileSync(relayEnv(home), "utf8")).toBe(before);
+      expect(output).not.toContain("set a new admin page password");
+    });
+
+    it("relayAdminPassword keeps the last of several lines, and makes one for an empty value", () => {
+      expect(relayAdminPassword('RELAY_ADMIN_PASSWORD=aaaaaaaaaaaa1\nRELAY_ADMIN_PASSWORD="bbbbbbbbbbbb2"\n')).toEqual({
+        line: 'RELAY_ADMIN_PASSWORD="bbbbbbbbbbbb2"',
+        created: false,
+        replaced: false,
+      });
+      expect(relayAdminPassword('RELAY_ADMIN_PASSWORD=""\n')).toMatchObject({ created: true, replaced: false });
+      // The relay's own limit: 12 characters is enough, 11 isn't; an unquoted # starts a comment.
+      expect(relayAdminPassword("RELAY_ADMIN_PASSWORD=abcdefghijkl\n")).toEqual({ line: "RELAY_ADMIN_PASSWORD=abcdefghijkl", created: false, replaced: false });
+      expect(relayAdminPassword("RELAY_ADMIN_PASSWORD=abcdefghijk\n").created).toBe(true);
+      // The relay reads the same "abc" (the same parser), so the page was off with it: replaced, and said so.
+      expect(relayAdminPassword("RELAY_ADMIN_PASSWORD=abc#defghijklmnop\n")).toMatchObject({ created: true, replaced: true });
+      // Measured trimmed, as the relay does: spaces don't make a short one long enough.
+      expect(relayAdminPassword('RELAY_ADMIN_PASSWORD="   short     "\n')).toMatchObject({ created: true, replaced: true });
+      expect(relayAdminPassword('RELAY_ADMIN_PASSWORD=" abcdefghijkl "\n')).toMatchObject({ created: false });
+      expect(relayAdminPassword(undefined).line).toMatch(/^RELAY_ADMIN_PASSWORD="[A-Za-z0-9_-]{24}"$/);
+    });
+  });
+
+  it("the summary: admin commands in the form that works here, the page off with port 0, and the loopback warning only for a local address", async () => {
+    const quiet = { portFree: async () => true, sleep: async () => {} };
+    const home = tempHome();
+    fill(home, "RELAY_ADMIN_PORT=0\n");
+    const local = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+    expect(local.code, local.output).toBe(0);
+    expect(local.output).toContain(`${relayAdminCommand("darwin", NODE, APP, home)} <command>`);
+    for (const c of [
+      "list",
+      "allow <member ID>",
+      "invite <member ID>",
+      "revoke <member ID>",
+      "audit [n]",
+      "pause <channel ID",
+      "resume <channel ID",
+      "backup",
+      "status",
+      "help",
+    ])
+      expect(local.output).toContain(`    ${c}`);
+    expect(local.output).not.toContain("pnpm relay");
+    expect(local.output).toContain(`Admin page: off (RELAY_ADMIN_PORT in ${relayEnv(home)})`);
+    expect(local.output).not.toContain("http://127.0.0.1:");
+    expect(local.output).toContain("won't work for teammates until RELAY_PUBLIC_URL");
+
+    const tunnelled = tempHome();
+    fill(tunnelled, "RELAY_PUBLIC_URL=https://relay.example.com\nRELAY_ADMIN_PORT=9099\n");
+    const pub = await runInstall("darwin", tunnelled, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+    expect(pub.code, pub.output).toBe(0);
+    expect(pub.output).toContain("Admin page: http://127.0.0.1:9099");
+    expect(pub.output).not.toContain("won't work for teammates");
+  });
+
+  it("relayAdminPort reads RELAY_ADMIN_PORT as the relay does", () => {
+    expect(relayAdminPort(undefined)).toBe(DEFAULT_RELAY_ADMIN_PORT);
+    expect(relayAdminPort("  ")).toBe(DEFAULT_RELAY_ADMIN_PORT);
+    expect(relayAdminPort("0")).toBe(0);
+    expect(relayAdminPort(" 9099 ")).toBe(9099);
+    expect(relayAdminPort("65535")).toBe(65535);
+    for (const bad of ["65536", "-1", "80.5", "1e3", "abc", "123456"]) expect(relayAdminPort(bad), bad).toBeUndefined();
+  });
+
+  it("the summary says the admin page is off when RELAY_ADMIN_PORT isn't a port", async () => {
+    const quiet = { portFree: async () => true, sleep: async () => {} };
+    const home = tempHome();
+    fill(home, "RELAY_ADMIN_PORT=70000\n");
+    const r = await runInstall("darwin", home, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+    expect(r.code, r.output).toBe(0);
+    expect(r.output).toContain(`Admin page: off, RELAY_ADMIN_PORT in ${relayEnv(home)} isn't a port (0-65535)`);
+    expect(r.output).not.toContain("http://127.0.0.1:70000");
+  });
+
+  it("isLoopback: this machine's addresses only", () => {
+    for (const a of ["ws://127.0.0.1:8787", "http://localhost:8787", "ws://[::1]:8787", "ws://127.1.2.3"]) expect(isLoopback(a)).toBe(true);
+    for (const a of ["https://relay.example.com", "wss://machine.tailnet.ts.net", "not a url"]) expect(isLoopback(a)).toBe(false);
+  });
+
+  it("a teammate's uninstall says how the admin removes them, without a command only the admin's checkout has", async () => {
+    const home = tempHome();
+    const { output } = await runInstall("linux", home, ["--uninstall"]);
+    expect(output).toContain("Revoke on the relay's admin page");
+    expect(output).not.toContain("pnpm relay");
   });
 
   it("Windows uninstall also stops the relay's node, which runs from the same app folder", async () => {

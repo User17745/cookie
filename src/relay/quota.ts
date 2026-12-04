@@ -6,6 +6,7 @@
 //   once every 30 s, inside an overall chat.update budget;
 // - SlackQuota: counts calls per method, per owner, and the 429s, for the admin page's "Slack quota".
 // See docs/RELAY.md, "Rate limits".
+import type { CallFamily } from "./budget.ts";
 
 /** Which of the relay's two Slack clients a call goes through. */
 export type SlackClientName = "reads" | "posts";
@@ -95,13 +96,16 @@ export interface MethodUse {
 }
 
 /**
- * One owner's worker calls in the last 10 minutes, and how many of their calls the relay refused in
- * the last hour for going over their budget (src/relay/budget.ts).
+ * One owner's worker calls in the last 10 minutes (refused ones not counted), and how many of their
+ * calls the relay refused in the last hour for going over their budget (src/relay/budget.ts): in
+ * all, and by kind of call.
  */
 export interface OwnerUse {
   owner: string;
   calls: number;
   refused: number;
+  /** Refusals in the last hour by kind of call (only kinds with some), e.g. { read: 3, lookup: 1 }. */
+  refusedBy: Partial<Record<CallFamily, number>>;
 }
 
 /** What the admin page's "Slack quota" section shows. No message text, IDs only for owners. */
@@ -148,7 +152,7 @@ export class SlackQuota {
     this.#calls.set(method, times);
   }
 
-  /** One call a worker asked the relay to make for its owner. */
+  /** One call a worker asked the relay to make for its owner, counted once its budget allowed it. */
   calledFor(owner: string): void {
     const now = this.#now();
     const times = this.#owners.get(owner) ?? [];
@@ -180,10 +184,11 @@ export class SlackQuota {
 
   /**
    * What the admin page shows. `edits` comes from the relay's StatusEdits, `refused` from its
-   * per-owner budget: calls refused in the last hour, by owner. Anyone with refusals is listed under
-   * top callers even when they aren't among the busiest, since that's who the admin wants to see.
+   * per-owner budget: calls refused in the last hour, by owner and kind of call. Anyone with
+   * refusals is listed under top callers even when they aren't among the busiest, since that's who
+   * the admin wants to see.
    */
-  view(edits: EditStats, refused: ReadonlyMap<string, number> = new Map()): QuotaView {
+  view(edits: EditStats, refused: ReadonlyMap<string, Partial<Record<CallFamily, number>>> = new Map()): QuotaView {
     const now = this.#now();
     const methods: MethodUse[] = [];
     for (const [method, times] of this.#calls) {
@@ -197,12 +202,21 @@ export class SlackQuota {
     }
     methods.sort((a, b) => b.lastMinute - a.lastMinute || a.method.localeCompare(b.method));
     const owners: OwnerUse[] = [];
+    /** An owner's refusals: in all, and by kind (kinds with none left out). */
+    const refusals = (owner: string) => {
+      const refusedBy: Partial<Record<CallFamily, number>> = {};
+      for (const [family, n] of Object.entries(refused.get(owner) ?? {})) if (n) refusedBy[family as CallFamily] = n;
+      return { refused: Object.values(refusedBy).reduce((a, b) => a + b, 0), refusedBy };
+    };
     for (const [owner, times] of this.#owners) {
       prune(times, now - OWNER_WINDOW_MS);
-      if (times.length) owners.push({ owner, calls: times.length, refused: refused.get(owner) ?? 0 });
+      if (times.length) owners.push({ owner, calls: times.length, ...refusals(owner) });
       else this.#owners.delete(owner);
     }
-    for (const [owner, n] of refused) if (n > 0 && !this.#owners.has(owner)) owners.push({ owner, calls: 0, refused: n });
+    for (const owner of refused.keys()) {
+      const r = refusals(owner);
+      if (r.refused > 0 && !this.#owners.has(owner)) owners.push({ owner, calls: 0, ...r });
+    }
     owners.sort((a, b) => b.calls - a.calls || a.owner.localeCompare(b.owner));
     const topOwners = owners.filter((o, i) => i < TOP_OWNERS || o.refused > 0);
     const paused = (["reads", "posts"] as const).filter((c) => this.#pausedUntil[c] > now).map((client) => ({ client, until: this.#pausedUntil[client] }));

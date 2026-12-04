@@ -23,12 +23,13 @@ import {
   READ_GRANT_MAX_MS,
   READ_GRANT_MS,
   MAX_SENDS,
+  STALE_RUN_MS,
   type RelaySlack,
 } from "../src/relay/relay.ts";
 import { sharedOutside } from "../src/relay/policy.ts";
 import { DEFAULT_BUDGETS } from "../src/relay/budget.ts";
 import { STATUS_EDIT_GAP_MS, UPDATE_BUDGET_PER_MINUTE } from "../src/relay/quota.ts";
-import { RelayDb, CODE_TTL_MS, INVITE_TTL_MS, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
+import { RelayDb, CODE_TTL_MS, EVENTS_KEPT, INVITE_TTL_MS, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
 import { Supervisor } from "../src/runs/supervisor.ts";
@@ -153,10 +154,13 @@ describe("relay", () => {
   const clients: RelayClient[] = [];
   /** The relay's `security …` log lines in this test. */
   let securityLog: string[] = [];
+  /** Every relay log line in this test. */
+  let relayLog: string[] = [];
 
   beforeEach(async () => {
     now = 1_000_000_000_000;
     securityLog = [];
+    relayLog = [];
     slack = new FakeSlack();
     db = new RelayDb(":memory:", () => now);
     relay = new Relay({
@@ -168,7 +172,10 @@ describe("relay", () => {
       quietMs: 20,
       guideUrl: "https://guide",
       now: () => now,
-      log: (m) => void (m.startsWith("security") && securityLog.push(m)),
+      log: (m) => {
+        relayLog.push(m);
+        if (m.startsWith("security")) securityLog.push(m);
+      },
       reactionDelayMs: () => 0,
     });
     server = createServer();
@@ -327,8 +334,13 @@ describe("relay", () => {
         commit: "0123456789ab",
         slackConnections: 1,
       });
+      expect(r2.adminView().slackConnections).toBe("ok");
       status = { count: 2, warning: relayLines.extraConnections(2) };
       expect(r2.readiness()).toMatchObject({ ready: true, slackConnections: 2, warning: expect.stringContaining("another relay") });
+      expect(r2.adminView().slackConnections).toBe("extra");
+      // Slack's hello gave no count: not "one", but unknown.
+      status = {};
+      expect(r2.adminView().slackConnections).toBe("unknown");
       await r2.stop();
     });
   });
@@ -469,7 +481,7 @@ describe("relay", () => {
         relay,
         db,
         password: PASSWORD,
-        hosts: ["office-mac.tail1234.ts.net:8446"],
+        hosts: ["machine.tailnet1234.ts.net:8446"],
         log: (l) => security.push(l),
         startedAt: now - 60_000,
         recentLog: () => logLines,
@@ -545,8 +557,8 @@ describe("relay", () => {
       expect(q.recentLimits).toEqual([{ at: now, client: "reads", method: "conversations.history", retrySec: 30 }]);
       expect(q.paused).toEqual([{ client: "reads", until: now + 30_000 }]);
       expect(q.topOwners).toEqual([
-        { owner: PRIYA, calls: 4, refused: 0 },
-        { owner: BHANU, calls: 2, refused: 0 },
+        { owner: PRIYA, calls: 4, refused: 0, refusedBy: {} },
+        { owner: BHANU, calls: 2, refused: 0, refusedBy: {} },
       ]);
       expect(q.edits).toEqual({ waiting: 1, saved: 1, delayed: 0 });
       expect(JSON.stringify(q)).not.toContain("secret plans");
@@ -578,8 +590,11 @@ describe("relay", () => {
     });
 
     it("locks sign-in for a minute after too many wrong passwords", async () => {
-      for (let i = 1; i < MAX_TRIES; i++) expect(await (await signIn("guess" + i)).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - i });
-      expect((await signIn("last guess")).status).toBe(429);
+      for (let i = 1; i < MAX_TRIES; i++)
+        expect(await (await signIn("guess" + i)).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - i, nextLockMs: LOCK_MS });
+      const locked = await signIn("last guess");
+      expect(locked.status).toBe(429);
+      expect(await locked.json()).toEqual({ error: "locked", retryInMs: LOCK_MS, scope: "you" });
       // Locked: even the right password waits.
       expect((await signIn(PASSWORD)).status).toBe(429);
       now += LOCK_MS + 1;
@@ -607,7 +622,7 @@ describe("relay", () => {
         req.on("error", reject);
         req.end(JSON.stringify({ password }));
       });
-    const PROXY = "office-mac.tail1234.ts.net:8446";
+    const PROXY = "machine.tailnet1234.ts.net:8446";
 
     it("counts tries sent all at once before reading any of them, so a burst can't get past the limit", async () => {
       // Every sign-in's headers arrive first, bodies held back: the old check-then-await let all of them through.
@@ -643,7 +658,7 @@ describe("relay", () => {
       expect(security.filter((l) => l.startsWith("security admin_login "))).toHaveLength(1); // only beforeEach's
     });
 
-    it("locks each address on its own, believing X-Forwarded-For only from a listed proxy", async () => {
+    it("locks each address on its own, believing X-Forwarded-For only from a proxy on this machine", async () => {
       // Through the proxy: one address guesses and is locked; another, and this machine, still sign in.
       for (let i = 0; i < MAX_TRIES; i++) await signInWith(`guess${i}`, { host: PROXY, "x-forwarded-for": "100.64.0.1" });
       expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.0.1" })).status).toBe(429);
@@ -652,9 +667,12 @@ describe("relay", () => {
       // The proxy's own entry is the last one: a client's made-up first entry doesn't pick the address.
       expect(security).toContain(`security admin_login from=100.64.0.2 host=${PROXY}`);
       expect((await signIn(PASSWORD)).status).toBe(200);
-      // Straight to the page, the header is ignored: a new made-up address each try is still one address.
-      for (let i = 0; i < MAX_TRIES; i++) await signInWith(`guess${i}`, { "x-forwarded-for": `198.51.100.${i}` });
-      expect((await signIn(PASSWORD)).status).toBe(429);
+      // To the local host with the header, it came through a proxy on this machine: each address
+      // it names is counted on its own, and toward the lock for everyone…
+      for (let i = 0; i < MAX_TRIES; i++) expect((await signInWith(`guess${i}`, { "x-forwarded-for": `198.51.100.${i}` })).status).toBe(401);
+      expect(security).toContain(`security admin_login_refused from=198.51.100.0 host=127.0.0.1:${port} tries=1`);
+      // …so those tries don't lock a plain sign-in straight from this machine.
+      expect((await signIn(PASSWORD)).status).toBe(200);
     });
 
     it("doubles the lock each time an address is locked again, up to a ceiling", async () => {
@@ -690,13 +708,69 @@ describe("relay", () => {
     });
 
     it("the admin's own right sign-ins don't count toward the lock for everyone", async () => {
-      // Every try is counted before the password is checked; a right one is taken back. Without
-      // that, a few tabs or expired sessions in 15 minutes would lock everyone out.
-      // beforeEach signed in once; with these, one short of the limit for everyone.
-      for (let i = 0; i < GLOBAL_MAX_TRIES - 2; i++) expect((await signIn(PASSWORD)).status).toBe(200);
+      // Every try through the proxy is counted before the password is checked; a right one is taken
+      // back. Without that, a few tabs or expired sessions in 15 minutes would lock everyone out.
+      const viaProxy = (password: string) => signInWith(password, { host: PROXY, "x-forwarded-for": "100.64.0.7" });
+      for (let i = 0; i < GLOBAL_MAX_TRIES - 1; i++) expect((await viaProxy(PASSWORD)).status).toBe(200);
       // A single typo then is just a wrong password, not a lock for everyone.
-      expect((await signIn("typo")).status).toBe(401);
+      expect((await viaProxy("typo")).status).toBe(401);
       expect(security.some((l) => l.includes("scope=everyone"))).toBe(false);
+    });
+
+    it("the right password on the try that would lock everyone signs in, and takes that lock back", async () => {
+      const per = MAX_TRIES - 1;
+      // GLOBAL_MAX_TRIES - 1 wrong tries through the proxy, spread so no one address is locked.
+      for (let n = 0; n < GLOBAL_MAX_TRIES - 1; n++) await signInWith(`guess${n}`, { host: PROXY, "x-forwarded-for": `100.64.2.${Math.floor(n / per)}` });
+      expect(security.some((l) => l.includes("scope=everyone"))).toBe(false);
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.3.1" })).status).toBe(200);
+      expect(security.some((l) => l.includes("scope=everyone"))).toBe(false);
+      // Nobody is locked out by it: another address still signs in.
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.3.2" })).status).toBe(200);
+    });
+
+    it("wrong tries straight from this machine lock only this machine, never everyone", async () => {
+      // Many more than the limit for everyone, from loopback, each lock waited out.
+      for (let n = 0; n < GLOBAL_MAX_TRIES * 2; n++) {
+        const res = await signIn(`guess${n}`);
+        if (res.status === 429) {
+          expect(await res.json()).toMatchObject({ scope: "you" });
+          now += MAX_LOCK_MS + 1;
+        }
+      }
+      expect(security.some((l) => l.includes("scope=everyone"))).toBe(false);
+      // Their 401s count only this address's tries.
+      expect(await (await signIn("one more")).json()).toMatchObject({ triesLeft: MAX_TRIES - 1 });
+      // Through the proxy, from somewhere else, sign-in isn't locked.
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.4.1" })).status).toBe(200);
+    });
+
+    it("401s count down only this address's tries, and say how long its next lock would be", async () => {
+      const from = (a: number) => ({ host: PROXY, "x-forwarded-for": `100.64.5.${a}` });
+      const per = MAX_TRIES - 1;
+      // Spread over addresses until everyone's count is tighter than a fresh address's: not said.
+      const sent = GLOBAL_MAX_TRIES - 3;
+      for (let n = 0; n < sent; n++) await signInWith("x", from(Math.floor(n / per)));
+      const r = await signInWith("y", from(99));
+      expect(r.status).toBe(401);
+      expect(r.body).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS });
+      // After one lock on an address, its next lock would be twice as long.
+      for (let i = 0; i < MAX_TRIES; i++) await signIn(`g${i}`);
+      now += LOCK_MS + 1;
+      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: 2 * LOCK_MS });
+    });
+
+    it("the lock for everyone doubles each time, like an address's, and says it's for everyone", async () => {
+      const per = MAX_TRIES - 1;
+      const lockEveryone = async (round: number) => {
+        let last: { status: number; body: any } = { status: 0, body: null };
+        for (let n = 0; n < GLOBAL_MAX_TRIES; n++)
+          last = await signInWith(`guess${n}`, { host: PROXY, "x-forwarded-for": `100.${round}.6.${Math.floor(n / per)}` });
+        return last;
+      };
+      expect((await lockEveryone(1)).body).toEqual({ error: "locked", retryInMs: LOCK_MS, scope: "everyone" });
+      expect((await signInWith(PASSWORD, { host: PROXY, "x-forwarded-for": "100.64.7.1" })).body).toMatchObject({ error: "locked", scope: "everyone" });
+      now += LOCK_MS + 1;
+      expect((await lockEveryone(2)).body).toEqual({ error: "locked", retryInMs: 2 * LOCK_MS, scope: "everyone" });
     });
 
     it("lock lengths drop back to a minute after a day with no tries", async () => {
@@ -715,7 +789,7 @@ describe("relay", () => {
     it("forgets wrong tries after a quiet spell", async () => {
       for (let i = 0; i < MAX_TRIES - 1; i++) await signIn(`guess${i}`);
       now += TRIES_FORGET_MS + 1;
-      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1 });
+      expect(await (await signIn("again")).json()).toEqual({ error: "wrong password", triesLeft: MAX_TRIES - 1, nextLockMs: LOCK_MS });
     });
 
     it("signs out, and sessions end after 12 hours", async () => {
@@ -734,8 +808,38 @@ describe("relay", () => {
       expect(await withHost(`localhost:${port}`)).toBe(200);
       expect(await withHost(`evil.example:${port}`)).toBe(421);
       // A proxy host listed in RELAY_ADMIN_HOSTS (tailscale serve) is let in, with its port only.
-      expect(await withHost("office-mac.tail1234.ts.net:8446")).toBe(200);
-      expect(await withHost("office-mac.tail1234.ts.net")).toBe(421);
+      expect(await withHost("machine.tailnet1234.ts.net:8446")).toBe(200);
+      expect(await withHost("Machine.Tailnet1234.ts.net:8446")).toBe(200);
+      expect(await withHost("machine.tailnet1234.ts.net")).toBe(421);
+    });
+
+    /** A GET with a chosen Host header: its status and body text. */
+    const hostBody = (host: string) =>
+      new Promise<{ status: number; text: string; type: string }>((resolve, reject) => {
+        const req = httpRequest({ host: "127.0.0.1", port, path: "/", headers: { host } }, (res) => {
+          let text = "";
+          res.on("data", (c) => (text += c));
+          res.on("end", () => resolve({ status: res.statusCode!, text, type: String(res.headers["content-type"]) }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    it("a wrong host gets a plain answer naming the hosts it answers to and how to add one, logged once per host", async () => {
+      const r = await hostBody("machine.tailnet.ts.net");
+      expect(r.status).toBe(421);
+      expect(r.type).toContain("text/plain");
+      expect(r.text).toContain(`127.0.0.1:${port}, localhost:${port}, https://machine.tailnet1234.ts.net:8446`);
+      expect(r.text).toContain(`This request was for "machine.tailnet.ts.net".`);
+      expect(r.text).toContain("RELAY_ADMIN_HOSTS");
+      await hostBody("machine.tailnet.ts.net");
+      expect(security.filter((l) => l.includes("admin_wrong_host"))).toEqual(["security admin_wrong_host host=machine.tailnet.ts.net"]);
+      // A host that isn't plainly a host name is never echoed or logged as sent.
+      const odd = await hostBody("evil<script>.example");
+      expect(odd.text).toContain("This request was for an invalid host.");
+      expect(odd.text).not.toContain("<script>");
+      expect(security).toContain("security admin_wrong_host host=invalid");
+      expect(security.join("\n")).not.toContain("<script>");
     });
 
     it("behind tailscale serve: accepts the https origin and marks the cookie Secure", async () => {
@@ -747,7 +851,7 @@ describe("relay", () => {
               port,
               method: "POST",
               path: "/login",
-              headers: { host: "office-mac.tail1234.ts.net:8446", origin, "content-type": "application/json", [ADMIN_HEADER]: "1" },
+              headers: { host: "machine.tailnet1234.ts.net:8446", origin, "content-type": "application/json", [ADMIN_HEADER]: "1" },
             },
             (res) => {
               res.resume();
@@ -757,10 +861,10 @@ describe("relay", () => {
           req.on("error", reject);
           req.end(JSON.stringify({ password: PASSWORD }));
         });
-      const ok = await viaProxy("https://office-mac.tail1234.ts.net:8446");
+      const ok = await viaProxy("https://machine.tailnet1234.ts.net:8446");
       expect(ok.status).toBe(200);
       expect(ok.cookie).toContain("; Secure");
-      expect((await viaProxy("http://office-mac.tail1234.ts.net:8446")).status).toBe(403);
+      expect((await viaProxy("http://machine.tailnet1234.ts.net:8446")).status).toBe(403);
       // Straight on localhost the cookie isn't Secure (it's plain http there).
       expect((await signIn(PASSWORD)).headers.get("set-cookie")).not.toContain("Secure");
     });
@@ -770,7 +874,10 @@ describe("relay", () => {
       expect((await change("allow", { user: BHANU }, { [ADMIN_HEADER]: "1", Origin: "https://evil.example" })).status).toBe(403);
       expect(db.isAllowed(BHANU)).toBe(false);
       expect((await change("allow", { user: "not-an-id" })).status).toBe(400);
-      expect((await change("allow", { user: BHANU }, { [ADMIN_HEADER]: "1", Origin: base })).status).toBe(200);
+      const allowed = await change("allow", { user: BHANU }, { [ADMIN_HEADER]: "1", Origin: base });
+      expect(allowed.status).toBe(200);
+      // Sent: no invite text in the answer.
+      expect(await allowed.json()).toEqual({ ok: true, sent: true, alreadyAllowed: false, paired: false });
       expect(db.isAllowed(BHANU)).toBe(true);
       // Allowing from the page also DMs an invite.
       expect(db.auditLog().slice(0, 2)).toMatchObject([
@@ -789,14 +896,133 @@ describe("relay", () => {
       expect(db.hasKey(PRIYA)).toBe(false);
     });
 
+    it("a revoke of someone not on the list is a 404 with no audit row; the relay's admin can't be revoked", async () => {
+      const before = db.auditLog().length;
+      const missing = await change("revoke", { user: BHANU });
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({ error: "they aren't on the list, paired or invited" });
+      const self = await change("revoke", { user: ADMIN });
+      expect(self.status).toBe(400);
+      expect(await self.json()).toEqual({ error: "that's the relay's admin (RELAY_ADMIN_SLACK_ID); change that setting instead" });
+      expect(db.isAllowed(ADMIN)).toBe(true);
+      expect(db.auditLog()).toHaveLength(before);
+    });
+
+    it("a revoke drops the person's requests waiting for their worker", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      await dm(PRIYA, DM_PRIYA, "deploy it.");
+      await waitFor(() => relay.adminView().held.length === 1);
+      expect((await change("revoke", { user: PRIYA })).status).toBe(200);
+      expect(relay.adminView().held).toEqual([]);
+    });
+
     it("pauses and resumes a channel or everywhere", async () => {
-      expect((await change("pause", { scope: CHAN, reason: "release freeze" })).status).toBe(200);
+      const pause = async (body: unknown) => {
+        const res = await change("pause", body);
+        return { status: res.status, body: await res.json() };
+      };
+      const resume = async (body: unknown) => {
+        const res = await change("resume", body);
+        return { status: res.status, body: await res.json() };
+      };
+      expect(await pause({ scope: CHAN, reason: "release freeze" })).toEqual({ status: 200, body: { ok: true, replaced: false } });
       expect(db.pausedFor(CHAN)).toEqual({ scope: CHAN, reason: "release freeze" });
-      expect((await change("pause", { scope: "all" })).status).toBe(200);
-      expect((await change("resume", { scope: "all" })).status).toBe(200);
-      expect((await change("resume", { scope: CHAN })).status).toBe(200);
+      expect(await pause({ scope: CHAN, reason: "still frozen" })).toEqual({ status: 200, body: { ok: true, replaced: true } });
+      expect(await pause({ scope: "all" })).toEqual({ status: 200, body: { ok: true, replaced: false } });
+      // The channel's own pause goes, but the one on everything still holds it back.
+      expect(await resume({ scope: CHAN })).toEqual({ status: 200, body: { ok: true, stillPausedEverywhere: true } });
+      expect(await resume({ scope: CHAN })).toEqual({ status: 404, body: { error: "it wasn't paused" } });
+      expect(await resume({ scope: "all" })).toEqual({ status: 200, body: { ok: true } });
+      expect(await resume({ scope: "all" })).toEqual({ status: 404, body: { error: "it wasn't paused" } });
+      await pause({ scope: CHAN });
+      expect(await resume({ scope: CHAN })).toEqual({ status: 200, body: { ok: true, stillPausedEverywhere: false } });
       expect(db.pauses()).toEqual([]);
-      expect((await change("pause", { scope: "general" })).status).toBe(400);
+      expect((await pause({ scope: "general" })).status).toBe(400);
+      // Each change once in the audit log; the refused resumes aren't there.
+      expect(
+        db
+          .auditLog()
+          .filter((a) => a.action === "resume")
+          .map((a) => a.target),
+      ).toEqual([CHAN, "*", CHAN]);
+    });
+
+    it("hands back the invite to send when the DM fails, and the token is nowhere else", async () => {
+      const real = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "chat.postMessage" && args.channel === BHANU
+          ? Promise.reject(Object.assign(new Error("user_not_found"), { data: { error: "user_not_found" } }))
+          : real(method, args);
+      const res = await change("allow", { user: BHANU });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, any>;
+      expect(body).toMatchObject({ ok: true, sent: false, error: "user_not_found", alreadyAllowed: false, paired: false });
+      const token = /--invite ([\w-]+)/.exec(body.text)![1]!;
+      expect(db.redeemInvite(token, "h1")).toMatchObject({ ok: true, user: BHANU });
+      const s = await (await get("/api/state")).text();
+      for (const place of [s, JSON.stringify(db.auditLog()), security.join("\n"), securityLog.join("\n")]) expect(place).not.toContain(token);
+    });
+
+    it("answers every /api/ request with JSON: too big, malformed, wrong method, unknown", async () => {
+      const big = await change("allow", { user: BHANU, pad: "x".repeat(1_000_000) });
+      expect(big.status).toBe(413);
+      expect(await big.json()).toEqual({ error: "request too big" });
+      // Sent in pieces with no length up front, it's read to the end and still refused.
+      const chunked = await new Promise<{ status: number; body: any }>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/api/allow",
+            method: "POST",
+            headers: { host: `127.0.0.1:${port}`, cookie, "content-type": "application/json", [ADMIN_HEADER]: "1", "transfer-encoding": "chunked" },
+          },
+          (res) => {
+            let text = "";
+            res.on("data", (c) => (text += c));
+            res.on("end", () => resolve({ status: res.statusCode!, body: JSON.parse(text) }));
+          },
+        );
+        req.on("error", reject);
+        for (let i = 0; i < 4; i++) req.write(`{"pad":"${"y".repeat(6000)}",`);
+        req.end(`"user":"${BHANU}"}`);
+      });
+      expect(chunked).toEqual({ status: 413, body: { error: "request too big" } });
+      const bad = await fetch(`${base}/api/allow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie, [ADMIN_HEADER]: "1" },
+        body: "{not json",
+      });
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toEqual({ error: "bad request body" });
+      const list = await change("allow", [BHANU]);
+      expect(list.status).toBe(400);
+      expect(db.isAllowed(BHANU)).toBe(false);
+      for (const [res, code] of [
+        [await get("/api/allow"), 405],
+        [await change("state", {}), 405],
+        [await get("/api/nope"), 404],
+        [await change("nope", {}), 404],
+        [await change("toString", {}), 404],
+      ] as const) {
+        expect(res.status).toBe(code);
+        expect(res.headers.get("content-type")).toBe("application/json");
+        expect(typeof ((await res.json()) as { error?: unknown }).error).toBe("string");
+      }
+    });
+
+    it("a failure inside an action is logged, and the browser gets a plain JSON error", async () => {
+      const real = db.pause.bind(db);
+      db.pause = () => {
+        throw new Error("disk I/O error");
+      };
+      const res = await change("pause", { scope: CHAN });
+      db.pause = real;
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "something went wrong; see the relay log" });
+      expect(security).toContain("admin page: a request failed: disk I/O error");
     });
 
     it("drops a request waiting for an offline worker, telling the sender", async () => {
@@ -810,10 +1036,125 @@ describe("relay", () => {
         await new Promise((r) => setTimeout(r, 10));
       }
       expect(held).toHaveLength(1);
-      expect((await change("drop", held[0]!)).status).toBe(200);
+      const dropped = await change("drop", held[0]!);
+      expect(dropped.status).toBe(200);
+      expect(await dropped.json()).toEqual({ ok: true, told: true });
       expect(slack.texts("chat.postEphemeral")).toContain(relayLines.droppedByAdmin);
+      expect(db.events().find((e) => e.kind === "request")).toMatchObject({ user: PRIYA, requestId: held[0]!.id, detail: "dropped_by_admin" });
       expect((await change("drop", held[0]!)).status).toBe(404);
       expect(relay.adminView().held).toEqual([]);
+    });
+
+    it("says when the sender couldn't be told a request was dropped", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      await dm(PRIYA, DM_PRIYA, "deploy it.");
+      await waitFor(() => relay.adminView().held.length === 1);
+      const real = slack.call.bind(slack);
+      slack.call = async (method, args) =>
+        method === "chat.postEphemeral"
+          ? Promise.reject(Object.assign(new Error("channel_not_found"), { data: { error: "channel_not_found" } }))
+          : real(method, args);
+      const res = await change("drop", relay.adminView().held[0]!);
+      expect(await res.json()).toEqual({ ok: true, told: false });
+    });
+
+    it("state: pending invites without tokens, limits, the admin, names from the audit log, and no db 'online' copy", async () => {
+      await change("allow", { user: BHANU });
+      db.audit("pause", "*", PRIYA);
+      const s = (await (await get("/api/state")).json()) as Record<string, any>;
+      expect(s.invites).toEqual([{ user: BHANU, expiresAt: now + INVITE_TTL_MS, actor: "admin page" }]);
+      expect(s.limits).toEqual({ queueTtlMs: QUEUE_TTL_MS, ownerWindowMs: 10 * 60_000, lockMs: LOCK_MS, maxLockMs: MAX_LOCK_MS, refreshHintMs: 5000 });
+      expect(s.relay.adminId).toBe(ADMIN);
+      expect(s.invitesLocalOnly).toBe(false);
+      // PRIYA is only an actor in the audit log, and still gets her name.
+      expect(s.names[PRIYA]).toBe("Priya");
+      expect(s.people.find((p: any) => p.user === BHANU)).not.toHaveProperty("online");
+      expect(s.people.find((p: any) => p.user === BHANU)).toMatchObject({ connected: false, revokedButConnected: false, live: 0, staleRuns: 0 });
+      const token = /--invite ([\w-]+)/.exec(slack.texts().at(-1)!)![1]!;
+      expect(JSON.stringify(s)).not.toContain(token);
+    });
+
+    it("state: runs from a worker that's offline are stale, not live; a revoked worker still connected is shown", async () => {
+      const w = await pairPriya();
+      w.client.report([run("r1", { startedAt: now })] as never);
+      await waitFor(() => db.runs().length === 1);
+      // Revoked from the command line: the relay hasn't closed the worker yet.
+      db.revoke(PRIYA, "admin");
+      let s = (await (await get("/api/state")).json()) as Record<string, any>;
+      expect(s.people.find((p: any) => p.user === PRIYA)).toMatchObject({ connected: true, revokedButConnected: true, paired: false });
+      db.allow(PRIYA);
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      db.replaceRuns(PRIYA, [run("r2", { startedAt: now })] as never);
+      s = (await (await get("/api/state")).json()) as Record<string, any>;
+      expect(s.people.find((p: any) => p.user === PRIYA)).toMatchObject({ connected: false, live: 0, staleRuns: 1, revokedButConnected: false });
+    });
+
+    it("state: request outcomes and security events, disconnections, backups and the Slack connection status, with no text", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      await dm(BHANU, DM_BHANU, "anyone there?");
+      await waitFor(() => db.events().some((e) => e.detail === "not_set_up"));
+      const s = (await (await get("/api/state")).json()) as Record<string, any>;
+      expect(s.events[0]).toMatchObject({ kind: "request", user: BHANU, channel: DM_BHANU, detail: "not_set_up" });
+      expect(s.events.some((e: any) => e.kind === "request" && e.user === PRIYA && e.detail === "delivered")).toBe(false);
+      expect(s.people.find((p: any) => p.user === PRIYA).drops).toMatchObject({ count24h: 1, recent: [{ at: now, reason: "the worker stopped" }] });
+      expect(s.people.find((p: any) => p.user === ADMIN).drops).toEqual({ count24h: 0, recent: [] });
+      // This page was started without backup details.
+      expect(s.backup).toBeNull();
+      expect(s.relay.slackConnectionsStatus).toBe("unknown");
+      expect(JSON.stringify(s)).not.toContain("anyone there");
+    });
+
+    it("names: a slow or failing lookup shows the member ID, and a failed one isn't retried for a while", async () => {
+      const real = slack.call.bind(slack);
+      let hang = true;
+      let lookups = 0;
+      slack.call = async (method, args) => {
+        if (method !== "users.info" || args.user !== BHANU) return real(method, args);
+        lookups++;
+        if (hang) return new Promise(() => {});
+        return Promise.reject(Object.assign(new Error("fatal_error"), { data: { error: "fatal_error" } }));
+      };
+      const started = Date.now();
+      expect(await relay.nameOf(BHANU)).toBe(BHANU);
+      expect(Date.now() - started).toBeLessThan(3000);
+      const asked = () => lookups;
+      expect(asked()).toBe(1);
+      // Within a few minutes it isn't asked again.
+      hang = false;
+      expect(await relay.nameOf(BHANU)).toBe(BHANU);
+      expect(asked()).toBe(1);
+      // Later it is; this time Slack refuses, and that's remembered too.
+      now += 5 * 60_000 + 1;
+      expect(await relay.nameOf(BHANU)).toBe(BHANU);
+      expect(asked()).toBe(2);
+      expect(await relay.nameOf(BHANU)).toBe(BHANU);
+      expect(asked()).toBe(2);
+    });
+
+    it("names: a name known but over an hour old is still shown when Slack fails or hangs, asked once per few minutes", async () => {
+      expect(await relay.nameOf(PRIYA)).toBe("Priya");
+      const real = slack.call.bind(slack);
+      let lookups = 0;
+      let mode: "reject" | "hang" = "reject";
+      slack.call = async (method, args) => {
+        if (method !== "users.info" || args.user !== PRIYA) return real(method, args);
+        lookups++;
+        return mode === "hang" ? new Promise(() => {}) : Promise.reject(Object.assign(new Error("fatal_error"), { data: { error: "fatal_error" } }));
+      };
+      now += 60 * 60_000 + 1;
+      expect(await relay.nameOf(PRIYA)).toBe("Priya");
+      expect(await relay.nameOf(PRIYA)).toBe("Priya");
+      expect(lookups).toBe(1);
+      now += 5 * 60_000 + 1;
+      mode = "hang";
+      expect(await relay.nameOf(PRIYA)).toBe("Priya");
+      expect(await relay.nameOf(PRIYA)).toBe("Priya");
+      expect(lookups).toBe(2);
     });
   });
 
@@ -981,7 +1322,8 @@ describe("relay", () => {
       const tokenIn = (text: string) => /--invite ([\w-]+)/.exec(text)?.[1] ?? "";
 
       it("allows the person and DMs them the one-line install for each OS, with a one-use token", async () => {
-        expect(await relay.invite(BHANU, ADMIN)).toBe(true);
+        // Sent: the invite text (with its token) isn't handed back.
+        expect(await relay.invite(BHANU, ADMIN)).toEqual({ sent: true, alreadyAllowed: false, paired: false });
         expect(db.isAllowed(BHANU)).toBe(true);
         const sent = slack.of("chat.postMessage").at(-1)!;
         expect(sent.args.channel).toBe(BHANU);
@@ -1055,15 +1397,38 @@ describe("relay", () => {
         expect(w.got.hello).toBeNull();
       });
 
-      it("a new invite replaces the person's unused one, and only the token's hash is kept", async () => {
+      it("a second invite (a double click, a resend) keeps the first link working until one of them is used", async () => {
         await relay.invite(BHANU, ADMIN);
         const first = tokenIn(slack.texts().at(-1)!);
-        await relay.invite(BHANU, ADMIN);
+        expect(await relay.invite(BHANU, ADMIN)).toMatchObject({ sent: true, alreadyAllowed: true });
         const second = tokenIn(slack.texts().at(-1)!);
         expect(second).not.toBe(first);
-        expect(db.redeemInvite(first, "h1")).toEqual({ ok: false, reason: "unknown" });
-        expect(db.redeemInvite(second, "h2")).toEqual({ ok: true, user: BHANU, actor: ADMIN, replaced: false });
-        expect(db.redeemInvite(second, "h3")).toEqual({ ok: false, reason: "used" });
+        expect(db.pendingInvites()).toEqual([
+          { user: BHANU, expiresAt: now + INVITE_TTL_MS, actor: ADMIN },
+          { user: BHANU, expiresAt: now + INVITE_TTL_MS, actor: ADMIN },
+        ]);
+        // Either link works; once one is used, the other is gone and the used one says so.
+        expect(db.redeemInvite(first, "h1")).toEqual({ ok: true, user: BHANU, actor: ADMIN, replaced: false });
+        expect(db.redeemInvite(second, "h2")).toEqual({ ok: false, reason: "unknown" });
+        expect(db.redeemInvite(first, "h3")).toEqual({ ok: false, reason: "used" });
+        expect(db.pendingInvites()).toEqual([]);
+      });
+
+      it("a new invite clears out only expired ones, and the pending list never shows a token", async () => {
+        await relay.invite(BHANU, ADMIN);
+        const old = tokenIn(slack.texts().at(-1)!);
+        now += INVITE_TTL_MS + 1;
+        await relay.invite(PRIYA, ADMIN);
+        expect(db.pendingInvites()).toEqual([{ user: PRIYA, expiresAt: now + INVITE_TTL_MS, actor: ADMIN }]);
+        expect(db.redeemInvite(old, "h1")).toEqual({ ok: false, reason: "unknown" });
+        expect(JSON.stringify(db.pendingInvites())).not.toContain(tokenIn(slack.texts().at(-1)!));
+      });
+
+      it("says when the person was already allowed and already has a machine paired", async () => {
+        await pairPriya();
+        expect(await relay.invite(PRIYA, ADMIN)).toEqual({ sent: true, alreadyAllowed: true, paired: true });
+        // Already allowed: no second "allow" in the audit log, just the invite.
+        expect(db.auditLog().filter((a) => a.target === PRIYA && a.action === "allow")).toEqual([]);
       });
 
       it("pairing by invite replaces the person's old machine, as a code does", async () => {
@@ -1105,7 +1470,12 @@ describe("relay", () => {
           quietMs: 20,
           guideUrl: "g",
         });
-        expect(await failing.invite(BHANU, ADMIN)).toBe(false);
+        const r = await failing.invite(BHANU, ADMIN);
+        expect(r).toMatchObject({ sent: false, error: "channel_not_found", alreadyAllowed: false, paired: false });
+        // The text it would have sent comes back for the admin to send, and its token works.
+        const token = tokenIn(r.text!);
+        expect(r.text).toContain(`--invite ${token}`);
+        expect(db.redeemInvite(token, "h1")).toMatchObject({ ok: true, user: BHANU });
         expect(db.isAllowed(BHANU)).toBe(true);
         await failing.stop();
       });
@@ -1173,13 +1543,24 @@ describe("relay", () => {
       const { token } = db.createInvite(PRIYA, ADMIN);
       const k2 = rawWorker(KEY_B, { "cf-connecting-ip": "203.0.113.2", [INVITE_HEADER]: token });
       await waitFor(() => k2.got.messages.some((m) => m.type === "hello"));
-      // The old key's connection now finishes and takes over from the new key's.
+      // The old key's connection now finishes: its key was replaced meanwhile, so it's refused and
+      // the new key's connection stays. (Before: it took over from the new machine.)
       release();
-      await waitFor(() => k2.got.closed);
-      // Before: logged and audited as "the same key from another address", which it isn't.
+      await waitFor(() => k1.got.closed);
+      expect(k1.got.closed!.code).toBe(CLOSE.revoked);
+      expect(k2.got.closed).toBeNull();
+      expect(relay.adminView().connected).toEqual([{ owner: PRIYA, unacked: 0 }]);
+      // The new machine is theirs: no "unpaired" or "revoked" DM about the old key.
+      const told = slack
+        .of("chat.postMessage")
+        .filter((c) => c.args.channel === PRIYA)
+        .map((c) => String(c.args.text));
+      expect(told).not.toContain(relayLines.closedUnpaired(ADMIN));
+      expect(told).not.toContain(relayLines.closedRevoked(ADMIN));
+      // Never logged or audited as "the same key from another address", which it isn't.
       expect(securityLog.some((l) => l.startsWith("security connection_replaced"))).toBe(false);
       expect(db.auditLog().filter((a) => a.action === "replaced")).toEqual([]);
-      k1.ws.close();
+      k2.ws.close();
     });
 
     it("revoke takes effect on the next call, and the person is told why", async () => {
@@ -1902,6 +2283,256 @@ describe("relay", () => {
     });
   });
 
+  describe("request outcomes, revoked work and worker history", () => {
+    /** The outcomes recorded for requests, oldest first. */
+    const outcomes = () =>
+      db
+        .events(5000)
+        .filter((e) => e.kind === "request")
+        .map((e) => e.detail)
+        .reverse();
+    /** DMs the bot sent straight to a person (by their member ID). */
+    const dmsTo = (user: string) => slack.texts().filter((_, i) => slack.of("chat.postMessage")[i]!.args.channel === user);
+    /** A paired worker that takes requests but never acknowledges them (it hangs picking them up). */
+    async function hangingWorker() {
+      db.allow(PRIYA);
+      const got: WorkerRequest[] = [];
+      const fatal: string[] = [];
+      const client = new RelayClient({
+        url,
+        key: KEY_A,
+        onPairCode: (code) => void pairWith(PRIYA, DM_PRIYA, code),
+        onHello: () => {},
+        onRequest: (r) => (got.push(r), new Promise(() => {})),
+        onFatal: (why) => fatal.push(why),
+        log: () => {},
+      });
+      clients.push(client);
+      client.start();
+      await waitFor(() => client.connected);
+      return { client, got, fatal };
+    }
+
+    it("logs not_set_up every time someone not set up asks, but keeps it once a day, with the notice", async () => {
+      const logged = () => relayLog.filter((l) => l === `request outcome=not_set_up user=${BHANU} channel=${DM_BHANU}`).length;
+      await dm(BHANU, DM_BHANU, "hello?");
+      await waitFor(() => outcomes().length === 1);
+      await dm(BHANU, DM_BHANU, "hello again?");
+      await waitFor(() => logged() === 2);
+      // Anyone in the workspace can cause it: kept once a day, so they can't push the rest out.
+      expect(outcomes()).toEqual(["not_set_up"]);
+      expect(slack.of("chat.postEphemeral")).toHaveLength(1);
+      now += 24 * 3600_000;
+      await dm(BHANU, DM_BHANU, "a day later?");
+      await waitFor(() => outcomes().length === 2);
+      expect(slack.of("chat.postEphemeral")).toHaveLength(2);
+      expect(JSON.stringify(db.events())).not.toContain("hello");
+    });
+
+    it("records delivered, queued, delivered again on reconnect, and expired, with the request ID and no text", async () => {
+      const w = await pairPriya();
+      await dm(PRIYA, DM_PRIYA, "first secret plan.");
+      await waitFor(() => w.got.requests.length === 1);
+      expect(db.events()[0]).toMatchObject({ kind: "request", user: PRIYA, channel: DM_PRIYA, requestId: w.got.requests[0]!.id, detail: "delivered" });
+      expect(relayLog).toContain(`request outcome=delivered user=${PRIYA} channel=${DM_PRIYA} id=${w.got.requests[0]!.id}`);
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      await dm(PRIYA, DM_PRIYA, "second.");
+      await waitFor(() => outcomes().at(-1) === "queued");
+      // Queued, then sent when the worker is back: the outcome isn't stuck at "queued".
+      const back = connect(KEY_A);
+      await waitFor(() => back.got.requests.length === 1);
+      await waitFor(() => outcomes().at(-1) === "delivered");
+      back.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      await dm(PRIYA, DM_PRIYA, "third.");
+      await waitFor(() => outcomes().at(-1) === "queued");
+      now += QUEUE_TTL_MS + 1;
+      await relay.sweep();
+      expect(outcomes()).toEqual(["delivered", "queued", "delivered", "queued", "expired"]);
+      expect(JSON.stringify(db.events(5000))).not.toContain("secret plan");
+    });
+
+    it("records paused, and a pause set while the channel's members are being checked still holds the request back", async () => {
+      const w = await pairPriya();
+      const real = slack.call.bind(slack);
+      let release!: () => void;
+      let holding = false;
+      let held = false;
+      slack.call = async (method, args) => {
+        if (method === "conversations.members" && holding) {
+          holding = false;
+          held = true;
+          await new Promise<void>((r) => (release = r));
+        }
+        return real(method, args);
+      };
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> deploy it.`, ts: ts() });
+      // The relay reads the members again when the batch closes; that read is held.
+      relay.onMembershipChange(CHAN);
+      holding = true;
+      await waitFor(() => held);
+      db.pause(CHAN, "release freeze", "admin");
+      release();
+      await waitFor(() => outcomes().includes("paused"));
+      await new Promise((r) => setTimeout(r, 50));
+      // Before: it went to the worker, since the pause was checked only before the wait.
+      expect(w.got.requests).toEqual([]);
+      expect(outcomes()).toEqual(["paused"]);
+      expect(slack.texts("chat.postEphemeral").at(-1)).toContain("paused");
+    });
+
+    it("drops a revoked person's queued requests at once and without a 'wasn't delivered' notice", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      await dm(PRIYA, DM_PRIYA, "first.");
+      await waitFor(() => relay.adminView().held.length === 1);
+      // Revoked from the command line: the running relay finds out on its next sweep.
+      db.revoke(PRIYA, "admin");
+      await relay.sweep();
+      expect(relay.adminView().held).toEqual([]);
+      expect(outcomes().at(-1)).toBe("dropped_revoked");
+      expect(slack.texts("chat.postEphemeral").some((t) => t.includes("wasn't delivered"))).toBe(false);
+    });
+
+    it("a revoke drops what the worker hadn't acknowledged, instead of queueing it again", async () => {
+      const w = await hangingWorker();
+      await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
+      await waitFor(() => w.got.length === 1);
+      expect(relay.revoke(PRIYA, ADMIN)).toBe(true);
+      await waitFor(() => !relay.adminView().connected.length);
+      await waitFor(() => outcomes().at(-1) === "dropped_revoked");
+      // Before: it went back in the queue, and two minutes later its sender heard it "wasn't delivered".
+      expect(relay.adminView().held).toEqual([]);
+      now += QUEUE_TTL_MS + 1;
+      await relay.sweep();
+      expect(slack.texts("chat.postEphemeral").some((t) => t.includes("wasn't delivered"))).toBe(false);
+    });
+
+    it("an unpaired worker's unacknowledged requests are dropped, not queued", async () => {
+      const w = await hangingWorker();
+      await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
+      await waitFor(() => w.got.length === 1);
+      await dm(PRIYA, DM_PRIYA, "unpair");
+      await waitFor(() => !relay.adminView().connected.length);
+      await waitFor(() => outcomes().at(-1) === "dropped_revoked");
+      expect(relay.adminView().held).toEqual([]);
+    });
+
+    it("a revoke from the command line closes the worker on the next heartbeat, with no traffic needed", async () => {
+      const w = await pairPriya();
+      db.revoke(PRIYA, "admin");
+      relay.ping();
+      await waitFor(() => w.got.fatal);
+      await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedRevoked(ADMIN)));
+      relay.ping();
+      // Kept once in relay.db, however often it's checked before the close lands.
+      expect(db.events().filter((e) => e.kind === "security" && e.detail === `revoked_key_used user=${PRIYA}`)).toHaveLength(1);
+      expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedRevoked(ADMIN))).toHaveLength(1);
+    });
+
+    it("a worker revoked while its connection is being set up isn't connected", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      // Names are read again after an hour: hold that lookup, so the reconnect waits in the middle.
+      now += 61 * 60_000;
+      const real = slack.call.bind(slack);
+      let release!: () => void;
+      let holding = true;
+      slack.call = async (method, args) => {
+        if (method === "users.info" && holding) {
+          holding = false;
+          await new Promise<void>((r) => (release = r));
+        }
+        return real(method, args);
+      };
+      const k = rawWorker(KEY_A);
+      await waitFor(() => !holding);
+      db.revoke(PRIYA, "admin");
+      release();
+      await waitFor(() => k.got.closed);
+      expect(k.got.closed!.code).toBe(CLOSE.revoked);
+      expect(k.got.messages.some((m) => m.type === "hello")).toBe(false);
+      expect(relay.adminView().connected).toEqual([]);
+    });
+
+    it("keeps each worker's recent disconnections and why; a connection merely replaced isn't one", async () => {
+      const first = await pairPriya();
+      const second = connect(KEY_A);
+      await waitFor(() => second.got.hello && first.got.fatal);
+      expect(relay.adminView().drops[PRIYA]).toBeUndefined();
+      expect(relayLog.some((l) => l.startsWith("worker disconnected"))).toBe(false);
+      second.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      const at = now;
+      expect(relay.adminView().drops[PRIYA]).toEqual({ count24h: 1, recent: [{ at, reason: "the worker stopped" }] });
+      expect(relayLog.some((l) => /^worker disconnected for U0000001: the worker stopped \(code 100[01]\)$/.test(l))).toBe(true);
+      // A day on, it no longer counts; the sweep then forgets it.
+      now += 24 * 3600_000;
+      expect(relay.adminView().drops[PRIYA]).toEqual({ count24h: 0, recent: [{ at, reason: "the worker stopped" }] });
+      await relay.sweep();
+      expect(relay.adminView().drops[PRIYA]).toBeUndefined();
+    });
+
+    it("deletes run reports a day old once their worker isn't connected", async () => {
+      const w = await pairPriya();
+      w.client.report([run("r1", { startedAt: now })] as never);
+      await waitFor(() => db.runs().length === 1);
+      now += STALE_RUN_MS + 1;
+      await relay.sweep();
+      // Its worker is connected and reports only on a change: the run is still going.
+      expect(db.runs()).toHaveLength(1);
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      await relay.sweep();
+      expect(db.runs()).toEqual([]);
+    });
+
+    it("keeps security lines and Slack's 429s in relay.db, newest first, and only the newest EVENTS_KEPT", async () => {
+      db.allow(BHANU);
+      await dm(BHANU, DM_BHANU, "pair 1234-5678");
+      relay.rateLimited("posts", "chat.update", 30);
+      expect(db.events().slice(0, 2)).toEqual([
+        { at: now, kind: "rate_limit", user: null, channel: null, requestId: null, detail: "client=posts method=chat.update retry_sec=30" },
+        { at: now, kind: "security", user: BHANU, channel: null, requestId: null, detail: `pair_refused user=${BHANU} reason="unknown code"` },
+      ]);
+      // Someone not on the list sending `pair` is logged, not kept: anyone in the workspace can.
+      await dm(PRIYA, DM_PRIYA, "pair 1234-5678");
+      await waitFor(() => securityLog.includes(`security pair_refused user=${PRIYA} reason="not allowed"`));
+      expect(db.events().some((e) => e.user === PRIYA)).toBe(false);
+      // A made-up key at /worker with a bad invite is logged, not kept: strangers can't fill the table.
+      const stranger = rawWorker("z".repeat(43), { [INVITE_HEADER]: "x".repeat(30) });
+      await waitFor(() => securityLog.some((l) => l.startsWith("security invite_refused")));
+      stranger.ws.close();
+      expect(db.events().some((e) => e.detail?.startsWith("invite_refused"))).toBe(false);
+      // A line that isn't a security line isn't kept.
+      db.recordSecurityLine("worker connected for U0000001");
+      expect(db.events()[0]!.kind).toBe("rate_limit");
+      // Network addresses stay in the log: relay.db keeps the rest of the line.
+      db.recordSecurityLine(`security connection_replaced user=${BHANU} ip=203.0.113.9 previous_ip=198.51.100.7`);
+      db.recordSecurityLine(`security admin_login from=127.0.0.1 host=localhost:8788`);
+      expect(db.events(2).map((e) => e.detail)).toEqual(["admin_login host=localhost:8788", `connection_replaced user=${BHANU}`]);
+      db.recordEvent({ kind: "rate_limit", detail: "keep-order" });
+      for (let i = 0; i < EVENTS_KEPT + 5; i++) db.recordEvent({ kind: "rate_limit", detail: `n=${i}` });
+      await relay.sweep();
+      const all = db.events(5000);
+      expect(all).toHaveLength(EVENTS_KEPT);
+      expect(all[0]!.detail).toBe(`n=${EVENTS_KEPT + 4}`);
+    });
+
+    it("a relay.db that can't record an event doesn't stop a delivery", async () => {
+      const w = await pairPriya();
+      db.recordEvent = () => {
+        throw new Error("disk I/O error");
+      };
+      await dm(PRIYA, DM_PRIYA, "still goes.");
+      await waitFor(() => w.got.requests.length === 1);
+      expect(relayLog.some((l) => l.startsWith("couldn't record an event"))).toBe(true);
+    });
+  });
+
   describe("the allow-list", () => {
     beforeEach(() => {
       db.allow(PRIYA);
@@ -2484,8 +3115,8 @@ describe("relay", () => {
       expect(over.headers.get("retry-after")).toBe("1");
       expect(await over.text()).toBe("ratelimited");
       expect(slack.uploads).toHaveLength(capacity);
-      // Counted for the admin page's top callers, refusals included.
-      expect(relay.quotaView().topOwners[0]).toMatchObject({ owner: PRIYA, calls: capacity + 1, refused: 1 });
+      // Counted for the admin page's top callers; a refused one counts as a refusal (by kind), not a call.
+      expect(relay.quotaView().topOwners[0]).toMatchObject({ owner: PRIYA, calls: capacity, refused: 1, refusedBy: { post: 1 } });
       // Downloads are charged too, as lookups.
       slack.files.F0000001 = { id: "F0000001", channels: [CHAN], url_private_download: "https://files.slack.com/f1", size: 10 };
       const get = () => fetch(`${url}/files/F0000001`, { headers: { Authorization: `Bearer ${KEY_A}` } });
@@ -3135,6 +3766,8 @@ describe("relay", () => {
       }
       expect(requests).toBe(MAX_SENDS);
       await waitFor(() => slack.texts("chat.postEphemeral").includes(relayLines.dropped));
+      // Recorded as dropped for want of an acknowledgement, not as waiting too long.
+      expect(db.events().find((e) => e.kind === "request")).toMatchObject({ user: PRIYA, channel: CHAN, detail: "dropped_unacked" });
     });
 
     it("counts what Slack returned against a thread's cap, not the page asked for", async () => {
@@ -3372,6 +4005,8 @@ describe("relay", () => {
         expect(relayLines.externalSender(ADMIN)).not.toMatch(/in a DM|shared/);
         // Logged, so a refusal never looks like a dead bot.
         expect(logs).toContain(`security request_refused user=${PRIYA} channel=${DM_PRIYA} reason="sender from another Slack team"`);
+        // Only logged: anyone outside the workspace can cause it, so it isn't kept in relay.db.
+        expect(db.events().some((e) => e.detail?.startsWith("request_refused"))).toBe(false);
         // Their own team: on as usual (here, "not set up", since Priya has no worker).
         await other.onSlackMessage({ channel: DM_PRIYA, channel_type: "im", user: PRIYA, user_team: "T0HOME01", text: "hi", ts: ts() });
         await waitFor(() => slack.texts("chat.postEphemeral").length === 2);
@@ -3570,13 +4205,14 @@ describe("relay", () => {
       // Reads have their own bucket; their refusals add to the same person's count.
       for (let i = 0; i <= DEFAULT_BUDGETS.read.capacity; i++) await relay.callFor(PRIYA, "conversations.history", { channel: CHAN }).catch(() => {});
       await relay.callFor(BHANU, "users.info", { user: PRIYA });
+      // Refused calls aren't counted as calls (before: they inflated "Calls"), only as refusals.
       expect(relay.quotaView().topOwners).toEqual([
-        { owner: PRIYA, calls: capacity + 2 + DEFAULT_BUDGETS.read.capacity + 1, refused: 3 },
-        { owner: BHANU, calls: 1, refused: 0 },
+        { owner: PRIYA, calls: capacity + DEFAULT_BUDGETS.read.capacity, refused: 3, refusedBy: { post: 2, read: 1 } },
+        { owner: BHANU, calls: 1, refused: 0, refusedBy: {} },
       ]);
       // Past the top callers' 10 minutes, someone refused in the last hour is still listed.
       now += 11 * 60_000;
-      expect(relay.quotaView().topOwners).toEqual([{ owner: PRIYA, calls: 0, refused: 3 }]);
+      expect(relay.quotaView().topOwners).toEqual([{ owner: PRIYA, calls: 0, refused: 3, refusedBy: { post: 2, read: 1 } }]);
     });
 
     it("gives history and thread reads a tighter budget than posts", async () => {
