@@ -159,6 +159,81 @@ describe("refusals", () => {
     expect(pairCodeEndsRun(f, false)).toBe(true);
   });
 
+  it("a run that worked for a while starts a fresh count: two replacements hours apart aren't 'in a row'", () => {
+    const f = file();
+    const now = 1_000_000_000_000;
+    const why = "another worker connected with the same key";
+    const replaced = (at: number, connectedAt?: number) =>
+      refusalExit({ file: f, why, pairAgain: true, replaced: true, pairOnly: false, version: "1.0.0", now: at, connectedAt });
+    expect(replaced(now).code).toBe(REFUSED_EXIT_CODE);
+    // The service starts it again; after its wait it connects, and works for hours.
+    const connected = now + 6 * MIN;
+    // Before: exit 0 (stays stopped), though no other machine was involved.
+    const later = replaced(now + 8 * HOUR, connected);
+    expect(later.code).toBe(REFUSED_EXIT_CODE);
+    expect(later.line).toContain("it waits 5 min before reconnecting");
+    expect(readRefusal(f)!.count).toBe(1);
+    // Two machines really taking turns: each run is replaced minutes after it connects, so the
+    // second time still stops this one.
+    const g = file();
+    const turn = (at: number, connectedAt: number) =>
+      refusalExit({ file: g, why, pairAgain: true, replaced: true, pairOnly: false, version: "1.0.0", now: at, connectedAt });
+    expect(turn(now, now - 2 * MIN).code).toBe(REFUSED_EXIT_CODE);
+    expect(turn(now + 11 * MIN, now + 6 * MIN).code).toBe(0);
+    // Any refusal after a run that worked for a while waits from 5 minutes again, not 10 or 20.
+    const h = file();
+    recordRefusal(h, "this worker is too old for the relay", false, "1.0.0", now);
+    recordRefusal(h, "this worker is too old for the relay", false, "1.0.0", now + MIN);
+    const out = refusalExit({ file: h, why: "x", pairAgain: false, pairOnly: false, version: "1.0.0", now: now + 3 * HOUR, connectedAt: now + HOUR });
+    expect(out.line).toContain("it waits 5 min before reconnecting");
+  });
+
+  it("a service run offered a pairing code after its pairing was refused exits 0 and stays stopped", () => {
+    const f = file();
+    const now = 1_000_000_000_000;
+    // Paired a new laptop: this one is told 4003, and the service starts it again after a wait.
+    const revoked = refusalExit({ file: f, why: "this worker was unpaired or revoked", pairAgain: true, pairOnly: false, version: "1.0.0", now });
+    expect(revoked.code).toBe(REFUSED_EXIT_CODE);
+    // It connects with a key the relay no longer knows, and is offered a code. Before: exit 3, so it
+    // asked the relay for a new code every few hours for as long as its service was installed.
+    expect(pairCodeEndsRun(f, false)).toBe(true);
+    const offered = refusalExit({
+      file: f,
+      why: "this machine isn't paired any more (the relay offered a new pairing code)",
+      pairAgain: true,
+      codeOffered: true,
+      pairOnly: false,
+      version: "1.0.0",
+      now: now + 6 * MIN,
+    });
+    expect(offered.code).toBe(0);
+    expect(offered.line).toBe(
+      "stopping: this machine isn't paired any more (the relay offered a new pairing code). It stays stopped. Run `node src/index.ts --pair` to pair it again.",
+    );
+    // Still saved, so the next start (a login, a reboot) ends the same way.
+    expect(pairCodeEndsRun(f, false)).toBe(true);
+  });
+
+  it("a --pair marker dated in the future (the clock went back) doesn't hold the service up", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "slacko-pairing-"));
+    const f = path.join(dir, "pairing.json");
+    const now = 1_000_000_000_000;
+    markPairing(f, now + 2 * HOUR);
+    expect(pairingInProgress(f, now)).toBe(false);
+    // A little ahead (another process's clock) still counts.
+    markPairing(f, now + MIN);
+    expect(pairingInProgress(f, now)).toBe(true);
+    markPairing(f, now + 2 * HOUR);
+    const told: number[] = [];
+    await waitOutPairing(
+      f,
+      () => told.push(1),
+      20,
+      () => now,
+    );
+    expect(told).toEqual([]);
+  });
+
   it("a service start waits while --pair runs on this machine, so it doesn't take over the pairing", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "slacko-pairing-"));
     const f = path.join(dir, "pairing.json");

@@ -672,14 +672,18 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   the next start waits before connecting: 5 minutes, doubling with each refusal in a row to 6 hours
   (`src/worker/refusal.ts`). A refusal a day after the last starts from 5 minutes again; a new
   version doesn't wait (updating fixes 4004), and `--pair` clears the file; a waiting worker looks
-  again every 30 s, so either ends the wait. A service run that was refused for its pairing and is
-  then offered a pairing code stops the same way instead of waiting for a code nobody sees. `--pair`
-  itself exits with 1 and saves nothing. Two exceptions:
+  again every 30 s, so either ends the wait. A run that stayed connected for 15 minutes before it
+  was refused starts the count again, so refusals hours apart aren't "in a row". `--pair`
+  itself exits with 1 and saves nothing. Exceptions:
   - **Replaced twice in a row** (4002 by the same version within a day): another machine is using
     this key. The worker exits 0, which the service leaves stopped, and its log says to stop the
     worker on one of the machines. Otherwise the two would take turns knocking each other off for
     ever. A first 4002 still exits 3 (it may be this machine reconnecting), and its log no longer
     suggests `--pair`, which would only knock the other machine off again.
+  - **Offered a pairing code after a pairing refusal** (unpaired, revoked, or another machine paired
+    as this person): the relay no longer knows this key, so the worker exits 0 and stays stopped
+    instead of waiting for a code nobody sees, and asking for a new one every few hours. Its log
+    says `--pair` brings it back.
   - **`--pair` running on this machine.** `--pair` writes `~/.cookiebot/pairing.json` (again with
     each new code) and removes it when it ends, however it ends. A service start waits while it's
     there and less than 15 minutes old, so it doesn't connect with the same unpaired key and take

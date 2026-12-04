@@ -333,7 +333,8 @@ worker too old for the relay): the worker's log says why and what to do, on a li
 time it's refused in a row) with a line starting `waiting … before connecting`. Pairing again
 (`--pair`, above) or, for a worker too old for the relay, updating (the install command) fixes it,
 and the waiting worker connects within 30 seconds. While `--pair` runs, the service waits for it
-rather than connect with the same key.
+rather than connect with the same key. A machine the relay no longer knows (you paired another
+machine, or were unpaired) stops for good on its next try, with a line saying `--pair` brings it back.
 
 Another machine with the same key (a copied `~/.cookiebot`): each connection replaces the other.
 The first time, the worker restarts after a wait; replaced again, it stays stopped, with a log line

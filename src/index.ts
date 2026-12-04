@@ -326,6 +326,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
   let started = false;
   let widgetsOn = false;
   let relayProtocol = 1;
+  /** When this run first got a hello (service runs); undefined until then. */
+  let connectedAt: number | undefined;
   let skills: SkillsUpdater | null = null;
   /** The run reports last sent, so an unchanged set isn't sent again. Cleared on each hello. */
   let reported = "";
@@ -341,9 +343,9 @@ async function runRelayMode(cfg: Config): Promise<void> {
    * service run also saves the refusal and exits with REFUSED_EXIT_CODE, so the service starts it
    * again and that run waits first; `--pair` exits with 1 and saves nothing.
    */
-  const refused = (why: string, pairAgain: boolean, replaced = false) => {
+  const refused = (why: string, pairAgain: boolean, replaced = false, codeOffered = false) => {
     if (stopping) return;
-    const { code, line } = refusalExit({ file: refusedFile, why, pairAgain, replaced, pairOnly, version: VERSION });
+    const { code, line } = refusalExit({ file: refusedFile, why, pairAgain, replaced, codeOffered, pairOnly, version: VERSION, connectedAt });
     console.error(`${brand.tag} ${line}`);
     // Like any shutdown: polls stop, and requests already acknowledged finish being picked up
     // (saved) before the process ends.
@@ -364,7 +366,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       // for it would keep asking the relay for new ones. Pairing on purpose is `--pair`.
       if (pairCodeEndsRun(refusedFile, pairOnly)) {
         client.stop();
-        return refused("this machine isn't paired any more (the relay offered a new pairing code)", true);
+        return refused("this machine isn't paired any more (the relay offered a new pairing code)", true, false, true);
       }
       // Each new code keeps the marker fresh, so a long --pair isn't mistaken for a dead one.
       if (pairOnly) markPairing(pairingFile);
@@ -384,6 +386,8 @@ async function runRelayMode(cfg: Config): Promise<void> {
         client.stop();
         process.exit(0);
       }
+      // When this run first connected: a refusal long after it doesn't count as in a row (refusal.ts).
+      connectedAt ??= Date.now();
       // Every hello, not only the first: the relay may have been updated while the worker ran.
       relayProtocol = hello.protocol;
       reported = "";

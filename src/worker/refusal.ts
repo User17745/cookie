@@ -8,12 +8,16 @@
 // the next start waits before connecting: 5 minutes after the first refusal, doubling to 6 hours. A
 // refusal more than a day after the last one starts again from 5 minutes, and a new version (an
 // update is how `outdated` is fixed) doesn't wait. Pairing again (`--pair`) clears it, and a waiting
-// worker looks again every 30 s, so it connects soon after.
+// worker looks again every 30 s, so it connects soon after. A run that stayed connected for
+// SETTLED_MS before it was refused starts the count again: refusals hours apart, with a working
+// connection between them, aren't "in a row".
 //
-// Two exceptions. A run replaced by another connection with the same key twice in a row exits 0
-// and stays stopped: another machine is using the key, and restarting would only knock it off in
-// turn. And while `--pair` runs on this machine (a `pairing.json` marker next to the key), a service
-// start waits for it, so it doesn't connect with the same key and take over the pairing.
+// Exceptions. A run replaced by another connection with the same key twice in a row exits 0 and
+// stays stopped: another machine is using the key, and restarting would only knock it off in turn.
+// So does a run offered a pairing code after its pairing was refused: the relay no longer knows its
+// key, and only `--pair` can fix that. And while `--pair` runs on this machine (a `pairing.json`
+// marker next to the key), a service start waits for it, so it doesn't connect with the same key
+// and take over the pairing.
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 
 /** The exit code for "the relay refused this worker". Not 0, so services restart it. */
@@ -22,6 +26,11 @@ const FIRST_WAIT_MS = 5 * 60_000;
 const MAX_WAIT_MS = 6 * 3600_000;
 /** A refusal this long after the previous one counts as the first again. */
 const FORGET_AFTER_MS = 24 * 3600_000;
+/**
+ * A run connected this long before it was refused had settled: its last refusal doesn't count. Well
+ * past the first wait (5 min), so two machines taking turns with one key still count as in a row.
+ */
+export const SETTLED_MS = 3 * FIRST_WAIT_MS;
 
 /** How long a `--pair` marker counts after it was last written (a code lasts 10 minutes). */
 const PAIRING_FRESH_MS = 15 * 60_000;
@@ -117,15 +126,37 @@ export function refusedFix(pairAgain: boolean, replaced = false): string {
  * What a run does once the relay refuses it: the exit code and the line to log. `--pair` exits
  * with 1 and saves nothing (the installer says what to do). A service run saves the refusal, so
  * its next start waits, and exits with REFUSED_EXIT_CODE; except that a run `replaced` (4002) right
- * after being replaced before exits 0, which services leave stopped: another machine has the key.
+ * after being replaced before, or one offered a pairing code (`codeOffered`) after its pairing was
+ * refused, exits 0, which services leave stopped. `connectedAt`: when this run first connected; one
+ * that had settled (SETTLED_MS) before this refusal starts the count again.
  */
-export function refusalExit(o: { file: string; why: string; pairAgain: boolean; replaced?: boolean; pairOnly: boolean; version: string; now?: number }): {
+export function refusalExit(o: {
+  file: string;
+  why: string;
+  pairAgain: boolean;
+  replaced?: boolean;
+  codeOffered?: boolean;
+  pairOnly: boolean;
+  version: string;
+  now?: number;
+  connectedAt?: number;
+}): {
   code: number;
   line: string;
 } {
   const replaced = o.replaced === true;
   if (o.pairOnly) return { code: 1, line: `stopping: ${o.why}.${refusedFix(o.pairAgain, replaced)}` };
   const now = o.now ?? Date.now();
+  // Worked for a while since the last refusal: that one is over.
+  if (o.connectedAt !== undefined && now - o.connectedAt >= SETTLED_MS) clearRefusal(o.file);
+  if (o.codeOffered) {
+    try {
+      recordRefusal(o.file, o.why, true, o.version, now);
+    } catch {
+      // Exiting 0 doesn't depend on it.
+    }
+    return { code: 0, line: `stopping: ${o.why}. It stays stopped. Run \`node src/index.ts --pair\` to pair it again.` };
+  }
   const last = readRefusal(o.file);
   if (replaced && last?.replaced && inARow(last, o.version, now)) {
     try {
