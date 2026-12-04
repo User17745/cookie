@@ -914,7 +914,7 @@ change), after stopping this Mac's relay and tunnel for good: see
   [Run the relay from a release](#run-the-relay-from-a-release-not-a-dev-checkout).
 - Check it's up: `curl https://<relay host>/health` returns `ok` (the process
   answers). `/ready` says whether it can do its job: `200` with
-  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3,"version":"0.44.0","commit":"65b4fac1d2e3","slackConnections":1}`,
+  `{"ready":true,"checks":{"slack":true,"db":true},"workersConnected":3,"version":"0.45.0","commit":"65b4fac1d2e3","slackConnections":1}`,
   or `503` while the Slack connection is down or the database can't be read. The worker count is
   for information only: one person's laptop being asleep doesn't make the relay unready. It names
   no one. `version` is the release that's running, and `commit` the git commit of the folder it

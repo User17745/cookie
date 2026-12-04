@@ -1981,7 +1981,9 @@ describe("GithubWatcher", () => {
 
   describe("a kept origin waiting for retry", () => {
     let n = 600;
-    const cookOnPr = (body = "/cook look at this") => {
+    // On an issue linked to the conversation that watches the PR (a /cook on the PR itself starts a fresh one).
+    const cookOnIssue = (body = "/cook look at this") => {
+      gstore.link("acme/app#3", "r1");
       const id = ++n;
       gh.comments_.push({
         id,
@@ -1989,10 +1991,10 @@ describe("GithubWatcher", () => {
         author: "owner-gh",
         authorType: "User",
         body,
-        url: `${PR}#issuecomment-${id}`,
+        url: `https://github.com/acme/app/issues/3#issuecomment-${id}`,
         repo: "acme/app",
-        number: 7,
-        onPr: true,
+        number: 3,
+        onPr: false,
         createdAt: now,
         updatedAt: now,
         nodeId: `IC_${id}`,
@@ -2006,7 +2008,7 @@ describe("GithubWatcher", () => {
       store.update("r1", { status: "failed" });
       await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
       expect(gstore.watch("r1")!.stuck).toBe("failed");
-      cookOnPr();
+      cookOnIssue();
       await w.poll();
       expect(runs.followUps).toHaveLength(1);
       expect(gstore.origin("r1")!.kind).toBe("trigger");
@@ -2020,7 +2022,7 @@ describe("GithubWatcher", () => {
 
     it("a failed /cook keeps its place: automatic turns wait until it's retried, the owner writes, or resume", async () => {
       await w.announcePr(row, PR);
-      cookOnPr();
+      cookOnIssue();
       await w.poll();
       store.update("r1", { status: "failed" });
       await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
@@ -2038,7 +2040,7 @@ describe("GithubWatcher", () => {
       // Another failed /cook, then the owner writes in Slack: it's dropped and fixes carry on.
       await w.afterReply(store.get("r1")!, { reply: "ok", result: { status: "done" } });
       idle();
-      cookOnPr("/cook and this");
+      cookOnIssue("/cook and this");
       await w.poll();
       store.update("r1", { status: "failed" });
       await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
@@ -2050,7 +2052,7 @@ describe("GithubWatcher", () => {
       // And a third, then `resume`.
       await w.afterReply(store.get("r1")!, { reply: "ok", result: { status: "done" } });
       idle();
-      cookOnPr("/cook one more");
+      cookOnIssue("/cook one more");
       await w.poll();
       store.update("r1", { status: "failed" });
       await w.afterReply(store.get("r1")!, { reply: "API Error", result: null });
@@ -2181,7 +2183,7 @@ describe("GithubWatcher", () => {
       expect(gh.postedNow[0]!.body).toContain("on behalf of Owner Name ([owner-gh]");
     });
 
-    it("a later /cook on that PR continues the conversation, and its answer has no notice", async () => {
+    it("a later /cook on that PR starts a fresh conversation, and its answer has no notice", async () => {
       w = auto();
       await w.poll();
       gh.issueOver = prOf(2);
@@ -2206,10 +2208,19 @@ describe("GithubWatcher", () => {
         },
       ];
       await w.poll();
-      expect(runs.followUps).toEqual([{ id: "new1", messages: ["what about the tests?"] }]);
-      await w.afterReply(store.get("new1")!, { reply: "Tests are missing", result: { status: "answered" } });
+      // A new DM thread and agent thread, not a follow-up in the review's conversation.
+      expect(runs.followUps).toEqual([]);
+      expect(runs.news).toHaveLength(2);
+      expect(runs.news[1]!.messages).toEqual(["what about the tests?"]);
+      expect(slack.posts.at(-1)!.text).toContain("`/cook` on <https://github.com/acme/api/pull/2|acme/api#2>");
+      expect(runs.prompts[1]).toMatch(/^Can you please check this GitHub PR\? https:\/\/github\.com\/acme\/api\/pull\/2#issuecomment-900\n/);
+      expect(w.isAuto("new2")).toBe(false);
+      // Someone else.s PR isn.t watched, so neither review links it: each /cook there is fresh anyway.
+      expect(gstore.linked("acme/api#2")).toBeUndefined();
+      await w.afterReply(store.get("new2")!, { reply: "Tests are missing", result: { status: "answered" } });
       expect(gh.posted).toHaveLength(2);
-      expect(gh.posted[1]!.body).not.toContain("[!NOTE]");
+      expect(gh.postedNow[1]!.body).toContain("Tests are missing");
+      expect(gh.postedNow[1]!.body).not.toContain("[!NOTE]");
     });
 
     it("keeps a question, or a review the owner joined in Slack, off the PR", async () => {
@@ -2229,22 +2240,35 @@ describe("GithubWatcher", () => {
       expect(gh.postedNow.map((p) => p.body).join()).not.toMatch(/Which environment|Here's the review/);
     });
 
-    it("skips the owner's own PRs, closed ones, and PRs that already have a conversation", async () => {
+    it("skips the owner's own PRs and closed ones", async () => {
       w = auto();
       await w.poll();
-      gstore.link("acme/api#4", "r1");
-      gh.reviewRequests_ = [req(2), req(3), req(4)];
+      gh.reviewRequests_ = [req(2), req(3)];
       gh.issue = async (repo: string, number: number) => ({ ...prOf(number, repo), author: number === 2 ? "owner-gh" : "teammate", open: number !== 3 });
       await w.poll();
       expect(runs.news).toHaveLength(0);
       expect(gstore.seen("review-request:acme/api#2")).toBe(true);
       expect(logs).toEqual(
-        expect.arrayContaining([
-          "automatic review of acme/api#2 skipped: your own PR",
-          "automatic review of acme/api#3 skipped: closed or merged",
-          "automatic review of acme/api#4 skipped: it already has a conversation",
-        ]),
+        expect.arrayContaining(["automatic review of acme/api#2 skipped: your own PR", "automatic review of acme/api#3 skipped: closed or merged"]),
       );
+      expect(gstore.seen("review-request:acme/api#3")).toBe(true);
+    });
+
+    it("reviews a PR that already has a conversation in a fresh one, once, and the PR keeps its link", async () => {
+      w = auto();
+      await w.poll();
+      gstore.link("acme/api#4", "r1");
+      gh.issueOver = prOf(4);
+      gh.reviewRequests_ = [req(4)];
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+      expect(runs.news[0]!.channel).toBe("D1");
+      expect(runs.followUps).toEqual([]);
+      expect(w.isAuto("new1")).toBe(true);
+      expect(gstore.linked("acme/api#4")).toBe("r1");
+      minutes(1);
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
     });
 
     describe("who and where it starts for", () => {
@@ -2877,7 +2901,8 @@ describe("GithubWatcher", () => {
 
     it("marks its own follow-up as from GitHub, so it doesn't count as the owner writing in Slack", async () => {
       await w.announcePr(row, PR);
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment()];
       await w.poll();
       expect(runs.sources).toEqual(["github"]);
     });
@@ -2890,18 +2915,132 @@ describe("GithubWatcher", () => {
       expect(store.get("new1")).toMatchObject({ prUrl: "https://github.com/acme/app/pull/22", prState: "OPEN" });
     });
 
-    it("works on a PR it watches even when the repo isn't listed", async () => {
+    it("a /cook on a PR it watches starts a fresh conversation, even when the repo isn't listed", async () => {
       await w.announcePr(row, PR);
+      gh.issueOver = { isPr: true, author: "owner-gh", url: PR };
       gh.comments_ = [comment({ number: 7, onPr: true, url: `${PR}#issuecomment-9`, body: "/cookie address the reviews" })];
       await w.poll();
-      expect(runs.followUps).toEqual([{ id: "r1", messages: [expect.stringContaining("address the reviews")] }]);
+      expect(runs.followUps).toEqual([]);
+      expect(runs.news).toEqual([expect.objectContaining({ channel: "D1", messages: [expect.stringContaining("address the reviews")] })]);
+      expect(runs.prompts[0]).toMatch(/^Can you please check this GitHub PR\? /);
+      expect(w.isQuiet("new1")).toBe(false);
+      // The conversation that watches it is left alone.
+      expect(gstore.origin("r1")).toBeUndefined();
+      expect(gstore.watch("r1")).toMatchObject({ prUrl: PR });
+    });
+
+    it("a /cook on a PR that a busy conversation watches starts a fresh DM conversation at once, and leaves that conversation's turn alone", async () => {
+      await w.announcePr(row, PR);
+      // r1 is running a /cook from an issue, with its own "working on it" comment.
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment()];
+      await w.poll();
+      store.update("r1", { status: "running" });
+      const before = gstore.origin("r1")!;
+      expect(before).toMatchObject({ kind: "trigger", number: 3, commentId: 501 });
+
+      gh.issueOver = { isPr: true, author: "owner-gh", url: PR };
+      gh.comments_.push(comment({ id: 502, nodeId: "IC_502", number: 7, onPr: true, url: `${PR}#issuecomment-502`, body: "/cook review this" }));
+      await w.poll();
+      // Started straight away, not queued behind r1.
+      expect(runs.news).toEqual([expect.objectContaining({ channel: "D1", messages: ["review this"] })]);
+      expect(runs.followUps).toHaveLength(1);
+      expect(gstore.pending()).toEqual([]);
+      expect(slack.posts.some((p) => p.text.includes("next after what I'm on now"))).toBe(false);
+      expect(slack.posts.at(-1)!.text).toContain(`\`/cook\` on <${PR}|acme/app#7>`);
+      expect(gh.reactions).toEqual([501, 502]);
+      // r1's turn is untouched: same origin, not joined, and its progress still goes to its own comment.
+      expect(gstore.origin("r1")).toEqual(before);
       expect(w.isQuiet("r1")).toBe(false);
+      await w.progress(store.get("r1")!, { steps: ["Reading the issue"], elapsedMs: 20_000 });
+      expect(gh.edits.at(-1)).toMatchObject({ id: before.progressId, body: expect.stringContaining("Reading the issue") });
+    });
+
+    it("a follow-up /cook on the same PR starts yet another fresh conversation", async () => {
+      w = make(["acme/app"]);
+      gh.issueOver = { isPr: true, author: "teammate", url: "https://github.com/acme/app/pull/8" };
+      const onPr = (id: number, body: string) =>
+        comment({ id, nodeId: `IC_${id}`, number: 8, onPr: true, url: `https://github.com/acme/app/pull/8#issuecomment-${id}`, body });
+      gh.comments_ = [onPr(501, "/cook review this")];
+      await w.poll();
+      await w.afterReply(store.get("new1")!, { reply: "Looks fine.", result: { status: "answered" } });
+      store.update("new1", { status: "done" });
+      gh.comments_.push(onPr(502, "/cook and the tests?"));
+      await w.poll();
+      expect(runs.followUps).toEqual([]);
+      expect(runs.news.map((n) => n.messages)).toEqual([["review this"], ["and the tests?"]]);
+      expect(slack.posts.filter((p) => p.threadTs === null && p.text.includes("`/cook` on"))).toHaveLength(2);
+      // Each one is a first message to a new agent thread, not "a new comment on…".
+      expect(runs.prompts[1]).toMatch(/^Can you please check this GitHub PR\? https:\/\/github\.com\/acme\/app\/pull\/8#issuecomment-502\n/);
+      expect(gstore.linked("acme/app#8")).toBeUndefined();
+      // Each answers on the PR from its own conversation.
+      await w.afterReply(store.get("new2")!, { reply: "Tests are missing.", result: { status: "answered" } });
+      expect(gh.postedNow.map((p) => p.body)).toEqual([expect.stringContaining("Looks fine."), expect.stringContaining("Tests are missing.")]);
+    });
+
+    it("a fresh /cook on a PR keeps the PR linked to its first conversation, and adds no second card while another conversation watches it", async () => {
+      await w.announcePr(row, PR);
+      gstore.link("acme/app#7", "r1");
+      gh.issueOver = { isPr: true, author: "owner-gh", url: PR };
+      gh.comments_ = [comment({ number: 7, onPr: true, url: `${PR}#issuecomment-501` })];
+      await w.poll();
+      expect(runs.news).toHaveLength(1);
+      expect(gstore.linked("acme/app#7")).toBe("r1");
+      expect(gstore.watch("r1")).toMatchObject({ prUrl: PR });
+      expect(gstore.watch("new1")).toBeUndefined();
+      expect(store.get("new1")!.prUrl).toBeNull();
+      // Findings are still fixed from r1 alone.
+      store.update("new1", { status: "done" });
+      gh.snap.findings = [finding()];
+      await w.poll();
+      expect(runs.autos.map((a) => a.id)).toEqual(["r1"]);
+    });
+
+    it("a /cook on the owner's PR that no conversation watches enrolls it once; a later /cook there adds no second card", async () => {
+      w = make(["acme/app"]);
+      const own = "https://github.com/acme/app/pull/20";
+      gh.issueOver = { isPr: true, author: "owner-gh", url: own };
+      gh.snap = snapOf({ url: own, number: 20, createdAt: 1 });
+      const onPr = (id: number) => comment({ id, nodeId: `IC_${id}`, number: 20, onPr: true, url: `${own}#issuecomment-${id}` });
+      gh.comments_ = [onPr(501)];
+      await w.poll();
+      expect(gstore.watch("new1")).toMatchObject({ prUrl: own, enrolled: 1 });
+      store.update("new1", { status: "done" });
+      gh.comments_.push(onPr(502));
+      await w.poll();
+      expect(runs.news).toHaveLength(2);
+      expect(gstore.watch("new2")).toBeUndefined();
+      expect(
+        gstore
+          .watches()
+          .filter((x) => x.prUrl === own)
+          .map((x) => x.requestId),
+      ).toEqual(["new1"]);
+      expect(gstore.linked("acme/app#20")).toBe("new1");
+    });
+
+    it("a /cook on an issue still continues the conversation linked to it", async () => {
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment()];
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+      expect(runs.followUps).toEqual([{ id: "r1", messages: ["why does login break on Safari?"] }]);
+      expect(gstore.origin("r1")).toMatchObject({ kind: "trigger", number: 3, commentId: 501 });
+      expect(runs.prompts[0]).toMatch(/^A new comment on the GitHub issue: /);
+      await w.afterReply(store.get("r1")!, { reply: "Fixed.", result: { status: "answered" } });
+      idle();
+      gh.comments_.push(comment({ id: 502, nodeId: "IC_502", body: "/cook and on Firefox?" }));
+      await w.poll();
+      expect(runs.news).toHaveLength(0);
+      expect(runs.followUps.map((f) => f.id)).toEqual(["r1", "r1"]);
+      expect(gstore.linked("acme/app#3")).toBe("r1");
     });
 
     it("comes back to a /cook whose conversation was busy", async () => {
       await w.announcePr(row, PR);
+      gstore.link("acme/app#3", "r1");
       store.update("r1", { status: "running" });
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gh.comments_ = [comment()];
       await w.poll();
       expect(runs.followUps).toHaveLength(0);
       idle();
@@ -2911,8 +3050,9 @@ describe("GithubWatcher", () => {
 
     it("acknowledges a /cook on a busy conversation at once, and runs it when it's free", async () => {
       await w.announcePr(row, PR);
+      gstore.link("acme/app#3", "r1");
       store.update("r1", { status: "running" });
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gh.comments_ = [comment()];
       await w.poll();
       expect(gh.reactions).toEqual([501]);
       expect(slack.posts.at(-1)!.text).toContain("next after what I'm on now");
@@ -2929,12 +3069,13 @@ describe("GithubWatcher", () => {
       store.update("r1", { channelKind: "channel" });
       row = store.get("r1")!;
       await w.announcePr(row, PR);
-      gh.comments_ = [comment({ number: 7, onPr: true, body: "/cook private repo detail" })];
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment({ body: "/cook private repo detail" })];
       await w.poll();
       const note = slack.posts.find((p) => p.text.startsWith("↪️"))!;
       expect(note.text).not.toContain("private repo detail");
       expect(runs.prompts[0]).toContain("Your reply is posted there too.");
-      expect(runs.prompts[0]).toContain("Use the 'github-pr-support' skill.");
+      expect(runs.prompts[0]).toContain("Use the 'github-issue-support' skill.");
     });
 
     it("never starts two conversations for one /cook, even if starting fails", async () => {
@@ -3066,8 +3207,9 @@ describe("GithubWatcher", () => {
 
     it("a /cook still waiting is kept, even once it's gone from the feed, and a failed read loses nothing", async () => {
       await w.announcePr(row, PR);
+      gstore.link("acme/app#3", "r1");
       store.update("r1", { status: "running" });
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gh.comments_ = [comment()];
       await w.poll();
       expect(gstore.pending().map((c) => c.id)).toEqual([501]);
       gh.comments_ = []; // dropped off the feed
@@ -3080,7 +3222,8 @@ describe("GithubWatcher", () => {
 
     it("doesn't send a later Slack turn's reply to GitHub when a /cook turn never finished", async () => {
       await w.announcePr(row, PR);
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment()];
       await w.poll();
       expect(runs.followUps).toHaveLength(1);
       // That turn failed (no afterReply, but `ended`); then the owner writes in Slack.
@@ -3108,7 +3251,8 @@ describe("GithubWatcher", () => {
 
     it("keeps Slack text off GitHub when the owner writes in Slack during a /cook run", async () => {
       await w.announcePr(row, PR);
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment()];
       await w.poll();
       store.update("r1", { status: "running" });
       w.ownerJoined("r1"); // the owner adds something in Slack; it joins the running turn
@@ -3143,21 +3287,20 @@ describe("GithubWatcher", () => {
       expect(runs.autos.map((a) => a.id)).toEqual(["new1"]);
     });
 
-    it("starts a new DM conversation when the PR's conversation is in a channel it can't post in", async () => {
+    it("starts a new DM conversation when the issue's conversation is in a channel it can't post in", async () => {
       store.update("r1", { channel: "C9", channelKind: "private_channel" });
       row = store.get("r1")!;
       await w.announcePr(row, PR);
+      gstore.link("acme/app#3", "r1");
       slack.lost.set("C9", "not_in_channel");
-      gh.issueOver = { isPr: true, author: "owner-gh", url: PR };
-      gh.comments_ = [comment({ number: 7, onPr: true, url: `${PR}#issuecomment-501` })];
+      gh.comments_ = [comment()];
       await w.poll();
       expect(runs.followUps).toHaveLength(0);
       expect(runs.news).toHaveLength(1);
       expect(runs.news[0]!.channel).toBe("D1");
-      expect(gstore.linked("acme/app#7")).toBe("new1");
-      // The PR is watched from the new conversation only.
-      expect(gstore.watch("r1")).toBeUndefined();
-      expect(gstore.watch("new1")).toMatchObject({ prUrl: PR });
+      // The issue moves to the new conversation; r1's own PR isn't touched.
+      expect(gstore.linked("acme/app#3")).toBe("new1");
+      expect(gstore.watch("r1")).toMatchObject({ prUrl: PR });
       expect(gh.reactions).toEqual([501]);
       expect(gh.posted.map((p) => p.body)).toEqual([expect.stringContaining("Working on it.")]);
       // Handled once.
@@ -3165,7 +3308,7 @@ describe("GithubWatcher", () => {
       expect(runs.news).toHaveLength(1);
     });
 
-    it("once a /cook moved the PR to a new DM conversation, the unreachable one never watches it again", async () => {
+    it("a /cook on a PR whose conversation is in a channel it can't post in starts a fresh DM one, and the PR keeps one card", async () => {
       store.update("r1", { channel: "C9", channelKind: "private_channel" });
       row = store.get("r1")!;
       await w.announcePr(row, PR);
@@ -3173,20 +3316,22 @@ describe("GithubWatcher", () => {
       gh.issueOver = { isPr: true, author: "owner-gh", url: PR };
       gh.comments_ = [comment({ number: 7, onPr: true, url: `${PR}#issuecomment-501` })];
       await w.poll();
-      // The next poll reads the conversations with an open PR: the old one still has it.
+      // The unreachable channel isn't tried: a PR's /cook never goes to an existing conversation.
+      expect(runs.followUps).toHaveLength(0);
+      expect(runs.news).toEqual([expect.objectContaining({ channel: "D1" })]);
+      expect(gh.reactions).toEqual([501]);
+      // Still watched by the conversation that opened it; the fresh one adds no second card.
       await w.poll();
-      expect(gstore.watch("r1")).toBeUndefined();
-      // New findings: fixed from the new conversation only.
-      store.update("new1", { status: "done" });
-      gh.snap.findings = [finding()];
-      await w.poll();
-      expect(runs.autos.map((a) => a.id)).toEqual(["new1"]);
+      expect(gstore.watch("r1")).toMatchObject({ prUrl: PR });
+      expect(gstore.watch("new1")).toBeUndefined();
+      expect(runs.news).toHaveLength(1);
     });
 
     it("keeps trying a /cook when Slack fails for another reason", async () => {
       await w.announcePr(row, PR);
+      gstore.link("acme/app#3", "r1");
       slack.lost.set("C1", "ratelimited");
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gh.comments_ = [comment()];
       await w.poll();
       expect(runs.news).toHaveLength(0);
       expect(gh.reactions).toEqual([]);
@@ -3224,7 +3369,8 @@ describe("GithubWatcher", () => {
       store.update("r1", { channelKind: "channel" });
       row = store.get("r1")!;
       await w.announcePr(row, PR);
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment()];
       await w.poll();
       expect(w.isQuiet("r1")).toBe(true);
       await w.afterReply(store.get("r1")!, { reply: "Private detail about the repo", result: { status: "answered" }, quiet: true });
@@ -3238,7 +3384,8 @@ describe("GithubWatcher", () => {
       store.update("r1", { channelKind: "channel" });
       row = store.get("r1")!;
       await w.announcePr(row, PR);
-      gh.comments_ = [comment({ number: 7, onPr: true })];
+      gstore.link("acme/app#3", "r1");
+      gh.comments_ = [comment()];
       await w.poll();
       expect(w.isQuiet("r1")).toBe(true);
       expect(w.isAuto("r1")).toBe(false);
@@ -3438,7 +3585,8 @@ describe("GithubWatcher", () => {
 
       it("posts it once when a follow-up /cook can't be queued and is tried again", async () => {
         await w.announcePr(row, PR);
-        gh.comments_ = [comment({ number: 7, onPr: true })];
+        gstore.link("acme/app#3", "r1");
+        gh.comments_ = [comment()];
         const submit = runs.submitFollowUp.bind(runs);
         let fails = 2;
         runs.submitFollowUp = async (...args: Parameters<typeof submit>) => {

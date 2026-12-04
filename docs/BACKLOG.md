@@ -37,7 +37,7 @@ From the install work (v0.37.0), on the back burner:
   Releases exist now (`v0.36.0` on). What's missing is an updater the restart doesn't kill: on Linux `systemctl restart` ends every process in the worker's cgroup, so
   it needs its own unit (`systemd-run --user`), and an equivalent on macOS and Windows.
 
-From the rollout hardening (v0.44.0), left out on purpose or not checked live:
+From the rollout hardening (v0.45.0), left out on purpose or not checked live:
 
 - **Requests the relay signs.** The worker now pins its owner and refuses odd file and private-value
   ids, but a relay could still forge a request for the real owner. Also open: widget actions with no
@@ -84,6 +84,10 @@ From the rollout hardening (v0.44.0), left out on purpose or not checked live:
 ## Known gaps (low severity)
 
 These are left until one of them causes a real problem.
+
+**A PR card stuck in an unreachable channel** (v0.44.0). A `/cook` on a PR always starts a fresh DM
+conversation, so it no longer moves the PR's card away from a conversation whose channel the bot
+can't post in any more (left or archived). The card, pings and automatic fixes stay there.
 
 **Possible double handling** (#44). The design favours handling a request twice over losing it.
 
