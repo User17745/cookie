@@ -14,7 +14,8 @@ import {
   type PrSnapshot,
   type Finding,
 } from "../src/github/snapshot.ts";
-import { parseTrigger, slackToMarkdown, githubBody, MARKER, looksSecret, CARD_FOOTER, ghLines } from "../src/github/text.ts";
+import { parseTrigger, slackToMarkdown, githubBody, MARKER, CARD_FOOTER, ghLines } from "../src/github/text.ts";
+import { looksSecret } from "../src/shared/secrets.ts";
 import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
 import { GithubWatcher, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";

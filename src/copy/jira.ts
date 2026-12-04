@@ -28,6 +28,28 @@ export const jiraLines = {
   restrictedComment: (who: string, url: string) => `💬 *Jira* · ${who} left a restricted comment. <${url}|Open it in Jira>.`,
   sentAsAnswer: "↪️ Sent to the agent as an answer.",
   notAnAnswer: (who: string) => `Not sent to the agent: from Jira, only the reporter or you can answer its questions. Reply here to pass on what ${who} said.`,
+  /** A comment that starts with the trigger word is a request for its writer's own agent, never an answer. */
+  handedOverNotAnswer: (who: string) =>
+    `Not sent to the agent: ${who} started it with \`@${brand.handle}\`, so it's a request for their own agent, not an answer. Reply here to pass it on.`,
+  /** Someone other than its writer (and you) edited the comment: its words may not be theirs. */
+  editedNotUsed: (who: string, editor: string) =>
+    `Not sent to the agent: ${editor} edited ${who}'s comment, so it isn't taken as a request or an answer. Reply here to pass it on.`,
+  editedTrigger: (key: string, url: string, editor: string) =>
+    `⚠️ Your \`@${brand.handle}\` comment on ${link(url, key)} was edited by ${editor}, so I didn't act on it. Comment again, or say \`take ${key}\` here.`,
+  /** Another teammate's agent has a job on the ticket (its receipt or questions are there, with no result yet). */
+  taken: (key: string, url: string, name: string, buttons: boolean) =>
+    `🤝 ${link(url, key)} is already with ${name}'s agent, so I haven't started. ${
+      buttons ? "Start anyway if you both mean to work on it." : `To start anyway, say \`take ${key} anyway\` (or \`test ${key} anyway\`).`
+    }`,
+  startAnyway: "Start anyway",
+  startedAnyway: "_Started anyway._",
+  staleAnyway: "That offer is out of date: the ticket was started since, or a newer offer replaced it.",
+  anywayFailed: (key: string, why: string) => `⚠️ I couldn't start ${key}: ${why}. Click Start anyway again to retry.`,
+  /** The ✍️ Answer form's answer looked like it held a token: sending it again as it is can't work. */
+  answerSecret: (key: string) =>
+    `⚠️ I didn't copy your answer to ${key} or send it to the agent: it looked like it held a token or key. Send it again without it.`,
+  /** Why nothing went on the ticket (no comment, no files): the text looked like it held a token or key. */
+  secretHeld: "it looked like it held a token or key, so nothing went on the ticket",
   moved: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}.`,
   movedToQa: (key: string, to: string, who: string) => `🔀 ${key} was moved to *${to}* by ${who}. Reply \`test\` here to have it tested.`,
   closedNow: (key: string, to: string) => `🔀 ${key} is now *${to}* (closed). I've stopped following it; nothing more goes on the ticket.`,

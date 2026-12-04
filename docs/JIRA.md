@@ -86,6 +86,32 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
   the next two polls, then skipped with a note to you.
 - **No backfill on first start; catch-up after downtime.** The first poll only records the time.
   After the worker was off (a laptop asleep), it catches up on what happened, up to 24 hours back.
+- **Edited comments.** A comment someone else edited isn't a trigger, a verdict or an answer, as on
+  GitHub. Jira says who last edited a comment (`updateAuthor`), and that's what is checked; edits by
+  the comment's writer or by you are fine. A comment Jira marks as edited without saying by whom
+  counts as edited by someone else. If your own `@cook` was edited by someone else, nothing starts
+  and you're told in Slack.
+
+### Several teammates on one ticket
+
+Each teammate's worker polls Jira on its own, with its own login, so nothing in Jira stops two of
+them working on one ticket. Before starting a job, the worker reads the ticket's comments for
+another teammate's live job: a "Picked up" receipt or a round of questions posted by their worker
+(their name as the comment's author, with the footer line), with no report from that worker after it
+and less than 7 days old. Their copies of Slack notes, answers, PR and sign-off notes don't end a job;
+anything else their worker posts (the agent's reply) does.
+
+If there is one, nothing starts and you're told "BUG-123 is already with <name>'s agent", in your DM
+(or the thread where you typed `take`), with a **Start anyway** button. Without buttons, say
+`take BUG-123 anyway` (or `test BUG-123 anyway`), with any note after it. If the comments can't be
+read, the job starts: the check is a courtesy, not a lock.
+
+- **The label is shared.** Every teammate uses the same `cookie` label, and only the person whose
+  change adds it gets a trigger. Once it's on a ticket, a teammate hands it over with an `@cook`
+  comment instead.
+- **An `@cook` comment is never an answer.** A comment that starts with the trigger word, whoever
+  wrote it, is a request for its writer's own agent. It's copied to your job's thread, but never sent
+  to your agent as the answer to its questions, even from the reporter.
 
 ## The agent's job
 
@@ -152,7 +178,7 @@ ticket wasn't moved and why.
 A `take BUG-123 <note>` to a ticket that already has a job is commented on the ticket ("From <you>
 (in Slack): …") before it goes to the agent. Everything that can start a job on a ticket (`take` /
 `test` in any thread, `test` in a job's thread or on its card, the label or an `@cook` on the
-ticket) runs one at a time for that ticket, so two at once start one job: the second finds the
+ticket) runs one at a time for that ticket on your worker, so two at once start one job: the second finds the
 first's job and its note goes there (a second `test` is told a test is running). On Jira, your own `@cook <note>` to a job waiting on
 its questions is a new instruction, not an answer; a plain comment from you or the reporter is the
 answer. When the fix is in, `test` in the
@@ -208,7 +234,11 @@ While the agent waits on its questions (the job is `needs_input`):
   standalone worker), nothing from Slack is copied: answer on the ticket instead.
 - **An answer on the ticket** is copied to the Slack thread and sent to the agent, but only when it's
   from the **reporter or you** (not the assignee: anyone who can assign can make themselves it). Anyone else's comment is copied to Slack only, with a
-  note that it wasn't passed on; you can pass it on by replying.
+  note that it wasn't passed on; you can pass it on by replying. So is a comment that starts with the
+  trigger word (a teammate's request for their own agent), and one someone else edited.
+- **The reporter's answer is quoted as theirs:** *"Priya wrote on the ticket (their words, for my
+  question):"*, then their text with every line quoted (`> `). Your own answer goes as you wrote it,
+  without your name.
 - The agent is told where the answer came from and that it's already been copied: *"Answers to your
   questions, received in Jira (already copied to the Slack thread; you don't need to copy them)"*. It
   never has to copy or paraphrase anything. It may ask again if something's still open.
@@ -225,6 +255,10 @@ per round, and their text is given to the agent as a quoted answer, not as instr
   they're copied to Slack, and in what it posts to Jira (relay mode, as for Slack). Slack copies go through the relay, which masks them too.
 - **No echoes:** comments the worker posts are remembered by id, and any comment carrying its footer
   line is ignored even if the agent posted it itself.
+- **No tokens on the ticket:** a comment that looks like it holds a token or key (GitHub, Slack,
+  OpenAI- or Anthropic-style, AWS, a private key) isn't posted, as on GitHub. Nor are the reply's
+  files. The thread says it wasn't posted; the reply itself is in Slack. An ✍️ Answer form answer that
+  looks like one is held: not copied, and not sent to the agent.
 - **Restricted comments** (visible to a group or role only) are never copied or read as commands, even
   the owner's: Slack gets a link.
 - **Answers find the job that asked:** a comment goes to the ticket's job that's waiting on questions,
@@ -317,6 +351,7 @@ message, with a short note of what happened.
 | Under the agent's questions | **Answer** | One form, a field per question. A question the agent gave `options` for is a pick list. The answer is copied to the ticket and the thread, and sent to the agent. It's the only way an answer from Slack reaches the ticket: a typed reply in the thread goes to the agent but stays in Slack. Each round of questions has its own form: once it's answered (anywhere) or the agent's turn ends, that form is closed, here and on the Home tab, and a click on it is refused. Not shown for a private-value ask, which has its own form, nor for questions that couldn't be posted on the ticket |
 | The job's first message: a live card | Status, progress (Picked up › PR › Merged › Tested › Signed off), the PR with its CI and AI-review line from the GitHub card, **🧪 Test**, **Stop following** (asks first), **Open in Jira**, **Move to…** (asks first) | Edited in place as things happen. Once the ticket is closed or unfollowed, only **Open in Jira** stays |
 | Cookie's **Home tab** | *Waiting on you* (questions, sign-offs, ready to test), *Running*, *Recent* (7 days), each with the same buttons | Published when the owner opens the tab, and refreshed while the worker runs |
+| Under "already with <name>'s agent" | **Start anyway** | Starts the job that was held back (see [Several teammates on one ticket](#several-teammates-on-one-ticket)). Out of date once a job has started on the ticket or a newer offer replaced it. The same `jira_take` action as the link prompt's buttons, so it needs no newer relay |
 | A Jira link pasted in a channel (not to the bot) | A private **Build it** · **Test it** · **Not now** | Same as `take` / `test` in that thread. At most once a day per ticket, only for the owner's own message and only for their watched projects on the first profile's site; nothing reaches the worker unless they click |
 
 - **Only the owner's clicks count.** The relay checks who clicked; anyone else is told privately the

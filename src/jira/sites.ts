@@ -82,6 +82,8 @@ export class JiraSites {
 
   /** A button, menu or form: the job's own profile; a pasted-link prompt goes to the profile that asked for them. */
   async onAction(ev: WidgetEvent): Promise<void> {
+    // Start anyway goes to the profile that held the job back; a link prompt's button to the first.
+    if (ev.action === "jira_take" && ev.ref.startsWith("anyway:")) return this.bridges.find((b) => b.ownsAnyway(ev.ref))?.onAction(ev);
     if (ev.action === "jira_take") return this.bridges[0]?.onAction(ev);
     const row = this.#d.store.get(ev.ref.split(":")[0]!);
     if (row) return this.#of(row)?.onAction(ev);
