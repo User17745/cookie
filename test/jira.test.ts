@@ -553,6 +553,18 @@ describe("JiraBridge", () => {
       expect(jira.deleted).toEqual([{ key: "BUG-1", id: first }]);
     });
 
+    it("goes when the job's first turn can't start at all, so teammates aren't told it's taken", async () => {
+      t3.start = async () => {
+        throw new Error("t3 isn't running");
+      };
+      const row = await handOver();
+      expect(store.get(row.id)!.status).toBe("failed");
+      const [receipt] = receiptIds();
+      // Before: the turn's end came before the receipt existed, so it stayed for a week.
+      expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
+      expect(otherLiveJob(await jira.comments("BUG-1"), OTHER.accountId, now)).toBeUndefined();
+    });
+
     it("goes when the owner takes the label off", async () => {
       await handOver();
       const [receipt] = receiptIds();

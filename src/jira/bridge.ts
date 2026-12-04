@@ -548,6 +548,10 @@ export class JiraBridge {
       // Deleted once the questions or the result are posted (see #dropReceipt).
       this.#j.setJiraState(`receipt:${row.id}`, id);
       extra.push(jiraLines.receiptPosted);
+      // The first turn may have ended already (T3 couldn't start it): its end came before there was
+      // a receipt to delete, so it goes now, or teammates would be told the ticket is taken.
+      const after = this.#d.store.get(row.id);
+      if (after && after.status !== "running" && after.status !== "queued") await this.#dropReceipt(after, issue.key);
     } catch (err) {
       extra.push(`couldn't comment on the ticket: ${errText(err)}`);
     }
