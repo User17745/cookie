@@ -35,6 +35,8 @@ Cookie sends nothing to any service of its own: no telemetry, no analytics. It t
 | Button tokens: owner, action, ref, form fields | Form values masked when submitted | 14 days, at most 20,000 |
 | Display names, channel membership, bot flags | Names only | Minutes |
 | Slack event IDs (to drop repeats) | No content | 1 hour |
+| A status-line edit waiting to be merged into the next one (its text and buttons) | Masked when sent | Up to about 30 s, or until it's replaced |
+| Slack quota counts: calls per method, calls per person's worker, 429s (method, wait, when). Shown on the admin page | No content | 1 minute per method, 10 minutes per person, the latest 20 429s |
 
 **Logs** (`~/Library/Logs/cookiebot-relay.log`): Slack member IDs, request and event IDs, error
 codes. No message text.
