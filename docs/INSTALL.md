@@ -15,7 +15,7 @@ Setting Cookie up for yourself, with no team relay to join? See
    `pnpm relay invite <your member ID>`), and the bot DMs you an invite. It holds the install
    command for your OS with a one-use token, so the install pairs you by itself: there's no code
    to DM. Run it as it is, and don't share it: anyone who runs it gets paired as you. It expires
-   after 7 days; ask again for a new one.
+   after 24 hours, and pairing by code or unpairing cancels it; ask again for a new one.
 
    Without an invite, the admin can still allow you with `pnpm relay allow <your member ID>`
    (Slack: your profile, then "⋮", then "Copy member ID"), and you pair with a code (see Pairing).
@@ -175,7 +175,7 @@ My invite command (from Cookie's DM; leave empty if I don't have one):
 My workspace folder (where my repos are; leave empty for the default):
 <e.g. ~/code>
 
-Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack.
+Ask me before anything only I can do: installing T3 Code, signing in, or sending the pairing code in Slack and confirming it.
 ```
 
 The invite's token goes to your agent's model provider with the prompt. It works once and the
@@ -208,8 +208,9 @@ agent uses it straight away, but if you'd rather not, leave it out and pair with
    that file themselves (never paste tokens into the chat), then run it again.
    It can take several minutes, so run it where you can read its output as it comes.
 4. **Pairing without an invite:** the install prints `DM @<bot>: pair XXXX-XXXX` and waits. Show
-   the person that line exactly, and ask them to send it as a DM to the bot in Slack. The code
-   expires after 10 minutes; if it does, run the install again for a new one.
+   the person that line exactly, and ask them to send it as a DM to the bot in Slack, then press
+   **Confirm** on the bot's reply if the machine it describes is this one. The code expires after
+   10 minutes; if it does, run the install again for a new one.
 5. **If it stops**, it prints what's wrong and the one thing to do next. Do it if you can, or ask
    the person when only they can (signing in, sudo's password, installing the T3 app), then run
    the install again. Running it again is always safe.
@@ -252,9 +253,17 @@ Without one, during install you'll see something like:
 DM @<bot>: pair 4829-1137
 ```
 
-Send exactly that as a DM to the bot in Slack. The installer carries on once the relay confirms.
-Codes expire after 10 minutes. Your key stays on your machine (`~/.cookiebot/key`); nobody else
-sees it.
+Send exactly that as a DM to the bot in Slack. The bot replies with the machine that asked (its
+IP address, version and when the code was made) and **Confirm** / **Cancel** buttons. Press
+Confirm only if that's the machine you're setting up; nothing is paired before you do. If you
+didn't ask for it (someone sent you a code to DM, say), press Cancel and tell the admin. The
+installer carries on once you confirm. Codes expire after 10 minutes. Your key stays on your
+machine (`~/.cookiebot/key`); nobody else sees it.
+
+The bot also DMs you when a different machine is paired as you, or another machine connects with
+your key, with its IP address and when. If that wasn't you, tell the admin and DM the bot
+`unpair`. When the relay disconnects your worker for good (it's too old for the relay, or your
+pairing was removed), the bot DMs you why and what to do, at most once a day.
 
 An invite that's expired or was already used falls back to a code. If pairing fails, check the
 admin has allowed you, then re-pair:

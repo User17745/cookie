@@ -122,7 +122,7 @@ The installer does all of this: [docs/INSTALL.md](docs/INSTALL.md). By hand:
 ```bash
 pnpm install
 echo "RELAY_URL=https://<your relay>" >> ~/.cookiebot/.env
-pnpm pair      # prints "DM @<bot>: pair 1234-5678"; send that DM
+pnpm pair      # prints "DM @<bot>: pair 1234-5678"; send that DM, then press Confirm
 pnpm start
 ```
 
