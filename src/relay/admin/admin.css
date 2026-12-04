@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light dark;
   --bg: #f6f7f9;
   --panel: #ffffff;
   --text: #1c2026;
@@ -6,13 +7,15 @@
   --line: #e3e6ea;
   --accent: #2f6fde;
   --on-accent: #ffffff;
-  --ok: #1f8a4c;
+  --ok: #17703d;
   --ok-bg: #e5f5ec;
   --warn: #9a6200;
   --warn-bg: #fff3dc;
   --bad: #c0392b;
   --bad-bg: #fdeaea;
   --idle-bg: #eef0f3;
+  /* Borders of inputs and buttons: darker than --line, so controls stand out. */
+  --control-border: #8a93a0;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -31,6 +34,7 @@
     --bad: #ff7b6e;
     --bad-bg: #3d1a18;
     --idle-bg: #262a31;
+    --control-border: #5a6372;
   }
 }
 
@@ -118,17 +122,94 @@ code {
   color: var(--bad);
 }
 
+/* The header, the message banners and the section links stay at the top while the page scrolls. */
+.sticky {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
 .banner {
   margin: 0;
   padding: 10px 16px;
+  background: var(--idle-bg);
+  color: var(--text);
+}
+.banner.bad {
   background: var(--bad-bg);
   color: var(--bad);
 }
+.banner.warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.banner.ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+/* An empty message area stays in the page (screen readers listen to it) but takes no room. */
+.banner.notice:empty {
+  padding: 0;
+}
+/* Action results float just under the sticky bar, so showing or clearing one never moves the page. */
+.toasts {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+}
+.toasts .banner:not(:empty) {
+  pointer-events: auto;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.15);
+}
+/* While the relay can't be reached, the last data stays up, dimmed. */
+body.stale main {
+  opacity: 0.55;
+}
+
+/* Only for screen readers. */
+.vh {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.attention {
+  border-color: var(--warn);
+}
+.attention ul {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.attention li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+.attention li:last-child {
+  border-bottom: none;
+}
+.dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+.dot.bad {
+  background: var(--bad);
+}
 
 .tabs {
-  position: sticky;
-  top: 0;
-  z-index: 1;
   display: flex;
   gap: 4px;
   overflow-x: auto;
@@ -158,7 +239,8 @@ section {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
-  scroll-margin-top: 56px;
+  /* Room for the sticky header when a section link scrolls to it. */
+  scroll-margin-top: 150px;
 }
 .head {
   display: flex;
@@ -170,6 +252,38 @@ section {
 
 .scroll {
   overflow-x: auto;
+}
+/* Long lists scroll inside their section rather than stretching the page. */
+.scroll.capped {
+  max-height: 420px;
+  overflow-y: auto;
+}
+.scroll:focus-visible,
+.log:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.who {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.who .id {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+details.dev {
+  margin-top: 18px;
+}
+details.dev summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 600;
 }
 table {
   width: 100%;
@@ -209,13 +323,26 @@ td.actions {
 form.inline {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: flex-end;
+  gap: 8px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
 }
 input[type="text"],
-input:not([type]) {
+input:not([type]),
+textarea {
   min-width: 0;
   padding: 6px 9px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: var(--bg);
   color: var(--text);
@@ -223,7 +350,7 @@ input:not([type]) {
 }
 button {
   padding: 6px 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: var(--panel);
   color: var(--text);
@@ -266,15 +393,93 @@ a {
   word-break: break-word;
 }
 
+.invite-box {
+  margin: 0 0 12px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--text);
+}
+.invite-box p {
+  margin: 0 0 8px;
+}
+.invite-box label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+.invite-box textarea {
+  width: 100%;
+  font: 12px / 1.5 var(--mono);
+  resize: vertical;
+}
+.row {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 @media (max-width: 640px) {
   .refresh {
     margin-left: 0;
   }
+  /* On a phone the pills scroll sideways, so the sticky header stays short. */
+  .top .pills {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    width: 100%;
+  }
   form.inline {
     width: 100%;
   }
-  form.inline input {
+  form.inline .field {
     flex: 1 1 100%;
+  }
+  /* 16px stops phones zooming in on focus; 44px is a comfortable touch target. */
+  input,
+  textarea,
+  .password-field input {
+    font-size: 16px;
+  }
+  button,
+  .tabs a,
+  .check {
+    min-height: 44px;
+  }
+  .tabs a {
+    display: inline-flex;
+    align-items: center;
+  }
+  .check input {
+    width: 22px;
+    height: 22px;
+  }
+  .scroll.capped {
+    max-height: 60vh;
+  }
+  /* On a phone only the tab bar stays at the top (the header would take a quarter of the screen),
+     and action results show at the bottom, where the thumb is. */
+  .sticky {
+    display: contents;
+  }
+  .tabs {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  .toasts {
+    position: fixed;
+    top: auto;
+    bottom: 0;
+    z-index: 3;
+  }
+  section {
+    scroll-margin-top: 70px;
+  }
+  .top {
+    gap: 8px 12px;
+    padding: 10px 16px;
   }
 }
 
@@ -327,8 +532,8 @@ a {
 .password-field input {
   flex: 1;
   padding: 10px 12px;
-  font-size: 15px;
-  border: 1px solid var(--line);
+  font-size: 16px;
+  border: 1px solid var(--control-border);
   border-radius: 8px;
   background: var(--bg);
   color: var(--text);
@@ -345,6 +550,11 @@ button.ghost {
   border-color: transparent;
   background: transparent;
   color: var(--muted);
+}
+button.ghost[aria-pressed="true"] {
+  border-color: var(--control-border);
+  background: var(--idle-bg);
+  color: var(--text);
 }
 button.ghost:hover {
   color: var(--text);
@@ -370,6 +580,12 @@ button.primary:hover {
   margin: 2px 0 0;
   color: var(--warn);
   font-size: 13px;
+}
+.login-countdown {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 .login-foot {
   margin: 14px 0 0;

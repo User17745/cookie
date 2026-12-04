@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Sign in · Relay admin</title>
   <link rel="stylesheet" href="/admin.css">
-  <script src="/login.js" defer></script>
+  <script src="/login.js" type="module"></script>
 </head>
 <body class="login-page">
   <main class="login">
@@ -19,10 +20,11 @@
       <label for="password">Password</label>
       <div class="password-field">
         <input id="password" name="password" type="password" autocomplete="current-password" required autofocus aria-describedby="login-message">
-        <button type="button" id="toggle" class="ghost" aria-controls="password" aria-pressed="false">Show</button>
+        <button type="button" id="toggle" class="ghost" aria-controls="password" aria-pressed="false" aria-label="Show password">Show</button>
       </div>
       <p id="caps" class="login-note" hidden>Caps Lock is on.</p>
-      <p id="login-message" class="login-error" role="alert" aria-live="assertive"></p>
+      <p id="login-message" class="login-error" role="alert"></p>
+      <p id="countdown" class="login-countdown" hidden></p>
 
       <button type="submit" id="submit" class="primary">Sign in</button>
       <p class="login-foot muted">The password is <code>RELAY_ADMIN_PASSWORD</code> in the relay's <code>.env</code>. Sessions last 12 hours.</p>
