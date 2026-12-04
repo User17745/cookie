@@ -366,9 +366,10 @@ The installer runs it as one step.
 person and DMs them an invite: the one-line install for each OS with a one-use token
 (`--invite …`). The installer sends the token when it pairs, and the relay links the new key to the
 person the invite was for, with no code. Slack already showed that DM to that person only, which
-stands in for them DMing a code back. A token works once, expires after 7 days, is stored only as a
-hash, and stops working if the person is revoked; a new invite replaces an unused one. A bad token
-falls back to a code. `pnpm relay invite U0123ABCD` does the same from the command line, but prints
+stands in for them DMing a code back, so there's no Confirm step. A token works once, expires
+after 24 hours (`INVITE_TTL_MS`), is stored only as a hash with who issued it, and stops working
+if the person is revoked, unpairs, or pairs by code instead; a new invite replaces an unused one.
+A bad token falls back to a code. `pnpm relay invite U0123ABCD` does the same from the command line, but prints
 the invite for the admin to send (the command line has no Slack connection). Invites always
 carry `--relay` with `RELAY_PUBLIC_URL`, the relay's address for workers, which the relay needs to
 start (there's no default relay). With `RELAY_SKILLS=<owner/repo>`, they carry `--skills` too, so the
@@ -383,12 +384,37 @@ team's own skills bundle is installed instead of skill-issue.
    relay, and gets back a short code, e.g. `4829-1137`.
 3. **The worker shows:** "DM @<bot>: `pair 4829-1137`".
 4. **They send that DM.** Slack has already confirmed who they are, so the relay checks they're
-   allowed and links the key's hash to their Slack ID. Codes expire after 10 minutes and work once.
-5. **Done.** From then on their worker connects with that key. The key itself never passes through
+   allowed, then replies with the machine that asked: its IP address, worker version and when the
+   code was made, with **Confirm** and **Cancel** buttons. Nothing is paired yet. The buttons are
+   the relay's own (`RELAY_ACTIONS` in `src/slack/widgets.ts`: same tokens as widgets, but a
+   worker can't put one on its messages), and only that person's click counts.
+5. **They press Confirm.** The relay checks again that they're allowed and the code is still live,
+   and links the key's hash to their Slack ID. Cancel kills the code instead; the machine that
+   asked gets a new one if it tries again. Codes, and their confirmations, expire after 10 minutes
+   and work once. This stops a code someone talked a teammate into DMing from pairing a stranger's
+   machine as them without a look. Code pairing needs the Slack app's interactivity on.
+6. **Done.** From then on their worker connects with that key. The key itself never passes through
    Slack or through anyone else.
 
 To revoke: the admin runs `pnpm relay revoke U0123ABCD`, or the person DMs `unpair`. Pairing again
-replaces the old key.
+replaces the old key. Pairing by code, unpairing and revoking all cancel the person's open invite.
+
+**Telling people what happened to their machine.** The bot DMs the person:
+
+- when a pairing (by code or invite) replaces a key they had paired before, whether or not that
+  machine is online: which way, the new machine's IP address and when, and "if this wasn't you,
+  tell the admin and DM `unpair`". Every time. "Replaced" is read from the database before the
+  new key is linked, not from who's connected.
+- when another connection with the same key takes over from a different IP address (a copied key
+  file, say), with both addresses. At most once a day per new address. From the same address
+  it's the same machine reconnecting (after sleep, say), which is only logged.
+- when the relay closes their worker for good: 4004 (too old: run the install command from the
+  invite again to update), and 4003 from an admin revoke or a revoke from the command line
+  (noticed on the worker's next message). At most once a day per reason. Their own `unpair`
+  already gets a reply, and a re-pair gets the "replaced" DM above.
+
+The IP address is Cloudflare's `CF-Connecting-IP` when it's a plain IP address, else the socket's
+own address. Without Cloudflare in front, anyone can set that header, so treat it as a hint.
 
 ## Admin: who's online, what changed, pausing
 
@@ -401,9 +427,12 @@ replaces the old key.
   or just my machine?" without reading anyone's logs. Workers send their version in the
   `x-worker-version` header; older ones send none and show without it.
 - **`pnpm relay audit [n]`** lists the latest admin changes, newest first: allow and revoke (by
-  `admin`, the command line), pair and unpair (by the person, from their DM), pause and resume. It
-  records who, what and when, plus a short note (a pause's reason, "replaced the machine paired
-  before"). Never a key, a code or message text.
+  `admin`, the command line), invite, pair (by the person for a code, by whoever issued the invite
+  for an invite; `invite` for invites made before issuers were recorded), unpair (by the person,
+  from their DM), `replaced` (another IP address connected with someone's key, by `same key`),
+  pause and resume. It records who, what and when, plus a short note (a pause's reason; for a
+  pair, how, the machine's IP address, and "replaced the machine paired before"). Never a key, a
+  code or message text.
 - **`pnpm relay pause <channel ID | all> [reason]`** holds back new requests there: the sender gets a
   private note saying requests are paused (with the reason) and nothing reaches their worker. Runs
   already going carry on, and a lone `stop` still goes through. Buttons (a link prompt's Build it)
@@ -447,7 +476,9 @@ from the page show in the audit log as by `admin page`.
 
 **Security log lines.** Every audited change is also logged as one line, e.g. `security revoke
 target=U0123 actor=admin page`, as are refusals: `pair_refused` (not allowed, or a bad code),
-`pairing_limited`, `revoked_key_used` and `worker_refused` (protocol too old). The audit table only
+`pairing_limited`, `revoked_key_used` and `worker_refused` (protocol too old). Pairing steps are
+logged too: `pair_asked` and `pair_cancelled` (with the asking machine's IP address), and
+`connection_replaced` each time a connection with the same key takes over (with both addresses). The audit table only
 shows up when someone queries it; a log line can be alerted on.
 
 **Runs on hold.** When a worker has been offline for 15 minutes (`OFFLINE_HOLD_MS`), the relay edits
@@ -488,9 +519,11 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
 - **No `event` message.** Threads need an @mention for now, so a mid-run message arrives as a
   normal `request` and the worker sees its thread is running. If thread replies without an @ come
   back (back burner), the relay will need to learn which threads are running.
-- **Close codes:** 4001 code expired (reconnect for a new one), 4002 replaced by a newer
-  connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's protocol is too old
-  (the worker stops and says to update it).
+- **Close codes:** 4001 code expired or its pairing cancelled (reconnect for a new one), 4002
+  replaced by a newer connection, 4003 revoked or unpaired (the worker stops), 4004 the worker's
+  protocol is too old (the worker stops and says to update it). For 4003 and 4004, and for 4002
+  from a different IP address, the relay also DMs the paired person why (see "Telling people what
+  happened to their machine").
 - **A refused worker** (4002, 4003, 4004, a relay too old for it, or a hello naming someone else)
   logs why and what to do, and exits with code 3, not 0, so its service counts it as failed and
   starts it again (launchd: `KeepAlive` `SuccessfulExit=false`, after `ThrottleInterval` 30 s;

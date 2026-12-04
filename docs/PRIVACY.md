@@ -38,10 +38,11 @@ their messages go to someone's agent; tell your team before you add the bot to s
 | `allowed` | Slack member IDs allowed to pair, and when | Until `relay revoke` |
 | `keys` | One SHA-256 hash of each person's worker key (never the key) | Until revoke, `unpair` or re-pairing |
 | `codes` | Pairing codes and the key hash each is for | Replaced on the next code; 10-minute life |
+| `invites` | A SHA-256 hash of each invite token, who it's for, who issued it, when it expires | Replaced by the next invite; cancelled on pairing by code, `unpair` or revoke; 24-hour life |
 | `posts` | Which person's worker posted which message (channel, ts) | Not cleaned up |
 | `dms` | Each DM channel with the bot, and whose it is | Not cleaned up |
 | `workers` | Each person's connection: online, since, last seen, worker version, protocol, why it closed | Overwritten on each connect |
-| `audit` | Admin changes: allow, revoke, pair, unpair, pause, resume; who, when, a short note | Not cleaned up |
+| `audit` | Admin changes: allow, revoke, invite, pair, unpair, replaced connections, pause, resume; who, when, a short note. A pair's or replacement's note holds the worker machine's IP address | Not cleaned up |
 | `pauses` | Channels where new requests are held back, the admin's reason | Until `relay resume` |
 | `runs` | Each worker's requests as it reports them: request ID, state, Slack channel and permalink, status-line ts, times, turn count. No text | Replaced on each report; a finished request is reported for a day; deleted on revoke or `unpair` |
 
@@ -54,11 +55,13 @@ their messages go to someone's agent; tell your team before you add the bot to s
 | Untagged follow-ups waiting on "were those for me?" | Not masked; never sent unless they say Yes | 10 minutes |
 | A value typed into the private-value form | Plain text for a moment, then sealed to the worker | Not kept |
 | Button tokens: owner, action, ref, form fields | Form values masked when submitted | 14 days, at most 20,000 |
+| A worker waiting to pair: its IP address and version, shown to whoever DMs its code | No content | While its code is live (10 minutes) |
+| Pairing confirmations waiting for Confirm or Cancel: who, the code, where the DM is | No content | 10 minutes |
 | Display names, channel membership, bot flags | Names only | Minutes |
 | Slack event IDs (to drop repeats) | No content | 1 hour |
 
 **Logs** (`~/Library/Logs/cookiebot-relay.log`): Slack member IDs, request and event IDs, error
-codes. No message text.
+codes, and worker machines' IP addresses on pairing and connection security lines. No message text.
 
 ## On each worker's machine
 

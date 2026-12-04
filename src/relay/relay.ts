@@ -3,6 +3,7 @@
 // See docs/RELAY.md. The Slack connection is passed in (src/relay/index.ts), so tests can use a fake.
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
+import { isIP } from "node:net";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { type RelayDb, securityLine, hashKey, INVITE_TTL_MS } from "./db.ts";
@@ -27,7 +28,7 @@ import {
   type WorkerToRelay,
 } from "../shared/protocol.ts";
 import { defuseBroadcasts, footerOf, withFooter, withWidget } from "../slack/blocks.ts";
-import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type Widget, type WidgetEvent } from "../slack/widgets.ts";
+import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { brand } from "../brand.ts";
@@ -132,6 +133,8 @@ interface Conn {
   ws: WebSocket;
   keyHash: string;
   owner: string;
+  /** The address it connected from (see #clientIp), to tell a reconnect from another machine. */
+  ip: string;
   alive: boolean;
   /** Requests sent on this connection but not yet acknowledged, by request id. */
   unacked: Map<string, Held>;
@@ -176,6 +179,20 @@ interface Held {
   at: number;
 }
 
+/** A `pair NNNN-NNNN` DM waiting for its Confirm or Cancel. Nothing is paired until Confirm. */
+interface PairAsk {
+  /** Who DMed the code: the only person whose click counts. */
+  user: string;
+  code: string;
+  /** The key the code was shown for; Confirm pairs only that key. */
+  keyHash: string;
+  /** The code's own expiry: the ask lapses with it. */
+  expiresAt: number;
+  /** The DM with the buttons, edited once it's answered or lapses. */
+  channel: string;
+  ts?: string;
+}
+
 /** A follow-up ask waiting for the sender's Yes or No. */
 interface PendingAsk {
   owner: string;
@@ -195,8 +212,13 @@ export class Relay {
   readonly #pairing = new Map<string, WebSocket>();
   /** For each waiting socket: stops its pairing wait (timer and close listener) once it's paired. */
   readonly #pairingDone = new WeakMap<WebSocket, () => void>();
-  /** What each waiting socket said about itself, used once it's paired. */
-  readonly #pairingPeer = new WeakMap<WebSocket, PeerInfo>();
+  /**
+   * What the latest socket for each key waiting to pair said about itself, by key hash: shown in
+   * the pairing confirmation, and used once it's paired. Kept while the key has a live code.
+   */
+  readonly #codePeers = new Map<string, PeerInfo>();
+  /** Pairing confirmations waiting for Confirm or Cancel, by random id (the buttons' ref). */
+  readonly #pairAsks = new Map<string, PairAsk>();
   /** Requests waiting for a worker to connect, by owner. */
   readonly #queue = new Map<string, Held[]>();
   readonly #members = new Map<string, { ids: Set<string>; at: number }>();
@@ -349,13 +371,17 @@ export class Relay {
     return true;
   }
 
-  /** Revokes a person and closes their worker's connection now (the command line can't reach it). */
+  /**
+   * Revokes a person and closes their worker's connection now (the command line can't reach it),
+   * telling them why.
+   */
   revoke(user: string, actor: string): void {
     this.#o.db.revoke(user, actor);
     const conn = this.#conns.get(user);
     if (conn) {
       conn.closeWhy = "key revoked";
       conn.ws.close(CLOSE.revoked, "key revoked");
+      void this.#dmOnce(user, "closed-revoked", relayLines.closedRevoked(this.#o.adminId));
     }
   }
 
@@ -387,6 +413,9 @@ export class Relay {
       // Too old to talk to: refused before pairing or delivery, with a close code the worker reports.
       if (speaks < PROTOCOL.accepts) {
         this.#o.log(securityLine("worker_refused", { reason: `protocol ${speaks} is older than ${PROTOCOL.accepts}` }));
+        // A paired person's worker stops for good on this, so they're told what to do about it.
+        const owner = this.#o.db.ownerOf(hashKey(key));
+        if (owner) void this.#dmOnce(owner, "closed-outdated", relayLines.closedOutdated(this.#o.guideUrl));
         return void ws.close(CLOSE.outdated, `protocol ${speaks} is too old; this relay accepts ${PROTOCOL.accepts} and up`);
       }
       const v = req.headers[VERSION_HEADER];
@@ -397,10 +426,16 @@ export class Relay {
     });
   }
 
+  /**
+   * The address a worker connected from. Behind the Cloudflare tunnel every connection comes from
+   * localhost, and Cloudflare passes the real one. It's shown to people (pairing confirmations,
+   * "replaced" DMs), so a header that isn't a plain IP address is ignored, never shown.
+   */
   #clientIp(req: IncomingMessage): string {
-    // Behind the Cloudflare tunnel every connection comes from localhost; Cloudflare passes the real one.
-    const cf = req.headers["cf-connecting-ip"];
-    return (Array.isArray(cf) ? cf[0] : cf) || req.socket.remoteAddress || "unknown";
+    const raw = req.headers["cf-connecting-ip"];
+    const cf = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+    if (cf && isIP(cf)) return cf;
+    return req.socket.remoteAddress || "unknown";
   }
 
   #onWorker(ws: WebSocket, keyHash: string, peer: PeerInfo, invite?: string): void {
@@ -411,7 +446,8 @@ export class Relay {
     // An invite pairs the key at once. A bad one falls back to a code (and counts as an attempt).
     if (invite) {
       const r = this.#o.db.redeemInvite(invite, keyHash);
-      if (r.ok) return void this.#pairedByInvite(ws, keyHash, r.user, peer);
+      // The invite DM went only to that person, so it pairs with no Confirm step.
+      if (r.ok) return void this.#paired(r.user, keyHash, { via: "invite", actor: r.actor ?? "invite", replaced: r.replaced, peer, ws, channel: r.user });
       this.#o.log(securityLine("invite_refused", { reason: r.reason }));
     }
 
@@ -436,7 +472,7 @@ export class Relay {
     const now = this.#o.now();
     const old = this.#pairing.get(keyHash);
     this.#pairing.set(keyHash, ws);
-    this.#pairingPeer.set(ws, peer);
+    this.#codePeers.set(keyHash, peer);
     if (old && old !== ws) old.close(CLOSE.replaced, "a newer pairing attempt took over");
     this.#send(ws, { type: "pairCode", code, expiresAt, botHandle: brand.handle });
     const expiry = setTimeout(() => {
@@ -465,7 +501,7 @@ export class Relay {
     if (ws.readyState !== WebSocket.OPEN) return;
     // One live connection per key: a second one replaces the first.
     const old = this.#conns.get(owner);
-    const conn: Conn = { ws, keyHash, owner, alive: true, unacked: new Map() };
+    const conn: Conn = { ws, keyHash, owner, ip: peer?.ip ?? "unknown", alive: true, unacked: new Map() };
     this.#send(ws, {
       type: "hello",
       botUserId: this.#o.botUserId,
@@ -476,6 +512,9 @@ export class Relay {
     });
     this.#conns.set(owner, conn);
     if (old) {
+      // A connection the relay is already closing (its machine was just re-paired) was dealt with
+      // there; otherwise it's the same key connecting again, from this machine or another one.
+      if (!old.closeWhy && old.keyHash === keyHash) this.#sameKeyReplaced(owner, old.ip, conn.ip);
       old.closeWhy = "replaced by a newer connection";
       old.ws.close(CLOSE.replaced, "replaced by a newer connection");
     }
@@ -493,7 +532,8 @@ export class Relay {
   #onWorkerClose(conn: Conn, code = 1006): void {
     if (this.#conns.get(conn.owner) === conn) {
       this.#conns.delete(conn.owner);
-      // A replaced connection isn't recorded: the one that replaced it is the live one.
+      // A replaced connection isn't recorded in the roster: the one that replaced it is the live one
+      // (#sameKeyReplaced records the replacement itself).
       this.#o.db.workerDisconnected(conn.owner, conn.closeWhy ?? closeReason(code));
     }
     // Anything sent on this connection but not acknowledged goes back in the queue, to be
@@ -507,6 +547,20 @@ export class Relay {
       this.#flushQueue(conn.owner);
     }
     this.#o.log(`worker disconnected for ${conn.owner}`);
+  }
+
+  /**
+   * A second connection with the same key took over from a live one. From the same address it's
+   * the same machine reconnecting (e.g. after sleep): only logged. From another address it's
+   * another machine holding this person's key (a copied key file, or malware): audited, and the
+   * person is told, at most once a day per new address.
+   */
+  #sameKeyReplaced(owner: string, previousIp: string, ip: string): void {
+    this.#o.log(securityLine("connection_replaced", { user: owner, ip, previous_ip: previousIp }));
+    if (ip === previousIp) return;
+    this.#o.db.audit("replaced", owner, "same key", `a connection from ${ip} replaced one from ${previousIp}`);
+    const text = relayLines.connectionReplaced({ ip, previousIp, at: this.#o.now() }, this.#o.adminId);
+    void this.#dmOnce(owner, `replaced-${ip}`, text);
   }
 
   #ping(): void {
@@ -534,6 +588,12 @@ export class Relay {
   #stillValid(conn: Conn): boolean {
     if (this.#o.db.ownerOf(conn.keyHash) === conn.owner) return true;
     this.#o.log(securityLine("revoked_key_used", { user: conn.owner }));
+    // Not closed by this relay yet: the change came from outside it (`pnpm relay revoke`), so the
+    // person hasn't been told.
+    if (!conn.closeWhy) {
+      const text = this.#o.db.isAllowed(conn.owner) ? relayLines.closedUnpaired(this.#o.adminId) : relayLines.closedRevoked(this.#o.adminId);
+      void this.#dmOnce(conn.owner, "closed-revoked", text);
+    }
     conn.closeWhy = "key revoked";
     conn.ws.close(CLOSE.revoked, "key revoked");
     return false;
@@ -992,6 +1052,11 @@ export class Relay {
   async onWidgetClick(c: { actionId: string; value?: string; userId: string; triggerId?: string; channel?: string; ts?: string }): Promise<boolean> {
     const out = this.#kit.click(c);
     if (!out) return true; // a link button: Slack opened the page
+    // The relay's own buttons (pairing Confirm / Cancel) never go to a worker.
+    if (out.kind === "relay") {
+      await this.#onPairAnswer(out.action, out.ref, out.owner, c);
+      return true;
+    }
     if (out.kind === "form") {
       await this.#o.slack
         .call("views.open", { trigger_id: c.triggerId, view: out.view })
@@ -1205,6 +1270,13 @@ export class Relay {
       if (this.#askFor.get(ask.key) === id) this.#askFor.delete(ask.key);
     }
     for (const [k, at] of this.#lastReply) if (now - at > FOLLOW_UP_WINDOW_MS) this.#lastReply.delete(k);
+    // Pairing confirmations lapse with their code; the buttons go, and the DM says so.
+    for (const [id, ask] of this.#pairAsks) {
+      if (ask.expiresAt >= now) continue;
+      this.#pairAsks.delete(id);
+      await this.#settlePairAsk(ask, relayLines.pairAskExpired);
+    }
+    for (const k of this.#codePeers.keys()) if (!this.#pairing.has(k) && !this.#o.db.liveCode(k)) this.#codePeers.delete(k);
     for (const [id, ask] of this.#secretAsks) {
       if (ask.expiresAt > now || ask.sending) continue;
       this.#secretAsks.delete(id);
@@ -1251,6 +1323,19 @@ export class Relay {
     }
   }
 
+  /** A DM from the bot to the person. Never throws: a failed DM mustn't stop what sent it. */
+  async #dm(user: string, text: string, channel = user): Promise<void> {
+    await this.#o.slack.call("chat.postMessage", { channel, text }).catch((err) => this.#o.log("DM failed", slackErrorCode(err) ?? err));
+  }
+
+  /** A DM sent at most once a day per person and `kind` (e.g. why their worker was disconnected). */
+  async #dmOnce(user: string, kind: string, text: string): Promise<void> {
+    const key = `${user}:${kind}:${new Date(this.#o.now()).toISOString().slice(0, 10)}`;
+    if (this.#noticed.has(key)) return;
+    this.#noticed.add(key);
+    await this.#dm(user, text);
+  }
+
   async #noticeOnce(user: string, kind: string, where: SlackMessage, text: string): Promise<void> {
     const key = `${user}:${kind}:${new Date(this.#o.now()).toISOString().slice(0, 10)}`;
     if (this.#noticed.has(key)) return;
@@ -1272,49 +1357,116 @@ export class Relay {
     await this.#o.slack.call("chat.postMessage", { channel: m.channel, text }).catch((err) => this.#o.log("reply failed", slackErrorCode(err) ?? err));
   }
 
+  /**
+   * `pair NNNN-NNNN` in a DM. Nothing is paired yet: the reply says which machine asked (its
+   * address, version, and when the code was made) with Confirm and Cancel buttons only this person
+   * can use. That stops a code someone else talked them into sending from pairing a stranger's
+   * machine as them without a look.
+   */
   async #pair(m: SlackMessage, code: string): Promise<void> {
     const user = m.user!;
     if (!this.#o.db.isAllowed(user)) {
       this.#o.log(securityLine("pair_refused", { user, reason: "not allowed" }));
       return this.#reply(m, relayLines.notAllowed(this.#o.adminId));
     }
-    const r = this.#o.db.redeem(code, user);
-    if (!r.ok) {
-      this.#o.log(securityLine("pair_refused", { user, reason: `${r.reason} code` }));
+    const c = this.#o.db.peekCode(code);
+    if (!c.ok) {
+      this.#o.log(securityLine("pair_refused", { user, reason: `${c.reason} code` }));
       return this.#reply(m, relayLines.badCode);
     }
-    // Pairing again replaces the old key: close the old machine's connection.
-    const old = this.#conns.get(user);
-    const replaced = !!old && old.keyHash !== r.keyHash;
-    if (replaced) {
-      old!.closeWhy = "a different machine was paired";
-      old!.ws.close(CLOSE.revoked, "paired a different machine");
-    }
-    this.#o.db.audit("pair", user, user, replaced ? "replaced the machine paired before" : undefined);
-    const ws = this.#pairing.get(r.keyHash);
-    this.#pairing.delete(r.keyHash);
-    this.#o.log(`paired ${user}`);
-    await this.#reply(m, relayLines.paired);
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      this.#pairingDone.get(ws)?.();
-      await this.#connectOwner(ws, r.keyHash, user, this.#pairingPeer.get(ws));
+    const peer = this.#codePeers.get(c.keyHash);
+    const ip = peer?.ip ?? "unknown";
+    const id = randomUUID();
+    const ask: PairAsk = { user, code, keyHash: c.keyHash, expiresAt: c.expiresAt, channel: m.channel };
+    this.#pairAsks.set(id, ask);
+    const text = relayLines.pairAsk(code, { ip, version: peer?.version, madeAt: c.createdAt }, this.#o.adminId);
+    const buttons = this.#kit.relayButtons(user, [
+      { action: "pair_confirm", label: relayLines.pairConfirm, ref: id, style: "primary" },
+      { action: "pair_cancel", label: relayLines.pairCancel, ref: id },
+    ]);
+    this.#o.log(securityLine("pair_asked", { user, ip }));
+    try {
+      const res = await this.#o.slack.call("chat.postMessage", {
+        channel: m.channel,
+        text,
+        blocks: [{ type: "section", text: { type: "mrkdwn", text } }, ...buttons],
+      });
+      ask.ts = res?.ts;
+      if (ask.ts) this.#kit.shown(`${m.channel}:${ask.ts}`, buttons);
+    } catch (err) {
+      // Never shown, so nobody can answer it.
+      this.#pairAsks.delete(id);
+      this.#o.log("pairing confirmation failed", slackErrorCode(err) ?? err);
     }
   }
 
-  /** A worker came with a good invite: it's paired as the person invited (see `invite`). */
-  async #pairedByInvite(ws: WebSocket, keyHash: string, user: string, peer: PeerInfo): Promise<void> {
-    const old = this.#conns.get(user);
-    const replaced = !!old && old.keyHash !== keyHash;
-    if (replaced) {
-      old!.closeWhy = "a different machine was paired";
-      old!.ws.close(CLOSE.revoked, "paired a different machine");
+  /** Confirm or Cancel on a pairing confirmation. The kit has checked the click is its owner's. */
+  async #onPairAnswer(action: RelayAction, id: string, user: string, c: { userId: string; channel?: string; triggerId?: string }): Promise<void> {
+    const ask = this.#pairAsks.get(id);
+    if (!ask || ask.user !== user) return this.#widgetNotice(c.userId, c.channel, c.triggerId, relayLines.pairAskExpired);
+    // Taken before anything is awaited, so a double click can't act twice.
+    this.#pairAsks.delete(id);
+    if (ask.expiresAt < this.#o.now()) return this.#settlePairAsk(ask, relayLines.pairAskExpired);
+    const peer = this.#codePeers.get(ask.keyHash);
+    const ip = peer?.ip ?? "unknown";
+    if (action === "pair_cancel") {
+      this.#o.db.dropCode(ask.code);
+      // The machine that asked stops waiting on that code; if it tries again, it gets a new one.
+      this.#pairing.get(ask.keyHash)?.close(CLOSE.unpaired, "pairing cancelled");
+      this.#o.log(securityLine("pair_cancelled", { user, ip }));
+      return this.#settlePairAsk(ask, relayLines.pairAskCancelled(this.#o.adminId));
     }
-    this.#o.db.audit("pair", user, user, `by invite${replaced ? "; replaced the machine paired before" : ""}`);
-    this.#o.log(`paired ${user} by invite`);
+    // Checked again: the admin may have revoked them since they sent the code.
+    if (!this.#o.db.isAllowed(user)) {
+      this.#o.log(securityLine("pair_refused", { user, reason: "not allowed" }));
+      return this.#settlePairAsk(ask, relayLines.notAllowed(this.#o.adminId));
+    }
+    const r = this.#o.db.redeem(ask.code, user, ask.keyHash);
+    if (!r.ok) {
+      this.#o.log(securityLine("pair_refused", { user, reason: `${r.reason} code` }));
+      return this.#settlePairAsk(ask, relayLines.badCode);
+    }
+    await this.#settlePairAsk(ask, relayLines.pairAskConfirmed);
+    const ws = this.#pairing.get(r.keyHash);
+    this.#pairing.delete(r.keyHash);
+    if (ws && ws.readyState === WebSocket.OPEN) this.#pairingDone.get(ws)?.();
+    await this.#paired(user, r.keyHash, { via: "code", actor: user, replaced: r.replaced, peer, ws, channel: ask.channel });
+  }
+
+  /** Replaces a pairing confirmation's text and removes its buttons. */
+  async #settlePairAsk(ask: PairAsk, text: string): Promise<void> {
+    if (!ask.ts) return;
+    this.#kit.shown(`${ask.channel}:${ask.ts}`, []);
     await this.#o.slack
-      .call("chat.postMessage", { channel: user, text: relayLines.paired })
-      .catch((err) => this.#o.log("reply failed", slackErrorCode(err) ?? err));
-    await this.#connectOwner(ws, keyHash, user, peer);
+      .call("chat.update", { channel: ask.channel, ts: ask.ts, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }] })
+      .catch((err) => this.#o.log("couldn't update the pairing confirmation", slackErrorCode(err) ?? err));
+  }
+
+  /**
+   * A key was just paired to `user`, by a confirmed code or an invite. Closes the machine it
+   * replaced (if that one is online), audits it with who did it and from where, tells the person
+   * when it replaced a machine paired before (online or not), and connects the new worker.
+   * `actor`: the person for a code, the invite's issuer for an invite. `channel`: where "Paired" goes.
+   */
+  async #paired(
+    user: string,
+    keyHash: string,
+    o: { via: "code" | "invite"; actor: string; replaced: boolean; peer?: PeerInfo; ws?: WebSocket; channel: string },
+  ): Promise<void> {
+    const ip = o.peer?.ip ?? "unknown";
+    this.#codePeers.delete(keyHash);
+    const old = this.#conns.get(user);
+    if (old && old.keyHash !== keyHash) {
+      old.closeWhy = "a different machine was paired";
+      old.ws.close(CLOSE.revoked, "paired a different machine");
+    }
+    const detail = [`by ${o.via}`, `from ${ip}`, ...(o.replaced ? ["replaced the machine paired before"] : [])].join("; ");
+    this.#o.db.audit("pair", user, o.actor, detail);
+    this.#o.log(`paired ${user} by ${o.via}`);
+    // Every time, not once a day: each one is a different machine taking over this person's account.
+    if (o.replaced) await this.#dm(user, relayLines.machineReplaced({ ip, version: o.peer?.version, at: this.#o.now(), via: o.via }, this.#o.adminId));
+    await this.#dm(user, relayLines.paired, o.channel);
+    if (o.ws && o.ws.readyState === WebSocket.OPEN) await this.#connectOwner(o.ws, keyHash, user, o.peer);
   }
 
   /**
@@ -1324,14 +1476,14 @@ export class Relay {
    */
   async invite(user: string, actor: string): Promise<boolean> {
     this.#o.db.allow(user, actor);
-    const { token } = this.#o.db.createInvite(user);
+    const { token } = this.#o.db.createInvite(user, actor);
     this.#o.db.audit("invite", user, actor);
     const text = relayLines.invite({
       token,
       scriptBase: this.#o.invite.scriptBase,
       relayUrl: this.#o.invite.relayUrl,
       skills: this.#o.invite.skills,
-      days: Math.round(INVITE_TTL_MS / 86_400_000),
+      hours: Math.round(INVITE_TTL_MS / 3_600_000),
     });
     try {
       await this.#o.slack.call("chat.postMessage", { channel: user, text });
