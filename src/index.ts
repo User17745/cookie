@@ -38,6 +38,7 @@ import { JiraCli, jiraProfiles } from "./jira/cli.ts";
 import { JiraSites, migrateOldJobs } from "./jira/sites.ts";
 import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
 import { otherWork, plainHome } from "./worker/home.ts";
+import { SKILLS_CHECK_MS, checkSkillsUpdate, skillsAutoUpdateOn } from "./worker/skills-update.ts";
 import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -239,6 +240,24 @@ function startJira(jira: JiraSites | null, cfg: Config): void {
   log(`jira on for profiles ${jira.bridges.map((b) => b.profile).join(", ")} (${projects})`);
 }
 
+/**
+ * Once a day (and at start), installs a newer release of the team skills when there is one, and DMs the
+ * owner which version went in (src/worker/skills-update.ts). SKILLS_AUTO_UPDATE=off turns it off.
+ */
+function startSkillsUpdate(slack: SlackAdapter, ownerId: () => string): void {
+  if (!skillsAutoUpdateOn(process.env)) return log("skills auto-update off (SKILLS_AUTO_UPDATE=off)");
+  const notify = async (text: string) => {
+    const dm = await slack.openDm(ownerId());
+    if (dm) await slack.post(dm, null, text);
+  };
+  polls.push(
+    repeat(() => checkSkillsUpdate({ repo: process.env.SKILLS_REPO, notify, log: (m, e) => log(m, e) }), SKILLS_CHECK_MS, {
+      now: true,
+      onError: (err) => log("skills update failed", err),
+    }),
+  );
+}
+
 let shutdownHooks: Array<() => Promise<void> | void> = [];
 /** Finished requests are reported to the relay (protocol revision 4) for a day after they last changed. */
 const RUN_REPORT_WINDOW_MS = 24 * 3600_000;
@@ -303,6 +322,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
       startGithub(cfg, parts.github);
       startJira(parts.jira, cfg);
+      startSkillsUpdate(parts.slack, () => identity.ownerId);
       parts.store.forgetStatusText();
       polls.push(repeat(reportRuns, cfg.pollIntervalMs, { now: true, onError: (err) => log("reporting runs to the relay failed", err) }));
       log(`${brand.name} is up · relay ${cfg.relayUrl} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
@@ -391,6 +411,7 @@ async function runStandalone(cfg: Config): Promise<void> {
   startPolling(supervisor, worker, cfg.pollIntervalMs);
   startGithub(cfg, github);
   startJira(jira, cfg);
+  startSkillsUpdate(slack, () => identity.ownerId);
   log(`${brand.name} is up (standalone) as <@${identity.botUserId}> for ${identity.ownerId} · workspace ${cfg.workspace} · model ${cfg.agent.model}`);
   shutdownHooks.push(async () => {
     batcher.flushAll();
