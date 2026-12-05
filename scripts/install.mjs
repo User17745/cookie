@@ -1272,7 +1272,9 @@ export async function install(opts) {
     log(`  Logs:     ${relayLog}`);
     if (adminPort === undefined) log(`  Admin page: off, RELAY_ADMIN_PORT in ${relayEnvFile} isn't a port (0-65535)`);
     else if (adminPort > 0) {
-      log(`  Admin page: http://127.0.0.1:${adminPort} (on this machine only)`);
+      const hosts = relayAdminHosts(relayEnv.RELAY_ADMIN_HOSTS);
+      if (hosts.length) log(`  Admin page: http://127.0.0.1:${adminPort}, and ${hosts.map((h) => `https://${h}`).join(", ")} through your proxy`);
+      else log(`  Admin page: http://127.0.0.1:${adminPort} (on this machine only)`);
       log(`    Its password is RELAY_ADMIN_PASSWORD in ${relayEnvFile}.`);
     } else log(`  Admin page: off (RELAY_ADMIN_PORT in ${relayEnvFile})`);
     log(`  Admin commands: ${adminCmd} <command>`);
@@ -1827,14 +1829,36 @@ export function relayAdminPort(raw) {
   if (!v) return DEFAULT_RELAY_ADMIN_PORT;
   return /^\d{1,5}$/.test(v) && Number(v) <= 65535 ? Number(v) : undefined;
 }
-/** The relay's admin commands, as typed after relayAdminCommand(…). */
+/**
+ * RELAY_ADMIN_HOSTS read as the relay reads it (src/relay/admin.ts parseAdminHosts): the extra
+ * host names the admin page answers at through a proxy, without a scheme, a trailing / or :443.
+ * @param {string | undefined} raw
+ * @returns {string[]}
+ */
+export function relayAdminHosts(raw) {
+  return String(raw ?? "")
+    .split(",")
+    .map((h) =>
+      h
+        .trim()
+        .toLowerCase()
+        .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
+        .replace(/\/+$/, "")
+        .replace(/:443$/, ""),
+    )
+    .filter(Boolean);
+}
+/** The relay's admin commands, as typed after relayAdminCommand(…). Every `pnpm relay help` command but `start` (test/relay-cli.test.ts). */
 export const RELAY_ADMIN_COMMANDS = [
   "list",
   "allow <member ID>",
   "invite <member ID>",
   "revoke <member ID>",
+  "unpair <member ID>",
+  "uninvite <member ID>",
   "audit [n]",
-  "pause <channel ID | all> [reason]",
+  "events [n]",
+  "pause <channel ID | all> [reason] [--for 1h]",
   "resume <channel ID | all>",
   "backup",
   "status",

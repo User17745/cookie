@@ -13,6 +13,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { adminPasswordProblem, adminPortFrom, isLoopbackUrl, normalizeSlackId, parseAdminHosts, relayCli } from "../src/relay/admin.ts";
 import { RelayDb, hashKey } from "../src/relay/db.ts";
 import { PING_MS } from "../src/relay/relay.ts";
+// The installer is plain JavaScript (no type declarations, and tsconfig has no allowJs).
+// @ts-expect-error TS7016: implicit any for a .mjs module is fine in this test.
+import * as installer from "../scripts/install.mjs";
 
 const MAIN = path.join(import.meta.dirname, "..", "src", "relay", "main.ts");
 const PERSON = "U0123ABCD";
@@ -242,6 +245,14 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     // The same words as the RELAY.md table: Slack requests only, and what unpair also takes.
     expect(r.stdout).toMatch(/^ {2}pause .*refuse new Slack requests/m);
     expect(r.stdout).toMatch(/^ {2}unpair .*cancel their open invites/m);
+  });
+
+  it("the installer's summary lists every command help lists, but start", async () => {
+    const r = await relay(["help"]);
+    const fromHelp = [...r.stdout.matchAll(/^ {2}([a-z]+)\b/gm)].map((m) => m[1]).filter((c) => c !== "start");
+    expect(fromHelp.length).toBeGreaterThan(5);
+    const fromInstaller = installer.RELAY_ADMIN_COMMANDS.map((c: string) => c.split(" ")[0]);
+    expect([...fromInstaller].sort()).toEqual([...fromHelp].sort());
   });
 
   it("an unknown command says so on stderr, with a guess, and exits 1", async () => {
