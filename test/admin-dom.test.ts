@@ -188,6 +188,98 @@ describe("the admin page in a browser", () => {
     expect(requests.slice(before).map((r) => r.path)).toEqual(["/api/state"]);
   });
 
+  it("the health pills count machines showing a pairing code, not confirmations", async () => {
+    await open(states.degraded);
+    expect($("health").textContent).toContain("1 machine showing a pairing code");
+    expect($("health").textContent).not.toContain("waiting for Confirm");
+  });
+
+  it("with no request in the latest events, says just that (not since the relay started)", async () => {
+    await open(states.empty);
+    expect(rows("outcomes-table").map((r) => r.textContent)).toEqual(["No requests in the latest events."]);
+  });
+
+  it("while invites point at this machine only, the Allow form warns and asks before sending", async () => {
+    await open(states.degraded);
+    expect($("allow-local").hidden).toBe(false);
+    expect($("allow-local").textContent).toContain("Invites point at this machine only (RELAY_PUBLIC_URL)");
+    confirm.mockReturnValue(false);
+    (document.getElementById("allow-user") as HTMLInputElement).value = "U0NEW0001";
+    ($("allow-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.stringContaining("a teammate's install won't reach the relay. Send anyway?")));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests.some((r) => r.method === "POST")).toBe(false);
+    // A relay with a public address: no warning, no extra question.
+    await open(states.healthy);
+    expect($("allow-local").hidden).toBe(true);
+  });
+
+  it("pausing asks with the same words the sender's notice uses", async () => {
+    await open(states.healthy);
+    (document.getElementById("pause-scope") as HTMLInputElement).value = "all";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/pause", body: { scope: "all" } }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("the sender is told it wasn't passed on and to try again later"));
+  });
+
+  it("Back up now, from the failing-backups item: posts, says which file, and the item goes", async () => {
+    await open(states.degraded);
+    expect(button("backup:attention").textContent).toBe("Back up now");
+    expect(button("backup:settings").textContent).toBe("Back up now");
+    const line = $("backup-line").textContent!;
+    expect(line).toContain("Backup failing");
+    expect(line).toContain("Press Back up now, or run the relay's backup command on its host.");
+    expect(line).toContain("same disk as relay.db");
+    expect($("backup-line").querySelector("a")!.getAttribute("href")).toBe(states.degraded.restoreDocsUrl);
+    serving.action = (name) => (name === "backup" ? json({ ok: true, file: "relay-2026-12-01T10-00-00Z.db", kept: 4 }) : json({ error: "no" }, 400));
+    const fresh = { ...states.degraded.backup!, lastOkAt: states.degraded.now, lastError: null, lastErrorAt: null, kept: 4 };
+    serving.state = { ...states.degraded, backup: fresh };
+    button("backup:attention").click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Backed up to relay-2026-12-01T10-00-00Z.db. 4 backups kept."));
+    expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/backup", body: {} });
+    await vi.waitFor(() => expect(button("backup:attention")).toBeNull());
+    expect($("backup-line").textContent).not.toContain("Press Back up now");
+    // Focus moves to the backup line's own button, not the page.
+    expect((document.activeElement as HTMLElement).dataset.key).toBe("backup:settings");
+  });
+
+  it("a relay without Back up now shows no button, and the next step names the command", async () => {
+    await open({ ...states.degraded, canBackUp: false });
+    expect(button("backup:attention")).toBeNull();
+    expect(button("backup:settings")).toBeNull();
+    expect($("backup-line").textContent).toContain("Run the relay's backup command on its host.");
+  });
+
+  it("while the data is stale, its buttons are off, and a change finishing then doesn't turn its button back on", async () => {
+    await open(states.healthy);
+    const submit = () => $("allow-form").querySelector<HTMLButtonElement>("button[type=submit]")!;
+    let answer!: (r: Response) => void;
+    serving.action = () => new Promise<Response>((r) => (answer = r)) as unknown as Response;
+    button(`revoke:${PERSON}`).click();
+    await vi.waitFor(() => expect(button(`revoke:${PERSON}`).textContent).toBe("Working…"));
+    serving.state = () => {
+      throw new TypeError("network error");
+    };
+    await nextPoll();
+    await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(true));
+    expect(button(`revoke:${OTHER}`).disabled).toBe(true);
+    expect(submit().disabled).toBe(true);
+    expect(button("backup:settings").disabled).toBe(true);
+    // The input stays usable; the logout button too.
+    expect((document.getElementById("allow-user") as HTMLInputElement).disabled).toBe(false);
+    expect(($("logout") as HTMLButtonElement).disabled).toBe(false);
+    answer(json({ ok: true }));
+    await vi.waitFor(() => expect(button(`revoke:${PERSON}`).textContent).toBe("Revoke"));
+    expect(button(`revoke:${PERSON}`).disabled).toBe(true);
+    // Back again: every button works.
+    serving.state = states.healthy;
+    await nextPoll();
+    await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(false));
+    expect(button(`revoke:${PERSON}`).disabled).toBe(false);
+    expect(button(`revoke:${OTHER}`).disabled).toBe(false);
+    expect(submit().disabled).toBe(false);
+  });
+
   it("when the relay stops answering: keeps the last data, marks it stale and says why, once", async () => {
     await open(states.healthy);
     serving.state = () => {

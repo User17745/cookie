@@ -35,7 +35,7 @@ import { defuseBroadcasts, footerOf, withFooter, withWidget } from "../slack/blo
 import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
-import { brand } from "../brand.ts";
+import { SCRIPT_BASE, brand } from "../brand.ts";
 import { SlackQuota, StatusEdits, clientFor, type QuotaView, type SlackClientName } from "./quota.ts";
 import { VERSION } from "../version.ts";
 import type { ConnectionsStatus } from "./connections.ts";
@@ -268,7 +268,7 @@ interface Conn {
 
 /** What a worker said about itself when it connected (headers), for the admin's roster. */
 /** Where invites point the one-line install by default. */
-export const DEFAULT_SCRIPT_BASE = "https://raw.githubusercontent.com/User17745/cookie/main";
+export const DEFAULT_SCRIPT_BASE = SCRIPT_BASE;
 
 interface PeerInfo {
   ip: string;
@@ -1941,7 +1941,8 @@ export class Relay {
     const paused = this.#o.db.pausedFor(last.channel);
     if (!paused || onlyStop) return false;
     this.#outcome("paused", owner, last);
-    await this.#notice(owner, last, relayLines.paused(paused.reason ?? undefined));
+    // The admin typed the reason, but it's posted back to Slack: masked like anything else posted (AGENTS.md, principle 8).
+    await this.#notice(owner, last, relayLines.paused(paused.reason ? redactText(maskSecrets(paused.reason)) : undefined));
     return true;
   }
 

@@ -162,10 +162,10 @@ code {
   pointer-events: auto;
   box-shadow: 0 2px 6px rgb(0 0 0 / 0.15);
 }
-/* While the relay can't be reached, the last data stays up, dimmed. */
-body.stale main {
-  opacity: 0.55;
-}
+/*
+ * While the relay can't be reached, the last data stays up at full contrast (dimming it made muted
+ * text unreadable): the red #stale banner says how old it is, and admin.js turns the buttons off.
+ */
 
 /* Only for screen readers. */
 .vh {
@@ -597,6 +597,16 @@ button.primary:hover {
   width: 160px;
   max-width: 40vw;
   height: 12px;
+}
+/* A warning next to a form (invites that only work on this machine). */
+.hint.warning {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+#backup-line .hint {
+  margin: 4px 0;
 }
 .quota-paused {
   padding: 6px 10px;

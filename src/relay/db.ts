@@ -4,6 +4,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes, randomInt } from "node:crypto";
+import { isIP } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import type { RunReport } from "../shared/protocol.ts";
 
@@ -71,6 +72,30 @@ export function rosterLine(r: ReturnType<RelayDb["roster"]>[number], now = Date.
 export function securityLine(action: string, fields: Record<string, string>): string {
   const parts = Object.entries(fields).map(([k, v]) => `${k}=${/^[\w.:@^-]+$/.test(v) ? v : JSON.stringify(v)}`);
   return ["security", action, ...parts].join(" ");
+}
+
+/** A security line's network-address fields (`ip=`, `previous_ip=`, `from=`), quoted or not, with the space before each. */
+const ADDRESS_FIELDS = / (?:ip|previous_ip|from)=(?:"(?:[^"\\]|\\.)*"|\S*)/g;
+
+/** A security line without its network-address fields (see ADDRESS_FIELDS): what relay.db's events and the admin page keep of it. */
+export function stripAddressFields(line: string): string {
+  return line.replace(ADDRESS_FIELDS, "");
+}
+
+/** What a network address is replaced with where it's masked (see maskAddresses). */
+export const ADDRESS_MASK = "[address]";
+/** Something shaped like an IPv6 address (two colons or more, maybe ending in IPv4); isIP decides. */
+const IPV6_LIKE = /(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4})(?![\w:]|\.\d)/g;
+/** Something shaped like an IPv4 address, not part of a longer dotted number (a version, a Slack ts). */
+const IPV4_LIKE = /(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w]|\.\d)/g;
+
+/**
+ * Text with every IPv4 and IPv6 address in it (loopback too) replaced by ADDRESS_MASK. Only real
+ * addresses are replaced (net.isIP): a log line's time (`09:30:00`), a version or a Slack ts stays.
+ */
+export function maskAddresses(text: string): string {
+  const mask = (m: string) => (isIP(m) ? ADDRESS_MASK : m);
+  return text.replace(IPV6_LIKE, mask).replace(IPV4_LIKE, mask);
 }
 
 /** `replaced`: the person already had a different key paired, which this pairing replaced. */
@@ -159,10 +184,7 @@ export class RelayDb {
    */
   recordSecurityLine(line: string): void {
     if (!line.startsWith("security ")) return;
-    const detail = line
-      .slice("security ".length)
-      .replace(/ (?:ip|previous_ip|from)=(?:"(?:[^"\\]|\\.)*"|\S*)/g, "")
-      .trim();
+    const detail = stripAddressFields(line.slice("security ".length)).trim();
     const user = /(?:^| )(?:user|target)=([UW][A-Z0-9]{6,})(?: |$)/.exec(detail)?.[1];
     this.recordEvent({ kind: "security", ...(user ? { user } : {}), detail });
   }

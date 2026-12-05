@@ -1,6 +1,8 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { SLUG, brand, workspaceData } from "../src/brand.ts";
+import { DEFAULT_EMOJI, DEFAULT_TRIGGER, SCRIPT_BASE, SHORT_TRIGGER, SLUG, brand, docUrl, workspaceData } from "../src/brand.ts";
+import { DEFAULT_SCRIPT_BASE } from "../src/relay/relay.ts";
 import fs from "node:fs";
 import os from "node:os";
 import { loadConfig, loadSettings } from "../src/config.ts";
@@ -90,5 +92,62 @@ describe("loadSettings", () => {
     loadSettings(path.join(dir, "missing.env"), path.join(dir, "missing2.env"), env); // neither file: no change
     expect(env.RELAY_URL).toBe("https://ours");
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("the product name lives only in brand.ts", () => {
+  const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
+  /** The default name, whatever this shell's BOT_NAME says. */
+  const NAME = /cookie/i;
+  /** Code (not comments) that names the product anyway: by file under src/, the lines, and why. */
+  const ALLOWED: Array<{ file: string; line: RegExp; why: string }> = [
+    { file: "relay/admin.ts", line: /\bCOOKIE\b|Set-Cookie|headers\.cookie/, why: "the admin page's HTTP session cookie, not the product" },
+    {
+      file: "agent/result.ts",
+      line: /\(\?:reply\|cookie\)-result/,
+      why: "the block's older name, still read from agent threads opened before it was renamed",
+    },
+    { file: "runs/supervisor.ts", line: /\(\?:reply\|cookie\)-result/, why: "the same older block name, taken out of replies" },
+    {
+      file: "github/text.ts",
+      line: /<!-- cookie -->|\(\?:cook\|cookie\)/,
+      why: "the marker on GitHub comments already posted, and the command people type there: renaming either would orphan existing threads",
+    },
+  ];
+
+  /** Lines of code (whole-line comments skipped) that name the product, as [line number, text]. */
+  function hits(text: string): Array<[number, string]> {
+    return text
+      .split("\n")
+      .map((line, i): [number, string] => [i + 1, line])
+      .filter(([, line]) => !/^\s*(?:\/\/|\/\*|\*|<!--)/.test(line) && NAME.test(line));
+  }
+
+  it("the scan finds the name in code, in strings and in links, and skips comments", () => {
+    expect(hits('const guide = "https://example.com/cookie/docs";')).toHaveLength(1);
+    expect(hits("  emoji: 'Cookie',")).toHaveLength(1);
+    expect(hits("// Cookie does this\n * and Cookie that\n/* Cookie */")).toEqual([]);
+  });
+
+  it("names it nowhere in src/ outside brand.ts, except where allowed (with a reason)", () => {
+    const files = (fs.readdirSync(SRC, { recursive: true }) as string[])
+      .map((f) => f.split(path.sep).join("/"))
+      .filter((f) => /\.(?:ts|js|mjs|html|css)$/.test(f) && f !== "brand.ts");
+    expect(files.length).toBeGreaterThan(50);
+    const found = files.flatMap((file) =>
+      hits(fs.readFileSync(path.join(SRC, file), "utf8"))
+        .filter(([, line]) => !ALLOWED.some((a) => a.file === file && a.line.test(line)))
+        .map(([n, line]) => `src/${file}:${n}: ${line.trim()}`),
+    );
+    expect(found).toEqual([]);
+    for (const a of ALLOWED) expect(a.why.length, a.file).toBeGreaterThan(20);
+  });
+
+  it("keeps the defaults that come from it: the signature emoji, the trigger and its short form, the repo's links", () => {
+    expect(DEFAULT_EMOJI).toBe("cookie");
+    expect([DEFAULT_TRIGGER, SHORT_TRIGGER]).toEqual(["cookie", "cook"]);
+    expect(docUrl("docs/INSTALL.md")).toMatch(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/blob\/main\/docs\/INSTALL\.md$/);
+    expect(DEFAULT_SCRIPT_BASE).toBe(SCRIPT_BASE);
+    expect(SCRIPT_BASE).toMatch(/^https:\/\/raw\.githubusercontent\.com\/[\w.-]+\/[\w.-]+\/main$/);
   });
 });

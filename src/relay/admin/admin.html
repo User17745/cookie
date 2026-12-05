@@ -55,6 +55,7 @@
           <button type="submit">Allow and invite</button>
         </form>
       </div>
+      <p id="allow-local" class="hint warning" hidden></p>
       <p id="allow-hint" class="hint">Allowing someone DMs them an invite: the one-line install, which pairs their machine as them. A mention or a profile link works too. Revoking someone removes their pairing and disconnects their worker at once.</p>
       <div id="invite-box" class="invite-box" hidden></div>
       <div class="scroll" data-region="People"><table id="people-table"></table></div>
@@ -90,7 +91,7 @@
           <button type="submit">Pause</button>
         </form>
       </div>
-      <p class="hint">New Slack requests in a paused channel are refused, and the sender is told to resend after Resume. Requests already running carry on, and buttons and Jira/GitHub jobs keep working.</p>
+      <p id="pause-hint" class="hint">New Slack requests in a paused channel are refused, and the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do <code>stop</code>, buttons and Jira/GitHub jobs.</p>
       <div class="scroll" data-region="Pauses"><table id="pauses-table"></table></div>
     </section>
 
@@ -121,8 +122,8 @@
 
     <section id="settings" aria-labelledby="settings-title">
       <h2 id="settings-title" tabindex="-1">Settings</h2>
-      <p class="hint">From the relay's <code>.env</code>, read at start. Tokens show only whether they're set. Change them in <code>.env</code> and restart the relay.</p>
-      <p id="backup-line" hidden></p>
+      <p class="hint">From the relay's <code>.env</code>, read at start. Tokens show only whether they're set, and paths in the home folder start with <code>~</code>. Settings are read-only here: change them in <code>.env</code> and restart the relay.</p>
+      <div id="backup-line" hidden></div>
       <div class="scroll" data-region="Settings"><table id="settings-table"></table></div>
     </section>
 

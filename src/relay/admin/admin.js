@@ -60,7 +60,23 @@ const AUDIT_ACTIONS = {
   pair: "Paired a machine",
   unpair: "Unpaired",
   replaced: "Connection replaced",
+  backup: "Backed up",
 };
+
+/** Shown on the Allow form while invites point at this machine only (state.invitesLocalOnly). */
+export const LOCAL_INVITE_WARNING =
+  "Invites point at this machine only (RELAY_PUBLIC_URL), so a teammate's install won't reach the relay. Set RELAY_PUBLIC_URL to the relay's public address first.";
+/** Asked before sending an invite that only works on this machine. */
+export const LOCAL_INVITE_CONFIRM = "Invites currently point at this machine only, so a teammate's install won't reach the relay. Send anyway?";
+
+/**
+ * What pausing does, as the confirm says it. It says what the sender's notice says (lines.ts,
+ * relayLines.paused): not passed on, try again later; work already running and `stop` carry on.
+ * @param {string} place "everywhere" or "in C0123ABCD"
+ */
+export function pauseQuestion(place) {
+  return `Pause new requests ${place}? This stops new Slack requests only: the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do stop, buttons and Jira/GitHub jobs.`;
+}
 
 // ---- Pure helpers (exported for the tests) ------------------------------------------------------
 
@@ -176,6 +192,26 @@ export function backupState(backup, now) {
   return { text: `${plural(backup.kept, "backup")} kept`, kind: "ok" };
 }
 
+/**
+ * The backup line's next step for the state it's in, or "" when there's nothing to do.
+ * `canBackUp`: the page has "Back up now" (state.canBackUp).
+ * @param {AdminState["backup"]} backup
+ * @param {number} now
+ * @param {boolean} canBackUp
+ */
+export function backupNextStep(backup, now, canBackUp) {
+  const b = backupState(backup, now);
+  if (!b || !backup) return "";
+  if (!backup.enabled)
+    return canBackUp
+      ? "The daily backup is off (RELAY_BACKUP=off); Back up now still works."
+      : "The daily backup is off (RELAY_BACKUP=off); the relay's backup command still works.";
+  if (b.problem || b.stale)
+    return canBackUp ? "Press Back up now, or run the relay's backup command on its host." : "Run the relay's backup command on its host.";
+  if (!backup.lastOkAt) return canBackUp ? "The first one runs within the hour, or press Back up now." : "The first one runs within the hour.";
+  return "";
+}
+
 /** "N of M paired workers online" (amber when a paired worker is offline), and how many aren't paired. */
 export function workerCounts(people) {
   const listed = people.filter((p) => !p.revokedButConnected);
@@ -239,8 +275,10 @@ export function attentionItems(s) {
       "#people",
     );
   const b = backupState(s.backup, s.now);
-  if (b?.problem) add("bad", "backup", `Backups are failing: ${b.problem}`, "#settings");
-  else if (b?.stale) add("warn", "backup", "The newest backup is from", "#settings", { at: s.backup?.lastOkAt });
+  // With "Back up now" on this relay, the item carries the button too (`backup`).
+  const backUp = s.canBackUp ? { backup: true } : {};
+  if (b?.problem) add("bad", "backup", `Backups are failing: ${b.problem}`, "#settings", backUp);
+  else if (b?.stale) add("warn", "backup", "The newest backup is from", "#settings", { at: s.backup?.lastOkAt, ...backUp });
   for (const q of s.quota.paused) add("warn", `quota:${q.client}`, `Slack is throttling the relay's ${q.client}. They resume in`, "#quota", { until: q.until });
   for (const h of s.held)
     add("warn", `held:${h.owner}:${h.id}`, `${nameIn(s, h.owner)}'s request in ${h.channel} is waiting for a worker. It's dropped in`, "#waiting", {
@@ -280,6 +318,10 @@ let pending = null;
 const drawn = new Map();
 /** Controls (by data-key) whose action is still in flight. */
 const inFlight = new Set();
+/** Forms (by id) whose action is still in flight. */
+const busyForms = new Set();
+/** The relay can't be reached and the page shows older data: its buttons are off until it's back. */
+let dataStale = false;
 /** What the health pills last said, to announce real changes. @type {string[] | null} */
 let lastHealth = null;
 /** @type {Record<string, ReturnType<typeof setTimeout>>} */
@@ -358,11 +400,18 @@ function rowButton({ key, text, label, danger, onclick }) {
     "data-key": key,
     "data-text": text,
     "aria-label": label,
-    disabled: busy,
+    disabled: busy || dataStale,
     text: busy ? "Working…" : text,
     onclick,
   });
 }
+
+/**
+ * "Back up now", on the backup line ("settings") or the failing-backups item ("attention").
+ * @param {"settings" | "attention"} where
+ */
+const backupButton = (where) =>
+  rowButton({ key: `backup:${where}`, text: "Back up now", label: "Back up now", onclick: (e) => backUp(/** @type {HTMLElement} */ (e.currentTarget)) });
 
 /** Fills a table: a header row, then rows (arrays of cells), or one "empty" row. A header { hidden } is for screen readers only. */
 function fill(table, headers, rows, empty) {
@@ -468,7 +517,7 @@ function drawHealth(s) {
       s.held.length ? pill(`${s.held.length} waiting for a worker`, "warn") : null,
       s.pauses.length ? pill(plural(s.pauses.length, "pause"), "warn") : null,
       ...s.quota.paused.map((p) => pill(`Slack ${p.client} paused`, "warn")),
-      r.pairingWaiting ? pill(`${plural(r.pairingWaiting, "pairing code")} waiting for Confirm`, "warn") : null,
+      r.pairingWaiting ? pill(`${plural(r.pairingWaiting, "machine")} showing a pairing code`, "warn") : null,
       backup ? pill(backup.text, backup.kind) : null,
     ];
     $("health").replaceChildren(...pills.filter(Boolean));
@@ -503,6 +552,7 @@ function drawAttention(s) {
             item.at ? [" ", time(item.at), "."] : null,
             " ",
             el("a", { href: item.href, "data-key": `show:${item.key}`, text: "Show" }),
+            item.backup ? [" ", backupButton("attention")] : null,
           ),
         ),
       ),
@@ -551,8 +601,11 @@ function dropsCell(p) {
 /** @param {AdminState} s */
 function drawPeople(s) {
   const invites = s.audit.filter((a) => a.action === "invite");
-  const data = { people: s.people, invites: s.invites, auditInvites: invites, names: s.names, adminId: s.relay.adminId };
-  section("people", data, () =>
+  const data = { people: s.people, invites: s.invites, auditInvites: invites, names: s.names, adminId: s.relay.adminId, localOnly: s.invitesLocalOnly };
+  section("people", data, () => {
+    const local = $("allow-local");
+    local.hidden = !s.invitesLocalOnly;
+    local.textContent = s.invitesLocalOnly ? LOCAL_INVITE_WARNING : "";
     fill(
       $("people-table"),
       ["Person", "Machine", "Version", "Live", "Waiting", "Drops (24 h)", ACTIONS_HEADER],
@@ -579,8 +632,8 @@ function drawPeople(s) {
         ];
       }),
       "Nobody is allowed yet.",
-    ),
-  );
+    );
+  });
 }
 
 /** @param {AdminState} s */
@@ -685,7 +738,7 @@ function drawEvents(s) {
         const [label, kind] = outcomeLabel(e.detail);
         return [time(e.at), pill(label, kind), e.user ? person(e.user) : "–", e.channel ?? "–", el("td", { class: "id", text: e.requestId ?? "–" })];
       }),
-      "No requests since the relay started.",
+      "No requests in the latest events.",
     );
     fill(
       $("security-table"),
@@ -769,7 +822,7 @@ function drawQuota(s) {
  * @param {AdminState} s
  */
 export function settingsData(s) {
-  return { settings: s.settings, backup: s.backup, backupState: backupState(s.backup, s.now) };
+  return { settings: s.settings, backup: s.backup, backupState: backupState(s.backup, s.now), canBackUp: s.canBackUp, docs: s.restoreDocsUrl };
 }
 
 /** @param {AdminState} s */
@@ -779,17 +832,27 @@ function drawSettings(s) {
     const backup = s.backup;
     const line = $("backup-line");
     line.hidden = !b;
-    if (b && backup)
+    if (b && backup) {
+      const step = backupNextStep(backup, s.now, s.canBackUp);
       line.replaceChildren(
         el(
-          "span",
+          "p",
           {},
           "Backups: ",
           pill(b.text, b.kind),
           backup.lastOkAt ? [" newest ", time(backup.lastOkAt)] : null,
           backup.lastError ? [" · last error ", time(backup.lastErrorAt), `: ${backup.lastError}`] : null,
+          s.canBackUp ? [" ", backupButton("settings")] : null,
+        ),
+        step ? el("p", { class: "hint", text: step }) : null,
+        el(
+          "p",
+          { class: "hint" },
+          "Backups are on the same disk as relay.db, so copy the folder (RELAY_BACKUP_DIR) somewhere else too. ",
+          el("a", { href: s.restoreDocsUrl, target: "_blank", rel: "noopener noreferrer", text: "How to restore one" }),
         ),
       );
+    }
     fill(
       $("settings-table"),
       ["Setting", "Value"],
@@ -909,6 +972,10 @@ export function connectionAlert(problem) {
 function showConnection() {
   const stale = Boolean(connectionProblem);
   document.body.classList.toggle("stale", stale && Boolean(lastOkAt));
+  if (dataStale !== (stale && Boolean(lastOkAt))) {
+    dataStale = stale && Boolean(lastOkAt);
+    syncDisabled();
+  }
   const alert = connectionAlert(connectionProblem);
   if ($("error").textContent !== alert) $("error").textContent = alert;
   const age = $("stale");
@@ -961,15 +1028,32 @@ function setBusy(key, busy) {
   else inFlight.delete(key);
   const button = /** @type {HTMLButtonElement | null} */ (document.querySelector(`button[data-key="${CSS.escape(key)}"]`));
   if (!button) return;
-  button.disabled = busy;
+  button.disabled = busy || dataStale;
   button.textContent = busy ? "Working…" : (button.dataset.text ?? "");
 }
 
-/** A form's controls off (and its button saying "Working…") while its action is in flight. */
+/** A form's controls off (and its button saying "Working…") while its action is in flight. Its button stays off while the data is stale. */
 function setFormBusy(form, busy) {
+  if (busy) busyForms.add(form.id);
+  else busyForms.delete(form.id);
   for (const c of form.elements) c.disabled = busy;
   const button = form.querySelector("button[type=submit]");
+  button.disabled = busy || dataStale;
   button.textContent = busy ? "Working…" : button.dataset.text;
+}
+
+/**
+ * Turns the page's buttons (rows' and forms') off while the data is stale, and back on after,
+ * except those whose action is still in flight. The one place that decides it with setBusy,
+ * setFormBusy and rowButton, so a change finishing while stale doesn't turn its button back on.
+ */
+function syncDisabled() {
+  for (const b of /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll("main button[data-key]")))
+    b.disabled = inFlight.has(b.dataset.key) || dataStale;
+  for (const form of /** @type {NodeListOf<HTMLFormElement>} */ (document.querySelectorAll("main form"))) {
+    const submit = /** @type {HTMLButtonElement | null} */ (form.querySelector("button[type=submit]"));
+    if (submit && !busyForms.has(form.id)) submit.disabled = dataStale;
+  }
 }
 
 /**
@@ -1006,6 +1090,7 @@ function failed(what, answer) {
 }
 
 async function allow(form) {
+  if (dataStale) return;
   const input = form.elements.user;
   const parsed = memberIdFrom(input.value);
   if (parsed.problem !== undefined) {
@@ -1015,6 +1100,7 @@ async function allow(form) {
   const { id } = parsed;
   const known = last?.people.find((p) => p.user === id && !p.revokedButConnected);
   if (known?.paired && !window.confirm(`${nameOf(id)} is already paired; a new invite replaces their machine if they use it. Send anyway?`)) return;
+  if (last?.invitesLocalOnly && !window.confirm(LOCAL_INVITE_CONFIRM)) return;
   setFormBusy(form, true);
   const answer = await send("allow", { user: id });
   setFormBusy(form, false);
@@ -1095,6 +1181,7 @@ async function revoke(p, button) {
 }
 
 async function pause(form) {
+  if (dataStale) return;
   const f = form.elements;
   const parsed = scopeFrom(f.scope.value);
   if (parsed.problem !== undefined) {
@@ -1103,8 +1190,7 @@ async function pause(form) {
   }
   const { scope } = parsed;
   const place = scope === "all" ? "everywhere" : `in ${scope}`;
-  const ask = `Pause new requests ${place}? This stops Slack messages only; buttons and Jira/GitHub jobs keep running. People are told to resend after Resume.`;
-  if (!window.confirm(ask)) return;
+  if (!window.confirm(pauseQuestion(place))) return;
   setFormBusy(form, true);
   const answer = await send("pause", { scope, reason: f.reason.value.trim() });
   setFormBusy(form, false);
@@ -1153,6 +1239,23 @@ async function drop(h, button) {
   else notice("Dropped.");
   await refresh();
   restoreFocus(key, "waiting");
+}
+
+/**
+ * "Back up now", from the backup line or the attention item.
+ * @param {HTMLElement} button
+ */
+async function backUp(button) {
+  const key = button.dataset.key ?? "backup:settings";
+  setBusy(key, true);
+  const answer = await send("backup", {});
+  setBusy(key, false);
+  if (!answer) return;
+  if (!answer.ok) failed("back up", answer);
+  else notice(`Backed up to ${answer.data.file}. ${plural(answer.data.kept ?? 0, "backup")} kept.`);
+  await refresh();
+  // The attention item goes once the backup is fresh: focus then goes to the backup line's button.
+  restoreFocus(find(document, `[data-key="${CSS.escape(key)}"]`) ? key : "backup:settings", "settings");
 }
 
 async function logout() {

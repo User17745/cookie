@@ -3,6 +3,7 @@
 // same data. Everything here is made up: placeholder member and channel IDs, placeholder names, an
 // in-memory relay.db. Nothing reads the real relay's settings, database or log.
 import type { AdminOptions } from "../../src/relay/admin.ts";
+import { backupName, type BackupView } from "../../src/relay/backup.ts";
 import { RelayDb } from "../../src/relay/db.ts";
 import type { QuotaView } from "../../src/relay/quota.ts";
 import type { InviteResult, Relay } from "../../src/relay/relay.ts";
@@ -139,7 +140,7 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
   const fake = fakeRelay(db, ADMIN, NAMES);
   const log: string[] = [];
   const line = (ms: number, text: string) => log.push(`${new Date(ms).toISOString()} ${text}`);
-  let backup: AdminOptions["backup"] = () => ({ enabled: true, lastOkAt: null, lastError: null, lastErrorAt: null, kept: 0 });
+  let backup: BackupView = { enabled: true, lastOkAt: null, lastError: null, lastErrorAt: null, kept: 0 };
   let invitesLocalOnly = false;
 
   if (scenario !== "empty") {
@@ -178,7 +179,7 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     }
     at(now - 20 * MIN);
     db.pause(DESIGN, "release freeze", ADMIN);
-    backup = () => ({ enabled: true, lastOkAt: now - 6 * HOUR, lastError: null, lastErrorAt: null, kept: 7 });
+    backup = { enabled: true, lastOkAt: now - 6 * HOUR, lastError: null, lastErrorAt: null, kept: 7 };
     line(now - 3 * HOUR, `worker connected for ${PERSON} (v0.47.0, protocol 6)`);
     line(now - 4 * MIN, `request r-run-1 for ${PERSON}: delivered`);
     fake.view.readiness = { ...fake.view.readiness, workersConnected: 3 };
@@ -223,7 +224,7 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     fake.view.pairingWaiting = 1;
     fake.quota.paused = [{ client: "posts", until: now + 30_000 }];
     fake.quota.recentLimits = [{ at: now - 15 * MIN, client: "posts", method: "chat.postMessage", retrySec: 30 }];
-    backup = () => ({ enabled: true, lastOkAt: now - 30 * HOUR, lastError: "disk full", lastErrorAt: now - 6 * HOUR, kept: 3 });
+    backup = { enabled: true, lastOkAt: now - 30 * HOUR, lastError: "disk full", lastErrorAt: now - 6 * HOUR, kept: 3 };
     invitesLocalOnly = true;
     for (let i = 0; i < 150; i++) line(now - (150 - i) * MIN, `worker disconnected for ${OTHER}: connection lost (code 1006), try ${i + 1}`);
   }
@@ -241,7 +242,12 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
       invitesLocalOnly,
       startedAt: now - 26 * HOUR,
       recentLog: () => log,
-      backup,
+      backup: () => backup,
+      // "Back up now" writes nothing: the backup line just shows a fresh backup.
+      runBackup: () => {
+        backup = { ...backup, lastOkAt: clock, lastError: null, lastErrorAt: null, kept: backup.kept + 1 };
+        return { file: backupName(clock), kept: backup.kept };
+      },
       now: () => clock,
     },
   };

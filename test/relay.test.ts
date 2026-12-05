@@ -825,18 +825,21 @@ describe("relay", () => {
         req.end();
       });
 
-    it("a wrong host gets a plain answer naming the hosts it answers to and how to add one, logged once per host", async () => {
+    it("a wrong host gets a plain answer saying how to add one, without listing the host names it answers to, logged once per host", async () => {
       const r = await hostBody("machine.tailnet.ts.net");
       expect(r.status).toBe(421);
       expect(r.type).toContain("text/plain");
-      expect(r.text).toContain(`127.0.0.1:${port}, localhost:${port}, https://machine.tailnet1234.ts.net:8446`);
-      expect(r.text).toContain(`This request was for "machine.tailnet.ts.net".`);
-      expect(r.text).toContain("RELAY_ADMIN_HOSTS");
+      // A DNS-rebinding page can read this answer: the admin's own host names stay out of it.
+      expect(r.text).not.toContain("tailnet1234");
+      expect(r.text).not.toContain(String(port));
+      expect(r.text).toContain(`This admin page doesn't answer at "machine.tailnet.ts.net".`);
+      expect(r.text).toContain("add the host name (with its port, unless it's 443) to RELAY_ADMIN_HOSTS");
+      expect(r.text).toContain("The relay's log lists the addresses it answers at");
       await hostBody("machine.tailnet.ts.net");
       expect(security.filter((l) => l.includes("admin_wrong_host"))).toEqual(["security admin_wrong_host host=machine.tailnet.ts.net"]);
       // A host that isn't plainly a host name is never echoed or logged as sent.
       const odd = await hostBody("evil<script>.example");
-      expect(odd.text).toContain("This request was for an invalid host.");
+      expect(odd.text).toContain("This admin page doesn't answer at an invalid host.");
       expect(odd.text).not.toContain("<script>");
       expect(security).toContain("security admin_wrong_host host=invalid");
       expect(security.join("\n")).not.toContain("<script>");
@@ -1197,6 +1200,16 @@ describe("relay", () => {
       const again = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", log: () => {} });
       expect(db.roster().find((r) => r.user === PRIYA)).toMatchObject({ online: false, closeReason: "the relay restarted" });
       await again.stop();
+    });
+
+    it("masks the pause reason in the notice, as anything else posted back to Slack", async () => {
+      await pairPriya();
+      db.pause(CHAN, "ask ops@example.com or call 9876543210", "admin");
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> deploy it.`, ts: ts() });
+      await waitFor(() => slack.texts("chat.postEphemeral").some((t) => t.includes("paused")));
+      const notice = slack.texts("chat.postEphemeral").at(-1)!;
+      expect(notice).toContain("(ask [email] or call [phone])");
+      expect(notice).not.toMatch(/ops@example|9876543210/);
     });
 
     it("holds back new requests in a paused channel, says why, lets `stop` through, and resumes", async () => {

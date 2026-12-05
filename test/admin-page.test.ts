@@ -7,8 +7,11 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { state, type AdminState } from "../src/relay/admin.ts";
-import { RelayDb } from "../src/relay/db.ts";
+import { isIP } from "node:net";
+import { homePath, masked, normalizeSlackId as serverNormalizeSlackId, state, type AdminState } from "../src/relay/admin.ts";
+import { ADDRESS_MASK, maskAddresses, RelayDb } from "../src/relay/db.ts";
+import { adminFixture } from "./fixtures/admin-state.ts";
+import { relayLines } from "../src/copy/lines.ts";
 import { Relay, type RelaySlack } from "../src/relay/relay.ts";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "relay", "admin");
@@ -466,5 +469,143 @@ describe("admin.js reads only what /api/state has", () => {
     for (const k of ["at", "action", "target", "actor", "detail"]) expect(s.audit[0]).toHaveProperty(k);
     for (const k of ["owner", "id", "status", "source", "channel", "startedAt", "updatedAt", "turns", "heldAt"]) expect(s.runs[0]).toHaveProperty(k);
     expect(typeof s.invitesLocalOnly).toBe("boolean");
+  });
+});
+
+describe("the page and the relay's commands read Slack IDs the same way", () => {
+  // One table for both copies of normalizeSlackId: admin.js (the page) and admin.ts (`pnpm relay`).
+  it.each([
+    ["u0123abcd", PERSON],
+    ["  U0123ABCD ", PERSON],
+    ["<@U0123ABCD>", PERSON],
+    ["<@U0123ABCD|priya>", PERSON],
+    ["@U0123ABCD", PERSON],
+    ["<#C0123ABCD|general>", CHANNEL],
+    ["#C0123ABCD", CHANNEL],
+    ["#c0123abcd", CHANNEL],
+    ["https://example.slack.com/archives/C0123ABCD/p1700000000000100", CHANNEL],
+    ["https://example.slack.com/archives/C0123ABCD/p1712345678901234?thread_ts=1712345678.901234&cid=C0123ABCD", CHANNEL],
+    ["https://example.slack.com/archives/C0123ABCD?x=1", CHANNEL],
+    ["https://app.slack.com/client/T0123ABCD/C0123ABCD/thread/C0123ABCD-1712345678.901234", CHANNEL],
+    ["https://example.slack.com/team/U0123ABCD", PERSON],
+    ["https://example.slack.com/archives/", "https://example.slack.com/archives/"],
+    ["ALL", "all"],
+    ["all", "all"],
+    ["general", "general"],
+    ["#general", "#general"],
+    ["General", "General"],
+    ["#GENERAL", "#GENERAL"],
+    ["@WALTERS", "@WALTERS"],
+    ["not an id", "NOT AN ID"],
+    ["", ""],
+  ])("%j → %j on both", (raw, id) => {
+    expect(page.normalizeSlackId(raw)).toBe(id);
+    expect(serverNormalizeSlackId(raw)).toBe(id);
+  });
+});
+
+describe("paths on the page", () => {
+  it.each([
+    ["/home/someone/.relay/relay.db", "/home/someone", "~/.relay/relay.db"],
+    ["/home/someone", "/home/someone/", "~"],
+    ["/home/someone-else/relay.db", "/home/someone", "/home/someone-else/relay.db"],
+    ["/srv/relay/relay.db", "/home/someone", "/srv/relay/relay.db"],
+    ["C:\\Users\\someone\\relay\\relay.db", "C:\\Users\\someone", "~\\relay\\relay.db"],
+    ["/home/someone/x", "", "/home/someone/x"],
+  ])("%s with home %s is shown as %s", (p, home, shown) => {
+    expect(homePath(p, home)).toBe(shown);
+  });
+});
+
+describe("what the page is sent has no network addresses", () => {
+  /** Every IPv4 or IPv6 address in a text. */
+  const addresses = (text: string) =>
+    [...text.matchAll(/[0-9A-Fa-f:.]*[0-9A-Fa-f][:.][0-9A-Fa-f:.]*/g)].map((m) => m[0].replace(/^[:.]+|[:.]+$/g, "")).filter((m) => isIP(m));
+
+  it("masks addresses only, leaving times, versions, Slack timestamps and request IDs alone", () => {
+    const keep = "2026-12-05 09:30:00  v0.47.0 request 3f2a1b4c-0d9e-4f8a-9b7c-1a2b3c4d5e6f in 1712345678.901234 (code 1006)";
+    expect(maskAddresses(keep)).toBe(keep);
+    expect(masked(keep)).toBe(keep);
+    expect(maskAddresses("from 203.0.113.7:8446, [2001:db8::1]:443, ::ffff:203.0.113.7 and ::1.")).toBe(
+      `from ${ADDRESS_MASK}:8446, [${ADDRESS_MASK}]:443, ${ADDRESS_MASK} and ${ADDRESS_MASK}.`,
+    );
+    expect(masked('security admin_login from="203.0.113.9" host=admin.example ip=198.51.100.2 previous_ip=2001:db8::5')).toBe(
+      "security admin_login host=admin.example",
+    );
+    expect(masked("ask ops@example.com")).toBe("ask [email]");
+  });
+
+  it("the log, audit notes and events in /api/state are masked; the log itself isn't changed", async () => {
+    const f = adminFixture("healthy");
+    const log = [
+      "2026-12-01 09:00:00  security admin_login_refused from=203.0.113.9 host=admin.example tries=1",
+      "2026-12-01 09:01:00  worker connected for U0123ABCD from 2001:db8::7 (v0.47.0)",
+      "2026-12-01 09:02:00  invite DM failed for ops@example.com",
+    ];
+    const before = [...log];
+    f.db.audit("replaced", PERSON, "same key", "a connection from 198.51.100.4 replaced one from ::ffff:198.51.100.5");
+    f.db.audit("pair", PERSON, PERSON, "ip=203.0.113.20");
+    f.db.recordEvent({ kind: "security", user: PERSON, detail: "worker_refused ip=203.0.113.21 note=2001:db8::9" });
+    const s = await state({ ...f.options, password: "unused", recentLog: () => log });
+    const sent = JSON.stringify(s);
+    expect(addresses(sent)).toEqual([]);
+    expect(sent).not.toContain("ops@example.com");
+    expect(s.audit.find((a) => a.action === "replaced")!.detail).toBe(`a connection from ${ADDRESS_MASK} replaced one from ${ADDRESS_MASK}`);
+    expect(s.log[1]).toBe(`2026-12-01 09:01:00  worker connected for U0123ABCD from ${ADDRESS_MASK} (v0.47.0)`);
+    expect(log).toEqual(before);
+    expect(addresses(before.join("\n"))).toHaveLength(2);
+  });
+});
+
+describe("the backup line's next step", () => {
+  const now = Date.UTC(2026, 12 - 1, 1, 10);
+  const view = (o: object) => ({ enabled: true, lastOkAt: now - HOUR, lastError: null, lastErrorAt: null, kept: 3, ...o });
+  it.each([
+    ["current", view({}), true, ""],
+    ["failing", view({ lastError: "disk full", lastErrorAt: now }), true, "Press Back up now, or run the relay's backup command on its host."],
+    ["failing, no button", view({ lastError: "disk full", lastErrorAt: now }), false, "Run the relay's backup command on its host."],
+    ["out of date", view({ lastOkAt: now - 30 * HOUR }), true, "Press Back up now, or run the relay's backup command on its host."],
+    ["none yet", view({ lastOkAt: null, kept: 0 }), true, "The first one runs within the hour, or press Back up now."],
+    ["none yet, no button", view({ lastOkAt: null, kept: 0 }), false, "The first one runs within the hour."],
+    ["daily off", view({ enabled: false }), true, "The daily backup is off (RELAY_BACKUP=off); Back up now still works."],
+  ])("%s", (_name, backup, canBackUp, step) => {
+    expect(page.backupNextStep(backup, now, canBackUp)).toBe(step);
+  });
+
+  it("says nothing when the relay doesn't report backups, and the audit log calls a backup by name", () => {
+    expect(page.backupNextStep(null, now, true)).toBe("");
+    expect(page.auditLabel("backup")).toBe("Backed up");
+  });
+});
+
+describe("what pausing tells the sender", () => {
+  // The page's hint and confirm, and the sender's notice (relayLines.paused), say the same thing.
+  const hint = /<p id="pause-hint" class="hint">([\s\S]*?)<\/p>/.exec(source("admin.html"))![1]!.replace(/<\/?code>/g, "");
+  /** Read in the test: the page's module loads in beforeAll. */
+  const texts: Record<string, () => string> = {
+    hint: () => hint,
+    confirm: () => page.pauseQuestion("everywhere"),
+    notice: () => relayLines.paused("release freeze"),
+  };
+
+  it.each(Object.keys(texts))("the %s says it wasn't passed on, to try again later, and that running work and stop carry on", (k) => {
+    const t = texts[k]!();
+    expect(t).toMatch(/passed (?:this )?on/);
+    expect(t).toMatch(/try again later/i);
+    expect(t).toMatch(/work already running carries on/i);
+    expect(t).toMatch(/\bstop\b/);
+    expect(t).not.toMatch(/resend|after Resume/i);
+  });
+
+  it("the notice stays in the first person and never names the bot", () => {
+    const was = process.env.BOT_NAME;
+    process.env.BOT_NAME = "Zebra";
+    try {
+      expect(relayLines.paused()).toMatch(/\bI haven't\b/);
+      expect(relayLines.paused()).not.toMatch(/Zebra|Cookie/i);
+    } finally {
+      if (was === undefined) delete process.env.BOT_NAME;
+      else process.env.BOT_NAME = was;
+    }
   });
 });

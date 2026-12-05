@@ -77,8 +77,7 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
 - **Not run:** the runbooks for moving the relay and for the release layout.
 - **Budgets are per person:** each person's Tier 3 refill is under Slack's limit, but several busy
   workers together can still go over it for the whole app.
-- **Admin page:** the session cookie isn't scoped to the port, assets are read per request, and the
-  recent log isn't masked.
+- **Admin page:** the session cookie isn't scoped to the port, and assets are read per request.
 
 ## Known gaps (low severity)
 
@@ -126,8 +125,6 @@ changes when every own-PR `/cook` enrols.
 
 **Admin page and commands** (the admin page review fixes):
 
-- The 421 for a wrong host lists the `RELAY_ADMIN_HOSTS` names to any caller, including a
-  DNS-rebinding page that can read the answer.
 - A revoked person whose worker is still connected shows with no roster details (since, last seen,
   version): `relay.db` has no read of the `workers` row for someone not allowed.
 - Names aren't looked up for the member IDs in the events history (up to 200 `users.info` calls).

@@ -1,8 +1,8 @@
 // The relay's admin page: who's set up, what each worker is doing, what's waiting for a worker, the
-// settings and recent activity, with allow, revoke, pause, resume and drop. It has its own port on
-// 127.0.0.1 (RELAY_ADMIN_PORT, default 8788; 0 turns it off), so the tunnel never reaches it. To
-// open it from elsewhere, put an HTTPS proxy in front (`tailscale serve`, an SSH tunnel) and list
-// its host name in RELAY_ADMIN_HOSTS. See docs/RELAY.md, "Admin page".
+// settings and recent activity, with allow, revoke, pause, resume, drop and back up now. It has its
+// own port on 127.0.0.1 (RELAY_ADMIN_PORT, default 8788; 0 turns it off), so the tunnel never
+// reaches it. To open it from elsewhere, put an HTTPS proxy in front (`tailscale serve`, an SSH
+// tunnel) and list its host name in RELAY_ADMIN_HOSTS. See docs/RELAY.md, "Admin page".
 //
 // Guards, since anything on this machine and any web page in the admin's browser can reach it:
 // - a password (RELAY_ADMIN_PASSWORD in the relay's .env; without one the page stays off). Signing
@@ -23,9 +23,8 @@
 // - the page only ever puts text in with textContent, and its CSP allows only its own script.
 //
 // This file also holds the small checks main.ts makes on the page's settings and on `pnpm relay`
-// arguments (parseAdminHosts, adminPortFrom, adminPasswordProblem, normalizeSlackId,
-// relayCli), so they can
-// be tested without starting a relay.
+// arguments (parseAdminHosts, adminPortFrom, adminPasswordProblem, normalizeSlackId, homePath,
+// relayCli), so they can be tested without starting a relay.
 import { readFileSync } from "node:fs";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -34,7 +33,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { QUEUE_TTL_MS, type DropHistory, type InviteResult, type Readiness, type Relay } from "./relay.ts";
 import type { BackupView } from "./backup.ts";
-import { securityLine, type RelayDb } from "./db.ts";
+import { maskAddresses, securityLine, stripAddressFields, type RelayDb } from "./db.ts";
+import { redactText } from "./redact.ts";
+import { docUrl } from "../brand.ts";
 import { OWNER_WINDOW_MS, type QuotaView } from "./quota.ts";
 import { PROTOCOL } from "../shared/protocol.ts";
 
@@ -76,6 +77,10 @@ const EVENT_ROWS = 200;
 const LOG_LINES = 200;
 /** The longest pause reason kept. */
 const MAX_REASON = 200;
+/** "Back up now" makes at most one backup this often. Each makes a new file and prunes past RELAY_BACKUP_KEEP, so pressing it again and again would push out the older daily copies. */
+export const BACKUP_GAP_MS = 60_000;
+/** Where the page's backup line points for restoring one (docs/RELAY.md, "Backups"). */
+const RESTORE_DOCS = docUrl("docs/RELAY.md#backups");
 /** How often the page reads /api/state (admin.js's REFRESH_MS). */
 export const REFRESH_HINT_MS = 5000;
 /** The admin page's default port; RELAY_ADMIN_PORT=0 turns it off. */
@@ -111,6 +116,11 @@ export interface AdminOptions {
   recentLog: () => string[];
   /** How backups stand (BackupStatus.view); without it the page shows none. */
   backup?: () => BackupView;
+  /**
+   * Makes one backup now (the `backup` action): the new file's name (no folder) and how many are
+   * kept. Throws when it fails, after logging why. Without it, the action answers 404.
+   */
+  runBackup?: () => { file: string; kept: number };
   /** The admin password (RELAY_ADMIN_PASSWORD). */
   password: string;
   /**
@@ -175,30 +185,48 @@ export function isLoopbackUrl(url: string | undefined): boolean {
   return host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
 }
 
+/** A Slack ID as it appears in a Slack link's path. */
+const ID_IN_LINK = /^[UWCGD][A-Z0-9]{6,}$/;
+
 /**
  * A Slack ID as typed or pasted: trimmed and upper-cased, from a mention (`<@U0123ABCD>`,
- * `<#C0123ABCD|general>`), a Slack link ending in the ID, or a message link
- * (`…/archives/C0123ABCD/p1712…`, its channel). "all" in any case is "all". A name
- * (`general`, `#General`: letters with no digit, some lower case) comes back as typed, so the
+ * `<#C0123ABCD|general>`), any Slack link with an ID in its path (`…/archives/C0123ABCD/p…`,
+ * `…/team/U0123ABCD`, `…/client/T…/C0123ABCD/thread/…`: the first ID-shaped part) or with a leading
+ * # or @. "all" in any case is "all". A name (see looksLikeName) comes back as typed, so the
  * caller's ID check refuses it rather than upper-casing it into something that looks like an ID.
  * Anything else comes back trimmed and upper-cased, for the caller's own check.
+ *
+ * The admin page has the same function (admin.js); test/admin-page.test.ts runs both over one table.
  */
 export function normalizeSlackId(raw: string): string {
-  const v = raw.trim();
+  const v = String(raw ?? "").trim();
   if (/^all$/i.test(v)) return "all";
   const mention = /^<[@#]([A-Za-z0-9]+)(?:\|[^>]*)?>$/.exec(v);
   if (mention) return mention[1]!.toUpperCase();
-  const message = /^https?:\/\/[^\s]*\/archives\/([A-Za-z0-9]+)\/p\d+\/?(?:[?#].*)?$/i.exec(v);
-  if (message) return message[1]!.toUpperCase();
-  const link = /^https?:\/\/[^\s]*\/([A-Za-z0-9]+)\/?(?:[?#].*)?$/i.exec(v);
-  if (link) return link[1]!.toUpperCase();
+  if (/^https?:\/\//i.test(v)) return v.split(/[/?#]/).find((part) => ID_IN_LINK.test(part)) ?? v;
   if (looksLikeName(v)) return v;
-  return v.toUpperCase();
+  return v.replace(/^[#@]/, "").toUpperCase();
 }
 
-/** A channel or user name rather than an ID: letters (and . _ -) only, no digit, with some lower case. */
-function looksLikeName(v: string): boolean {
-  return /^[#@]?[A-Za-z][A-Za-z._-]*$/.test(v) && /[a-z]/.test(v);
+/**
+ * A channel or user name rather than an ID: letters (and . _ -) with no digit, either after # or @
+ * (`#General`) or with some lower case (`general`). Real IDs are typed or pasted in capitals.
+ */
+export function looksLikeName(v: string): boolean {
+  if (!/^[#@]?[A-Za-z][A-Za-z._-]*$/.test(v)) return false;
+  return /^[#@]/.test(v) || /[a-z]/.test(v);
+}
+
+/**
+ * A path as the admin page shows it: `~` for the home folder (`home`) when it's under it, so a
+ * screenshot doesn't carry the account's name. Any other path is shown as it is.
+ */
+export function homePath(p: string, home: string): string {
+  const base = home.replace(/[\\/]+$/, "");
+  if (!base) return p;
+  if (p === base) return "~";
+  for (const sep of ["/", "\\"]) if (p.startsWith(base + sep)) return `~${sep}${p.slice(base.length + 1)}`;
+  return p;
 }
 
 /**
@@ -234,6 +262,8 @@ interface Gate {
   all: Tries;
   /** Wrong Host headers already logged (sanitized), at most MAX_BAD_HOSTS. */
   badHosts: Set<string>;
+  /** When "Back up now" last ran (see BACKUP_GAP_MS); 0 for never. */
+  lastBackupAt: number;
 }
 
 const noTries = (): Tries => ({ wrong: 0, locks: 0, lockedUntil: 0, lastAt: 0 });
@@ -305,7 +335,7 @@ function sourceOf(req: IncomingMessage, direct: boolean): string {
 /** The admin page's http server (not listening yet). */
 export function adminServer(o: AdminOptions): Server {
   if (!o.password) throw new Error("the admin page needs a password (RELAY_ADMIN_PASSWORD)");
-  const gate: Gate = { sessions: new Map(), sources: new Map(), all: noTries(), badHosts: new Set() };
+  const gate: Gate = { sessions: new Map(), sources: new Map(), all: noTries(), badHosts: new Set(), lastBackupAt: 0 };
   const server: Server = createServer((req, res) => {
     handle(o, gate, server, req, res).catch((err) => {
       // The details go to the relay's log, not to the browser.
@@ -398,11 +428,13 @@ function hostCheck(
     gate.badHosts.add(key);
     log(securityLine("admin_wrong_host", { host: safe ?? "invalid" }));
   }
-  const answers = [...local, ...proxied.map((h) => `https://${h}`)];
+  // The host names it does answer to aren't listed: a DNS-rebinding page can read this answer, and
+  // they can name the admin's machines. The relay's log has them ("admin page on …" at start).
   const text = [
-    `This admin page answers only at ${answers.join(", ")}.`,
-    `This request was for ${safe ? `"${safe}"` : "an invalid host"}.`,
-    "To open the page at another address, add that host name (with its port, unless it's 443) to RELAY_ADMIN_HOSTS in the relay's .env, then restart the relay.",
+    `This admin page doesn't answer at ${safe ? `"${safe}"` : "an invalid host"}.`,
+    "It answers at 127.0.0.1 or localhost on its own port, and at the host names listed in RELAY_ADMIN_HOSTS in the relay's .env.",
+    "To open it at this address, add the host name (with its port, unless it's 443) to RELAY_ADMIN_HOSTS, then restart the relay.",
+    `The relay's log lists the addresses it answers at (the "admin page on" line at start), and logs this refused host.`,
     "",
   ].join("\n");
   req.resume();
@@ -524,16 +556,19 @@ async function api(c: Ctx): Promise<void> {
   const body = await readJson(req);
   if (body.problem === "too big") return json(res, 413, { error: "request too big" }, true);
   if (!body.value) return json(res, 400, { error: "bad request body" });
-  const [code, answer] = await action({ o: c.o, body: body.value });
+  const [code, answer] = await action({ o: c.o, body: body.value, now: c.now, gate: c.gate, log: c.log });
   return json(res, code, answer);
 }
 
 // ---- Actions ------------------------------------------------------------------------------------
 
-/** What an action gets: the server's options and the request's JSON body (an object). */
+/** What an action gets: the server's options, the request's JSON body (an object), the clock, the server's own state and its log. */
 interface ActionInput {
   o: AdminOptions;
   body: Record<string, unknown>;
+  now: number;
+  gate: Gate;
+  log: (line: string) => void;
 }
 
 /**
@@ -546,6 +581,7 @@ export interface AdminAnswers {
   pause: { ok: true; replaced: boolean };
   resume: { ok: true; stillPausedEverywhere?: boolean };
   drop: { ok: true; told: boolean };
+  backup: { ok: true; file: string; kept: number };
 }
 
 /** An action's answer: the HTTP status and the JSON body (its AdminAnswers entry, or { error: "…" } when refused). */
@@ -565,6 +601,13 @@ const field = (body: Record<string, unknown>, key: string): string => (typeof bo
  * The rules for any change to the page (static files only through ASSETS, no inline script or
  * style, every change an ACTIONS entry and no GET that changes anything, text only through
  * textContent) are in this file's header comment.
+ *
+ * Settings stay read-only here. An action may only do the kind of thing these already do: who's
+ * allowed, pauses, waiting requests, a backup. These never become page actions: the tokens, the
+ * admin password, RELAY_ADMIN_HOSTS and the ports, RELAY_DB, RELAY_BACKUP_DIR, and what goes into
+ * the invite's install line (RELAY_PUBLIC_URL, RELAY_SCRIPT_BASE, RELAY_SKILLS). A stolen session
+ * could use any of them to widen who reaches the relay or to ship code to teammates. They're
+ * changed in the relay's .env, with a restart. See docs/RELAY.md, "Admin page".
  */
 const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionResult<AdminAnswers[K]>> | ActionResult<AdminAnswers[K]> } = {
   /**
@@ -611,6 +654,27 @@ const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionRe
     if (!USER.test(owner) || !id) return [400, { error: "bad request" }];
     const { dropped, told } = await o.relay.dropHeld(owner, id, ADMIN_ACTOR);
     return dropped ? [200, { ok: true, told }] : [404, { error: "it isn't waiting any more" }];
+  },
+  /**
+   * Backs relay.db up now (as `pnpm relay backup` does). Answers the new file's name (never its
+   * folder, which would put the host's home folder in the audit log) and how many are kept. At
+   * most one per BACKUP_GAP_MS; 404 when this relay doesn't make backups for the page.
+   */
+  backup: ({ o, now, gate, log }) => {
+    if (!o.runBackup) return [404, { error: "this relay doesn't make backups from the page" }];
+    const wait = gate.lastBackupAt + BACKUP_GAP_MS - now;
+    if (gate.lastBackupAt && wait > 0) return [429, { error: `a backup was made less than a minute ago; try again in ${Math.ceil(wait / 1000)} s` }];
+    gate.lastBackupAt = now;
+    let made: { file: string; kept: number };
+    try {
+      made = o.runBackup();
+    } catch (err) {
+      log(`admin page: the backup failed: ${(err as Error)?.message ?? String(err)}`);
+      return [500, { error: "the backup failed; the Backups line and the relay log say why" }];
+    }
+    const file = path.basename(made.file);
+    o.db.audit("backup", file, ADMIN_ACTOR);
+    return [200, { ok: true, file, kept: made.kept }];
   },
 };
 
@@ -684,20 +748,34 @@ export interface AdminState {
   pauses: ReturnType<RelayDb["pauses"]>;
   /** Slack calls a minute by method, recent 429s, paused clients, top callers, merged status edits. */
   quota: QuotaView;
-  /** The latest admin changes, newest first (AUDIT_ROWS of them). */
+  /** The latest admin changes, newest first (AUDIT_ROWS of them). Notes are masked (see masked). */
   audit: ReturnType<RelayDb["auditLog"]>;
-  /** The latest request outcomes, security lines and Slack 429s, newest first (EVENT_ROWS of them). No text. */
+  /** The latest request outcomes, security lines and Slack 429s, newest first (EVENT_ROWS of them). No text; notes masked. */
   events: ReturnType<RelayDb["events"]>;
   /** How backups stand, or null when the relay didn't say. */
   backup: BackupView | null;
+  /** "Back up now" works on this relay (see the backup action). */
+  canBackUp: boolean;
+  /** Where the docs say how to restore a backup. */
+  restoreDocsUrl: string;
   /** The relay's settings; secrets only as "set" or "missing". */
   settings: Array<{ key: string; value: string }>;
   /** RELAY_PUBLIC_URL points at this machine, so invites work only for a worker on it. */
   invitesLocalOnly: boolean;
   /** Numbers the page's copy needs (timeouts, lock lengths, refresh interval). */
   limits: AdminLimits;
-  /** The relay's latest log lines, oldest first (LOG_LINES of them). */
+  /** The relay's latest log lines, oldest first (LOG_LINES of them), masked (see masked). The log file itself keeps them whole. */
   log: string[];
+}
+
+/**
+ * Text as the page shows it from the log, the audit log and the events: no network addresses
+ * (a security line's ip=/previous_ip=/from= fields go, any other address becomes [address]), and
+ * personal details masked as in Slack text (redact.ts). The page is for one admin, but it ends up
+ * in screenshots; the relay's log file keeps everything, for working out a lockout.
+ */
+export function masked(text: string): string {
+  return maskAddresses(redactText(stripAddressFields(text)));
 }
 
 /** Everything the page shows, in one read. Message text is never part of it: the relay doesn't keep any. */
@@ -707,7 +785,7 @@ export async function state(o: AdminOptions): Promise<AdminState> {
   const roster = o.db.roster();
   const runs = o.db.runs();
   const quota = o.relay.quotaView();
-  const audit = o.db.auditLog(AUDIT_ROWS);
+  const audit = o.db.auditLog(AUDIT_ROWS).map((a) => ({ ...a, detail: a.detail === null ? null : masked(a.detail) }));
   const invites = o.db.pendingInvites();
   const conns = new Map(view.connected.map((c) => [c.owner, c]));
   const allowed = new Set(roster.map((r) => r.user));
@@ -767,12 +845,14 @@ export async function state(o: AdminOptions): Promise<AdminState> {
     pauses: o.db.pauses(),
     quota,
     audit,
-    events: o.db.events(EVENT_ROWS),
+    events: o.db.events(EVENT_ROWS).map((e) => ({ ...e, detail: e.detail === null ? null : masked(e.detail) })),
     backup: o.backup?.() ?? null,
+    canBackUp: Boolean(o.runBackup),
+    restoreDocsUrl: RESTORE_DOCS,
     settings: o.settings,
     invitesLocalOnly: o.invitesLocalOnly ?? false,
     limits: { queueTtlMs: QUEUE_TTL_MS, ownerWindowMs: OWNER_WINDOW_MS, lockMs: LOCK_MS, maxLockMs: MAX_LOCK_MS, refreshHintMs: REFRESH_HINT_MS },
-    log: o.recentLog().slice(-LOG_LINES),
+    log: o.recentLog().slice(-LOG_LINES).map(masked),
   };
 }
 

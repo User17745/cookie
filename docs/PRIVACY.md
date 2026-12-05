@@ -46,7 +46,7 @@ their messages go to someone's agent; tell your team before you add the bot to s
 | `posts` | Which person's worker posted which message (channel, ts) | Not cleaned up |
 | `dms` | Each DM channel with the bot, and whose it is | Not cleaned up |
 | `workers` | Each person's connection: online, since, last seen, worker version, protocol, why it closed | Overwritten on each connect |
-| `audit` | Admin changes: allow, revoke, invite, pair, unpair, replaced connections, pause, resume, drop (a waiting request's ID); who, when, a short note. A pair's or replacement's note holds the worker machine's IP address | Not cleaned up |
+| `audit` | Admin changes: allow, revoke, invite, pair, unpair, replaced connections, pause, resume, drop (a waiting request's ID), backup (the file's name); who, when, a short note. A pair's or replacement's note holds the worker machine's IP address (the admin page shows it as `[address]`) | Not cleaned up |
 | `pauses` | Channels where new requests are held back, the admin's reason | Until `relay resume` |
 | `runs` | Each worker's requests as it reports them: request ID, state, Slack channel and permalink, status-line ts, times, turn count. No text | Replaced on each report; a finished request is reported for a day; deleted on revoke or `unpair`, and when not reported again for a day (unless its worker is connected) |
 | `events` | Request outcomes (delivered, queued, paused, dropped …), security lines and Slack 429s: member ID, channel ID, request ID, outcome or a short key=value note, when. No message text, and no IP addresses: a security line's `ip=`, `previous_ip=` and `from=` stay in the log only. An admin page sign-in keeps the host name used (successful sign-ins only; wrong passwords are only logged) | The newest 1000 rows |
@@ -87,8 +87,9 @@ shared with another organisation".
 
 **Logs** (`~/Library/Logs/cookiebot-relay.log`): Slack member IDs, request and event IDs, error
 codes, worker machines' IP addresses on pairing and connection security lines, and for admin page
-sign-ins the address they came from and the host name used (also shown in the admin page's
-Activity). No message text.
+sign-ins the address they came from and the host name used. No message text. The admin page shows
+the latest 200 lines, with addresses and personal details masked: a security line's `ip=`,
+`previous_ip=` and `from=` dropped, any other address shown as `[address]`. The log file keeps them.
 
 ## On each worker's machine
 

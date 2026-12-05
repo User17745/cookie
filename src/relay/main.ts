@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import os from "node:os";
 import { createInterface } from "node:readline/promises";
 import { createServer } from "node:http";
 import path from "node:path";
@@ -10,8 +11,8 @@ import { DEFAULT_SCRIPT_BASE, FOLLOW_UP_ACTIONS, PING_MS, Relay, SECRET_ACTION, 
 import { WIDGET_ACTION_ID, WIDGET_VIEW } from "../slack/widgets.ts";
 import { logRateLimits } from "../slack/transport.ts";
 import { expandHome, loadSettings } from "../config.ts";
-import { brand, relayHome } from "../brand.ts";
-import { adminPasswordProblem, adminPortFrom, adminServer, isLoopbackUrl, normalizeSlackId, parseAdminHosts, relayCli } from "./admin.ts";
+import { DEFAULT_EMOJI, brand, docUrl, relayHome } from "../brand.ts";
+import { adminPasswordProblem, adminPortFrom, adminServer, homePath, isLoopbackUrl, normalizeSlackId, parseAdminHosts, relayCli } from "./admin.ts";
 import { splitCalls } from "./quota.ts";
 import { BackupStatus, backupNow, backupSettings, listBackups, scheduleBackups } from "./backup.ts";
 import { SlackConnections } from "./connections.ts";
@@ -132,11 +133,11 @@ async function start(): Promise<void> {
     allowExternal: allowExternal(),
     adminId,
     quietMs: Number(env.BURST_QUIET_MS) || 15_000,
-    guideUrl: env.RELAY_GUIDE_URL?.trim() || "https://github.com/User17745/cookie/blob/main/docs/INSTALL.md",
+    guideUrl: env.RELAY_GUIDE_URL?.trim() || docUrl("docs/INSTALL.md"),
     invite,
     displayName: env.BOT_DISPLAY_NAME?.trim() || brand.name,
     iconUrl: env.BOT_ICON_URL?.trim() || undefined,
-    signatureEmoji: env.BOT_EMOJI?.trim().replace(/^:|:$/g, "") || "cookie",
+    signatureEmoji: env.BOT_EMOJI?.trim().replace(/^:|:$/g, "") || DEFAULT_EMOJI,
     slack: {
       call: splitCalls(clients),
       upload: async ({ thread_ts, ...rest }) => {
@@ -260,6 +261,19 @@ async function start(): Promise<void> {
           log,
           recentLog: () => recentLog,
           backup: () => backupStatus.view(),
+          // "Back up now" on the page: like `pnpm relay backup`, and it clears a failure it fixes.
+          runBackup: () => {
+            try {
+              const { file, removed } = backupNow({ db, dir: backups.dir, keep: backups.keep, now: Date.now() });
+              backupStatus.succeeded();
+              log(`backed up the database to ${file} from the admin page${removed.length ? ` (removed ${removed.length} older)` : ""}`);
+              return { file: path.basename(file), kept: listBackups(backups.dir).length };
+            } catch (err) {
+              backupStatus.failed(Date.now(), err);
+              log(`couldn't back up the database to ${backups.dir} from the admin page`, err);
+              throw err;
+            }
+          },
           settings: settings(port, adminPort, adminId),
           invitesLocalOnly: isLoopbackUrl(invite.relayUrl),
         })
@@ -293,7 +307,7 @@ async function start(): Promise<void> {
   process.on("SIGTERM", () => void stop("SIGTERM"));
 }
 
-/** The settings the admin page shows. Tokens show only whether they're set. */
+/** The settings the admin page shows. Tokens show only whether they're set; paths in the home folder start with ~. */
 function settings(port: number, adminPort: number, adminId: string): Array<{ key: string; value: string }> {
   const set = (k: string) => (env[k]?.trim() ? "set" : "missing");
   const opt = (k: string, fallback: string) => env[k]?.trim() || `${fallback} (default)`;
@@ -306,16 +320,16 @@ function settings(port: number, adminPort: number, adminId: string): Array<{ key
     { key: "RELAY_PUBLIC_URL", value: env.RELAY_PUBLIC_URL?.trim() || "missing" },
     { key: "RELAY_PORT", value: String(port) },
     { key: "RELAY_ADMIN_PORT", value: String(adminPort) },
-    { key: "RELAY_DB", value: dbPath },
+    { key: "RELAY_DB", value: homePath(dbPath, os.homedir()) },
     { key: "RELAY_GUIDE_URL", value: opt("RELAY_GUIDE_URL", "the install guide on GitHub") },
     { key: "BOT_HANDLE", value: env.BOT_HANDLE?.trim() || "" },
     { key: "BOT_DISPLAY_NAME", value: opt("BOT_DISPLAY_NAME", brand.name) },
     { key: "BOT_ICON_URL", value: opt("BOT_ICON_URL", "none") },
-    { key: "BOT_EMOJI", value: opt("BOT_EMOJI", "cookie") },
+    { key: "BOT_EMOJI", value: opt("BOT_EMOJI", DEFAULT_EMOJI) },
     { key: "BURST_QUIET_MS", value: opt("BURST_QUIET_MS", "15000") },
     { key: "RELAY_ALLOW_EXTERNAL", value: allowExternal() ? "on" : "off (default)" },
     { key: "RELAY_BACKUP", value: backups.daily ? "daily" : "off" },
-    { key: "RELAY_BACKUP_DIR", value: backups.dir },
+    { key: "RELAY_BACKUP_DIR", value: homePath(backups.dir, os.homedir()) },
     { key: "RELAY_BACKUP_KEEP", value: String(backups.keep) },
     { key: "Follow-up ask, private-value form, buttons", value: "on (set in relay.ts)" },
   ];

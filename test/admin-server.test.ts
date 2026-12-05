@@ -10,7 +10,9 @@ import {
   ADMIN_ACTOR,
   ADMIN_HEADER,
   type AdminAnswers,
+  type AdminOptions,
   adminServer,
+  BACKUP_GAP_MS,
   GLOBAL_MAX_TRIES,
   LOCK_MS,
   MAX_LOCK_MS,
@@ -41,6 +43,11 @@ describe("admin server", () => {
   let fake: FakeRelay;
   /** Keeps connections open between requests, so the long loops below stay quick. */
   let agent: Agent;
+  /** The server's options (a test can take runBackup away), and the backups "Back up now" made. */
+  let opts: AdminOptions;
+  let backupsMade: number;
+  /** What a backup does: by default it works, in a folder under a made-up home. */
+  let backupRun: () => { file: string; kept: number };
 
   /**
    * A request with any method, path, headers and body (fetch can't set Host). The Host header is
@@ -75,7 +82,9 @@ describe("admin server", () => {
     log = [];
     fake = fakeRelay(db, ADMIN);
     agent = new Agent({ keepAlive: true });
-    server = adminServer({
+    backupsMade = 0;
+    backupRun = () => ({ file: `/home/someone/backups/relay-${backupsMade}.db`, kept: 3 });
+    opts = {
       relay: fake.relay,
       db,
       password: PASSWORD,
@@ -85,7 +94,13 @@ describe("admin server", () => {
       recentLog: () => [],
       settings: [],
       now: () => now,
-    });
+      runBackup: () => {
+        const made = backupRun();
+        backupsMade++;
+        return made;
+      },
+    };
+    server = adminServer(opts);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     port = (server.address() as AddressInfo).port;
     const set = String((await signIn(PASSWORD)).headers["set-cookie"] ?? "");
@@ -240,8 +255,16 @@ describe("admin server", () => {
         body: { owner: PERSON, id: "q-1" },
         audit: "drop",
       },
+      backup: { body: {}, audit: "backup" },
     };
-    const snapshot = () => ({ roster: db.roster(), pauses: db.pauses(), audit: db.auditLog(1000), invites: db.pendingInvites(), held: [...fake.view.held] });
+    const snapshot = () => ({
+      roster: db.roster(),
+      pauses: db.pauses(),
+      audit: db.auditLog(1000),
+      invites: db.pendingInvites(),
+      held: [...fake.view.held],
+      backups: backupsMade,
+    });
 
     it("has a valid request for every action", () => {
       expect(Object.keys(valid).sort()).toEqual([...ACTION_NAMES].sort());
@@ -355,6 +378,49 @@ describe("admin server", () => {
       const again = await change("revoke", JSON.stringify({ user: PERSON }));
       expect(again.status).toBe(404);
       expect(JSON.parse(again.text)).toEqual({ error: "they aren't on the list, paired or invited" });
+    });
+  });
+
+  describe("back up now", () => {
+    it("makes one backup, audits its file name (never the folder), and answers how many are kept", async () => {
+      const r = await change("backup", "{}");
+      expect(r.status).toBe(200);
+      expect(JSON.parse(r.text)).toEqual({ ok: true, file: "relay-0.db", kept: 3 });
+      expect(db.auditLog(1)[0]).toMatchObject({ action: "backup", target: "relay-0.db", actor: ADMIN_ACTOR });
+      expect(JSON.stringify(db.auditLog(10))).not.toContain("/home/");
+      expect(log.some((l) => l.includes("/home/"))).toBe(false);
+    });
+
+    it("makes at most one a minute: each one prunes the oldest, so repeated presses would push out the daily copies", async () => {
+      expect((await change("backup", "{}")).status).toBe(200);
+      now += BACKUP_GAP_MS - 1000;
+      const again = await change("backup", "{}");
+      expect(again.status).toBe(429);
+      expect(JSON.parse(again.text).error).toBe("a backup was made less than a minute ago; try again in 1 s");
+      expect(backupsMade).toBe(1);
+      now += 1000;
+      expect((await change("backup", "{}")).status).toBe(200);
+      expect(backupsMade).toBe(2);
+    });
+
+    it("a failed backup says so without the folder or the error, which go to the relay's log; a retry waits the minute too", async () => {
+      backupRun = () => {
+        throw new Error("EACCES: permission denied, mkdir '/home/someone/backups'");
+      };
+      const r = await change("backup", "{}");
+      expect(r.status).toBe(500);
+      expect(JSON.parse(r.text)).toEqual({ error: "the backup failed; the Backups line and the relay log say why" });
+      expect(log).toContain("admin page: the backup failed: EACCES: permission denied, mkdir '/home/someone/backups'");
+      expect(db.auditLog(10).some((a) => a.action === "backup")).toBe(false);
+      expect((await change("backup", "{}")).status).toBe(429);
+    });
+
+    it("a relay that doesn't make backups for the page answers 404, and the state says the button isn't there", async () => {
+      delete opts.runBackup;
+      const r = await change("backup", "{}");
+      expect(r.status).toBe(404);
+      expect(JSON.parse(r.text).error).toBe("this relay doesn't make backups from the page");
+      expect(JSON.parse((await send("GET", "/api/state", { cookie })).text).canBackUp).toBe(false);
     });
   });
 

@@ -589,7 +589,7 @@ or run is touched, so it's safe to use while sorting out a noisy channel.
 
 ## Admin page
 
-The relay serves a page for all of the above, with allow, revoke, pause, resume and drop.
+The relay serves a page for all of the above, with allow, revoke, pause, resume, drop and back up now.
 
 **Quick start**, on the relay's machine:
 
@@ -613,7 +613,10 @@ tailscale serve --bg --https=8446 http://127.0.0.1:8788    # tailnet only, not p
 
 The name must match the browser's `Host` exactly: with its port, except on 443, where it's listed
 bare (`RELAY_ADMIN_HOSTS=machine.tailnet.ts.net` for `tailscale serve --bg --https=443 …`). A
-wrong host gets a plain-text 421 saying which addresses the page answers to. Or, on a server, use
+wrong host gets a plain-text 421 saying how to add it to `RELAY_ADMIN_HOSTS`. It doesn't list the
+host names the page answers to, since a DNS-rebinding page could read them. The relay's log has
+them (`admin page on http://127.0.0.1:8788 and https://…` at start), and it logs the refused host
+(`admin_wrong_host`). Or, on a server, use
 an SSH tunnel with the same port on both ends (`ssh -L 8788:127.0.0.1:8788 <server>`), then open
 `http://127.0.0.1:8788`: the page answers only to its own port. Never list the tunnel's public host
 name in `RELAY_ADMIN_HOSTS`; that would put the page on the internet.
@@ -673,7 +676,9 @@ seconds after the last read finished), and at once when the tab is shown again. 
   worker is connected.
 - **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told, and
   the drop is audited).
-- **Pauses**, with pause and resume (see `pause` above).
+- **Pauses**, with pause and resume (see `pause` above). The sender of a refused request is told it
+  wasn't passed on and to try again later. Their notice includes the pause's reason, with personal
+  details masked as in anything else the relay posts.
 - **Slack quota:** calls in the last minute per method, with a bar against Slack's documented
   limit for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar),
   the latest 429s (method, client, wait), whether the reads or posts client is paused and for how
@@ -681,8 +686,25 @@ seconds after the last read finished), and at once when the tab is shown again. 
   refused in the last hour; see "Per-owner budget" under "Rate limits"), and how many
   status-line edits were merged (Slack calls saved), sent after waiting, or are waiting now. It's in
   memory: a restart starts it again.
-- **Settings** from `.env` (tokens and the password only as set or missing).
+- **Settings** from `.env` (tokens and the password only as set or missing; paths in the home
+  folder start with `~`), and the backup line: how backups stand, the next step when there's one,
+  and **Back up now**, which does what `pnpm relay backup` does. It makes at most one backup a
+  minute, since each one pushes the oldest out past `RELAY_BACKUP_KEEP`. It's audited as `backup`
+  with the file's name. A failed backup also offers it on its Needs-attention item.
 - **Activity:** the audit log (the latest 100 changes) and the relay's latest 200 log lines.
+
+The log lines, audit notes and event details the page is sent have no network addresses. A security
+line's `ip=`, `previous_ip=` and `from=` fields are dropped, any other IPv4 or IPv6 address becomes
+`[address]`, and personal details are masked as in Slack text, so a screenshot of the page is safe
+to share. The log file itself keeps everything, for working out a lockout.
+
+**Settings stay read-only on the page.** A page action may only do what allow, revoke, pause,
+resume, drop and backup already do. These keys never become page actions: the Slack tokens, the
+admin password, `RELAY_ADMIN_HOSTS` and the ports, `RELAY_DB`, `RELAY_BACKUP_DIR`, and what goes
+into the invite's install line (`RELAY_PUBLIC_URL`, `RELAY_SCRIPT_BASE`, `RELAY_SKILLS`). A stolen
+session could use any of them to widen who reaches the relay, or to ship code to teammates through
+the install line. Change them in `.env` and restart. The rule is also in the comment above
+`ACTIONS` in `src/relay/admin.ts`.
 
 The state the page reads (`GET /api/state`) also carries open invites (who for, when each expires,
 who issued it; never the token), each worker's recent disconnections, the latest request outcomes
@@ -755,8 +777,9 @@ test's table (`test/admin-server.test.ts`, "every action"). Section ids are a co
 `relay.db` is the only record of who's allowed, each worker's key hash, the audit log and which
 worker posted which message. Losing it sends every teammate back to pairing. So the relay backs it
 up itself, once a day: at start and every hour it checks, and copies the database when the newest
-backup is a day old (a relay that restarts often still makes one a day). `pnpm relay backup` makes
-one now; it's safe while the relay runs.
+backup is a day old (a relay that restarts often still makes one a day). `pnpm relay backup`, or
+**Back up now** on the admin page (at most once a minute), makes one now. Either is safe while the
+relay runs.
 
 - **Where:** `~/.cookiebot-relay/backups` (`RELAY_BACKUP_DIR`), as `relay-2026-12-04T09-30-00Z.db`
   (UTC). The folder is owner-only, and so is each file. Only the newest 14 are kept
