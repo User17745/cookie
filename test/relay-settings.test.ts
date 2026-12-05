@@ -173,7 +173,27 @@ describe("Slack socket events", () => {
     expect(rows).toEqual(["slack_disconnected", "slack_reconnected"]);
   });
 
-  it("a flapping socket records at most one row a minute, and the rows still alternate", () => {
+  it("a quick drop and return (Slack's routine refresh) records both, so no drop is left open", () => {
+    const { rows, changed, tick } = recorder();
+    changed(true);
+    tick(1000);
+    changed(false);
+    tick(2000);
+    changed(true);
+    expect(rows).toEqual(["slack_disconnected", "slack_reconnected"]);
+    // Another quick one inside the minute isn't recorded, drop or return.
+    tick(10_000);
+    changed(false);
+    tick(2000);
+    changed(true);
+    expect(rows).toEqual(["slack_disconnected", "slack_reconnected"]);
+    // A minute after the last recorded drop, the next one is.
+    tick(60_000);
+    changed(false);
+    expect(rows).toEqual(["slack_disconnected", "slack_reconnected", "slack_disconnected"]);
+  });
+
+  it("a flapping socket records at most one drop (and its return) a minute", () => {
     const { rows, changed, tick } = recorder();
     changed(true);
     tick(120_000);
@@ -183,11 +203,13 @@ describe("Slack socket events", () => {
       changed(true);
       tick(1000);
     }
-    // 40 seconds of flapping: one row.
-    expect(rows).toEqual(["slack_disconnected"]);
-    tick(60_000);
-    changed(false); // still matches the last row: nothing new
-    changed(true);
+    // 40 seconds of flapping: one drop and its return.
     expect(rows).toEqual(["slack_disconnected", "slack_reconnected"]);
+    // A drop that lasts, a minute on, is recorded, and its return.
+    tick(60_000);
+    changed(false);
+    tick(3600_000);
+    changed(true);
+    expect(rows).toEqual(["slack_disconnected", "slack_reconnected", "slack_disconnected", "slack_reconnected"]);
   });
 });

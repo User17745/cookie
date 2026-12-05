@@ -408,8 +408,8 @@ interface Ctx {
   direct: boolean;
   /** "; Secure" through the HTTPS proxy, so the cookie is never sent over plain http. */
   secure: string;
-  /** The session cookie's name here (see cookieName). */
-  cookie: string;
+  /** The session cookie's name here (see sessionName). */
+  sessionName: string;
   /** A JSON request with the x-relay-admin header, from this page's own origin. */
   fromPage: boolean;
   session: string | null;
@@ -429,7 +429,7 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
   );
   const now = (o.now ?? Date.now)();
   const origin = req.headers.origin;
-  const cookie = cookieName((server.address() as AddressInfo).port, checked.viaProxy);
+  const name = sessionName((server.address() as AddressInfo).port, checked.viaProxy);
   const origins = [...checked.local.map((h) => `http://${h}`), ...(o.hosts ?? []).map((h) => `https://${h}`)];
   const c: Ctx = {
     o,
@@ -442,9 +442,9 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
     host: checked.host,
     direct: isDirect(req, !checked.viaProxy),
     secure: checked.viaProxy ? "; Secure" : "",
-    cookie,
+    sessionName: name,
     fromPage: req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || origins.includes(origin)),
-    session: sessionOf(req, gate, now, cookie),
+    session: sessionOf(req, gate, now, name),
   };
   if (req.method === "POST" && c.url.pathname === "/login") return login(c);
   if (req.method === "POST" && c.url.pathname === "/logout") return logout(c);
@@ -504,7 +504,7 @@ function samePassword(given: string, real: string): boolean {
  * the same browser. Through the HTTPS proxy it has the __Host- prefix (the browser then insists on
  * Secure, Path=/ and no Domain); plain http on this machine can't use that prefix.
  */
-export function cookieName(port: number, viaProxy: boolean): string {
+export function sessionName(port: number, viaProxy: boolean): string {
   return `${viaProxy ? "__Host-" : ""}${COOKIE}_${port}`;
 }
 
@@ -515,8 +515,8 @@ function liveSessions(gate: Gate, now: number): number {
   return n;
 }
 
-function sessionOf(req: IncomingMessage, gate: Gate, now: number, cookie: string): string | null {
-  const m = new RegExp(`(?:^|;\\s*)${cookie.replace(/[^\w-]/g, "")}=([A-Za-z0-9_-]{20,100})`).exec(req.headers.cookie ?? "");
+function sessionOf(req: IncomingMessage, gate: Gate, now: number, name: string): string | null {
+  const m = new RegExp(`(?:^|;\\s*)${name.replace(/[^\w-]/g, "")}=([A-Za-z0-9_-]{20,100})`).exec(req.headers.cookie ?? "");
   if (!m) return null;
   const until = gate.sessions.get(m[1]!);
   if (!until || until < now) {
@@ -571,7 +571,7 @@ async function login(c: Ctx): Promise<void> {
   const token = randomBytes(32).toString("base64url");
   gate.sessions.set(token, now + SESSION_MS);
   keep(c, securityLine("admin_login", where));
-  res.setHeader("Set-Cookie", `${c.cookie}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${c.secure}`);
+  res.setHeader("Set-Cookie", `${c.sessionName}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${c.secure}`);
   return json(res, 200, { ok: true });
 }
 
@@ -589,7 +589,7 @@ function keep(c: Ctx, line: string): void {
 function logout(c: Ctx): void {
   if (!c.fromPage) return early(c, 403, { error: "sign out from the admin page" });
   if (c.session) c.gate.sessions.delete(c.session);
-  c.res.setHeader("Set-Cookie", `${c.cookie}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${c.secure}`);
+  c.res.setHeader("Set-Cookie", `${c.sessionName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${c.secure}`);
   return json(c.res, 200, { ok: true });
 }
 
@@ -963,12 +963,12 @@ export async function state(o: AdminOptions, extra: { sessions?: number } = {}):
     ...quota.topOwners.map((t) => t.owner),
     ...invites.map((i) => i.user),
     ...audit.flatMap((a) => [a.target, a.actor]).filter((id) => USER.test(id)),
-    ...Object.values(dmUsers),
   ]);
   const names: Record<string, string> = {};
   await Promise.all([...users].map(async (u) => (names[u] = await o.relay.nameOf(u).catch(() => u))));
   // Events can name anyone (a stranger refused in a security line): only names already known, no lookups.
-  for (const e of events) if (e.user && !names[e.user]) names[e.user] = o.relay.cachedName(e.user) ?? e.user;
+  // The same for whose DM a channel is (the owners of runs and held requests are named above).
+  for (const u of [...events.map((e) => e.user), ...Object.values(dmUsers)]) if (u && !names[u]) names[u] = o.relay.cachedName(u) ?? u;
   const leftover = (user: string): RosterRow => ({
     user,
     addedAt: null,

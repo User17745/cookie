@@ -798,7 +798,8 @@ export class Relay {
     }
     if (!had && !conn) return { unpaired: false, told: null };
     this.#onceToday(user, "closed-revoked");
-    return { unpaired: true, told: await this.#dm(user, relayLines.closedUnpaired(this.#o.adminId)) };
+    const text = conn ? relayLines.closedUnpaired(this.#o.adminId) : relayLines.unpairedOffline(this.#o.adminId);
+    return { unpaired: true, told: await this.#dm(user, text) };
   }
 
   /** Worker sockets the WebSocket server still tracks (for tests: closed ones must not stay). */

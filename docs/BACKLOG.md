@@ -136,9 +136,9 @@ changes when every own-PR `/cook` enrols.
 - No automated test covers the clean stop, the security-line, backup, settings-problem and
   relay-start wiring in `main.ts`: they need a live Slack start (the parts it calls, `relaySettings`
   and `socketEvents`, are tested on their own).
-- A Slack socket that drops and comes back within a minute of its last recorded change isn't
-  recorded (`socketEvents` keeps flapping from pushing out request rows); a drop that lasts is
-  recorded at the next change after the minute.
+- A Slack socket drop within a minute of the last recorded drop isn't recorded, nor its return
+  (`socketEvents` keeps flapping from pushing out request rows); a recorded drop always gets its
+  return.
 - An installer dry run with no relay `.env` yet still says the admin password is in that file.
 
 ## Rejected

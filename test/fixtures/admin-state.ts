@@ -244,6 +244,16 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     db.recordEvent({ kind: "request", user: OTHER, channel: DESIGN, requestId: "q-0", detail: "expired" });
     db.recordEvent({ kind: "rate_limit", detail: "client=posts method=chat.postMessage retry_sec=30" });
     db.recordSecurityLine(`security revoked_key_used user=${GONE}`);
+    // What the server side of the revamp adds: an accepted run, the relay's own events, and the
+    // newer audit actions (invites cancelled, other sessions signed out, a timed pause that ran out).
+    db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "q-acc", detail: "accepted run=r-input-1" });
+    db.recordEvent({ kind: "relay", detail: "started version=0.47.0" });
+    db.recordEvent({ kind: "relay", detail: "slack_disconnected" });
+    db.cancelInvites(NEWCOMER, "admin page");
+    db.audit("logout_others", "admin page", "admin page", "1 signed out");
+    db.pause(CHANNEL, "short freeze", ADMIN, clock + MIN);
+    at(now - 13 * MIN);
+    db.expirePauses();
     db.pause("*", "Slack incident", ADMIN);
     fake.view.pairingWaiting = 1;
     fake.quota.paused = [{ client: "posts", until: now + 30_000 }];

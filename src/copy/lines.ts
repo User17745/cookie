@@ -322,6 +322,9 @@ export const relayLines = {
   /** The person was removed from the list while their worker was offline (a revoke from the admin page). */
   removedOffline: (admin: string) =>
     `You were removed from ${brand.name}'s list, so your machine won't get requests from here any more. Ask <@${admin}> if that's a mistake.`,
+  /** The admin unpaired the person's machine while their worker was offline. */
+  unpairedOffline: (admin: string) =>
+    `Your machine's pairing with ${brand.name} was removed, so it won't get requests from here any more. If you didn't expect that, tell <@${admin}>. To pair again, ask them for a new invite.`,
   /** The person's pairing was removed from outside the running relay while connected (4003), or by the admin. */
   closedUnpaired: (admin: string) =>
     `Your ${brand.name} was disconnected: its pairing was removed. If you didn't do that, tell <@${admin}>. To pair again, ask them for a new invite.`,

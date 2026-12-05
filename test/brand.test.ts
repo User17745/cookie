@@ -101,11 +101,7 @@ describe("the product name lives only in brand.ts", () => {
   const NAME = /cookie/i;
   /** Code (not comments) that names the product anyway: by file under src/, the lines, and why. */
   const ALLOWED: Array<{ file: string; line: RegExp; why: string }> = [
-    {
-      file: "relay/admin.ts",
-      line: /\bCOOKIE\b|Set-Cookie|headers\.cookie|\bcookie(?:Name)?\b/,
-      why: "the admin page's HTTP session cookie (its name and where it's read), not the product",
-    },
+    { file: "relay/admin.ts", line: /\bCOOKIE\b|Set-Cookie|headers\.cookie/, why: "the admin page's HTTP session cookie, not the product" },
     {
       file: "agent/result.ts",
       line: /\(\?:reply\|cookie\)-result/,

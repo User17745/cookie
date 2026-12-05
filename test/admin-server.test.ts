@@ -546,14 +546,24 @@ describe("admin server", () => {
 
     it("names DM channels by whose DM it is, and event users from names already known, without asking Slack", async () => {
       db.recordEvent({ kind: "request", user: PERSON, channel: "D0PERSON1", requestId: "q-1", detail: "delivered" });
+      // Someone off the roster asking in their DM: only an event names them.
+      db.recordEvent({ kind: "request", channel: "D0STRANGE", detail: "not_set_up" });
       db.recordSecurityLine("security refused_sender user=U0STRANGE1");
       db.recordSecurityLine("security refused_sender user=U0UNKNOWN1");
-      fake.dms = { D0PERSON1: PERSON };
-      fake.cached = { U0STRANGE1: "Stranger" };
+      fake.dms = { D0PERSON1: PERSON, D0STRANGE: "U0DMONLY1" };
+      fake.cached = { U0STRANGE1: "Stranger", U0DMONLY1: "Dee" };
+      const looked: string[] = [];
+      const nameOf = fake.relay.nameOf.bind(fake.relay);
+      fake.relay.nameOf = async (u: string) => (looked.push(u), nameOf(u));
       const s = await read();
-      expect(s.dmUsers).toEqual({ D0PERSON1: PERSON });
+      expect(s.dmUsers).toEqual({ D0PERSON1: PERSON, D0STRANGE: "U0DMONLY1" });
       expect(s.names.U0STRANGE1).toBe("Stranger");
+      expect(s.names.U0DMONLY1).toBe("Dee");
       expect(s.names.U0UNKNOWN1).toBe("U0UNKNOWN1");
+      // Nobody named only in events (or by an events-only DM) is looked up in Slack.
+      expect(looked).not.toContain("U0STRANGE1");
+      expect(looked).not.toContain("U0UNKNOWN1");
+      expect(looked).not.toContain("U0DMONLY1");
     });
 
     it("passes on the oldest unacknowledged request, the setting warnings and the restart command", async () => {

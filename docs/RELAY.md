@@ -535,7 +535,7 @@ On Windows: `$env:RELAY_ENV_FILE="$env:USERPROFILE\.cookiebot-relay\.env"; & nod
 | `revoke <U…> [--yes]` | Removes someone and their paired machine |
 | `unpair <U…> [--yes]` | Unpairs someone's machine (and cancels their open invites), keeping them on the list; a new invite pairs them again |
 | `uninvite <U…>` | Cancels someone's open invites, keeping them on the list and any machine they paired |
-| `list [--json]` | Who's allowed (and since when), paired (and when) and online, and what's paused |
+| `list [--json]` | Who's allowed, paired and online, and what's paused (`--json` adds when each was added and paired) |
 | `audit [n] [--json]` | The latest n admin changes (default 50, at most 1000), times in UTC |
 | `events [n] [--kind k] [--request <id>] [--json]` | The latest n events (default 50, at most 1000), times in UTC; see "Request outcomes and events" below |
 | `pause <C…\|all> [reason] [--for 30m\|1h\|2d] [--yes]` | Holds back new Slack requests in a channel, or everywhere; with `--for`, until then |
@@ -609,8 +609,9 @@ or run is touched, so it's safe to use while sorting out a noisy channel.
 
 ## Admin page
 
-The relay serves a page for all of the above, with allow, revoke, unpair, cancel invites, pause,
-resume, drop, back up now and sign out other sessions.
+The relay serves a page for all of the above, with allow, revoke, pause, resume, drop and back up
+now. Its server also takes `unpair`, `cancel_invites` and `logout_others` (sign out other
+sessions), whose controls the page doesn't have yet.
 
 **Quick start**, on the relay's machine:
 
@@ -691,14 +692,14 @@ seconds after the last read finished), and at once when the tab is shown again. 
 - **At the top:** the relay's version (and git commit, when its folder is a git clone), protocol and
   uptime; health pills; and a warning when Slack reports more than one connection for the app (see
   "One relay per Slack app" below).
-- **People:** everyone allowed (and when), whether their machine is paired (and when) and connected
-  now, its version and protocol, their live and waiting requests, and when the oldest request sent
-  to their worker and not yet acknowledged was sent. Allow someone (which DMs them an invite, see
-  "With an invite" above), revoke them (which closes their worker at once), unpair their machine or
-  cancel their open invites (see `unpair` and `uninvite` above; the page's `unpair` and
-  `cancel_invites` actions). A revoke DMs anyone who had a machine paired, connected or not, and its
-  answer says whether Slack took the DM (`told`; null when someone only allowed or invited wasn't
-  DMed). The relay's own admin can't be revoked. A worker still connected after a revoke from the command line shows until the relay
+- **People:** everyone allowed, whether their machine is paired and connected now, its version and
+  protocol, their live and waiting requests. Allow someone (which DMs them an invite, see "With an
+  invite" above), or revoke them (which closes their worker at once). A revoke DMs anyone who had a
+  machine paired, connected or not; its answer says whether Slack took the DM (`told`; null when
+  someone only allowed or invited wasn't DMed). The state also carries when each person was added
+  and their machine paired, and when the oldest request sent to their worker and not yet
+  acknowledged was sent; `unpair` and `cancel_invites` do what the commands above do. The relay's
+  own admin can't be revoked. A worker still connected after a revoke from the command line shows until the relay
   closes it (at its next ping, within 30 s). Requests a disconnected worker last reported as live
   are counted apart from live ones, since they may be out of date.
 - **Requests:** what each worker reports (protocol 4, below): state, Slack or Jira, where, when it
@@ -718,11 +719,12 @@ seconds after the last read finished), and at once when the tab is shown again. 
   status-line edits were merged (Slack calls saved), sent after waiting, or are waiting now. It's in
   memory: a restart starts it again.
 - **Settings** from `.env`, read by one parser (`src/relay/settings.ts`) that the relay itself
-  runs with, so each row is the value in effect: where it came from (the `.env` or the default),
-  and, for a value that couldn't be used, what's wrong and what's used instead (it's logged at start
-  too). Tokens and the password show only as set or missing; paths in the home folder, the `.env`
+  runs with, so each row is the value in effect. The state also says where each came from (the
+  `.env` or the default) and, for a value that couldn't be used, what's wrong and what's used
+  instead (it's logged at start too). Tokens and the password show only as set or missing; paths in the home folder, the `.env`
   file's included, start with `~`. A `RELAY_ADMIN_HOSTS` entry that is `RELAY_PUBLIC_URL`'s own host
-  and port is a warning (it would put the page wherever the public address reaches). The page's
+  and port is flagged in the state's `settingsWarnings` and logged at start (it would put the page
+  wherever the public address reaches). The page's
   state also carries the command that restarts the relay so a changed `.env` takes effect: `launchctl kickstart
   -k gui/$(id -u)/com.cookiebot.relay` (macOS), `systemctl --user restart cookiebot-relay.service`
   (Linux), `schtasks /End` then `/Run /TN cookiebot-relay` (Windows) for an installer-made relay,
@@ -781,8 +783,8 @@ every 10 s); the page reads the latest 200.
   this; a missing row says nothing about the worker's version.
 - **The relay itself** (`relay`): `started version=… commit=…` at each start, and
   `slack_disconnected` / `slack_reconnected` when its Slack socket drops and comes back (only real
-  changes, never the first connect, at most one row a minute, so a flapping socket can't push out
-  the request rows).
+  changes, never the first connect; a recorded drop always gets its return, and at most one drop a
+  minute is recorded, so a flapping socket can't push out the request rows).
 
 **Worker disconnections.** For each person, the relay counts their worker's disconnections in the
 last day and keeps the latest 5 with the reason (`worker disconnected for U0123ABCD: <reason>

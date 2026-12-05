@@ -2012,6 +2012,13 @@ describe("relay", () => {
         expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedUnpaired(ADMIN))).toHaveLength(1);
         expect(db.roster().find((r) => r.user === PRIYA)?.closeReason).toBe("unpaired by the admin");
         expect(await relay.unpair(PRIYA, "admin page")).toEqual({ unpaired: false, told: null });
+        // Offline: told the pairing was removed, not that it "was disconnected".
+        const again = await pairPriya(KEY_B);
+        again.client.stop();
+        await waitFor(() => !relay.adminView().connected.length);
+        expect(await relay.unpair(PRIYA, "admin page")).toEqual({ unpaired: true, told: true });
+        expect(dmsTo(PRIYA).at(-1)).toBe(relayLines.unpairedOffline(ADMIN));
+        expect(relayLines.unpairedOffline(ADMIN)).not.toMatch(/disconnected/);
       });
     });
 
