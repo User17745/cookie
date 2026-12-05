@@ -590,7 +590,10 @@ text. `audit --json` gives the rows with ISO times.
 
 **`unpair`** is for a lost or replaced laptop: the machine's key, run reports and open invites go,
 requests waiting for that worker are dropped (their senders aren't told), and a running relay closes its worker within 30 s (the person is DMed that their pairing was
-removed), but the person stays on the list, so `invite` pairs them again. **`uninvite`** takes back
+removed), but the person stays on the list, so `invite` pairs them again. The command works on the
+database only, so it differs from **Unpair** on the admin page in two ways: a person whose worker is
+offline isn't DMed (the page DMs them), and a running relay drops their waiting requests at its next
+check, within 10 s, not at once. `revoke` from the command line is the same. **`uninvite`** takes back
 an invite sent to the wrong place: the person and any machine they paired stay.
 
 **`events`** reads the same `events` table the page shows (see "Request outcomes and events"
@@ -696,8 +699,8 @@ one scroll in four parts, each with a link in the bar at the top: Now, People, H
 
 - **At the top:** the relay's version (and git commit, when its folder is a git clone), protocol and
   uptime, and a pill for each thing that isn't fine (Slack disconnected, a worker offline, requests
-  waiting, pauses …). Fine things get no pill: when nothing needs attention, one line says
-  `All clear · checked 10:05`. With other admin page sessions signed in, it says how many, with
+  waiting, pauses …). Fine things get no pill: when nothing needs attention and no pill is amber or
+  red, one line says `All clear · checked 10:05`. With other admin page sessions signed in, it says how many, with
   **Sign out other sessions** (audited as `logout_others` with the count, never where they were).
 - **Now:**
   - **Needs attention**, most serious first, each with a **Show** link to the row it's about (the
@@ -868,7 +871,7 @@ test's table (`test/admin-server.test.ts`, "every action"). Section ids are a co
 worker posted which message. Losing it sends every teammate back to pairing. So the relay backs it
 up itself, once a day: at start and every hour it checks, and copies the database when the newest
 backup is a day old (a relay that restarts often still makes one a day). `pnpm relay backup`, or
-**Back up now** on the admin page (at most once a minute), makes one now. Either is safe while the
+**Back up now** on the admin page (at most once a minute; a failed one can be retried at once), makes one now. Either is safe while the
 relay runs.
 
 - **Where:** `~/.cookiebot-relay/backups` (`RELAY_BACKUP_DIR`), as `relay-2026-12-04T09-30-00Z.db`

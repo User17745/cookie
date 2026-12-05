@@ -555,6 +555,8 @@ async function admin(cmd: string, args: string[]): Promise<void> {
       if (!db.unpair(user)) return fail(`${user} has no machine paired.`);
       db.audit("unpair", user, "admin");
       console.log(`${user}'s machine is unpaired; they're still on the list. A running relay disconnects their worker within ${PING_MS / 1000} seconds.`);
+      // Only the database changes here: the relay tells them when it closes a connected worker.
+      console.log(`If their worker is offline, they aren't told (Unpair on the admin page DMs them).`);
       console.log(`To pair them again, send a new invite: ${CLI} invite ${user}`);
       return;
     }

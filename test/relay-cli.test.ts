@@ -509,6 +509,8 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     expect(unpaired.code).toBe(0);
     expect(unpaired.stdout).toContain(`${PERSON}'s machine is unpaired; they're still on the list.`);
     expect(unpaired.stdout).toContain(`${cli()} invite ${PERSON}`);
+    // Unlike the page's Unpair, the command can't DM someone whose worker is offline: it says so.
+    expect(unpaired.stdout).toContain("If their worker is offline, they aren't told (Unpair on the admin page DMs them).");
     const again = await relay(["unpair", PERSON]);
     expect(again.code).toBe(1);
     expect(again.stderr).toContain(`${PERSON} has no machine paired.`);

@@ -110,12 +110,32 @@ describe("the admin page in a browser", () => {
     expect(rows("runs-table").length).toBe(states.healthy.runs.length);
     expect(rows("pauses-table").map((r) => r.textContent)).toEqual([expect.stringContaining("release freeze")]);
     expect($("attention").hidden).toBe(true);
-    // Nothing wrong: no pills for what's fine, one line saying so instead.
+    // No pills for what's fine. (Its pause keeps "All clear" away: see the next test.)
     expect($("health").textContent).not.toMatch(/Slack connected|Database OK|paired workers online|backups kept/);
-    expect($("summary").hidden).toBe(false);
-    expect($("summary").textContent).toMatch(/^All clear · checked /);
     expect(document.title).toBe("Relay admin");
     expect($("log").textContent).toContain("request r-run-1");
+  });
+
+  it("says All clear only while no pill is amber or red: not next to a pause or a pairing code waiting", async () => {
+    await open({ ...states.healthy, pauses: [] });
+    expect($("health").querySelector(".pill.warn, .pill.bad")).toBeNull();
+    expect($("summary").hidden).toBe(false);
+    expect($("summary").textContent).toMatch(/^All clear · checked /);
+    // A pause isn't an attention item, but its pill is amber.
+    await open(states.healthy);
+    expect($("attention").hidden).toBe(true);
+    expect($("health").querySelector(".pill.warn")!.textContent).toBe("1 pause");
+    expect($("summary").hidden).toBe(true);
+    expect($("summary").textContent).toBe("");
+    await open({ ...states.healthy, pauses: [], relay: { ...states.healthy.relay, pairingWaiting: 1 } });
+    expect($("health").textContent).toContain("1 machine showing a pairing code");
+    expect($("summary").hidden).toBe(true);
+    // The pause ends: All clear comes back at the next read.
+    await open(states.healthy);
+    expect($("summary").hidden).toBe(true);
+    serving.state = { ...states.healthy, pauses: [] };
+    await nextPoll();
+    await vi.waitFor(() => expect($("summary").hidden).toBe(false));
   });
 
   it("lists what needs attention, each with a Show link to its section or the row itself", async () => {
@@ -535,6 +555,16 @@ describe("the admin page in a browser", () => {
     expect(requests.filter((r) => r.path === "/api/pause")[1]!.body).toEqual({ scope: "all", reason: "" });
   });
 
+  it('a pause for 1 day asks and says "for 1 day", not 24 h', async () => {
+    await open(states.healthy);
+    serving.action = () => json({ ok: true, replaced: false, until: states.healthy.now + 1440 * 60_000 });
+    (document.getElementById("pause-scope") as HTMLInputElement).value = "C0NEW0001";
+    (document.getElementById("pause-for") as HTMLSelectElement).value = "1440";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Paused in C0NEW0001 for 1 day."));
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/^Pause new requests in C0NEW0001 for 1 day\?/));
+  });
+
   it("Pauses: Slack only, when each ends, and a channel's row says the pause everywhere covers it too", async () => {
     await open(states.degraded);
     expect($("pauses-title").textContent).toContain("Slack requests only");
@@ -608,6 +638,15 @@ describe("the admin page in a browser", () => {
     expect($(`person-${PERSON}`).textContent).not.toContain("Machine changed");
   });
 
+  it("Machine changed goes after a week on a page left open, though nothing else in People changed", async () => {
+    await open(states.degraded);
+    expect($(`person-${PERSON}`).textContent).toContain("Machine changed");
+    // The same state a week and a minute later: only the relay's clock moved.
+    serving.state = { ...states.degraded, now: states.degraded.now + 7 * 24 * 3600_000 + 60_000 };
+    await nextPoll();
+    await vi.waitFor(() => expect($(`person-${PERSON}`).textContent).not.toContain("Machine changed"));
+  });
+
   it("Settings: where each value comes from, its problem, warnings and the restart command", async () => {
     await open(states.degraded);
     const settings = rows("settings-table").map((r) => r.textContent!);
@@ -638,10 +677,13 @@ describe("the admin page in a browser", () => {
     expect($("sessions").textContent).toBe("3 sessions signed in");
     serving.action = () => json({ ok: true, signedOut: 2 });
     serving.state = { ...states.healthy, sessions: 1 };
+    $("logout-others").focus();
     $("logout-others").click();
     await vi.waitFor(() => expect($("status").textContent).toBe("Signed out 2 other sessions."));
     expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/logout_others", body: {} });
     await vi.waitFor(() => expect($("logout-others").hidden).toBe(true));
+    // The button it was on is gone: focus goes to Sign out, next to it, not the page itself.
+    await vi.waitFor(() => expect(document.activeElement).toBe($("logout")));
   });
 
   it("a request needing input links straight to its Slack thread", async () => {

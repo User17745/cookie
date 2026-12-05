@@ -143,6 +143,9 @@ describe("time helpers", () => {
     expect(page.span(125 * MIN)).toBe("2 h 5 min");
     expect(page.span(20 * HOUR)).toBe("20 h");
     expect(page.span(72 * HOUR)).toBe("3 days");
+    // Exactly a day (the pause form's "1 day") says so; 25 h stays in hours.
+    expect(page.span(24 * HOUR)).toBe("1 day");
+    expect(page.span(25 * HOUR)).toBe("25 h");
   });
 
   it("plural", () => {

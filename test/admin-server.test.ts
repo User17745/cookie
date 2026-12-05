@@ -629,7 +629,8 @@ describe("admin server", () => {
       expect(backupsMade).toBe(2);
     });
 
-    it("a failed backup says so without the folder or the error, which go to the relay's log; a retry waits the minute too", async () => {
+    it("a failed backup says so without the folder or the error, which go to the relay's log; a retry can go at once", async () => {
+      const works = backupRun;
       backupRun = () => {
         throw new Error("EACCES: permission denied, mkdir '/home/someone/backups'");
       };
@@ -638,6 +639,10 @@ describe("admin server", () => {
       expect(JSON.parse(r.text)).toEqual({ error: "the backup failed; the Backups line and the relay log say why" });
       expect(log).toContain("admin page: the backup failed: EACCES: permission denied, mkdir '/home/someone/backups'");
       expect(db.auditLog(10).some((a) => a.action === "backup")).toBe(false);
+      // The failure didn't start the minute: fixed, the retry right after it backs up.
+      backupRun = works;
+      expect((await change("backup", "{}")).status).toBe(200);
+      expect(backupsMade).toBe(1);
       expect((await change("backup", "{}")).status).toBe(429);
     });
 

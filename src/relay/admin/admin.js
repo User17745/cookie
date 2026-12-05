@@ -138,13 +138,14 @@ export function ago(ms, now) {
   return `${Math.round(s / 86400)} days ago`;
 }
 
-/** A length of time: "45 s", "1 min 20 s" (under 10 minutes), "12 min", "2 h 5 min", "20 h", "3 days". */
+/** A length of time: "45 s", "1 min 20 s" (under 10 minutes), "12 min", "2 h 5 min", "20 h", "1 day" (exactly), "3 days". */
 export function span(ms) {
   const s = Math.max(0, Math.round(ms / 1000));
   if (s < 60) return `${s} s`;
   if (s < 600) return s % 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s / 60} min`;
   const m = Math.round(s / 60);
   if (m < 60) return `${m} min`;
+  if (m === 1440) return "1 day";
   if (m >= 48 * 60) return `${Math.round(m / 1440)} days`;
   return m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h`;
 }
@@ -852,7 +853,7 @@ function fallbackHeading(root) {
 
 /**
  * The header: version, the pills for what isn't fine (fine ones are left out), and the summary,
- * "All clear" with when it was checked when nothing needs attention.
+ * "All clear" with when it was checked when nothing needs attention and no pill is amber or red.
  * @param {AdminState} s
  * @param {number} attention how many attention items there are
  */
@@ -861,43 +862,36 @@ function drawHealth(s, attention) {
   const workers = workerCounts(s.people);
   const live = s.runs.filter((x) => ACTIVE.has(x.status)).length;
   const backup = backupState(s.backup, s.now);
-  const connections =
+  /** @type {Array<[string, string] | null>} each pill as [text, kind] ("" for neutral) */
+  const pills = [
+    r.checks.slack ? null : ["Slack disconnected", "bad"],
     r.slackConnectionsStatus === "extra"
-      ? pill(`${r.slackConnections ?? "Extra"} Slack connections`, "bad")
+      ? [`${r.slackConnections ?? "Extra"} Slack connections`, "bad"]
       : r.slackConnectionsStatus === "unknown"
-        ? pill("Slack connections unknown", "warn")
-        : null;
-  const data = {
-    r,
-    workers,
-    live,
-    backup,
-    held: s.held.length,
-    pauses: s.pauses.length,
-    slackPaused: s.quota.paused.map((p) => p.client),
-  };
-  section("health", data, () => {
+        ? ["Slack connections unknown", "warn"]
+        : null,
+    r.checks.db ? null : ["Database error", "bad"],
+    workers.kind === "ok" ? null : [workers.text, workers.kind],
+    workers.notPaired ? [`${workers.notPaired} not paired`, ""] : null,
+    live ? [plural(live, "live request"), ""] : null,
+    r.delivering ? [`${r.delivering} being delivered`, ""] : null,
+    s.held.length ? [`${s.held.length} waiting for a worker`, "warn"] : null,
+    s.pauses.length ? [plural(s.pauses.length, "pause"), "warn"] : null,
+    ...s.quota.paused.map((p) => /** @type {[string, string]} */ ([`Slack ${p.client} paused`, "warn"])),
+    r.pairingWaiting ? [`${plural(r.pairingWaiting, "machine")} showing a pairing code`, "warn"] : null,
+    backup && backup.kind !== "ok" ? [backup.text, backup.kind] : null,
+  ];
+  const shown = /** @type {Array<[string, string]>} */ (pills.filter((p) => p !== null));
+  section("health", { version: [r.version, r.commit, r.protocol.speaks, r.startedAt], shown }, () => {
     $("version").replaceChildren(`v${r.version}${r.commit ? ` (${r.commit})` : ""} · protocol ${r.protocol.speaks} · up `, time(r.startedAt, "for"));
-    const pills = [
-      r.checks.slack ? null : pill("Slack disconnected", "bad"),
-      connections,
-      r.checks.db ? null : pill("Database error", "bad"),
-      workers.kind === "ok" ? null : pill(workers.text, workers.kind),
-      workers.notPaired ? pill(`${workers.notPaired} not paired`) : null,
-      live ? pill(plural(live, "live request")) : null,
-      r.delivering ? pill(`${r.delivering} being delivered`) : null,
-      s.held.length ? pill(`${s.held.length} waiting for a worker`, "warn") : null,
-      s.pauses.length ? pill(plural(s.pauses.length, "pause"), "warn") : null,
-      ...s.quota.paused.map((p) => pill(`Slack ${p.client} paused`, "warn")),
-      r.pairingWaiting ? pill(`${plural(r.pairingWaiting, "machine")} showing a pairing code`, "warn") : null,
-      backup && backup.kind !== "ok" ? pill(backup.text, backup.kind) : null,
-    ];
-    $("health").replaceChildren(...pills.filter((p) => p !== null));
+    $("health").replaceChildren(...shown.map(([text, kind]) => pill(text, kind)));
   });
-  // Outside the section cache: the time changes on every read.
+  // Outside the section cache: the time changes on every read. "All clear" only when nothing needs
+  // attention and no pill is amber or red (a pause or a pairing code waiting isn't an attention item).
   const summary = $("summary");
-  summary.hidden = attention > 0;
-  const text = attention ? "" : `All clear · checked ${new Date(lastOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  const clear = attention === 0 && !shown.some(([, kind]) => kind === "warn" || kind === "bad");
+  summary.hidden = !clear;
+  const text = clear ? `All clear · checked ${new Date(lastOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
   if (summary.textContent !== text) summary.textContent = text;
   // Health changes are announced once, through their own hidden status region (the pills themselves
   // are silent), so they never replace an action's result or move the page.
@@ -1089,6 +1083,8 @@ function drawPeople(s) {
     adminId: s.relay.adminId,
     relayVersion: s.relay.version,
     localOnly: s.invitesLocalOnly,
+    // "Machine changed" shows for a week: the time it goes is part of what's drawn.
+    changed: s.people.map((p) => machineChangedAt(p.user, s.audit, s.now)),
   };
   section("people", data, () => {
     const local = $("allow-local");
@@ -1985,6 +1981,9 @@ async function logoutOthers() {
   if (answer.ok) notice(`Signed out ${plural(answer.data.signedOut ?? 0, "other session")}.`);
   else failed("sign out the other sessions", answer);
   await refresh();
+  // The refresh hides the button once no other session is left; focus then goes to Sign out, next to it.
+  const active = document.activeElement;
+  if (!active || active === document.body || active === button) (button.hidden ? $("logout") : button).focus();
 }
 
 async function logout() {

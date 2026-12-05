@@ -321,7 +321,7 @@ interface Gate {
   all: Tries;
   /** Wrong Host headers already logged (sanitized), at most MAX_BAD_HOSTS. */
   badHosts: Set<string>;
-  /** When "Back up now" last ran (see BACKUP_GAP_MS); 0 for never. */
+  /** When "Back up now" last made a backup (see BACKUP_GAP_MS); 0 for never. A failed one doesn't count. */
   lastBackupAt: number;
 }
 
@@ -784,20 +784,21 @@ const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionRe
   /**
    * Backs relay.db up now (as `pnpm relay backup` does). Answers the new file's name (never its
    * folder, which would put the host's home folder in the audit log) and how many are kept. At
-   * most one per BACKUP_GAP_MS; 404 when this relay doesn't make backups for the page.
+   * most one per BACKUP_GAP_MS (a failed one doesn't count, so it can be retried at once); 404 when this relay doesn't make backups for the page.
    */
   backup: ({ o, now, gate, log }) => {
     if (!o.runBackup) return [404, { error: "this relay doesn't make backups from the page" }];
     const wait = gate.lastBackupAt + BACKUP_GAP_MS - now;
     if (gate.lastBackupAt && wait > 0) return [429, { error: `Back up now was used less than a minute ago; try again in ${Math.ceil(wait / 1000)} s` }];
-    gate.lastBackupAt = now;
     let made: { file: string; kept: number };
     try {
       made = o.runBackup();
     } catch (err) {
+      // Not counted towards the minute: a failed backup made no file, so a retry pushes nothing out.
       log(`admin page: the backup failed: ${(err as Error)?.message ?? String(err)}`);
       return [500, { error: "the backup failed; the Backups line and the relay log say why" }];
     }
+    gate.lastBackupAt = now;
     const file = path.basename(made.file);
     o.db.audit("backup", file, ADMIN_ACTOR);
     return [200, { ok: true, file, kept: made.kept }];
