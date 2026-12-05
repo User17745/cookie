@@ -34,6 +34,8 @@ let serving: { state: AdminState | (() => never); action: (name: string, body: u
 let requests: Array<{ path: string; method: string; headers: Record<string, string>; body: unknown }>;
 let loads = 0;
 let confirm: ReturnType<typeof vi.fn>;
+/** Listeners a loaded copy put on `document` (it outlives the test), taken off after each test. */
+let listeners: Array<[string, EventListenerOrEventListenerObject]>;
 
 const $ = (id: string) => document.getElementById(id)!;
 const rows = (table: string) => [...$(table).querySelectorAll("tbody tr")];
@@ -73,10 +75,19 @@ beforeEach(() => {
   // happy-dom has no dialogs: every confirm is answered yes.
   confirm = vi.fn(() => true);
   vi.stubGlobal("confirm", confirm);
+  listeners = [];
+  const add = document.addEventListener.bind(document);
+  vi.spyOn(document, "addEventListener").mockImplementation(
+    (type: string, fn: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+      listeners.push([type, fn]);
+      add(type, fn, options);
+    },
+  );
 });
 
 afterEach(() => {
-  // Stops the loaded copies' polls and clocks, so nothing carries into the next test.
+  // Stops the loaded copy's polls, clocks and document listeners, so nothing carries into the next test.
+  for (const [type, fn] of listeners) document.removeEventListener(type, fn);
   vi.clearAllTimers();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -166,6 +177,15 @@ describe("the admin page in a browser", () => {
     serving.action = () => json({ error: "signed out" }, 401);
     button(`revoke:${PERSON}`).click();
     await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("/?expired=change"));
+  });
+
+  it("only the page loaded in this test is running: coming back to the tab reads the state once", async () => {
+    await open(states.healthy);
+    const before = requests.length;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(requests.length).toBe(before + 1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests.slice(before).map((r) => r.path)).toEqual(["/api/state"]);
   });
 
   it("when the relay stops answering: keeps the last data, marks it stale and says why, once", async () => {

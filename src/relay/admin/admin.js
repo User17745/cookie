@@ -10,6 +10,8 @@
 
 /** @typedef {import("../admin.ts").AdminState} AdminState */
 /** @typedef {import("../admin.ts").AdminAnswers} AdminAnswers */
+/** @typedef {AdminState["people"][number]} Person */
+/** @typedef {AdminState["held"][number]} Held */
 
 /** The worker protocol revision that reports its requests (protocol.ts REVISION.runReports). */
 const RUN_REPORTS_REVISION = 4;
@@ -116,14 +118,22 @@ export function looksLikeName(v) {
   return /^[#@]/.test(v) || /[a-z]/.test(v);
 }
 
-/** A member ID from the allow form, or why it isn't one. */
+/**
+ * A member ID from the allow form, or why it isn't one.
+ * @param {string} raw
+ * @returns {{ id: string, problem?: undefined } | { id?: undefined, problem: string }}
+ */
 export function memberIdFrom(raw) {
   const id = normalizeSlackId(raw);
   if (MEMBER_ID.test(id)) return { id };
   return { problem: "A Slack member ID looks like U0123ABCD. In Slack: their profile → ⋮ → Copy member ID." };
 }
 
-/** A pause scope from the pause form ("all" or a channel ID), or why it isn't one. */
+/**
+ * A pause scope from the pause form ("all" or a channel ID), or why it isn't one.
+ * @param {string} raw
+ * @returns {{ scope: string, problem?: undefined } | { scope?: undefined, problem: string }}
+ */
 export function scopeFrom(raw) {
   const scope = normalizeSlackId(raw);
   if (SCOPE_ID.test(scope)) return { scope };
@@ -500,7 +510,11 @@ function drawAttention(s) {
   });
 }
 
-/** An unpaired person's machine cell: their invite's state. */
+/**
+ * An unpaired person's machine cell: their invite's state.
+ * @param {AdminState} s
+ * @param {Person} p
+ */
 function inviteCell(s, p) {
   const invite = inviteState(p.user, s.invites, s.audit);
   if (invite.kind === "sent") return el("span", {}, pill("Invite sent", "warn"), " expires in ", time(invite.expiresAt, "left"));
@@ -508,6 +522,10 @@ function inviteCell(s, p) {
   return pill("Not paired");
 }
 
+/**
+ * @param {AdminState} s
+ * @param {Person} p
+ */
 function machineCell(s, p) {
   if (p.revokedButConnected) return pill("Revoked, still connected", "bad");
   if (!p.paired) return inviteCell(s, p);
@@ -517,12 +535,14 @@ function machineCell(s, p) {
   return el("span", {}, pill("Offline", "bad"), " · last seen ", time(p.lastSeen), p.closeReason ? el("div", { class: "muted", text: p.closeReason }) : null);
 }
 
+/** @param {Person} p */
 function liveCell(p) {
   if (p.connected) return String(p.live);
   if (p.staleRuns) return el("span", {}, pill(`${p.staleRuns} on hold`, "warn"), el("div", { class: "muted", text: "On hold (worker offline)" }));
   return "0";
 }
 
+/** @param {Person} p */
 function dropsCell(p) {
   const latest = p.drops.recent[0];
   return el("span", {}, String(p.drops.count24h), latest ? el("div", { class: "muted" }, time(latest.at), `: ${latest.reason}`) : null);
@@ -553,7 +573,7 @@ function drawPeople(s) {
                   text: "Revoke",
                   label: `Revoke ${nameOf(p.user)}`,
                   danger: true,
-                  onclick: (e) => revoke(p, e.currentTarget),
+                  onclick: (e) => revoke(p, /** @type {HTMLElement} */ (e.currentTarget)),
                 }),
               ),
         ];
@@ -620,7 +640,7 @@ function drawHeld(s) {
             text: "Drop",
             label: `Drop ${nameOf(h.owner)}'s request`,
             danger: true,
-            onclick: (e) => drop(h, e.currentTarget),
+            onclick: (e) => drop(h, /** @type {HTMLElement} */ (e.currentTarget)),
           }),
         ),
       ]),
@@ -644,7 +664,7 @@ function drawPauses(s) {
             key: `resume:${p.scope}`,
             text: "Resume",
             label: `Resume ${p.scope === "*" ? "everywhere" : p.scope}`,
-            onclick: (e) => resume(p.scope === "*" ? "all" : p.scope, e.currentTarget),
+            onclick: (e) => resume(p.scope === "*" ? "all" : p.scope, /** @type {HTMLElement} */ (e.currentTarget)),
           }),
         ),
       ]),
@@ -988,7 +1008,7 @@ function failed(what, answer) {
 async function allow(form) {
   const input = form.elements.user;
   const parsed = memberIdFrom(input.value);
-  if (parsed.problem) {
+  if (parsed.problem !== undefined) {
     notice(parsed.problem, "error");
     return input.focus();
   }
@@ -1010,7 +1030,11 @@ async function allow(form) {
   await refresh();
 }
 
-/** The invite DM didn't go: says why and, when the relay gave it, the invite text to send by hand. */
+/**
+ * The invite DM didn't go: says why and, when the relay gave it, the invite text to send by hand.
+ * @param {string} id
+ * @param {Partial<AdminAnswers["allow"]>} d
+ */
 function showInvite(id, d) {
   const box = $("invite-box");
   const why = d.error ? ` (Slack said: ${d.error})` : "";
@@ -1049,6 +1073,10 @@ async function copyInvite() {
   }
 }
 
+/**
+ * @param {Person} p
+ * @param {HTMLElement} button
+ */
 async function revoke(p, button) {
   const name = nameOf(p.user);
   const live = p.connected ? p.live : p.staleRuns;
@@ -1069,7 +1097,7 @@ async function revoke(p, button) {
 async function pause(form) {
   const f = form.elements;
   const parsed = scopeFrom(f.scope.value);
-  if (parsed.problem) {
+  if (parsed.problem !== undefined) {
     notice(parsed.problem, "error");
     return f.scope.focus();
   }
@@ -1089,6 +1117,10 @@ async function pause(form) {
   await refresh();
 }
 
+/**
+ * @param {string} scope
+ * @param {HTMLElement} button
+ */
 async function resume(scope, button) {
   const place = scope === "all" ? "everywhere" : `in ${scope}`;
   const key = button.dataset.key;
@@ -1104,6 +1136,10 @@ async function resume(scope, button) {
   restoreFocus(key, "pauses");
 }
 
+/**
+ * @param {Held} h
+ * @param {HTMLElement} button
+ */
 async function drop(h, button) {
   const name = nameOf(h.owner);
   if (!window.confirm(`Drop this request from ${name}? They're told it wasn't delivered.`)) return;

@@ -7,6 +7,8 @@
 // name, not per port, so a session here can't replace the live page's on 127.0.0.1.
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { adminServer } from "../src/relay/admin.ts";
 import { adminFixture, SCENARIOS, type Scenario } from "../test/fixtures/admin-state.ts";
 
@@ -49,4 +51,5 @@ function main(): void {
   });
 }
 
-if (import.meta.main) main();
+// Run as a script (not imported by its test). import.meta.main isn't in every Node 24 release.
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

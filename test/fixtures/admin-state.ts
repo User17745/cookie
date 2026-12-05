@@ -144,8 +144,8 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
 
   if (scenario !== "empty") {
     // Who's allowed, invited and paired.
-    at(now - 30 * 24 * HOUR);
-    for (const user of [ADMIN, PERSON, OTHER]) {
+    for (const [i, user] of [ADMIN, PERSON, OTHER].entries()) {
+      at(now - (30 - i) * 24 * HOUR);
       db.allow(user, "admin");
       const { token } = db.createInvite(user, "admin");
       db.audit("invite", user, "admin");
