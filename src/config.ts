@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
-import { SLUG, brand, workerHome } from "./brand.ts";
+import { DEFAULT_EMOJI, SLUG, brand, docUrl, workerHome } from "./brand.ts";
 
 /**
  * Loads settings into `env` (the worker's, or the relay's). Its own file wins over what's already set for
@@ -172,7 +172,7 @@ export function defaultT3Bin(platform: NodeJS.Platform = process.platform): stri
 
 /** What to say when there's no RELAY_URL: a worker reaches Slack only through a relay. */
 export function noRelayMessage(envFile: string): string {
-  return `No relay set (RELAY_URL in ${envFile}). Run the installer with the command from your invite, with --relay <address>, or with --own-relay to run a relay of your own: see https://github.com/User17745/cookie/blob/main/docs/INSTALL.md`;
+  return `No relay set (RELAY_URL in ${envFile}). Run the installer with the command from your invite, with --relay <address>, or with --own-relay to run a relay of your own: see ${docUrl("docs/INSTALL.md")}`;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -189,7 +189,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     botName: env.BOT_NAME?.trim() || brand.name,
     relayUrl,
     keyFile: path.resolve(expandHome(setting(env, "WORKER_KEY") || path.join(workerHome(), "key"))),
-    signatureEmoji: setting(env, "BOT_EMOJI")?.replace(/^:|:$/g, "") || "cookie",
+    signatureEmoji: setting(env, "BOT_EMOJI")?.replace(/^:|:$/g, "") || DEFAULT_EMOJI,
     workspace,
     t3Bin: expandHome(env.T3_BIN?.trim() || defaultT3Bin()),
     agent: { provider, model },

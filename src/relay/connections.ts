@@ -95,3 +95,43 @@ export class SlackConnections {
     }
   }
 }
+
+/** Slack socket drops and returns recorded in relay.db's events at most this often (a flapping socket mustn't push out the request rows). */
+export const SOCKET_EVENT_GAP_MS = 60_000;
+
+/**
+ * Records the relay's Slack socket going down and coming back, as "relay" events
+ * (`slack_disconnected`, `slack_reconnected`): only on a real change, never the first connect. A
+ * recorded drop always gets its return recorded, however soon (Slack's routine refresh reconnects
+ * in seconds), so the rows always pair up. A new drop is recorded at most once per
+ * SOCKET_EVENT_GAP_MS; drops inside that gap, and their returns, aren't, so a flapping socket
+ * writes at most two rows a minute. Call the returned function with each up/down the Slack client
+ * reports.
+ */
+export function socketEvents(o: { record: (detail: string) => void; now?: () => number; gapMs?: number }): (up: boolean) => void {
+  const now = o.now ?? Date.now;
+  const gap = o.gapMs ?? SOCKET_EVENT_GAP_MS;
+  /** The state seen last (undefined before the first connect), and whether the last row is a drop still open. */
+  let seen: boolean | undefined;
+  let dropOpen = false;
+  let lastDropAt = -Infinity;
+  return (up) => {
+    if (seen === undefined) {
+      // Before the first connect there's nothing to compare with.
+      if (up) seen = true;
+      return;
+    }
+    if (up === seen) return;
+    seen = up;
+    if (up) {
+      if (!dropOpen) return;
+      dropOpen = false;
+      o.record("slack_reconnected");
+      return;
+    }
+    if (now() - lastDropAt < gap) return;
+    dropOpen = true;
+    lastDropAt = now();
+    o.record("slack_disconnected");
+  };
+}

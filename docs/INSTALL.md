@@ -174,8 +174,10 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
   (on Windows, `$env:RELAY_ENV_FILE="…"; & node "…\main.ts" list`). It lists `list`,
   `allow <member ID>`, `invite <member ID>`, `revoke <member ID>`, `audit [n]`,
   `pause <channel ID | all> [reason]`, `resume <channel ID | all>`, `backup`, `status` (is the
-  relay up?) and `help`. The relay's own messages (usage, "Undo: … resume …") print the same form. `list` and `audit` take `--json`; `revoke` and
-  `pause all` ask first in a terminal (`--yes` skips that). See [RELAY.md](RELAY.md#admin-commands).
+  relay up?) and `help`, which also lists `unpair`, `uninvite`, `events [n]` and `pause … --for 1h`.
+  The relay's own messages (usage, "Undo: … resume …") print the same form. `list`, `audit` and
+  `events` take `--json`; `revoke`, `unpair` and `pause all` ask first in a terminal (`--yes` skips
+  that). See [RELAY.md](RELAY.md#admin-commands).
 - A relay this installer didn't set up (one you run by hand) is left alone: `--own-relay` stops
   and says so, and `--uninstall` doesn't touch it. To move a hand-run relay over to the
   installer, keeping its pairings, see
@@ -325,7 +327,7 @@ your key, with its IP address and when. If that wasn't you, tell the admin and D
 `unpair`. When the relay disconnects your worker for good (it's too old for the relay, or your
 pairing was removed), the bot DMs you why and what to do, at most once a day.
 
-An invite that's expired or was already used falls back to a code. If pairing fails, check the
+An invite that's expired, was already used or was cancelled by the admin falls back to a code. If pairing fails, check the
 admin has allowed you, then re-pair:
 
 ```sh

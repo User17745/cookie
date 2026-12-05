@@ -66,8 +66,13 @@ export type RelayToWorker =
 export type WorkerToRelay =
   /** An allow-listed Slack call, checked by the relay against the key's owner. */
   | { type: "call"; id: string; method: string; args: Record<string, unknown> }
-  /** The worker got a request; the relay stops holding it for a resend. */
-  | { type: "ack"; id: string }
+  /**
+   * The worker got a request; the relay stops holding it for a resend. `runId`: the worker's run it
+   * started or joined (see RunReport.id), for the admin page; absent when it made none (a lone
+   * `stop`, a command, a filtered message) and from workers before it. Optional, no revision: an
+   * older relay ignores it, and its absence says nothing about the worker's version.
+   */
+  | { type: "ack"; id: string; runId?: string }
   /** This worker's public key for sealed values (new each time it starts). */
   | { type: "publicKey"; key: string }
   /** A sealed value was opened and saved (ok), or couldn't be (the owner is asked to try again). */
@@ -99,6 +104,21 @@ export interface RunReport {
   link?: string;
 }
 
+/**
+ * A Slack permalink: https on slack.com or one of its subdomains (a workspace's own). The admin page
+ * labels these "Open in Slack", so a link anywhere else isn't kept. admin.js `slackLink` checks the
+ * same (a test keeps the two alike).
+ */
+export function isSlackLink(link: string): boolean {
+  if (link.length > 500 || !/^https:\/\/[^\s"<>]+$/.test(link)) return false;
+  try {
+    const u = new URL(link);
+    return u.protocol === "https:" && !u.username && !u.password && !u.port && (u.hostname === "slack.com" || u.hostname.endsWith(".slack.com"));
+  } catch {
+    return false;
+  }
+}
+
 /** Most reports kept per worker; a worker sends its live requests and the latest finished ones. */
 export const MAX_RUN_REPORTS = 100;
 
@@ -127,7 +147,7 @@ export function cleanRunReports(raw: unknown): RunReport[] {
       turns: typeof turns === "number" && Number.isSafeInteger(turns) && turns >= 0 && turns < 100_000 ? turns : 0,
       ...(typeof statusTs === "string" && /^\d{10}\.\d{6}$/.test(statusTs) ? { statusTs } : {}),
       ...(startedAt ? { startedAt } : {}),
-      ...(typeof link === "string" && link.length <= 500 && /^https:\/\/[^\s"<>]+$/.test(link) ? { link } : {}),
+      ...(typeof link === "string" && isSlackLink(link) ? { link } : {}),
     });
   }
   return out;

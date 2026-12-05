@@ -441,9 +441,12 @@ describe("Worker", () => {
       status: "failed",
     });
     const inThread = (text: string) => ({ channel: "C0000001", user: OWNER, text, ts: "1700000000.000009", thread_ts: "1700000000.000001" });
-    await worker.handle({ id: "a", trigger: "mention", messages: [inThread("<@U0BOT001> retry")] });
-    await worker.handle({ id: "b", trigger: "mention", messages: [inThread("<@U0BOT001> make it bigger")] });
+    const runIds: Record<string, string | undefined> = {};
+    await worker.handle({ id: "a", trigger: "mention", messages: [inThread("<@U0BOT001> retry")] }, (runId) => (runIds.a = runId));
+    await worker.handle({ id: "b", trigger: "mention", messages: [inThread("<@U0BOT001> make it bigger")] }, (runId) => (runIds.b = runId));
     expect(calls.map((c) => c.kind)).toEqual(["retry", "followUp"]);
+    // A follow-up joined run q1, and says so; `retry` made no request of its own.
+    expect(runIds).toEqual({ a: undefined, b: "q1" });
   });
 
   it("continues a 1:1 DM conversation for a new top-level message soon after, and starts fresh after a gap", async () => {
@@ -798,12 +801,18 @@ describe("Worker", () => {
       identity: () => ({ botUserId: "U0BOT001", ownerId: OWNER }),
       log: () => {},
     });
+    const runIds: Array<string | undefined> = [];
     const done = worker.handle(
       { id: "r", trigger: "dm", messages: [{ channel: "D0000001", channel_type: "im", user: OWNER, text: "hi there", ts: "1700000000.000001" }] },
-      () => events.push("saved"),
+      (runId) => {
+        events.push("saved");
+        runIds.push(runId);
+      },
     );
     await new Promise((r) => setTimeout(r, 30));
     expect(events).toEqual(["saved", "created"]);
+    // The relay is told which run it became (its ack's runId), once.
+    expect(runIds).toEqual(["q1"]);
     release();
     await done;
     expect(events).toEqual(["saved", "created", "started"]);
@@ -1185,19 +1194,24 @@ describe("relay client connection handling", () => {
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await new Promise((r) => wss.once("listening", r));
     const acks: string[] = [];
+    /** The acks as sent, run IDs and all. */
+    const raw: Array<Record<string, unknown>> = [];
     let relay!: { send: (m: unknown) => void };
     wss.on("connection", (ws) => {
       relay = { send: (m) => ws.send(JSON.stringify(m)) };
       ws.on("message", (data) => {
         const msg = JSON.parse(String(data));
-        if (msg.type === "ack") acks.push(msg.id);
+        if (msg.type === "ack") {
+          acks.push(msg.id);
+          raw.push(msg);
+        }
       });
       relay.send({ type: "hello", botUserId: "U0BOT001", owner: { id: OWNER, name: "Priya" } });
     });
     const port = (wss.address() as AddressInfo).port;
     const got: string[] = [];
     let release!: () => void;
-    let saved!: () => void;
+    let saved!: (runId?: string) => void;
     const client = new RelayClient({
       url: `ws://127.0.0.1:${port}`,
       key: "k".repeat(43),
@@ -1206,6 +1220,7 @@ describe("relay client connection handling", () => {
       onRequest: (r, ack) => {
         got.push(r.id);
         if (r.id === "quick") return; // returns nothing: acknowledged at once
+        if (r.id === "fails") return Promise.reject(new Error("picking up failed"));
         if (r.id === "early") {
           // Says it's saved before it's done (a new request, once its row exists).
           saved = ack;
@@ -1239,10 +1254,17 @@ describe("relay client connection handling", () => {
       await settle();
       expect(got).toEqual(["slow", "quick", "early"]);
       expect(acks).toEqual(["slow", "slow", "quick"]);
-      saved();
-      saved();
+      saved("run-7");
+      saved("run-8");
       await settle();
       expect(acks).toEqual(["slow", "slow", "quick", "early"]);
+      // Saved as a run: the ack says which (once); others carry no run ID.
+      expect(raw.map((m) => m.runId)).toEqual([undefined, undefined, undefined, "run-7"]);
+      expect(raw[0]).toEqual({ type: "ack", id: "slow" });
+      // One that fails is still acknowledged (the error isn't taken for a run ID).
+      relay.send({ type: "request", id: "fails", trigger: "dm", messages: [] });
+      await settle();
+      expect(raw.at(-1)).toEqual({ type: "ack", id: "fails" });
     } finally {
       client.stop();
       await new Promise((r) => wss.close(r));

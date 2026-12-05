@@ -11,6 +11,27 @@ import path from "node:path";
 const NAME = "Cookie";
 
 /**
+ * The emoji the bot signs its replies with when BOT_EMOJI isn't set: a custom emoji named after the
+ * product (`:cookie:`). Not derived from the handle, which is the Slack bot's username and could
+ * name an emoji that doesn't exist.
+ */
+export const DEFAULT_EMOJI = "cookie";
+
+/**
+ * The default word that hands a Jira ticket or a GitHub thread over (the name in lower case, as in
+ * `/cookie`), and its short form, which works too while the trigger is this default (`/cook`).
+ */
+export const DEFAULT_TRIGGER = NAME.toLowerCase();
+export const SHORT_TRIGGER = "cook";
+
+/** The project's GitHub repo (owner/name): where its guides and install scripts are served from by default. */
+export const REPO = "User17745/cookie";
+/** A file in the project's repo on GitHub, e.g. docUrl("docs/INSTALL.md"), optionally with an #anchor. */
+export const docUrl = (file: string): string => `https://github.com/${REPO}/blob/main/${file}`;
+/** Where install.sh and install.ps1 are served from unless RELAY_SCRIPT_BASE says otherwise. */
+export const SCRIPT_BASE = `https://raw.githubusercontent.com/${REPO}/main`;
+
+/**
  * Names on disk and for services. Kept apart from the older `cookie-slack` bot, which uses
  * `.cookie`, `cookie.log` and `com.user17745.cookie` on the same machines.
  */

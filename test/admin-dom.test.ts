@@ -1,0 +1,696 @@
+// @vitest-environment happy-dom
+//
+// The admin page itself (admin.html + admin.js) running in happy-dom: what it draws from a state,
+// where keyboard focus goes across a redraw, an action's request and answer, and what it shows when
+// the relay stops answering. The states come from the preview's fixture (test/fixtures/admin-state.ts),
+// and fetch is stubbed, so nothing here starts a server. Pure helpers and source checks are in
+// admin-page.test.ts.
+//
+// admin.js starts itself wherever there's a document, as in a browser, so each test loads a fresh
+// copy of it (a new query string) into a fresh copy of admin.html's body.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { type AdminState, state } from "../src/relay/admin.ts";
+import { adminFixture, DESIGN, NEWCOMER, OTHER, PERSON, PRIYA_DM, type Scenario } from "./fixtures/admin-state.ts";
+
+const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "relay", "admin");
+const body = /<body>([\s\S]*)<\/body>/.exec(readFileSync(path.join(dir, "admin.html"), "utf8"))![1]!;
+const script = pathToFileURL(path.join(dir, "admin.js")).href;
+
+/** Each scenario's /api/state answer, as JSON (what the page gets). */
+const states = {} as Record<Scenario, AdminState>;
+beforeAll(async () => {
+  for (const scenario of ["empty", "healthy", "degraded"] as const)
+    states[scenario] = JSON.parse(JSON.stringify(await state({ ...adminFixture(scenario).options, password: "unused" })));
+});
+
+const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+
+/** What the stubbed relay answers: the state for GET /api/state, and `action` for any POST. */
+let serving: { state: AdminState | (() => never); action: (name: string, body: unknown) => Response };
+/** Every request the page made: path, method, headers and parsed body. */
+let requests: Array<{ path: string; method: string; headers: Record<string, string>; body: unknown }>;
+let loads = 0;
+let confirm: ReturnType<typeof vi.fn>;
+/** Listeners a loaded copy put on `document` (it outlives the test), taken off after each test. */
+let listeners: Array<[string, EventListenerOrEventListenerObject]>;
+
+const $ = (id: string) => document.getElementById(id)!;
+const rows = (table: string) => [...$(table).querySelectorAll("tbody tr")];
+const button = (key: string) => document.querySelector<HTMLButtonElement>(`button[data-key="${key}"]`)!;
+
+/** Loads the page with `s` as the relay's state and waits until it's drawn. */
+async function open(s: AdminState): Promise<void> {
+  serving.state = s;
+  document.body.innerHTML = body;
+  document.body.className = "";
+  await import(/* @vite-ignore */ `${script}?load=${++loads}`);
+  await vi.waitFor(() => expect($("updated").textContent).toMatch(/^Updated/));
+}
+
+/** The next poll: the page reads /api/state again after the refresh interval. */
+async function nextPoll(): Promise<void> {
+  const before = requests.length;
+  await vi.advanceTimersByTimeAsync(states.healthy.limits.refreshHintMs);
+  await vi.waitFor(() => expect(requests.length).toBeGreaterThan(before));
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  requests = [];
+  serving = { state: states.healthy, action: () => json({ ok: true }) };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init: RequestInit = {}) => {
+      const p = new URL(url, "http://admin.test").pathname;
+      const headers = Object.fromEntries(Object.entries(init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+      const parsed = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ path: p, method: init.method ?? "GET", headers, body: parsed });
+      if (p === "/api/state") return typeof serving.state === "function" ? serving.state() : json(serving.state);
+      return serving.action(p.slice("/api/".length), parsed);
+    }),
+  );
+  // happy-dom has no dialogs: every confirm is answered yes.
+  confirm = vi.fn(() => true);
+  vi.stubGlobal("confirm", confirm);
+  listeners = [];
+  const add = document.addEventListener.bind(document);
+  vi.spyOn(document, "addEventListener").mockImplementation(
+    (type: string, fn: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+      listeners.push([type, fn]);
+      add(type, fn, options);
+    },
+  );
+});
+
+afterEach(() => {
+  // Stops the loaded copy's polls, clocks and document listeners, so nothing carries into the next test.
+  for (const [type, fn] of listeners) document.removeEventListener(type, fn);
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("the admin page in a browser", () => {
+  it("starts on its own and draws every section from the state", async () => {
+    await open(states.healthy);
+    expect(requests[0]).toMatchObject({ path: "/api/state", method: "GET" });
+    expect(rows("people-table").map((r) => r.querySelector(".who")!.textContent)).toEqual([
+      "RobinRelay adminU0ADMIN01",
+      "PriyaU0123ABCD",
+      "SamU0SAM0001",
+      "AlexU0ALEX001",
+    ]);
+    // The relay's admin has no Revoke; everyone else has one that says whose it is.
+    expect(button("revoke:U0ADMIN01")).toBeNull();
+    expect(button(`revoke:${PERSON}`).getAttribute("aria-label")).toBe("Revoke Priya");
+    expect(rows("runs-table").length).toBe(states.healthy.runs.length);
+    expect(rows("pauses-table").map((r) => r.textContent)).toEqual([expect.stringContaining("release freeze")]);
+    expect($("attention").hidden).toBe(true);
+    // No pills for what's fine. (Its pause keeps "All clear" away: see the next test.)
+    expect($("health").textContent).not.toMatch(/Slack connected|Database OK|paired workers online|backups kept/);
+    expect(document.title).toBe("Relay admin");
+    expect($("log").textContent).toContain("request r-run-1");
+  });
+
+  it("says All clear only while no pill is amber or red: not next to a pause or a pairing code waiting", async () => {
+    await open({ ...states.healthy, pauses: [] });
+    expect($("health").querySelector(".pill.warn, .pill.bad")).toBeNull();
+    expect($("summary").hidden).toBe(false);
+    expect($("summary").textContent).toMatch(/^All clear · checked /);
+    // A pause isn't an attention item, but its pill is amber.
+    await open(states.healthy);
+    expect($("attention").hidden).toBe(true);
+    expect($("health").querySelector(".pill.warn")!.textContent).toBe("1 pause");
+    expect($("summary").hidden).toBe(true);
+    expect($("summary").textContent).toBe("");
+    await open({ ...states.healthy, pauses: [], relay: { ...states.healthy.relay, pairingWaiting: 1 } });
+    expect($("health").textContent).toContain("1 machine showing a pairing code");
+    expect($("summary").hidden).toBe(true);
+    // The pause ends: All clear comes back at the next read.
+    await open(states.healthy);
+    expect($("summary").hidden).toBe(true);
+    serving.state = { ...states.healthy, pauses: [] };
+    await nextPoll();
+    await vi.waitFor(() => expect($("summary").hidden).toBe(false));
+  });
+
+  it("lists what needs attention, each with a Show link to its section or the row itself", async () => {
+    await open(states.degraded);
+    expect($("attention").hidden).toBe(false);
+    const items = [...$("attention-list").querySelectorAll("li")];
+    expect(items.length).toBeGreaterThan(8);
+    for (const li of items) {
+      const href = li.querySelector("a")!.getAttribute("href")!;
+      expect(document.getElementById(href.slice(1)), href).not.toBeNull();
+    }
+    expect(items[0]!.className).toBe("bad");
+    // A revoked person whose worker is still connected can be revoked again, which closes it now.
+    expect(button("revoke:U0GONE001")).not.toBeNull();
+    // Severity in words for screen readers (the dot is hidden from them).
+    expect(items[0]!.querySelector(".vh")!.textContent).toBe("Urgent: ");
+    expect(items.at(-1)!.querySelector(".vh")!.textContent).toBe("Warning: ");
+    // The count is in the tab's title; the all-clear line is gone.
+    expect(document.title).toBe(`(${items.length}) Relay admin`);
+    expect($("summary").hidden).toBe(true);
+    // Rows a Show link lands on: the waiting request, the stuck worker, the failed run.
+    const held = items.find((li) => li.textContent!.includes("waiting for a worker"))!.querySelector("a")!;
+    expect(held.getAttribute("href")).toBe(`#held-${OTHER}-q-1`);
+    expect(document.getElementById(`held-${OTHER}-q-1`)!.closest("table")!.id).toBe("held-table");
+    expect(items.some((li) => li.textContent!.includes("Priya's worker hasn't acknowledged a request sent 7 min ago"))).toBe(true);
+    expect(items.some((li) => /Sam's request in C0DESIGN1 failed/.test(li.textContent!))).toBe(true);
+    expect(items.some((li) => li.textContent!.includes("conversations.history made 45 of about 50"))).toBe(true);
+  });
+
+  it("an empty relay says so in each table instead of drawing nothing", async () => {
+    await open(states.empty);
+    expect(rows("people-table").map((r) => r.textContent)).toEqual(["Nobody is allowed yet."]);
+    expect(rows("held-table").map((r) => r.textContent)).toEqual(["Nothing is waiting for a worker."]);
+  });
+
+  it("keeps keyboard focus on the next Drop when the focused row goes in a redraw", async () => {
+    await open(states.degraded);
+    button(`drop:${OTHER}:q-1`).focus();
+    expect(document.activeElement).toBe(button(`drop:${OTHER}:q-1`));
+    serving.state = { ...states.degraded, held: states.degraded.held.filter((h) => h.id !== "q-1") };
+    await nextPoll();
+    await vi.waitFor(() => expect(button(`drop:${OTHER}:q-1`)).toBeNull());
+    expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`);
+  });
+
+  it("after Drop, focus goes to the next Drop, not the section's heading", async () => {
+    await open(states.degraded);
+    const pressed = button(`drop:${OTHER}:q-1`);
+    pressed.focus();
+    serving.action = () => {
+      serving.state = { ...states.degraded, held: states.degraded.held.filter((h) => h.id !== "q-1") };
+      return json({ ok: true, told: true });
+    };
+    pressed.click();
+    // A browser moves focus to the page when the focused button is turned off (setBusy); happy-dom
+    // doesn't (nor does it blur a disabled button), so it's moved there by hand.
+    pressed.disabled = false;
+    pressed.blur();
+    expect(document.activeElement).toBe(document.body);
+    await vi.waitFor(() => expect($("status").textContent).toBe("Dropped."));
+    await vi.waitFor(() => expect(button(`drop:${OTHER}:q-1`)).toBeNull());
+    await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`));
+  });
+
+  it("after Unpair, focus stays in that person's row (its first control now: Send new invite)", async () => {
+    await open(states.healthy);
+    const pressed = button(`unpair:${PERSON}`);
+    pressed.focus();
+    serving.action = () => {
+      serving.state = { ...states.healthy, people: states.healthy.people.map((p) => (p.user === PERSON ? { ...p, paired: false, connected: false } : p)) };
+      return json({ ok: true, told: true });
+    };
+    pressed.click();
+    pressed.disabled = false;
+    pressed.blur();
+    expect(document.activeElement).toBe(document.body);
+    await vi.waitFor(() => expect(button(`unpair:${PERSON}`)).toBeNull());
+    await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`invite:${PERSON}`));
+  });
+
+  it("a failed run's Show link unticks Live only, so its row is there to land on", async () => {
+    await open(states.degraded);
+    const liveOnly = $("live-only") as HTMLInputElement;
+    liveOnly.checked = true;
+    liveOnly.dispatchEvent(new Event("change"));
+    const show = [...$("attention-list").querySelectorAll("li")].find((li) => / failed/.test(li.textContent!))!.querySelector("a")!;
+    const id = show.getAttribute("href")!.slice(1);
+    expect(document.getElementById(id)).toBeNull();
+    show.click();
+    expect(liveOnly.checked).toBe(false);
+    expect(document.getElementById(id)!.closest("table")!.id).toBe("runs-table");
+    // A link to a live run, or to no run at all, leaves the box alone.
+    liveOnly.checked = true;
+    liveOnly.dispatchEvent(new Event("change"));
+    window.location.hash = "#run-nobody-x";
+    window.dispatchEvent(new Event("hashchange"));
+    expect(liveOnly.checked).toBe(true);
+  });
+
+  it("when the last attention item goes while its link has focus, focus goes to the Now heading", async () => {
+    const one = { ...states.healthy, held: [states.degraded.held[0]!] };
+    await open(one);
+    const links = [...$("attention-list").querySelectorAll("a")];
+    expect(links).toHaveLength(1);
+    links[0]!.focus();
+    serving.state = states.healthy;
+    await nextPoll();
+    await vi.waitFor(() => expect($("attention").hidden).toBe(true));
+    expect(document.activeElement).toBe($("now-title"));
+  });
+
+  it("revoke asks first, then sends the change as the page does and says it's done", async () => {
+    await open(states.healthy);
+    button(`revoke:${PERSON}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Revoked Priya."));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`Revoke Priya (${PERSON})?`));
+    const post = requests.find((r) => r.method === "POST")!;
+    expect(post).toEqual({
+      path: "/api/revoke",
+      method: "POST",
+      headers: { "content-type": "application/json", "x-relay-admin": "1" },
+      body: { user: PERSON },
+    });
+  });
+
+  it("an action's message goes when it's clicked (on a phone it covers the bottom of the screen)", async () => {
+    await open(states.healthy);
+    button(`revoke:${PERSON}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Revoked Priya."));
+    $("status").click();
+    expect($("status").textContent).toBe("");
+  });
+
+  it("an invite that didn't go: says why and shows the message to send by hand, with focus on it", async () => {
+    await open(states.healthy);
+    serving.action = () =>
+      json({ ok: true, sent: false, error: "user_not_found", text: "Here's your invite (placeholder)", alreadyAllowed: false, paired: false });
+    (document.getElementById("allow-user") as HTMLInputElement).value = "<@u0new0001>";
+    ($("allow-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("invite-box").hidden).toBe(false));
+    expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/allow", body: { user: "U0NEW0001" } });
+    expect($("invite-box").textContent).toContain("didn't go through (Slack said: user_not_found)");
+    const text = document.getElementById("invite-text") as HTMLTextAreaElement;
+    expect(text.value).toBe("Here's your invite (placeholder)");
+    expect(document.activeElement).toBe(text);
+    expect($("status").textContent).toBe("U0NEW0001 is allowed, but the invite wasn't sent.");
+  });
+
+  it("a session that ended during a change goes back to sign-in, saying the change wasn't made", async () => {
+    await open(states.healthy);
+    const replace = vi.spyOn(window.location, "replace").mockImplementation(() => {});
+    serving.action = () => json({ error: "signed out" }, 401);
+    button(`revoke:${PERSON}`).click();
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledWith("/?expired=change"));
+  });
+
+  it("only the page loaded in this test is running: coming back to the tab reads the state once", async () => {
+    await open(states.healthy);
+    const before = requests.length;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(requests.length).toBe(before + 1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests.slice(before).map((r) => r.path)).toEqual(["/api/state"]);
+  });
+
+  it("the health pills count machines showing a pairing code, not confirmations", async () => {
+    await open(states.degraded);
+    expect($("health").textContent).toContain("1 machine showing a pairing code");
+    expect($("health").textContent).not.toContain("waiting for Confirm");
+  });
+
+  it("an empty History says nothing is recorded yet (not since the relay started)", async () => {
+    await open(states.empty);
+    expect(rows("history-table").map((r) => r.textContent)).toEqual(["Nothing recorded yet."]);
+  });
+
+  it("while invites point at this machine only, the Allow form warns and asks before sending", async () => {
+    await open(states.degraded);
+    expect($("allow-local").hidden).toBe(false);
+    expect($("allow-local").textContent).toContain("Invites point at this machine only (RELAY_PUBLIC_URL)");
+    confirm.mockReturnValue(false);
+    (document.getElementById("allow-user") as HTMLInputElement).value = "U0NEW0001";
+    ($("allow-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.stringContaining("a teammate's install won't reach the relay. Send anyway?")));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests.some((r) => r.method === "POST")).toBe(false);
+    // A relay with a public address: no warning, no extra question.
+    await open(states.healthy);
+    expect($("allow-local").hidden).toBe(true);
+  });
+
+  it("pausing asks with the same words the sender's notice uses", async () => {
+    await open(states.healthy);
+    (document.getElementById("pause-scope") as HTMLInputElement).value = "all";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/pause", body: { scope: "all" } }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("the sender is told it wasn't passed on and to try again later"));
+  });
+
+  it("Back up now, from the failing-backups item: posts, says which file, and the item goes", async () => {
+    await open(states.degraded);
+    expect(button("backup:attention").textContent).toBe("Back up now");
+    expect(button("backup:line").textContent).toBe("Back up now");
+    const line = $("backup-line").textContent!;
+    expect(line).toContain("Backup failing");
+    expect(line).toContain("Press Back up now, or run the relay's backup command on its host.");
+    expect(line).toContain("same disk as relay.db");
+    expect($("backup-line").querySelector("a")!.getAttribute("href")).toBe(states.degraded.restoreDocsUrl);
+    serving.action = (name) => (name === "backup" ? json({ ok: true, file: "relay-2026-12-01T10-00-00Z.db", kept: 4 }) : json({ error: "no" }, 400));
+    const fresh = { ...states.degraded.backup!, lastOkAt: states.degraded.now, lastError: null, lastErrorAt: null, kept: 4 };
+    serving.state = { ...states.degraded, backup: fresh };
+    button("backup:attention").click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Backed up to relay-2026-12-01T10-00-00Z.db. 4 backups kept."));
+    expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/backup", body: {} });
+    await vi.waitFor(() => expect(button("backup:attention")).toBeNull());
+    expect($("backup-line").textContent).not.toContain("Press Back up now");
+    // Focus moves to the backup line's own button, not the page.
+    expect((document.activeElement as HTMLElement).dataset.key).toBe("backup:line");
+  });
+
+  it("a relay without Back up now shows no button, and the next step names the command", async () => {
+    await open({ ...states.degraded, canBackUp: false });
+    expect(button("backup:attention")).toBeNull();
+    expect(button("backup:line")).toBeNull();
+    expect($("backup-line").textContent).toContain("Run the relay's backup command on its host.");
+  });
+
+  it("while the data is stale, its buttons are off, and a change finishing then doesn't turn its button back on", async () => {
+    await open(states.healthy);
+    const submit = () => $("allow-form").querySelector<HTMLButtonElement>("button[type=submit]")!;
+    let answer!: (r: Response) => void;
+    serving.action = () => new Promise<Response>((r) => (answer = r)) as unknown as Response;
+    button(`revoke:${PERSON}`).click();
+    await vi.waitFor(() => expect(button(`revoke:${PERSON}`).textContent).toBe("Working…"));
+    serving.state = () => {
+      throw new TypeError("network error");
+    };
+    await nextPoll();
+    await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(true));
+    expect(button(`revoke:${OTHER}`).disabled).toBe(true);
+    expect(submit().disabled).toBe(true);
+    expect(button("backup:line").disabled).toBe(true);
+    // On a phone, the tab bar's chip says it too.
+    expect($("conn-chip").hidden).toBe(false);
+    expect($("conn-chip").textContent).toMatch(/^Offline \d+ s$/);
+    // The input stays usable; the logout button too.
+    expect((document.getElementById("allow-user") as HTMLInputElement).disabled).toBe(false);
+    expect(($("logout") as HTMLButtonElement).disabled).toBe(false);
+    answer(json({ ok: true }));
+    await vi.waitFor(() => expect(button(`revoke:${PERSON}`).textContent).toBe("Revoke"));
+    expect($("conn-chip").hidden).toBe(false);
+    expect(button(`revoke:${PERSON}`).disabled).toBe(true);
+    // Back again: every button works.
+    serving.state = states.healthy;
+    await nextPoll();
+    await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(false));
+    expect(button(`revoke:${PERSON}`).disabled).toBe(false);
+    expect(button(`revoke:${OTHER}`).disabled).toBe(false);
+    expect(submit().disabled).toBe(false);
+  });
+
+  it("when the relay stops answering: keeps the last data, marks it stale and says why, once", async () => {
+    await open(states.healthy);
+    serving.state = () => {
+      throw new TypeError("network error");
+    };
+    await nextPoll();
+    await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(true));
+    expect($("error").textContent).toBe("Can't reach the relay: network error. Is it running?");
+    // No "All clear" while it can't be checked.
+    expect($("summary").hidden).toBe(true);
+    expect($("stale").hidden).toBe(false);
+    expect($("stale").textContent).toMatch(/^Showing data from /);
+    // The data drawn before is still there.
+    expect(rows("people-table")).toHaveLength(4);
+    // Back again: the banners go.
+    serving.state = states.healthy;
+    await nextPoll();
+    await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(false));
+    expect($("error").textContent).toBe("");
+    expect($("stale").hidden).toBe(true);
+    expect($("conn-chip").hidden).toBe(true);
+  });
+  it("the page is one scroll in four parts, each with its nav link", async () => {
+    await open(states.healthy);
+    const nav = [...document.querySelectorAll("nav.tabs a")].map((a) => a.getAttribute("href"));
+    expect(nav).toEqual(["#now", "#people", "#history", "#system"]);
+    for (const id of ["attention", "waiting", "requests", "pauses"]) expect($(id).closest("section#now"), id).not.toBeNull();
+    for (const id of ["backup", "quota", "settings", "log-section"]) expect($(id).closest("section#system"), id).not.toBeNull();
+    // Quota, settings and the log start folded; a link into one opens it.
+    const fold = $("settings").querySelector("details")!;
+    expect(fold.open).toBe(false);
+    const link = document.createElement("a");
+    link.href = "#settings";
+    document.body.append(link);
+    link.click();
+    expect(fold.open).toBe(true);
+    // The bar marks the part the link went to.
+    const current = () => [...document.querySelectorAll("nav.tabs a[aria-current]")].map((x) => x.getAttribute("href"));
+    expect(current()).toEqual(["#system"]);
+    link.href = `#person-${PERSON}`;
+    link.click();
+    expect(current()).toEqual(["#people"]);
+  });
+
+  it("while the tab is hidden it reads the state once a minute, not every few seconds", async () => {
+    await open(states.healthy);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    const before = requests.length;
+    await vi.advanceTimersByTimeAsync(states.healthy.limits.refreshHintMs * 2);
+    expect(requests.length).toBe(before);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(requests.length).toBe(before + 1);
+    hidden.mockRestore();
+  });
+
+  it("People: each row says when they were added and paired, and the cells carry their column's name for the phone's cards", async () => {
+    await open(states.healthy);
+    const priya = $(`person-${PERSON}`);
+    expect(priya.textContent).toContain("Added 29 days ago · paired 29 days ago");
+    expect([...priya.querySelectorAll("td")].map((td) => td.getAttribute("data-label"))).toEqual([
+      "Person",
+      "Machine",
+      "Version",
+      "Live",
+      "Waiting",
+      "Drops (24 h)",
+      "Actions",
+    ]);
+    expect(priya.getAttribute("role")).toBe("row");
+    expect($("people-table").getAttribute("role")).toBe("table");
+    // Alex was invited and hasn't paired: the invite is "open", with a new-invite and a cancel button.
+    expect($(`person-${NEWCOMER}`).textContent).toContain("Invite open expires in");
+    expect(button(`invite:${NEWCOMER}`).textContent).toBe("Send new invite");
+    expect(button(`cancel:${NEWCOMER}`).textContent).toBe("Cancel invite");
+    expect(button(`unpair:${NEWCOMER}`)).toBeNull();
+    // Priya is paired: Unpair, no invite buttons. The relay's admin can unpair but not be revoked.
+    expect(button(`unpair:${PERSON}`).getAttribute("aria-label")).toBe("Unpair Priya's machine");
+    expect(button(`invite:${PERSON}`)).toBeNull();
+    expect(button("unpair:U0ADMIN01")).not.toBeNull();
+  });
+
+  it("Send new invite on a row sends the same invite as the form, and asks first while invites only work here", async () => {
+    await open(states.healthy);
+    serving.action = () => json({ ok: true, sent: true, alreadyAllowed: true, paired: false });
+    button(`invite:${NEWCOMER}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Invite sent to Alex."));
+    expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/allow", body: { user: NEWCOMER } });
+    expect(confirm).not.toHaveBeenCalled();
+    await open({ ...states.healthy, invitesLocalOnly: true });
+    confirm.mockReturnValue(false);
+    const posts = requests.filter((r) => r.method === "POST").length;
+    button(`invite:${NEWCOMER}`).click();
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Send anyway?"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests.filter((r) => r.method === "POST").length).toBe(posts);
+  });
+
+  it("Unpair and Cancel invite ask first, send their action and say what happened", async () => {
+    await open(states.healthy);
+    serving.action = (name) => (name === "unpair" ? json({ ok: true, told: false }) : json({ ok: true, cancelled: 2 }));
+    button(`unpair:${PERSON}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Unpaired Priya's machine, but they couldn't be told: Slack refused the DM."));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("They stay on the list"));
+    expect(requests.find((r) => r.path === "/api/unpair")).toMatchObject({ method: "POST", body: { user: PERSON } });
+    button(`cancel:${NEWCOMER}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Cancelled 2 open invites for Alex."));
+    expect(requests.find((r) => r.path === "/api/cancel_invites")).toMatchObject({ body: { user: NEWCOMER } });
+  });
+
+  it.each([
+    [true, "Revoked Priya; they were told in a DM."],
+    [null, "Revoked Priya. They had no machine paired, so no DM was sent."],
+  ])("revoke says whether they were told (told: %s)", async (told, text) => {
+    await open(states.healthy);
+    serving.action = () => json({ ok: true, told });
+    button(`revoke:${PERSON}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe(text));
+  });
+
+  it("a wrong member ID or channel shows on its field, not in a toast, until it's edited", async () => {
+    await open(states.healthy);
+    const input = document.getElementById("allow-user") as HTMLInputElement;
+    input.value = "#general";
+    ($("allow-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("allow-error").textContent).toMatch(/U0123ABCD/));
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(input.getAttribute("aria-describedby")).toContain("allow-error");
+    expect(document.activeElement).toBe(input);
+    expect($("action-error").textContent).toBe("");
+    expect(requests.some((r) => r.method === "POST")).toBe(false);
+    input.value = "U0";
+    input.dispatchEvent(new Event("input"));
+    expect($("allow-error").textContent).toBe("");
+    expect(input.hasAttribute("aria-invalid")).toBe(false);
+    const scope = document.getElementById("pause-scope") as HTMLInputElement;
+    scope.value = "general";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("pause-error").textContent).toMatch(/not its name/));
+    expect(scope.getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("a timed pause sends whole minutes and says how long; one until resumed sends none", async () => {
+    await open(states.healthy);
+    serving.action = () => json({ ok: true, replaced: false, until: states.healthy.now + 3600_000 });
+    (document.getElementById("pause-scope") as HTMLInputElement).value = "C0NEW0001";
+    (document.getElementById("pause-for") as HTMLSelectElement).value = "60";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Paused in C0NEW0001 for 1 h."));
+    expect(requests.find((r) => r.path === "/api/pause")!.body).toEqual({ scope: "C0NEW0001", reason: "", minutes: 60 });
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/^Pause new requests in C0NEW0001 for 1 h\?/));
+    expect((document.getElementById("pause-for") as HTMLSelectElement).value).toBe("");
+    (document.getElementById("pause-scope") as HTMLInputElement).value = "all";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect(requests.filter((r) => r.path === "/api/pause")).toHaveLength(2));
+    expect(requests.filter((r) => r.path === "/api/pause")[1]!.body).toEqual({ scope: "all", reason: "" });
+  });
+
+  it('a pause for 1 day asks and says "for 1 day", not 24 h', async () => {
+    await open(states.healthy);
+    serving.action = () => json({ ok: true, replaced: false, until: states.healthy.now + 1440 * 60_000 });
+    (document.getElementById("pause-scope") as HTMLInputElement).value = "C0NEW0001";
+    (document.getElementById("pause-for") as HTMLSelectElement).value = "1440";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Paused in C0NEW0001 for 1 day."));
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/^Pause new requests in C0NEW0001 for 1 day\?/));
+  });
+
+  it("Pauses: Slack only, when each ends, and a channel's row says the pause everywhere covers it too", async () => {
+    await open(states.degraded);
+    expect($("pauses-title").textContent).toContain("Slack requests only");
+    const rowsText = rows("pauses-table").map((r) => r.textContent!);
+    expect(rowsText.find((t) => t.includes(DESIGN))).toContain("Also covered by the pause everywhere");
+    expect(rowsText.find((t) => t.startsWith("Everywhere"))).toContain("All Slack channels");
+    expect(rowsText.every((t) => t.includes("When resumed"))).toBe(true);
+    await open({ ...states.healthy, pauses: [{ scope: DESIGN, reason: null, at: states.healthy.now, until: states.healthy.now + 42 * 60_000 }] });
+    expect(rows("pauses-table")[0]!.textContent).toContain("in 42 min");
+    expect(rows("pauses-table")[0]!.textContent).not.toContain("Also covered");
+  });
+
+  it("History: one list with chips per kind, how far back each goes, and the relay's own events in words", async () => {
+    await open(states.degraded);
+    const text = () => rows("history-table").map((r) => r.textContent!);
+    expect(text().some((t) => t.includes("Relay started") && t.includes("v0.47.0"))).toBe(true);
+    expect(text().some((t) => t.includes("Slack socket dropped"))).toBe(true);
+    expect(text().some((t) => t.includes("Slack 429"))).toBe(true);
+    expect(text().some((t) => t.includes("Invites cancelled"))).toBe(true);
+    expect($("history-since").textContent).toMatch(/^Requests since .+ · admin changes since .+ · security and limits since .+$/);
+    // The quota no longer keeps its own list of 429s.
+    expect(document.getElementById("quota-limits")).toBeNull();
+    const chip = document.querySelector<HTMLButtonElement>('[data-chip="admin"]')!;
+    chip.click();
+    expect(chip.getAttribute("aria-pressed")).toBe("false");
+    expect(text().some((t) => t.includes("Invites cancelled"))).toBe(false);
+    expect($("history-since").textContent).not.toContain("admin changes");
+    // The chips aren't row buttons: going stale doesn't turn them off.
+    expect(chip.hasAttribute("data-key")).toBe(false);
+  });
+
+  it("a request opens into its trail, and the run the worker named links to its row; it stays open across redraws", async () => {
+    await open(states.degraded);
+    const summary = () => [...$("history-table").querySelectorAll<HTMLElement>("summary")].find((x) => x.textContent === "q-acc")!;
+    const details = () => summary().parentElement as HTMLDetailsElement;
+    expect(details().textContent).toContain("Delivered");
+    expect(details().textContent).toContain("Accepted by the worker");
+    const run = details().querySelector("a")!;
+    expect(run.getAttribute("href")).toBe(`#run-${PERSON}-r-input-1`);
+    expect(document.getElementById(`run-${PERSON}-r-input-1`)).not.toBeNull();
+    // The run's own row opens into the same steps.
+    const runRow = $(`run-${PERSON}-r-input-1`);
+    expect(runRow.querySelector("details summary")!.textContent).toBe("r-input-1");
+    expect(runRow.querySelector("details")!.textContent).toContain("Accepted by the worker");
+    // A request no worker named a run for opens into its steps only.
+    const expired = [...$("history-table").querySelectorAll<HTMLElement>("summary")].find((x) => x.textContent === "q-0")!.parentElement!;
+    expect(expired.textContent).toContain("Dropped: no worker in time");
+    expect(expired.textContent).not.toContain("Worker run");
+    details().open = true;
+    details().dispatchEvent(new Event("toggle"));
+    serving.state = { ...states.degraded, audit: [...states.degraded.audit, { at: 1, action: "allow", target: OTHER, actor: "admin page", detail: null }] };
+    await nextPoll();
+    await vi.waitFor(() => expect(rows("history-table").some((r) => r.textContent!.includes("Allowed"))).toBe(true));
+    expect(details().open).toBe(true);
+  });
+
+  it("names a DM channel by whose DM it is", async () => {
+    await open(states.degraded);
+    expect($(`run-${PERSON}-r-long-1`).textContent).toContain("DM with Priya");
+    expect($(`run-${PERSON}-r-long-1`).textContent).toContain(PRIYA_DM);
+  });
+
+  it("flags a worker behind the relay's release and a person who paired a new machine, without showing its address", async () => {
+    await open({ ...states.degraded, relay: { ...states.degraded.relay, version: "0.48.0" } });
+    const priya = $(`person-${PERSON}`).textContent!;
+    expect(priya).toContain("Behind (relay v0.48.0)");
+    expect(priya).toContain("Machine changed");
+    expect(priya).not.toMatch(/address|203\.0/);
+    await open(states.healthy);
+    expect($(`person-${PERSON}`).textContent).not.toContain("Behind");
+    expect($(`person-${PERSON}`).textContent).not.toContain("Machine changed");
+  });
+
+  it("Machine changed goes after a week on a page left open, though nothing else in People changed", async () => {
+    await open(states.degraded);
+    expect($(`person-${PERSON}`).textContent).toContain("Machine changed");
+    // The same state a week and a minute later: only the relay's clock moved.
+    serving.state = { ...states.degraded, now: states.degraded.now + 7 * 24 * 3600_000 + 60_000 };
+    await nextPoll();
+    await vi.waitFor(() => expect($(`person-${PERSON}`).textContent).not.toContain("Machine changed"));
+  });
+
+  it("Settings: where each value comes from, its problem, warnings and the restart command", async () => {
+    await open(states.degraded);
+    const settings = rows("settings-table").map((r) => r.textContent!);
+    expect(settings.find((t) => t.startsWith("RELAY_PORT"))).toContain("Default");
+    expect(settings.find((t) => t.startsWith("SLACK_BOT_TOKEN"))).toContain(".env");
+    expect(settings.find((t) => t.startsWith("RELAY_QUIET_MS"))).toContain("isn't a number");
+    expect($("settings-warnings").textContent).toContain("RELAY_ADMIN_HOSTS lists relay.example");
+    expect($("restart-line").hidden).toBe(false);
+    expect($("restart-line").querySelector("code")!.textContent).toBe(states.degraded.restartCommand);
+    expect($("restart-line").textContent).toContain("If you run it under a service of your own, restart that instead.");
+    await open(states.empty);
+    expect($("restart-line").hidden).toBe(true);
+  });
+
+  it("Slack quota: each column's window, and each top caller's budget left", async () => {
+    await open(states.degraded);
+    const head = [...$("quota-owners").querySelectorAll("th")].map((th) => th.textContent);
+    expect(head).toEqual(["Person", "Calls (last 10 min)", "Refused (last 1 h)", "Budget left"]);
+    expect(rows("quota-owners")[0]!.textContent).toContain("2 of 40 read");
+    await open(states.healthy);
+    expect(rows("quota-owners")[0]!.textContent).toContain("Full");
+  });
+
+  it("with other sessions signed in, offers to sign them out and says how many went", async () => {
+    await open(states.healthy);
+    expect($("logout-others").hidden).toBe(true);
+    await open({ ...states.healthy, sessions: 3 });
+    expect($("sessions").textContent).toBe("3 sessions signed in");
+    serving.action = () => json({ ok: true, signedOut: 2 });
+    serving.state = { ...states.healthy, sessions: 1 };
+    $("logout-others").focus();
+    $("logout-others").click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Signed out 2 other sessions."));
+    expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/logout_others", body: {} });
+    await vi.waitFor(() => expect($("logout-others").hidden).toBe(true));
+    // The button it was on is gone: focus goes to Sign out, next to it, not the page itself.
+    await vi.waitFor(() => expect(document.activeElement).toBe($("logout")));
+  });
+
+  it("a request needing input links straight to its Slack thread", async () => {
+    const link = "https://example.slack.com/archives/C0123ABCD/p1700000000000100";
+    await open({ ...states.degraded, runs: states.degraded.runs.map((r) => (r.status === "needs_input" ? { ...r, link } : r)) });
+    const a = [...$("attention-list").querySelectorAll("a")].find((x) => x.getAttribute("href") === link)!;
+    expect(a.textContent).toBe("Open in Slack");
+    expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+});

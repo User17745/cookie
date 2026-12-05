@@ -43,10 +43,10 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
   ids, but a relay could still forge a request for the real owner. Also open: widget actions with no
   owner check on the worker, a `RELAY_URL` that must be TLS, and checking the worker's public key.
 - **Pairing leftovers.** A live code isn't dropped when the same key pairs by invite; Allow on the
-  admin page invites someone already paired; `relay invite` prints the token; `#pairAttempts` is
+  admin page can still invite someone already paired (it asks first); `relay invite` prints the token; `#pairAttempts` is
   never pruned; the pairing rate limit and the IP shown come from `CF-Connecting-IP`, trusted from
   any caller (only non-addresses are rejected); unacknowledged requests go to the machine that
-  replaced the old one; a revoke while the worker is offline sends no DM.
+  replaced the old one.
 - **Worker IP addresses** are now kept in audit rows, security log lines and DMs (PRIVACY.md). This
   is a new personal detail and needs the owner's sign-off.
 - **Masking gaps:** a forwarded message's `author_subname`, `attachments[].footer`, `mailto:`/`tel:`
@@ -77,8 +77,37 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
 - **Not run:** the runbooks for moving the relay and for the release layout.
 - **Budgets are per person:** each person's Tier 3 refill is under Slack's limit, but several busy
   workers together can still go over it for the whole app.
-- **Admin page:** the session cookie isn't scoped to the port, assets are read per request, and the
-  recent log isn't masked.
+- **Admin page:** assets are read per request (kept on purpose: edit and reload).
+
+From the admin page revamp, left out on purpose.
+
+Each of these needs the owner's sign-off, since it keeps personal data somewhere new:
+
+- **Real channel names** from Slack (`conversations.info`) or sent by the worker. Private channel
+  and group DM names would be a new kind of data on the relay. Only DMs with the bot get a name
+  (`DM with <name>`), from names the relay already has.
+- **Host names in the audit table** (which door or session made a change). It would move the proxy
+  host name, often a machine name, from the pruned `events` table to the never-cleaned `audit` table.
+- **Worker IP addresses on the page.** See "Worker IP addresses" above. The page masks them.
+- **A worker setup summary** (signed in to GitHub or Jira, T3 running), sent to the relay. It would
+  send a teammate's logins and setup from their machine. Asking them to run `--doctor` costs nothing.
+- **A record of ignored messages**, to answer "why didn't it answer me?". It would keep who wrote
+  where and when for messages that weren't requests. History filtered by channel covers most of it.
+
+Each of these was turned down as not worth it for one admin and a few workers:
+
+- **Push updates** (SSE or WebSocket) instead of the 5-second poll. On loopback the poll is cheap.
+- **A cheaper poll** (a revision number or `?since=`). It adds state and merge logic for no gain
+  anyone can measure.
+- **A styled confirm dialog.** The browser's own is accessible and blocks redraws.
+- **Keyboard shortcuts.** The nav links already jump between parts.
+- **Installing the page as an app (PWA).** A bookmark does most of it.
+- **Charts:** a Tier 3 gauge, peak high-water marks, request volume. The per-method counts and the
+  429s in History show real pressure. Look again with five or more people on the relay.
+- **A channels view.** It would repeat the Requests table.
+- **A paged events API.** All 200 rows come with the state and are filtered on the page.
+- **Splitting `admin.js`** into modules. It's long but has clear sections, and the DOM tests run
+  without a split.
 
 ## Known gaps (low severity)
 
@@ -126,18 +155,27 @@ changes when every own-PR `/cook` enrols.
 
 **Admin page and commands** (the admin page review fixes):
 
-- The 421 for a wrong host lists the `RELAY_ADMIN_HOSTS` names to any caller, including a
-  DNS-rebinding page that can read the answer.
 - A revoked person whose worker is still connected shows with no roster details (since, last seen,
   version): `relay.db` has no read of the `workers` row for someone not allowed.
-- Names aren't looked up for the member IDs in the events history (up to 200 `users.info` calls).
+- Member IDs only in the events history get a name only when the relay already knows it (no
+  `users.info` call for them): a stranger refused in a security line shows as an ID.
 - The quota's per-person calls still count a call later refused on the `lookup` budget (it shows
   under `refusedBy.lookup` too).
 - `resume` on the command line for something not paused exits 0 ("weren't paused"); the page answers 404.
 - A used invite's row is kept (marked used), so a second use of the same link is refused as "used".
-- No automated test covers the clean stop, the security-line and backup wiring in `main.ts`: they
-  need a live Slack start.
+- No automated test covers the clean stop, the security-line, backup, settings-problem and
+  relay-start wiring in `main.ts`: they need a live Slack start (the parts it calls, `relaySettings`
+  and `socketEvents`, are tested on their own).
+- A Slack socket drop within a minute of the last recorded drop isn't recorded, nor its return
+  (`socketEvents` keeps flapping from pushing out request rows); a recorded drop always gets its
+  return.
 - An installer dry run with no relay `.env` yet still says the admin password is in that file.
+- The quota's in-memory list of the latest 429s (`quota.recentLimits`) is
+  still in `/api/state`, but the page no longer draws it: History shows the 429s from the `events`
+  table, which survive a restart. It can go once nothing else reads it.
+- On a phone only People becomes cards; the other tables scroll sideways.
+- Settings shows the restart command, but the page doesn't notice when `.env` changed since the
+  relay started.
 
 ## Rejected
 

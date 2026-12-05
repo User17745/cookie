@@ -10,7 +10,7 @@ import type { AfterReplyInfo, Requester, Supervisor, SupervisorHooks } from "../
 import type { PromptContext } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
 import { retryable } from "../slack/transport.ts";
-import { brand } from "../brand.ts";
+import { DEFAULT_TRIGGER, SHORT_TRIGGER, brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
 import { fileHoldsOwnSecret, looksSecret, maskSecrets } from "../shared/secrets.ts";
 import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
@@ -1609,9 +1609,9 @@ export function takeCommand(text: string): RegExpExecArray | null {
   return TAKE_WORD.test(t) ? TAKE.exec(t.replace(/^\S+/, (w) => w.toLowerCase())) : null;
 }
 
-/** The words that hand a ticket over: the trigger, and `/cook` as on GitHub when it's "cookie". */
+/** The words that hand a ticket over: the trigger, and its short form as on GitHub while it's the default (brand.ts). */
 function triggerWords(trigger: string): string[] {
-  return trigger.toLowerCase() === "cookie" ? ["cookie", "cook"] : [trigger];
+  return trigger.toLowerCase() === DEFAULT_TRIGGER ? [DEFAULT_TRIGGER, SHORT_TRIGGER] : [trigger];
 }
 
 /** A sign-off in progress, saved once its comment is on the ticket: the verdict, and the steps done. */

@@ -106,6 +106,8 @@ export interface OwnerUse {
   refused: number;
   /** Refusals in the last hour by kind of call (only kinds with some), e.g. { read: 3, lookup: 1 }. */
   refusedBy: Partial<Record<CallFamily, number>>;
+  /** Their emptiest budget now (tokens left of its capacity); absent when every one is full. Filled in by Relay.quotaView. */
+  lowest?: { family: CallFamily; tokens: number; capacity: number };
 }
 
 /** What the admin page's "Slack quota" section shows. No message text, IDs only for owners. */

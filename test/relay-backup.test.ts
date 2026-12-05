@@ -10,6 +10,7 @@ import {
   BACKUP_EVERY_MS,
   BackupStatus,
   DEFAULT_BACKUP_KEEP,
+  backupFromPage,
   backupDue,
   backupSettings,
   backupName,
@@ -107,6 +108,34 @@ describe("relay.db backups", () => {
     expect(() => backupNow({ db: live, dir: out, keep: 3, now: T0 + 3 * DAY })).toThrow();
     expect(listBackups(out)).toHaveLength(3);
     expect(readdirSync(out).some((n) => n.endsWith(".partial"))).toBe(false);
+  });
+
+  it("Back up now: writes one, answers its name without the folder and the count, and clears an earlier failure", () => {
+    const dir = tmp();
+    const live = db(path.join(dir, "relay.db"));
+    const out = path.join(dir, "backups");
+    const status = new BackupStatus({ enabled: true, dir: out });
+    status.failed(T0 - HOUR, new Error("disk full"));
+    const lines: string[] = [];
+    backupNow({ db: live, dir: out, keep: 14, now: T0 - DAY });
+    const made = backupFromPage({ db: live, dir: out, keep: 14, status, log: (l) => lines.push(l), now: () => T0 });
+    expect(made).toEqual({ file: backupName(T0), kept: 2 });
+    expect(listBackups(out)).toContain(backupName(T0));
+    expect(status.view()).toMatchObject({ lastOkAt: T0, lastError: null, kept: 2 });
+    expect(lines).toEqual([`backed up the database to ${path.join(out, backupName(T0))} from the admin page`]);
+  });
+
+  it("Back up now that fails: recorded for the page, logged, and thrown", () => {
+    const dir = tmp();
+    const live = db(path.join(dir, "relay.db"));
+    const out = path.join(dir, "backups");
+    const status = new BackupStatus({ enabled: true, dir: out });
+    live.close();
+    const lines: string[] = [];
+    expect(() => backupFromPage({ db: live, dir: out, keep: 14, status, log: (l) => lines.push(l), now: () => T0 })).toThrow();
+    expect(status.view()).toMatchObject({ lastErrorAt: T0, lastOkAt: null, kept: 0 });
+    expect(status.view().lastError).toBeTruthy();
+    expect(lines).toEqual([`couldn't back up the database to ${out} from the admin page`]);
   });
 
   it("clears a partial copy a killed backup left behind, and never collides with one in progress", () => {
