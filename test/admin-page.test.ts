@@ -68,7 +68,9 @@ describe("the page's scripts", () => {
     // h2 for the four parts and People and History, h3 for the cards inside Now and System.
     const headings = [...html.matchAll(/<h[23] [^>]*>/g)].map((m) => m[0]);
     expect(headings.length).toBeGreaterThan(10);
-    for (const h of headings) expect(h).toContain('tabindex="-1"');
+    // A folded card's heading sits in its <summary>, which must stay one plain toggle: no tabindex.
+    for (const h of headings) expect(h).toContain(/^<h3 id="(quota|settings|log)-title">$/.test(h) ? ">" : 'tabindex="-1"');
+    expect(html).not.toMatch(/<summary><h3[^>]*tabindex/);
     const js = source("admin.js");
     // Revoke, Resume and Drop put focus back once the refresh is drawn.
     for (const [action, sectionId] of [

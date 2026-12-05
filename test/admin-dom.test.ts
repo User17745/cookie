@@ -128,6 +128,8 @@ describe("the admin page in a browser", () => {
       expect(document.getElementById(href.slice(1)), href).not.toBeNull();
     }
     expect(items[0]!.className).toBe("bad");
+    // A revoked person whose worker is still connected can be revoked again, which closes it now.
+    expect(button("revoke:U0GONE001")).not.toBeNull();
     // Severity in words for screen readers (the dot is hidden from them).
     expect(items[0]!.querySelector(".vh")!.textContent).toBe("Urgent: ");
     expect(items.at(-1)!.querySelector(".vh")!.textContent).toBe("Warning: ");
@@ -309,6 +311,8 @@ describe("the admin page in a browser", () => {
     await nextPoll();
     await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(true));
     expect($("error").textContent).toBe("Can't reach the relay: network error. Is it running?");
+    // No "All clear" while it can't be checked.
+    expect($("summary").hidden).toBe(true);
     expect($("stale").hidden).toBe(false);
     expect($("stale").textContent).toMatch(/^Showing data from /);
     // The data drawn before is still there.
@@ -335,6 +339,12 @@ describe("the admin page in a browser", () => {
     document.body.append(link);
     link.click();
     expect(fold.open).toBe(true);
+    // The bar marks the part the link went to.
+    const current = () => [...document.querySelectorAll("nav.tabs a[aria-current]")].map((x) => x.getAttribute("href"));
+    expect(current()).toEqual(["#system"]);
+    link.href = `#person-${PERSON}`;
+    link.click();
+    expect(current()).toEqual(["#people"]);
   });
 
   it("while the tab is hidden it reads the state once a minute, not every few seconds", async () => {

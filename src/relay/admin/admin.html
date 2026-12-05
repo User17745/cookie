@@ -136,7 +136,7 @@
 
       <section id="quota" class="card" aria-labelledby="quota-title">
         <details class="fold">
-          <summary><h3 id="quota-title" tabindex="-1">Slack quota</h3></summary>
+          <summary><h3 id="quota-title">Slack quota</h3></summary>
           <p class="hint">Every worker shares this app's Slack limits. On a 429, Slack pauses one of the relay's two clients (reads or posts) for a while. Each 429 is in <a href="#history">History</a>.</p>
           <p id="quota-pause" class="muted"></p>
           <h4>Top callers</h4>
@@ -151,7 +151,7 @@
 
       <section id="settings" class="card" aria-labelledby="settings-title">
         <details class="fold">
-          <summary><h3 id="settings-title" tabindex="-1">Settings</h3></summary>
+          <summary><h3 id="settings-title">Settings</h3></summary>
           <p class="hint">From the relay's <code>.env</code>, read at start. Tokens show only whether they're set, and paths in the home folder start with <code>~</code>. Settings are read-only here: change them in <code>.env</code> and restart the relay.</p>
           <div id="settings-warnings"></div>
           <p id="restart-line" class="hint" hidden></p>
@@ -161,7 +161,7 @@
 
       <section id="log-section" class="card" aria-labelledby="log-title">
         <details class="fold">
-          <summary><h3 id="log-title" tabindex="-1">Relay log</h3></summary>
+          <summary><h3 id="log-title">Relay log</h3></summary>
           <p class="hint">The latest lines since the relay started. Times are UTC, as the relay writes them.</p>
           <pre id="log" class="log" data-region="Relay log">Loading…</pre>
         </details>

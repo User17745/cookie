@@ -194,7 +194,7 @@ code {
   border: 0;
 }
 
-.attention {
+.card.attention {
   border-color: var(--warn);
 }
 .attention ul {
@@ -240,6 +240,10 @@ code {
 }
 .tabs a:hover {
   background: var(--idle-bg);
+}
+.tabs a[aria-current] {
+  box-shadow: inset 0 -2px 0 var(--accent);
+  font-weight: 600;
 }
 
 main {
@@ -333,7 +337,7 @@ details.trail p {
 .field-error:empty {
   margin: 0;
 }
-input[aria-invalid="true"] {
+input[aria-invalid="true"]:not([type]) {
   border-color: var(--bad);
 }
 /* The phone's connection chip: shown in the tab bar there (see the phone rules). */

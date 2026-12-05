@@ -713,6 +713,21 @@ function reveal(id) {
   if (around) /** @type {HTMLDetailsElement} */ (around).open = true;
   const fold = target.querySelector(":scope > details.fold");
   if (fold) /** @type {HTMLDetailsElement} */ (fold).open = true;
+  markNav(target);
+}
+
+/**
+ * Marks the nav link of the part (Now, People, History, System) that `target` is in with
+ * aria-current, so the bar says where a link went.
+ * @param {Element} target
+ */
+function markNav(target) {
+  const part = target.closest("#now, #people, #history, #system");
+  if (!part) return;
+  for (const a of document.querySelectorAll("nav.tabs a")) {
+    if (a.getAttribute("href") === `#${part.id}`) a.setAttribute("aria-current", "location");
+    else a.removeAttribute("aria-current");
+  }
 }
 
 /**
@@ -932,8 +947,18 @@ function dropsCell(p) {
  * @param {boolean} isAdmin
  */
 function personButtons(s, p, isAdmin) {
-  if (p.revokedButConnected) return actionsCell();
   const name = nameOf(p.user);
+  const revokeButton = isAdmin
+    ? null
+    : rowButton({
+        key: `revoke:${p.user}`,
+        text: "Revoke",
+        label: `Revoke ${name}`,
+        danger: true,
+        onclick: (e) => revoke(p, /** @type {HTMLElement} */ (e.currentTarget)),
+      });
+  // Revoked but still connected: Revoke again closes that worker now.
+  if (p.revokedButConnected) return actionsCell(revokeButton);
   const open = s.invites.some((i) => i.user === p.user);
   return actionsCell(
     p.paired
@@ -962,15 +987,7 @@ function personButtons(s, p, isAdmin) {
           onclick: (e) => unpair(p, /** @type {HTMLElement} */ (e.currentTarget)),
         })
       : null,
-    isAdmin
-      ? null
-      : rowButton({
-          key: `revoke:${p.user}`,
-          text: "Revoke",
-          label: `Revoke ${name}`,
-          danger: true,
-          onclick: (e) => revoke(p, /** @type {HTMLElement} */ (e.currentTarget)),
-        }),
+    revokeButton,
   );
 }
 
@@ -1472,6 +1489,8 @@ function showConnection() {
   const age = $("stale");
   age.hidden = !(stale && lastOkAt);
   if (!age.hidden) age.textContent = `Showing data from ${new Date(lastOkAt).toLocaleTimeString()} (${span(Date.now() - lastOkAt)} ago).`;
+  // "All clear" would be stale too while the relay can't be reached.
+  if (stale) $("summary").hidden = true;
   const chip = $("conn-chip");
   const chipText = connectionChip(connectionProblem, lastOkAt, Date.now());
   chip.hidden = !chipText;
