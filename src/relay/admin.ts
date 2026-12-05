@@ -32,7 +32,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { QUEUE_TTL_MS, type DropHistory, type Readiness, type Relay } from "./relay.ts";
+import { QUEUE_TTL_MS, type DropHistory, type InviteResult, type Readiness, type Relay } from "./relay.ts";
 import type { BackupView } from "./backup.ts";
 import { securityLine, type RelayDb } from "./db.ts";
 import { OWNER_WINDOW_MS, type QuotaView } from "./quota.ts";
@@ -517,7 +517,7 @@ async function api(c: Ctx): Promise<void> {
   }
   const name = url.pathname.slice("/api/".length);
   if (name === "state") return req.method === "GET" ? json(res, 200, await state(c.o)) : early(c, 405, { error: "use GET for /api/state" });
-  const action = Object.hasOwn(ACTIONS, name) ? ACTIONS[name] : undefined;
+  const action = Object.hasOwn(ACTIONS, name) ? ACTIONS[name as keyof AdminAnswers] : undefined;
   if (!action) return early(c, 404, { error: "unknown action" });
   if (req.method !== "POST") return early(c, 405, { error: "changes are POST requests" });
   if (!c.fromPage) return early(c, 403, { error: "changes come from the admin page only" });
@@ -536,8 +536,20 @@ interface ActionInput {
   body: Record<string, unknown>;
 }
 
-/** An action's answer: the HTTP status and the JSON body ({ ok: true, … } or { error: "…" }). */
-type ActionResult = [status: number, body: Record<string, unknown>];
+/**
+ * What each action answers when it works (status 200), by name. admin.js reads these fields through
+ * this type (its checkJs, tsconfig.admin.json), so renaming one here fails the type check there.
+ */
+export interface AdminAnswers {
+  allow: { ok: true } & InviteResult;
+  revoke: { ok: true };
+  pause: { ok: true; replaced: boolean };
+  resume: { ok: true; stillPausedEverywhere?: boolean };
+  drop: { ok: true; told: boolean };
+}
+
+/** An action's answer: the HTTP status and the JSON body (its AdminAnswers entry, or { error: "…" } when refused). */
+type ActionResult<T> = [status: number, body: T | { error: string }];
 
 /** A string field from a body, trimmed; "" when it's missing or not a string. */
 const field = (body: Record<string, unknown>, key: string): string => (typeof body[key] === "string" ? (body[key] as string).trim() : "");
@@ -547,9 +559,14 @@ const field = (body: Record<string, unknown>, key: string): string => (typeof bo
  * has been checked for a session, the x-relay-admin header, the page's origin and the body's size.
  * To add one: add an entry here that checks every field it reads, answers 4xx with an "error"
  * string (shown to the admin as is) when it refuses, and records the change in the audit log with
- * ADMIN_ACTOR; then a control in admin.js that calls post("<name>", body).
+ * ADMIN_ACTOR; its answer in AdminAnswers; a row in the guard test's table (admin-server.test.ts,
+ * "every action"); then a control in admin.js that calls send("<name>", body).
+ *
+ * The rules for any change to the page (static files only through ASSETS, no inline script or
+ * style, every change an ACTIONS entry and no GET that changes anything, text only through
+ * textContent) are in this file's header comment.
  */
-const ACTIONS: Record<string, (a: ActionInput) => Promise<ActionResult> | ActionResult> = {
+const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionResult<AdminAnswers[K]>> | ActionResult<AdminAnswers[K]> } = {
   /**
    * Allows someone and DMs them an invite (the one-line install that pairs them, no code). Answers
    * { ok, sent, error?, text?, alreadyAllowed, paired }: `text`, the invite with its token, only
@@ -596,6 +613,9 @@ const ACTIONS: Record<string, (a: ActionInput) => Promise<ActionResult> | Action
     return dropped ? [200, { ok: true, told }] : [404, { error: "it isn't waiting any more" }];
   },
 };
+
+/** Every action's name (POST /api/<name>), for the tests that check each one is guarded. */
+export const ACTION_NAMES = Object.keys(ACTIONS) as Array<keyof AdminAnswers>;
 
 // ---- What the page shows ------------------------------------------------------------------------
 

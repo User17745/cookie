@@ -2,7 +2,14 @@
 // through textContent, never as HTML, since names and IDs come from workers and Slack.
 //
 // It's an ES module. The pure helpers at the top are exported so test/admin-page.test.ts can test
-// them in Node; the page itself starts only where there's a document (see the end of the file).
+// them in Node; the page itself starts only where there's a document (see the end of the file), which
+// test/admin-dom.test.ts uses to run it in happy-dom.
+//
+// Type-checked with JSDoc (tsconfig.admin.json, run by `pnpm typecheck`): the state and each
+// action's answer have the server's own types, so a renamed field fails the check here.
+
+/** @typedef {import("../admin.ts").AdminState} AdminState */
+/** @typedef {import("../admin.ts").AdminAnswers} AdminAnswers */
 
 /** The worker protocol revision that reports its requests (protocol.ts REVISION.runReports). */
 const RUN_REPORTS_REVISION = 4;
@@ -187,6 +194,7 @@ export function outcomeLabel(detail) {
 }
 
 /** A person's name, or their ID when the relay doesn't know it. */
+/** @type {(s: AdminState, id: string) => string} */
 const nameIn = (s, id) => s.names[id] || id;
 
 /**
@@ -194,6 +202,7 @@ const nameIn = (s, id) => s.names[id] || id;
  * warn), `key` (what it's about, unique among the items, so focus can follow its "Show" link across
  * redraws), `text`, where to look (`href`), and a time to show after the text: `until` (time left)
  * or `at` (how long ago). Empty when all is well.
+ * @param {AdminState} s
  */
 export function attentionItems(s) {
   const items = [];
@@ -221,7 +230,7 @@ export function attentionItems(s) {
     );
   const b = backupState(s.backup, s.now);
   if (b?.problem) add("bad", "backup", `Backups are failing: ${b.problem}`, "#settings");
-  else if (b?.stale) add("warn", "backup", "The newest backup is from", "#settings", { at: s.backup.lastOkAt });
+  else if (b?.stale) add("warn", "backup", "The newest backup is from", "#settings", { at: s.backup?.lastOkAt });
   for (const q of s.quota.paused) add("warn", `quota:${q.client}`, `Slack is throttling the relay's ${q.client}. They resume in`, "#quota", { until: q.until });
   for (const h of s.held)
     add("warn", `held:${h.owner}:${h.id}`, `${nameIn(s, h.owner)}'s request in ${h.channel} is waiting for a worker. It's dropped in`, "#waiting", {
@@ -243,28 +252,47 @@ export function attentionItems(s) {
 
 // ---- The page -----------------------------------------------------------------------------------
 
-/** The latest state read (drawn, or waiting while text is selected). */
+/** The latest state read (drawn, or waiting while text is selected). @type {AdminState | null} */
 let last = null;
 /** The relay's clock minus this browser's, so times tick between reads. */
 let skew = 0;
-let timer = null;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let timer;
 /** Each read gets a number; an answer older than the one drawn is ignored. */
 let seq = 0;
 let drawnSeq = 0;
 /** When the last read worked (this browser's clock), and why the latest one didn't. */
 let lastOkAt = 0;
 let connectionProblem = "";
-/** A state that arrived while text was selected in a table, drawn once the selection ends. */
+/** A state that arrived while text was selected in a table, drawn once the selection ends. @type {AdminState | null} */
 let pending = null;
 /** Each section's data as last drawn (see changed). */
 const drawn = new Map();
 /** Controls (by data-key) whose action is still in flight. */
 const inFlight = new Set();
-/** What the health pills last said, to announce real changes. */
+/** What the health pills last said, to announce real changes. @type {string[] | null} */
 let lastHealth = null;
+/** @type {Record<string, ReturnType<typeof setTimeout>>} */
 const noticeTimers = {};
 
-const $ = (id) => document.getElementById(id);
+/**
+ * The page's element with this id. Throws when there's none, so an id renamed in admin.html but not
+ * here fails as soon as the page draws, not silently.
+ * @param {string} id
+ * @returns {HTMLElement}
+ */
+function $(id) {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`admin.html has no #${id}`);
+  return node;
+}
+/**
+ * The first element in `root` matching `selector`, as an HTMLElement (or null).
+ * @param {ParentNode} root
+ * @param {string} selector
+ * @returns {HTMLElement | null}
+ */
+const find = (root, selector) => root.querySelector(selector);
 const relayNow = () => Date.now() + skew;
 const nameOf = (id) => last?.names[id] || id;
 
@@ -308,7 +336,10 @@ function person(id, extra) {
   return el("span", { class: "who" }, el("span", { text: name }), extra ?? null, name !== id ? el("span", { class: "id muted", text: id }) : null);
 }
 
-/** A row's button. `key` names it across redraws (focus and in-flight state follow the key). */
+/**
+ * A row's button. `key` names it across redraws (focus and in-flight state follow the key).
+ * @param {{ key: string, text: string, label: string, danger?: boolean, onclick: (e: MouseEvent) => void }} b
+ */
 function rowButton({ key, text, label, danger, onclick }) {
   const busy = inFlight.has(key);
   return el("button", {
@@ -369,13 +400,13 @@ function section(name, data, draw) {
   if (!changed(drawn, name, data)) return;
   const root = $(name);
   const active = document.activeElement;
-  const key = active instanceof HTMLElement && root?.contains(active) ? active.dataset.key : undefined;
-  const keys = () => [...(root?.querySelectorAll("[data-key]") ?? [])].map((n) => n.dataset.key);
+  const key = active instanceof HTMLElement && root.contains(active) ? active.dataset.key : undefined;
+  const keys = () => [...root.querySelectorAll("[data-key]")].map((n) => n.getAttribute("data-key"));
   const before = key ? keys() : [];
   draw();
   if (!key) return;
   const next = focusAfterRedraw(key, before, keys());
-  if (next) return root.querySelector(`[data-key="${CSS.escape(next)}"]`)?.focus();
+  if (next) return find(root, `[data-key="${CSS.escape(next)}"]`)?.focus();
   root.querySelector("h2")?.focus();
 }
 
@@ -387,12 +418,13 @@ function section(name, data, draw) {
 function restoreFocus(key, sectionId) {
   const active = document.activeElement;
   if (active && active !== document.body) return;
-  const same = document.querySelector(`[data-key="${CSS.escape(key)}"]`);
-  (same ?? $(sectionId)?.querySelector("h2"))?.focus();
+  const same = find(document, `[data-key="${CSS.escape(key)}"]`);
+  (same ?? $(sectionId).querySelector("h2"))?.focus();
 }
 
 // ---- Sections -----------------------------------------------------------------------------------
 
+/** @param {AdminState} s */
 function drawHealth(s) {
   const r = s.relay;
   const workers = workerCounts(s.people);
@@ -434,13 +466,15 @@ function drawHealth(s) {
   // Health changes are announced once, through their own hidden status region (the pills themselves
   // are silent), so they never replace an action's result or move the page.
   const now = [r.checks.slack ? "Slack connected" : "Slack disconnected", r.checks.db ? "Database OK" : "Database error", workers.text];
-  if (lastHealth) {
-    const news = now.filter((fact, i) => fact !== lastHealth[i]);
+  const was = lastHealth;
+  if (was) {
+    const news = now.filter((fact, i) => fact !== was[i]);
     if (news.length) $("health-news").textContent = `${news.join(". ")}.`;
   }
   lastHealth = now;
 }
 
+/** @param {AdminState} s */
 function drawAttention(s) {
   const items = attentionItems(s);
   section("attention", { items, names: s.names }, () => {
@@ -494,6 +528,7 @@ function dropsCell(p) {
   return el("span", {}, String(p.drops.count24h), latest ? el("div", { class: "muted" }, time(latest.at), `: ${latest.reason}`) : null);
 }
 
+/** @param {AdminState} s */
 function drawPeople(s) {
   const invites = s.audit.filter((a) => a.action === "invite");
   const data = { people: s.people, invites: s.invites, auditInvites: invites, names: s.names, adminId: s.relay.adminId };
@@ -528,8 +563,9 @@ function drawPeople(s) {
   );
 }
 
+/** @param {AdminState} s */
 function drawRuns(s) {
-  const liveOnly = $("live-only").checked;
+  const liveOnly = /** @type {HTMLInputElement} */ ($("live-only")).checked;
   const runs = s.runs.filter((x) => !liveOnly || ACTIVE.has(x.status));
   section("requests", { runs, liveOnly, names: s.names }, () =>
     fill(
@@ -563,6 +599,7 @@ function drawRuns(s) {
   );
 }
 
+/** @param {AdminState} s */
 function drawHeld(s) {
   section("waiting", { held: s.held, names: s.names, ttl: s.limits.queueTtlMs }, () => {
     $("waiting-hint").textContent =
@@ -592,6 +629,7 @@ function drawHeld(s) {
   });
 }
 
+/** @param {AdminState} s */
 function drawPauses(s) {
   section("pauses", { pauses: s.pauses }, () =>
     fill(
@@ -615,6 +653,7 @@ function drawPauses(s) {
   );
 }
 
+/** @param {AdminState} s */
 function drawEvents(s) {
   const requests = s.events.filter((e) => e.kind === "request");
   const other = s.events.filter((e) => e.kind !== "request");
@@ -649,7 +688,10 @@ function refusedText(o) {
   return parts.length ? `${o.refused} (${parts.join(", ")})` : String(o.refused);
 }
 
-/** The "Slack quota" section: per-method bars (a <meter>, since the CSP allows no inline styles). */
+/**
+ * The "Slack quota" section: per-method bars (a <meter>, since the CSP allows no inline styles).
+ * @param {AdminState} s
+ */
 function drawQuota(s) {
   const q = s.quota;
   section("quota", { q, names: s.names, window: s.limits.ownerWindowMs }, () => {
@@ -704,25 +746,28 @@ function drawQuota(s) {
 /**
  * What the Settings section is drawn from: the settings, the backup, and the backup's state now,
  * which changes with the clock alone (a backup goes out of date after 26 h).
+ * @param {AdminState} s
  */
 export function settingsData(s) {
   return { settings: s.settings, backup: s.backup, backupState: backupState(s.backup, s.now) };
 }
 
+/** @param {AdminState} s */
 function drawSettings(s) {
   section("settings", settingsData(s), () => {
     const b = backupState(s.backup, s.now);
+    const backup = s.backup;
     const line = $("backup-line");
     line.hidden = !b;
-    if (b)
+    if (b && backup)
       line.replaceChildren(
         el(
           "span",
           {},
           "Backups: ",
           pill(b.text, b.kind),
-          s.backup.lastOkAt ? [" newest ", time(s.backup.lastOkAt)] : null,
-          s.backup.lastError ? [" · last error ", time(s.backup.lastErrorAt), `: ${s.backup.lastError}`] : null,
+          backup.lastOkAt ? [" newest ", time(backup.lastOkAt)] : null,
+          backup.lastError ? [" · last error ", time(backup.lastErrorAt), `: ${backup.lastError}`] : null,
         ),
       );
     fill(
@@ -741,6 +786,7 @@ function auditWho(v) {
   return v;
 }
 
+/** @param {AdminState} s */
 function drawActivity(s) {
   section("activity", { audit: s.audit, names: s.names }, () =>
     fill(
@@ -752,6 +798,7 @@ function drawActivity(s) {
   );
 }
 
+/** @param {AdminState} s */
 function drawLog(s) {
   section("log-section", { log: s.log }, () => {
     const log = $("log");
@@ -761,6 +808,7 @@ function drawLog(s) {
   });
 }
 
+/** @param {AdminState} s */
 function draw(s) {
   drawHealth(s);
   drawAttention(s);
@@ -780,10 +828,11 @@ function draw(s) {
 function selecting() {
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !sel.anchorNode) return false;
-  const node = sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement;
+  const node = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode.parentElement;
   return Boolean(node?.closest("table, pre"));
 }
 
+/** @param {AdminState} s */
 function show(s) {
   last = s;
   if (selecting()) {
@@ -818,8 +867,9 @@ async function refresh() {
     lastOkAt = Date.now();
     connectionProblem = "";
     show(s);
-  } catch (err) {
+  } catch (caught) {
     if (mine < drawnSeq) return;
+    const err = /** @type {Error | undefined} */ (caught);
     connectionProblem = err?.name === "AbortError" ? `it didn't answer in ${FETCH_TIMEOUT_MS / 1000} s` : err?.message || "network error";
   } finally {
     clearTimeout(timeout);
@@ -849,7 +899,7 @@ function showConnection() {
 /** Once a second: relative times and the stale banner catch up with the clock. */
 function tick() {
   for (const t of document.querySelectorAll("time[data-at]")) {
-    const text = timeText(Number(t.dataset.at), t.dataset.fmt);
+    const text = timeText(Number(t.getAttribute("data-at")), t.getAttribute("data-fmt") ?? "ago");
     if (t.textContent !== text) t.textContent = text;
   }
   if (connectionProblem) showConnection();
@@ -889,10 +939,10 @@ function clearNotice(id) {
 function setBusy(key, busy) {
   if (busy) inFlight.add(key);
   else inFlight.delete(key);
-  const button = document.querySelector(`button[data-key="${CSS.escape(key)}"]`);
+  const button = /** @type {HTMLButtonElement | null} */ (document.querySelector(`button[data-key="${CSS.escape(key)}"]`));
   if (!button) return;
   button.disabled = busy;
-  button.textContent = busy ? "Working…" : button.dataset.text;
+  button.textContent = busy ? "Working…" : (button.dataset.text ?? "");
 }
 
 /** A form's controls off (and its button saying "Working…") while its action is in flight. */
@@ -905,6 +955,11 @@ function setFormBusy(form, busy) {
 /**
  * Sends one change. Returns { ok, status, data }, with status 0 when the relay couldn't be reached.
  * A 401 goes back to the sign-in page and returns null: the page is leaving, so callers stop there.
+ * `data` is the action's answer (AdminAnswers) when it worked, or { error } when it was refused.
+ * @template {keyof AdminAnswers} K
+ * @param {K} action
+ * @param {Record<string, unknown>} body
+ * @returns {Promise<{ ok: boolean, status: number, data: Partial<AdminAnswers[K]> & { error?: string } } | null>}
  */
 async function send(action, body) {
   try {
@@ -982,7 +1037,7 @@ function hideInvite() {
 }
 
 async function copyInvite() {
-  const text = $("invite-text");
+  const text = /** @type {HTMLTextAreaElement} */ ($("invite-text"));
   try {
     await navigator.clipboard.writeText(text.value);
     notice("Copied the invite message.");
@@ -1065,7 +1120,7 @@ async function drop(h, button) {
 }
 
 async function logout() {
-  const button = $("logout");
+  const button = /** @type {HTMLButtonElement} */ ($("logout"));
   button.disabled = true;
   try {
     const res = await fetch("/logout", { method: "POST", headers: { "Content-Type": "application/json", "x-relay-admin": "1" }, body: "{}" });
@@ -1082,9 +1137,9 @@ async function logout() {
  * Set here rather than in the HTML, whose linter refuses tabindex on a div or pre.
  */
 function makeScrollable() {
-  for (const box of document.querySelectorAll("[data-region]")) {
+  for (const box of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll("[data-region]"))) {
     box.setAttribute("role", "region");
-    box.setAttribute("aria-label", box.dataset.region);
+    box.setAttribute("aria-label", box.dataset.region ?? "");
     box.tabIndex = 0;
   }
 }
@@ -1093,7 +1148,8 @@ function start() {
   makeScrollable();
   for (const table of document.querySelectorAll("main table"))
     table.replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "Loading…" }))));
-  for (const button of document.querySelectorAll("form button[type=submit]")) button.dataset.text = button.textContent;
+  for (const button of /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll("form button[type=submit]")))
+    button.dataset.text = button.textContent ?? "";
   $("allow-form").addEventListener("submit", (e) => {
     e.preventDefault();
     allow(e.currentTarget);

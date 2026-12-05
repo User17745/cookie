@@ -740,6 +740,16 @@ the ⏳ line of each of its queued or running requests to say it's on hold until
 and removes its buttons. It only edits a line the database says that worker posted. When the
 worker reconnects it writes its status lines again on the next poll.
 
+**Changing the page.** `pnpm admin:preview [empty|healthy|degraded] [--port N]` serves the real page
+with made-up data (placeholder people, an in-memory database, a fake relay; it reads no `.env`,
+database or log) on `127.0.0.1:8790`, with a throwaway password it prints. Open it at
+`http://localhost:8790`, so its cookie can't replace the live page's. Page files are read on each
+request: edit and reload. The rules any change keeps (files only through `ASSETS`, no inline script
+or style, every change an `ACTIONS` entry, text only through `textContent`) are in the header comment
+of `src/relay/admin.ts`. A new action also needs its answer in `AdminAnswers` and a row in the guard
+test's table (`test/admin-server.test.ts`, "every action"). Section ids are a contract between
+`admin.html`, `admin.js` and the nav links: `test/admin-page.test.ts` checks they match.
+
 ## Backups
 
 `relay.db` is the only record of who's allowed, each worker's key hash, the audit log and which

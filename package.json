@@ -13,10 +13,11 @@
     "doctor": "node src/index.ts --doctor",
     "cleanup": "node src/index.ts --cleanup",
     "relay": "node src/relay/main.ts",
+    "admin:preview": "node scripts/admin-preview.ts",
     "dev": "node --watch src/index.ts",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.admin.json",
     "lint": "biome check --error-on-warnings",
     "format": "biome format --write"
   },
@@ -28,6 +29,7 @@
     "@biomejs/biome": "2.6.9",
     "@types/node": "^26.6.6",
     "@types/ws": "^8.18.2",
+    "happy-dom": "^21.0.4",
     "typescript": "^7.0.2",
     "vitest": "^5.1.0"
   }

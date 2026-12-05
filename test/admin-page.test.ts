@@ -1,7 +1,8 @@
-// The admin page's own scripts (src/relay/admin/*.js): their pure helpers, run in Node, and a check
-// that every field admin.js reads from /api/state is in a real state() answer. The page's DOM
-// wiring isn't run here (no DOM library in this repo). The server side is in admin-server.test.ts
-// and relay.test.ts ("admin page").
+// The admin page's own scripts (src/relay/admin/*.js): their pure helpers, run in Node, a check
+// that every field admin.js reads from /api/state is in a real state() answer, and the contract
+// between admin.html's ids and what admin.js and its nav links point at. The page itself, drawn in
+// happy-dom, is in admin-dom.test.ts; the server side in admin-server.test.ts and relay.test.ts
+// ("admin page").
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -81,6 +82,34 @@ describe("the page's scripts", () => {
     expect(page.connectionAlert("")).toBe("");
     expect(page.connectionAlert("network error")).toBe("Can't reach the relay: network error. Is it running?");
     expect(page.connectionAlert("network error")).not.toMatch(/ago|\d+ s/);
+  });
+});
+
+describe("the ids admin.html and admin.js share", () => {
+  // Section ids are a contract: a change that renames one updates its nav link, attention links,
+  // admin.js and these tests together.
+  const html = () => source("admin.html");
+  const ids = () => new Set([...html().matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]!));
+
+  it("every nav link goes to a section on the page", () => {
+    const nav = /<nav [^>]*>([\s\S]*?)<\/nav>/.exec(html())![1]!;
+    const targets = [...nav.matchAll(/href="([^"]*)"/g)].map((m) => m[1]!);
+    expect(targets.length).toBeGreaterThan(3);
+    for (const t of targets) expect(html(), t).toMatch(new RegExp(`<section id="${t.slice(1)}"`));
+  });
+
+  it("every section admin.js draws, and every one it puts focus back in, is on the page", () => {
+    const js = source("admin.js");
+    const names = [...js.matchAll(/\bsection\("([^"]+)"/g), ...js.matchAll(/restoreFocus\(key, "([^"]+)"\)/g)].map((m) => m[1]!);
+    expect(names.length).toBeGreaterThan(8);
+    for (const n of names) expect([...ids()], n).toContain(n);
+  });
+
+  it("every element admin.js looks up by id is on the page ($ throws on a missing one)", () => {
+    const looked = [...source("admin.js").matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]!);
+    expect(looked.length).toBeGreaterThan(20);
+    // invite-text is made by admin.js itself, inside the invite box.
+    for (const id of looked.filter((x) => x !== "invite-text")) expect([...ids()], id).toContain(id);
   });
 });
 

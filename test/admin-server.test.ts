@@ -1,59 +1,28 @@
 // The admin page's HTTP server (src/relay/admin.ts) on its own: request checks, security headers
 // and cookies, the error path, and the sign-in locks. It runs against a real RelayDb(":memory:")
-// and a small fake relay, so nothing here connects to Slack. The end-to-end admin page tests, with
+// and the shared fake relay (test/fixtures/admin-state.ts), so nothing here connects to Slack. The end-to-end admin page tests, with
 // a real relay and workers, are in relay.test.ts ("admin page").
 import { Agent, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ADMIN_HEADER, adminServer, GLOBAL_MAX_TRIES, LOCK_MS, MAX_LOCK_MS, MAX_SOURCES, MAX_TRIES, SESSION_MS } from "../src/relay/admin.ts";
+import {
+  ACTION_NAMES,
+  ADMIN_ACTOR,
+  ADMIN_HEADER,
+  type AdminAnswers,
+  adminServer,
+  GLOBAL_MAX_TRIES,
+  LOCK_MS,
+  MAX_LOCK_MS,
+  MAX_SOURCES,
+  MAX_TRIES,
+  SESSION_MS,
+} from "../src/relay/admin.ts";
 import { RelayDb } from "../src/relay/db.ts";
-import type { InviteResult, Relay } from "../src/relay/relay.ts";
+import { ADMIN, CHANNEL, type FakeRelay, fakeRelay, PERSON } from "./fixtures/admin-state.ts";
 
 const PASSWORD = "correct horse battery";
-const ADMIN = "U0ADMIN01";
-const PERSON = "U0123ABCD";
-const CHANNEL = "C0123ABCD";
 const PROXY = "machine.tailnet.ts.net:8446";
-
-/** What the fake relay was asked to do. */
-interface Calls {
-  invite: string[];
-  revoke: string[];
-  dropHeld: string[];
-}
-
-/**
- * The parts of Relay the admin server uses, backed by the real db where a change is made. `invite`
- * can be swapped per test (e.g. to reject); `adminId` is RELAY_ADMIN_SLACK_ID as written in .env.
- */
-function fakeRelay(db: RelayDb, calls: Calls, invite: { fn: (user: string) => Promise<InviteResult> }, admin: { adminId: string }): Relay {
-  return {
-    adminView: () => ({
-      adminId: admin.adminId,
-      readiness: { ready: true, checks: { slack: true, db: true }, workersConnected: 0, version: "0.0.0" },
-      slackConnections: "unknown",
-      connected: [],
-      held: [],
-      drops: {},
-      delivering: 0,
-      pairingWaiting: 0,
-    }),
-    quotaView: () => ({ methods: [], recentLimits: [], paused: [], topOwners: [], edits: { waiting: 0, saved: 0, delayed: 0 } }),
-    nameOf: async (user: string) => user,
-    invite: (user: string) => {
-      calls.invite.push(user);
-      return invite.fn(user);
-    },
-    revoke: (user: string, actor: string) => {
-      calls.revoke.push(user);
-      return db.revoke(user, actor);
-    },
-    dropHeld: async (owner: string) => {
-      calls.dropHeld.push(owner);
-      return { dropped: false, told: false };
-    },
-  } as unknown as Relay;
-}
 
 /** One HTTP answer: status, headers and body text. */
 interface Answer {
@@ -69,9 +38,7 @@ describe("admin server", () => {
   let port: number;
   let cookie: string;
   let log: string[];
-  let calls: Calls;
-  let invite: { fn: (user: string) => Promise<InviteResult> };
-  let admin: { adminId: string };
+  let fake: FakeRelay;
   /** Keeps connections open between requests, so the long loops below stay quick. */
   let agent: Agent;
 
@@ -106,12 +73,10 @@ describe("admin server", () => {
     now = Date.UTC(2026, 11, 1, 10);
     db = new RelayDb(":memory:", () => now);
     log = [];
-    calls = { invite: [], revoke: [], dropHeld: [] };
-    invite = { fn: async () => ({ sent: true, alreadyAllowed: false, paired: false }) };
-    admin = { adminId: ADMIN };
+    fake = fakeRelay(db, ADMIN);
     agent = new Agent({ keepAlive: true });
     server = adminServer({
-      relay: fakeRelay(db, calls, invite, admin),
+      relay: fake.relay,
       db,
       password: PASSWORD,
       hosts: [PROXY],
@@ -195,7 +160,7 @@ describe("admin server", () => {
       expect(typeof body.error).toBe("string");
       if (error) expect(body.error).toBe(error);
       expect(snapshot()).toEqual(before);
-      expect(calls).toEqual({ invite: [], revoke: [], dropHeld: [] });
+      expect(fake.calls).toEqual([]);
     });
 
     it("signed in, a page path that doesn't exist is a plain 404, and a POST to a page is a 405", async () => {
@@ -260,6 +225,60 @@ describe("admin server", () => {
     });
   });
 
+  describe("every action", () => {
+    /**
+     * A request each action accepts, what it needs first, and the audit row it leaves. Every action
+     * needs a row (the first test, and the type, check it): a new action fails here until it's added.
+     */
+    const valid: Record<keyof AdminAnswers, { setup?: () => void; body: Record<string, unknown>; audit: string }> = {
+      allow: { body: { user: PERSON }, audit: "invite" },
+      revoke: { setup: () => db.allow(PERSON, "admin"), body: { user: PERSON }, audit: "revoke" },
+      pause: { body: { scope: CHANNEL, reason: "release freeze" }, audit: "pause" },
+      resume: { setup: () => db.pause(CHANNEL, undefined, "admin"), body: { scope: CHANNEL }, audit: "resume" },
+      drop: {
+        setup: () => fake.view.held.push({ owner: PERSON, id: "q-1", at: now, channel: CHANNEL, trigger: "dm", messages: 1 }),
+        body: { owner: PERSON, id: "q-1" },
+        audit: "drop",
+      },
+    };
+    const snapshot = () => ({ roster: db.roster(), pauses: db.pauses(), audit: db.auditLog(1000), invites: db.pendingInvites(), held: [...fake.view.held] });
+
+    it("has a valid request for every action", () => {
+      expect(Object.keys(valid).sort()).toEqual([...ACTION_NAMES].sort());
+    });
+
+    it.each(ACTION_NAMES)("%s: refused, and nothing changes, when signed out, without the header, from another origin, as a GET or too big", async (name) => {
+      const { setup, body } = valid[name];
+      setup?.();
+      const before = snapshot();
+      const refusals: Array<[string, () => Promise<Answer>, number]> = [
+        ["signed out", () => change(name, JSON.stringify(body), { cookie: "" }), 401],
+        ["no header", () => send("POST", `/api/${name}`, { "content-type": "application/json", cookie }, JSON.stringify(body)), 403],
+        ["another origin", () => change(name, JSON.stringify(body), { origin: "http://evil.example" }), 403],
+        ["GET", () => send("GET", `/api/${name}`, { cookie }), 405],
+        ["too big", () => change(name, JSON.stringify({ ...body, pad: "x".repeat(20_000) })), 413],
+      ];
+      for (const [why, req, status] of refusals) {
+        const r = await req();
+        expect(r.status, why).toBe(status);
+        expect(typeof (JSON.parse(r.text) as { error?: unknown }).error, why).toBe("string");
+      }
+      expect(snapshot()).toEqual(before);
+      expect(fake.calls).toEqual([]);
+    });
+
+    it.each(ACTION_NAMES)("%s: a valid request works, and the audit log says the admin page made it", async (name) => {
+      const { setup, body, audit } = valid[name];
+      setup?.();
+      const r = await change(name, JSON.stringify(body));
+      expect(r.status, r.text).toBe(200);
+      expect(JSON.parse(r.text)).toMatchObject({ ok: true });
+      expect(db.auditLog(1)[0]).toMatchObject({ action: audit, actor: ADMIN_ACTOR });
+      // Changes made through the relay are made as the admin page too.
+      for (const call of fake.calls) expect(call.actor).toBe(ADMIN_ACTOR);
+    });
+  });
+
   describe("security headers and the cookie", () => {
     const HEADERS = {
       "content-security-policy":
@@ -320,11 +339,11 @@ describe("admin server", () => {
     it("refuses the relay's admin however RELAY_ADMIN_SLACK_ID is written (a mention, lower case)", async () => {
       db.allow(ADMIN);
       for (const written of [`<@${ADMIN}>`, ` ${ADMIN.toLowerCase()} `]) {
-        admin.adminId = written;
+        fake.view.adminId = written;
         const r = await change("revoke", JSON.stringify({ user: ADMIN }));
         expect(r.status, written).toBe(400);
       }
-      expect(calls.revoke).toEqual([]);
+      expect(fake.calls).toEqual([]);
       expect(db.isAllowed(ADMIN)).toBe(true);
     });
 
@@ -341,13 +360,13 @@ describe("admin server", () => {
 
   describe("errors", () => {
     it("an action that throws gets a plain JSON 500, and the details go to the relay's log", async () => {
-      invite.fn = () => Promise.reject(new Error("socket hang up"));
+      fake.invite = () => Promise.reject(new Error("socket hang up"));
       const r = await change("allow", JSON.stringify({ user: PERSON }));
       expect(r.status).toBe(500);
       expect(r.headers["content-type"]).toBe("application/json");
       expect(JSON.parse(r.text)).toEqual({ error: "something went wrong; see the relay log" });
       expect(log).toContain("admin page: a request failed: socket hang up");
-      expect(calls.invite).toEqual([PERSON]);
+      expect(fake.calls).toEqual([{ method: "invite", user: PERSON, actor: ADMIN_ACTOR }]);
       // The server still answers afterwards.
       expect((await send("GET", "/api/state", { cookie })).status).toBe(200);
     });

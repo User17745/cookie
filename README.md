@@ -164,9 +164,10 @@ The product rules for working on Cookie are in [AGENTS.md](AGENTS.md).
 
 ```bash
 pnpm test         # vitest
-pnpm typecheck    # tsc --noEmit
+pnpm typecheck    # tsc --noEmit, and the admin page's script with checkJs (tsconfig.admin.json)
 pnpm lint         # biome: bug-catching rules, and checks formatting
 pnpm format       # biome: formats the code
+pnpm admin:preview [empty|healthy|degraded]   # the relay's admin page with made-up data
 ```
 
 Node 24+ runs the TypeScript directly, so there's no build step. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs lint, typecheck and the tests on every pull request, with the tests on Ubuntu, macOS and Windows, plus shellcheck on `install.sh` and a gitleaks scan for secrets.
