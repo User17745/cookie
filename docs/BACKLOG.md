@@ -43,7 +43,7 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
   ids, but a relay could still forge a request for the real owner. Also open: widget actions with no
   owner check on the worker, a `RELAY_URL` that must be TLS, and checking the worker's public key.
 - **Pairing leftovers.** A live code isn't dropped when the same key pairs by invite; Allow on the
-  admin page invites someone already paired; `relay invite` prints the token; `#pairAttempts` is
+  admin page can still invite someone already paired (it asks first); `relay invite` prints the token; `#pairAttempts` is
   never pruned; the pairing rate limit and the IP shown come from `CF-Connecting-IP`, trusted from
   any caller (only non-addresses are rejected); unacknowledged requests go to the machine that
   replaced the old one.
@@ -78,6 +78,36 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
 - **Budgets are per person:** each person's Tier 3 refill is under Slack's limit, but several busy
   workers together can still go over it for the whole app.
 - **Admin page:** assets are read per request (kept on purpose: edit and reload).
+
+From the admin page revamp, left out on purpose.
+
+Each of these needs the owner's sign-off, since it keeps personal data somewhere new:
+
+- **Real channel names** from Slack (`conversations.info`) or sent by the worker. Private channel
+  and group DM names would be a new kind of data on the relay. Only DMs with the bot get a name
+  (`DM with <name>`), from names the relay already has.
+- **Host names in the audit table** (which door or session made a change). It would move the proxy
+  host name, often a machine name, from the pruned `events` table to the never-cleaned `audit` table.
+- **Worker IP addresses on the page.** See "Worker IP addresses" above. The page masks them.
+- **A worker setup summary** (signed in to GitHub or Jira, T3 running), sent to the relay. It would
+  send a teammate's logins and setup from their machine. Asking them to run `--doctor` costs nothing.
+- **A record of ignored messages**, to answer "why didn't it answer me?". It would keep who wrote
+  where and when for messages that weren't requests. History filtered by channel covers most of it.
+
+Each of these was turned down as not worth it for one admin and a few workers:
+
+- **Push updates** (SSE or WebSocket) instead of the 5-second poll. On loopback the poll is cheap.
+- **A cheaper poll** (a revision number or `?since=`). It adds state and merge logic for no gain
+  anyone can measure.
+- **A styled confirm dialog.** The browser's own is accessible and blocks redraws.
+- **Keyboard shortcuts.** The nav links already jump between parts.
+- **Installing the page as an app (PWA).** A bookmark does most of it.
+- **Charts:** a Tier 3 gauge, peak high-water marks, request volume. The per-method counts and the
+  429s in History show real pressure. Look again with five or more people on the relay.
+- **A channels view.** It would repeat the Requests table.
+- **A paged events API.** All 200 rows come with the state and are filtered on the page.
+- **Splitting `admin.js`** into modules. It's long but has clear sections, and the DOM tests run
+  without a split.
 
 ## Known gaps (low severity)
 

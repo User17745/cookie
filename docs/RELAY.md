@@ -565,6 +565,9 @@ On Windows: `$env:RELAY_ENV_FILE="$env:USERPROFILE\.cookiebot-relay\.env"; & nod
   hasn't heard from it for two pings. Usually the relay has stopped; check with `status`;
 - `offline · last seen 2 h ago (the connection dropped (network or sleep)) · v0.27.0`.
 
+Then one line per pause: `paused: C0123ABCD (noisy channel) since 5 min ago, until
+2026-01-01 10:00 UTC` (`everywhere` for `all`; no `until` when it holds until resumed).
+
 The running relay records each worker's connection in `relay.db` (the `workers` table: online,
 since, last pong, version, protocol, why it closed). Close reasons: the worker stopped, the
 connection dropped, stopped answering pings, replaced by a newer connection, key revoked, unpaired
