@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AdminState, state } from "../src/relay/admin.ts";
-import { adminFixture, DESIGN, NEWCOMER, OTHER, PERSON, PRIYA_DM, type Scenario } from "./fixtures/admin-state.ts";
+import { adminFixture, DESIGN, NEWCOMER, OTHER, PERSON, type Scenario } from "./fixtures/admin-state.ts";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "relay", "admin");
 const body = /<body>([\s\S]*)<\/body>/.exec(readFileSync(path.join(dir, "admin.html"), "utf8"))![1]!;
@@ -40,6 +40,15 @@ let listeners: Array<[string, EventListenerOrEventListenerObject]>;
 const $ = (id: string) => document.getElementById(id)!;
 const rows = (table: string) => [...$(table).querySelectorAll("tbody tr")];
 const button = (key: string) => document.querySelector<HTMLButtonElement>(`button[data-key="${key}"]`)!;
+const lanes = () => [...$("lanes").querySelectorAll("article.lane")];
+const queueItems = () => [...$("queue").querySelectorAll(":scope > li")];
+/** The request IDs on a person's lane, in order. */
+const laneIds = (user: string) => [...$(`person-${user}`).querySelectorAll(".req .idlink")].map((b) => b.textContent);
+/** Opens a person's lane, as a click on their name does. */
+async function openLane(user: string): Promise<void> {
+  button(`toggle-lane:${user}`).click();
+  await vi.waitFor(() => expect(button(`toggle-lane:${user}`).getAttribute("aria-expanded")).toBe("true"));
+}
 
 /** Loads the page with `s` as the relay's state and waits until it's drawn. */
 async function open(s: AdminState): Promise<void> {
@@ -98,77 +107,86 @@ describe("the admin page in a browser", () => {
   it("starts on its own and draws every section from the state", async () => {
     await open(states.healthy);
     expect(requests[0]).toMatchObject({ path: "/api/state", method: "GET" });
-    expect(rows("people-table").map((r) => r.querySelector(".who")!.textContent)).toEqual([
-      "RobinRelay adminU0ADMIN01",
-      "PriyaU0123ABCD",
-      "SamU0SAM0001",
-      "AlexU0ALEX001",
-    ]);
-    // The relay's admin has no Revoke; everyone else has one that says whose it is.
-    expect(button("revoke:U0ADMIN01")).toBeNull();
+    expect(lanes().map((l) => l.querySelector("h3 .namelink")!.textContent)).toEqual(["Robin", "Priya", "Sam", "Alex"]);
+    expect($("lanes").querySelector(`#person-U0ADMIN01 .tag`)!.textContent).toBe("Relay admin");
+    // A shut lane shows what's live: Priya's running request, not the ones done.
+    expect(laneIds(PERSON)).toEqual(["r-run-1"]);
+    expect(laneIds(OTHER)).toEqual([]);
+    // Unpair and Revoke for a paired person are one click deeper, in the open lane.
+    expect(button(`revoke:${PERSON}`)).toBeNull();
+    await openLane(PERSON);
     expect(button(`revoke:${PERSON}`).getAttribute("aria-label")).toBe("Revoke Priya");
-    expect(rows("runs-table").length).toBe(states.healthy.runs.length);
-    expect(rows("pauses-table").map((r) => r.textContent)).toEqual([expect.stringContaining("release freeze")]);
-    expect($("attention").hidden).toBe(true);
-    // No pills for what's fine. (Its pause keeps "All clear" away: see the next test.)
-    expect($("health").textContent).not.toMatch(/Slack connected|Database OK|paired workers online|backups kept/);
+    expect(laneIds(PERSON)).toEqual(["r-run-1", "r-done-1"]);
+    await openLane("U0ADMIN01");
+    expect(button("revoke:U0ADMIN01")).toBeNull();
+    expect($("in-effect-list").textContent).toContain("release freeze");
+    expect($("queue").hidden).toBe(true);
+    expect($("verdict").textContent).toBe("Nothing needs you1 pause is on");
     expect(document.title).toBe("Relay admin");
+    expect($("relay-list").textContent).toContain("Connected");
     expect($("log").textContent).toContain("request r-run-1");
   });
 
-  it("says All clear only while no pill is amber or red: not next to a pause or a pairing code waiting", async () => {
+  it("Nothing needs you says what it rests on, and names a pause without counting it", async () => {
     await open({ ...states.healthy, pauses: [] });
-    expect($("health").querySelector(".pill.warn, .pill.bad")).toBeNull();
-    expect($("summary").hidden).toBe(false);
-    expect($("summary").textContent).toMatch(/^All clear · checked /);
-    // A pause isn't an attention item, but its pill is amber.
+    expect($("verdict").textContent).toBe("Nothing needs you");
+    expect($("verdict").classList.contains("calm")).toBe(true);
+    expect($("verdict-sub").textContent).toMatch(/^Slack is connected, the database is answering and all 3 paired workers are online\. 1 request is live\./);
     await open(states.healthy);
-    expect($("attention").hidden).toBe(true);
-    expect($("health").querySelector(".pill.warn")!.textContent).toBe("1 pause");
-    expect($("summary").hidden).toBe(true);
-    expect($("summary").textContent).toBe("");
-    await open({ ...states.healthy, pauses: [], relay: { ...states.healthy.relay, pairingWaiting: 1 } });
-    expect($("health").textContent).toContain("1 machine showing a pairing code");
-    expect($("summary").hidden).toBe(true);
-    // The pause ends: All clear comes back at the next read.
-    await open(states.healthy);
-    expect($("summary").hidden).toBe(true);
+    expect($("verdict").querySelector(".aside")!.textContent).toBe("1 pause is on");
+    expect(document.title).toBe("Relay admin");
+    // The pause ends: it goes from the heading at the next read.
     serving.state = { ...states.healthy, pauses: [] };
     await nextPoll();
-    await vi.waitFor(() => expect($("summary").hidden).toBe(false));
+    await vi.waitFor(() => expect($("verdict").querySelector(".aside")).toBeNull());
   });
 
-  it("lists what needs attention, each with a Show link to its section or the row itself", async () => {
+  it("counts what needs the admin, most urgent first, each with its fix, evidence or link; smaller things are marked where they belong", async () => {
     await open(states.degraded);
-    expect($("attention").hidden).toBe(false);
-    const items = [...$("attention-list").querySelectorAll("li")];
-    expect(items.length).toBeGreaterThan(8);
-    for (const li of items) {
-      const href = li.querySelector("a")!.getAttribute("href")!;
-      expect(document.getElementById(href.slice(1)), href).not.toBeNull();
-    }
-    expect(items[0]!.className).toBe("bad");
-    // A revoked person whose worker is still connected can be revoked again, which closes it now.
-    expect(button("revoke:U0GONE001")).not.toBeNull();
-    // Severity in words for screen readers (the dot is hidden from them).
-    expect(items[0]!.querySelector(".vh")!.textContent).toBe("Urgent: ");
-    expect(items.at(-1)!.querySelector(".vh")!.textContent).toBe("Warning: ");
-    // The count is in the tab's title; the all-clear line is gone.
-    expect(document.title).toBe(`(${items.length}) Relay admin`);
-    expect($("summary").hidden).toBe(true);
-    // Rows a Show link lands on: the waiting request, the stuck worker, the failed run.
-    const held = items.find((li) => li.textContent!.includes("waiting for a worker"))!.querySelector("a")!;
-    expect(held.getAttribute("href")).toBe(`#held-${OTHER}-q-1`);
-    expect(document.getElementById(`held-${OTHER}-q-1`)!.closest("table")!.id).toBe("held-table");
-    expect(items.some((li) => li.textContent!.includes("Priya's worker hasn't acknowledged a request sent 7 min ago"))).toBe(true);
-    expect(items.some((li) => /Sam's request in C0DESIGN1 failed/.test(li.textContent!))).toBe(true);
-    expect(items.some((li) => li.textContent!.includes("conversations.history made 45 of about 50"))).toBe(true);
+    const items = queueItems();
+    expect(items.map((li) => li.querySelector("h3")!.textContent)).toEqual([
+      "Slack is disconnected",
+      "A setting needs fixing",
+      "U0GONE001's worker is still connected",
+      "Backups are failing",
+      "Sam's worker is offline",
+      "Priya's request in C0123ABCD needs input",
+      "Invites only work on this machine",
+    ]);
+    expect($("verdict").textContent).toBe("7 things need you");
+    expect(document.title).toBe("(7) Relay admin");
+    expect(items[0]!.className).toBe("item bad");
+    // Severity in words, the shape beside it hidden from screen readers.
+    expect(items[0]!.querySelector(".level")!.textContent).toBe("Urgent");
+    expect(items.at(-1)!.querySelector(".level")!.textContent).toBe("Warning");
+    // Each link lands on a row the page draws.
+    for (const a of $("queue").querySelectorAll<HTMLAnchorElement>("a[href^='#']"))
+      expect(document.getElementById(a.getAttribute("href")!.slice(1)), a.href).not.toBeNull();
+    expect(items[4]!.querySelector("a")!.getAttribute("href")).toBe(`#person-${OTHER}`);
+    expect(items[4]!.textContent).toContain("2 requests waiting for it, and 2 more on hold on its machine");
+    // Close it now revokes the worker that's still connected.
+    expect(button("close:U0GONE001").textContent).toBe("Close it now");
+    // Evidence opens in place: the log's tail, the settings a warning names.
+    const showLog = button("toggle-evidence:slack");
+    expect(showLog.getAttribute("aria-expanded")).toBe("false");
+    showLog.click();
+    expect(button("toggle-evidence:slack").getAttribute("aria-expanded")).toBe("true");
+    expect(queueItems()[0]!.querySelector(".evidence pre")!.textContent).toContain("connection lost (code 1006), try 150");
+    button("toggle-evidence:setting:0").click();
+    expect(queueItems()[1]!.querySelector(".evidence")!.textContent).toContain("RELAY_ADMIN_HOSTS");
+    // Not counted: marked on the person, or in the rail's facts about the relay.
+    expect($(`person-${PERSON}`).textContent).toContain("2 requests not acknowledged, the oldest sent 7 min ago");
+    expect($(`person-${PERSON}`).textContent).toContain("Machine changed");
+    expect($("relay-list").textContent).toContain("conversations.history made 45 of about 50 calls");
+    expect($("verdict-sub").textContent).toMatch(/^4 urgent, 3 warnings\. \d+ smaller things aren't counted: marked on the relay, Priya and Sam\.$/);
   });
 
-  it("an empty relay says so in each table instead of drawing nothing", async () => {
+  it("an empty relay says so instead of drawing nothing", async () => {
     await open(states.empty);
-    expect(rows("people-table").map((r) => r.textContent)).toEqual(["Nobody is allowed yet."]);
-    expect(rows("held-table").map((r) => r.textContent)).toEqual(["Nothing is waiting for a worker."]);
+    expect($("lanes").textContent).toBe("Nobody is allowed yet.");
+    expect($("in-effect-list").textContent).toBe("Nothing is paused and no invite is open.");
+    expect($("verdict").textContent).toBe("Nothing needs you");
+    expect($("verdict-sub").textContent).toContain("no worker is paired yet");
   });
 
   it("keeps keyboard focus on the next Drop when the focused row goes in a redraw", async () => {
@@ -200,8 +218,9 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`));
   });
 
-  it("after Unpair, focus stays in that person's row (its first control now: Send new invite)", async () => {
+  it("after Unpair, focus stays in that person's lane (its first button now: Send new invite)", async () => {
     await open(states.healthy);
+    await openLane(PERSON);
     const pressed = button(`unpair:${PERSON}`);
     pressed.focus();
     serving.action = () => {
@@ -216,39 +235,35 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`invite:${PERSON}`));
   });
 
-  it("a failed run's Show link unticks Live only, so its row is there to land on", async () => {
-    await open(states.degraded);
-    const liveOnly = $("live-only") as HTMLInputElement;
-    liveOnly.checked = true;
-    liveOnly.dispatchEvent(new Event("change"));
-    const show = [...$("attention-list").querySelectorAll("li")].find((li) => / failed/.test(li.textContent!))!.querySelector("a")!;
-    const id = show.getAttribute("href")!.slice(1);
+  it("a link to a run in a shut lane opens that lane, so its row is there to land on", async () => {
+    await open(states.healthy);
+    const id = `run-${PERSON}-r-done-1`;
     expect(document.getElementById(id)).toBeNull();
-    show.click();
-    expect(liveOnly.checked).toBe(false);
-    expect(document.getElementById(id)!.closest("table")!.id).toBe("runs-table");
-    // A link to a live run, or to no run at all, leaves the box alone.
-    liveOnly.checked = true;
-    liveOnly.dispatchEvent(new Event("change"));
+    const link = document.createElement("a");
+    link.href = `#${id}`;
+    document.body.append(link);
+    link.click();
+    expect(document.getElementById(id)).not.toBeNull();
+    expect(button(`toggle-lane:${PERSON}`).getAttribute("aria-expanded")).toBe("true");
+    // A link to no run at all opens nothing.
     window.location.hash = "#run-nobody-x";
     window.dispatchEvent(new Event("hashchange"));
-    expect(liveOnly.checked).toBe(true);
+    expect(button(`toggle-lane:${OTHER}`).getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("when the last attention item goes while its link has focus, focus goes to the Now heading", async () => {
-    const one = { ...states.healthy, held: [states.degraded.held[0]!] };
-    await open(one);
-    const links = [...$("attention-list").querySelectorAll("a")];
-    expect(links).toHaveLength(1);
-    links[0]!.focus();
+  it("when the last queue item goes while its button has focus, focus goes to the verdict", async () => {
+    await open({ ...states.healthy, settingsWarnings: ["RELAY_ADMIN_HOSTS lists relay.example"] });
+    expect(queueItems()).toHaveLength(1);
+    button("toggle-evidence:setting:0").focus();
     serving.state = states.healthy;
     await nextPoll();
-    await vi.waitFor(() => expect($("attention").hidden).toBe(true));
-    expect(document.activeElement).toBe($("now-title"));
+    await vi.waitFor(() => expect($("queue").hidden).toBe(true));
+    expect(document.activeElement).toBe($("verdict"));
   });
 
   it("revoke asks first, then sends the change as the page does and says it's done", async () => {
     await open(states.healthy);
+    await openLane(PERSON);
     button(`revoke:${PERSON}`).click();
     await vi.waitFor(() => expect($("status").textContent).toBe("Revoked Priya."));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`Revoke Priya (${PERSON})?`));
@@ -263,6 +278,7 @@ describe("the admin page in a browser", () => {
 
   it("an action's message goes when it's clicked (on a phone it covers the bottom of the screen)", async () => {
     await open(states.healthy);
+    await openLane(PERSON);
     button(`revoke:${PERSON}`).click();
     await vi.waitFor(() => expect($("status").textContent).toBe("Revoked Priya."));
     $("status").click();
@@ -286,6 +302,7 @@ describe("the admin page in a browser", () => {
 
   it("a session that ended during a change goes back to sign-in, saying the change wasn't made", async () => {
     await open(states.healthy);
+    await openLane(PERSON);
     const replace = vi.spyOn(window.location, "replace").mockImplementation(() => {});
     serving.action = () => json({ error: "signed out" }, 401);
     button(`revoke:${PERSON}`).click();
@@ -301,10 +318,11 @@ describe("the admin page in a browser", () => {
     expect(requests.slice(before).map((r) => r.path)).toEqual(["/api/state"]);
   });
 
-  it("the health pills count machines showing a pairing code, not confirmations", async () => {
+  it("counts machines showing a pairing code, not confirmations", async () => {
     await open(states.degraded);
-    expect($("health").textContent).toContain("1 machine showing a pairing code");
-    expect($("health").textContent).not.toContain("waiting for Confirm");
+    expect($("relay-list").textContent).toContain("1 machine showing a pairing code");
+    expect($("pairing-line").textContent).toBe("1 machine is showing a pairing code and isn't anyone's yet.");
+    expect(document.body.textContent).not.toContain("waiting for Confirm");
   });
 
   it("an empty History says nothing is recorded yet (not since the relay started)", async () => {
@@ -365,6 +383,8 @@ describe("the admin page in a browser", () => {
 
   it("while the data is stale, its buttons are off, and a change finishing then doesn't turn its button back on", async () => {
     await open(states.healthy);
+    await openLane(PERSON);
+    await openLane(OTHER);
     const submit = () => $("allow-form").querySelector<HTMLButtonElement>("button[type=submit]")!;
     let answer!: (r: Response) => void;
     serving.action = () => new Promise<Response>((r) => (answer = r)) as unknown as Response;
@@ -378,7 +398,9 @@ describe("the admin page in a browser", () => {
     expect(button(`revoke:${OTHER}`).disabled).toBe(true);
     expect(submit().disabled).toBe(true);
     expect(button("backup:line").disabled).toBe(true);
-    // On a phone, the tab bar's chip says it too.
+    // Buttons that only open or shut something still work.
+    expect(button(`toggle-lane:${OTHER}`).disabled).toBe(false);
+    // The bar's chip says it too.
     expect($("conn-chip").hidden).toBe(false);
     expect($("conn-chip").textContent).toMatch(/^Offline \d+ s$/);
     // The input stays usable; the logout button too.
@@ -397,34 +419,48 @@ describe("the admin page in a browser", () => {
     expect(submit().disabled).toBe(false);
   });
 
-  it("when the relay stops answering: keeps the last data, marks it stale and says why, once", async () => {
-    await open(states.healthy);
+  it("when the relay stops answering: keeps the last data, says the verdict in the past and why, once", async () => {
+    await open(states.degraded);
     serving.state = () => {
       throw new TypeError("network error");
     };
     await nextPoll();
     await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(true));
     expect($("error").textContent).toBe("Can't reach the relay: network error. Is it running?");
-    // No "All clear" while it can't be checked.
-    expect($("summary").hidden).toBe(true);
+    expect($("verdict").textContent).toMatch(/^7 things needed you at /);
+    // The tab's title doesn't keep a count it can't vouch for.
+    expect(document.title).toBe("Relay admin");
     expect($("stale").hidden).toBe(false);
     expect($("stale").textContent).toMatch(/^Showing data from /);
     // The data drawn before is still there.
-    expect(rows("people-table")).toHaveLength(4);
-    // Back again: the banners go.
-    serving.state = states.healthy;
+    expect(lanes()).toHaveLength(5);
+    // Back again: the banners go and the verdict is in the present.
+    serving.state = states.degraded;
     await nextPoll();
     await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(false));
+    expect($("verdict").textContent).toBe("7 things need you");
     expect($("error").textContent).toBe("");
     expect($("stale").hidden).toBe(true);
     expect($("conn-chip").hidden).toBe(true);
   });
+
+  it("a relay that never answered says so instead of Loading…", async () => {
+    serving.state = () => {
+      throw new TypeError("network error");
+    };
+    document.body.innerHTML = body;
+    await import(/* @vite-ignore */ `${script}?load=${++loads}`);
+    await vi.waitFor(() => expect($("verdict").textContent).toBe("Can't reach the relay yet"));
+    expect($("error").textContent).toBe("Can't reach the relay: network error. Is it running?");
+    expect($("conn-chip").textContent).toBe("Offline");
+  });
+
   it("the page is one scroll in four parts, each with its nav link", async () => {
     await open(states.healthy);
     const nav = [...document.querySelectorAll("nav.tabs a")].map((a) => a.getAttribute("href"));
-    expect(nav).toEqual(["#now", "#people", "#history", "#system"]);
-    for (const id of ["attention", "waiting", "requests", "pauses"]) expect($(id).closest("section#now"), id).not.toBeNull();
-    for (const id of ["backup", "quota", "settings", "log-section"]) expect($(id).closest("section#system"), id).not.toBeNull();
+    expect(nav).toEqual(["#now", "#people", "#history", "#relay"]);
+    expect($("queue").closest("section#now")).not.toBeNull();
+    for (const id of ["backup", "quota", "settings", "log-section"]) expect($(id).closest("section#relay"), id).not.toBeNull();
     // Quota, settings and the log start folded; a link into one opens it.
     const fold = $("settings").querySelector("details")!;
     expect(fold.open).toBe(false);
@@ -435,7 +471,7 @@ describe("the admin page in a browser", () => {
     expect(fold.open).toBe(true);
     // The bar marks the part the link went to.
     const current = () => [...document.querySelectorAll("nav.tabs a[aria-current]")].map((x) => x.getAttribute("href"));
-    expect(current()).toEqual(["#system"]);
+    expect(current()).toEqual(["#relay"]);
     link.href = `#person-${PERSON}`;
     link.click();
     expect(current()).toEqual(["#people"]);
@@ -453,30 +489,29 @@ describe("the admin page in a browser", () => {
     hidden.mockRestore();
   });
 
-  it("People: each row says when they were added and paired, and the cells carry their column's name for the phone's cards", async () => {
+  it("People: a lane per person with their stages; open, it says when each was reached and holds their buttons", async () => {
     await open(states.healthy);
-    const priya = $(`person-${PERSON}`);
-    expect(priya.textContent).toContain("Added 29 days ago · paired 29 days ago");
-    expect([...priya.querySelectorAll("td")].map((td) => td.getAttribute("data-label"))).toEqual([
-      "Person",
-      "Machine",
-      "Version",
-      "Live",
-      "Waiting",
-      "Drops (24 h)",
-      "Actions",
-    ]);
-    expect(priya.getAttribute("role")).toBe("row");
-    expect($("people-table").getAttribute("role")).toBe("table");
-    // Alex was invited and hasn't paired: the invite is "open", with a new-invite and a cancel button.
-    expect($(`person-${NEWCOMER}`).textContent).toContain("Invite open expires in");
+    const stages = (user: string) => [...$(`person-${user}`).querySelectorAll(".track .stop")].map((x) => `${x.className}|${x.textContent}`);
+    expect(stages(PERSON)).toEqual(["stop done|Allowed", "stop done|Invited", "stop done|Paired", "stop ok|Online"]);
+    await openLane(PERSON);
+    expect(stages(PERSON)).toEqual(["stop done|Allowed29 days ago", "stop done|Invited", "stop done|Paired29 days ago", "stop ok|Onlinefor 3 h"]);
+    expect($(`person-${PERSON}`).querySelector(".track")!.getAttribute("aria-label")).toBe("Priya's stages");
+    expect(button(`unpair:${PERSON}`).getAttribute("aria-label")).toBe("Unpair Priya's machine");
+    expect(button(`invite:${PERSON}`)).toBeNull();
+    expect($(`person-${PERSON}`).textContent).toContain("Take Priya off");
+    // Alex was invited and hasn't paired: the invite is open, with a new-invite and a cancel button on the shut lane.
+    expect(stages(NEWCOMER)[1]).toBe("stop open|Invited");
+    expect($(`person-${NEWCOMER}`).textContent).toContain("Their invite isn't used yet. It expires in");
     expect(button(`invite:${NEWCOMER}`).textContent).toBe("Send new invite");
     expect(button(`cancel:${NEWCOMER}`).textContent).toBe("Cancel invite");
     expect(button(`unpair:${NEWCOMER}`)).toBeNull();
-    // Priya is paired: Unpair, no invite buttons. The relay's admin can unpair but not be revoked.
-    expect(button(`unpair:${PERSON}`).getAttribute("aria-label")).toBe("Unpair Priya's machine");
-    expect(button(`invite:${PERSON}`)).toBeNull();
+    // The open invite is in effect too, with its own Cancel.
+    expect($("in-effect-list").textContent).toContain("Alex's invite is open");
+    expect(button(`cancel-open:${NEWCOMER}`)).not.toBeNull();
+    // The relay's admin can unpair but not be revoked.
+    await openLane("U0ADMIN01");
     expect(button("unpair:U0ADMIN01")).not.toBeNull();
+    expect($("person-U0ADMIN01").textContent).toContain("can't be revoked here");
   });
 
   it("Send new invite on a row sends the same invite as the form, and asks first while invites only work here", async () => {
@@ -497,6 +532,7 @@ describe("the admin page in a browser", () => {
 
   it("Unpair and Cancel invite ask first, send their action and say what happened", async () => {
     await open(states.healthy);
+    await openLane(PERSON);
     serving.action = (name) => (name === "unpair" ? json({ ok: true, told: false }) : json({ ok: true, cancelled: 2 }));
     button(`unpair:${PERSON}`).click();
     await vi.waitFor(() => expect($("status").textContent).toBe("Unpaired Priya's machine, but they couldn't be told: Slack refused the DM."));
@@ -512,6 +548,7 @@ describe("the admin page in a browser", () => {
     [null, "Revoked Priya. They had no machine paired, so no DM was sent."],
   ])("revoke says whether they were told (told: %s)", async (told, text) => {
     await open(states.healthy);
+    await openLane(PERSON);
     serving.action = () => json({ ok: true, told });
     button(`revoke:${PERSON}`).click();
     await vi.waitFor(() => expect($("status").textContent).toBe(text));
@@ -565,16 +602,23 @@ describe("the admin page in a browser", () => {
     expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/^Pause new requests in C0NEW0001 for 1 day\?/));
   });
 
-  it("Pauses: Slack only, when each ends, and a channel's row says the pause everywhere covers it too", async () => {
+  it("In effect: pauses (Slack only), when each ends, and a channel's row says the pause everywhere covers it too", async () => {
     await open(states.degraded);
-    expect($("pauses-title").textContent).toContain("Slack requests only");
-    const rowsText = rows("pauses-table").map((r) => r.textContent!);
-    expect(rowsText.find((t) => t.includes(DESIGN))).toContain("Also covered by the pause everywhere");
-    expect(rowsText.find((t) => t.startsWith("Everywhere"))).toContain("All Slack channels");
-    expect(rowsText.every((t) => t.includes("When resumed"))).toBe(true);
+    expect($("pause-hint").textContent).toContain("Pausing stops new Slack requests only");
+    const rowsText = [...$("in-effect-list").querySelectorAll("li")].map((r) => r.textContent!);
+    expect(rowsText[0]).toMatch(/^Paused everywhere/);
+    expect(rowsText.find((t) => t.includes(DESIGN))).toContain("The pause everywhere covers it too");
+    expect(rowsText.every((t) => !t.startsWith("Paused") || t.includes("until resumed"))).toBe(true);
     await open({ ...states.healthy, pauses: [{ scope: DESIGN, reason: null, at: states.healthy.now, until: states.healthy.now + 42 * 60_000 }] });
-    expect(rows("pauses-table")[0]!.textContent).toContain("in 42 min");
-    expect(rows("pauses-table")[0]!.textContent).not.toContain("Also covered");
+    const row = $("in-effect-list").querySelector("li")!.textContent!;
+    expect(row).toContain("ends in 42 min");
+    expect(row).not.toContain("covers it too");
+    // The pause form opens from its button, and focus goes to its first field.
+    expect($("pause-form").hidden).toBe(true);
+    $("pause-toggle").click();
+    expect($("pause-form").hidden).toBe(false);
+    expect($("pause-toggle").getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe($("pause-scope"));
   });
 
   it("History: one list with chips per kind, how far back each goes, and the relay's own events in words", async () => {
@@ -605,10 +649,16 @@ describe("the admin page in a browser", () => {
     const run = details().querySelector("a")!;
     expect(run.getAttribute("href")).toBe(`#run-${PERSON}-r-input-1`);
     expect(document.getElementById(`run-${PERSON}-r-input-1`)).not.toBeNull();
-    // The run's own row opens into the same steps.
-    const runRow = $(`run-${PERSON}-r-input-1`);
-    expect(runRow.querySelector("details summary")!.textContent).toBe("r-input-1");
-    expect(runRow.querySelector("details")!.textContent).toContain("Accepted by the worker");
+    // The run's own row on its lane opens into its route: message, relay, worker, run, and the same steps.
+    button(`toggle-route:run-${PERSON}-r-input-1`).click();
+    const route = $(`run-${PERSON}-r-input-1`).querySelector(".trail")!;
+    expect([...route.querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Message", "Relay", "Worker", "Run"]);
+    expect(route.textContent).toContain("Accepted by the worker");
+    // A run its worker named no delivery for draws only the worker's part, and says why.
+    button(`toggle-route:run-${PERSON}-r-long-1`).click();
+    const long = $(`run-${PERSON}-r-long-1`).querySelector(".trail")!;
+    expect([...long.querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Worker", "Run"]);
+    expect(long.textContent).toContain("The worker named no delivery for this run");
     // A request no worker named a run for opens into its steps only.
     const expired = [...$("history-table").querySelectorAll<HTMLElement>("summary")].find((x) => x.textContent === "q-0")!.parentElement!;
     expect(expired.textContent).toContain("Dropped: no worker in time");
@@ -619,12 +669,13 @@ describe("the admin page in a browser", () => {
     await nextPoll();
     await vi.waitFor(() => expect(rows("history-table").some((r) => r.textContent!.includes("Allowed"))).toBe(true));
     expect(details().open).toBe(true);
+    // The route stays open too.
+    expect($(`run-${PERSON}-r-input-1`).querySelector(".trail")).not.toBeNull();
   });
 
   it("names a DM channel by whose DM it is", async () => {
     await open(states.degraded);
     expect($(`run-${PERSON}-r-long-1`).textContent).toContain("DM with Priya");
-    expect($(`run-${PERSON}-r-long-1`).textContent).toContain(PRIYA_DM);
   });
 
   it("flags a worker behind the relay's release and a person who paired a new machine, without showing its address", async () => {
@@ -689,8 +740,10 @@ describe("the admin page in a browser", () => {
   it("a request needing input links straight to its Slack thread", async () => {
     const link = "https://example.slack.com/archives/C0123ABCD/p1700000000000100";
     await open({ ...states.degraded, runs: states.degraded.runs.map((r) => (r.status === "needs_input" ? { ...r, link } : r)) });
-    const a = [...$("attention-list").querySelectorAll("a")].find((x) => x.getAttribute("href") === link)!;
+    const a = [...$("queue").querySelectorAll("a")].find((x) => x.getAttribute("href") === link)!;
     expect(a.textContent).toBe("Open in Slack");
     expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+    // Its lane's row links to the thread too.
+    expect($(`run-${PERSON}-r-input-1`).querySelector(`a[href="${link}"]`)).not.toBeNull();
   });
 });

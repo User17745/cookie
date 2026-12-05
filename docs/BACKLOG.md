@@ -78,6 +78,8 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
 - **Budgets are per person:** each person's Tier 3 refill is under Slack's limit, but several busy
   workers together can still go over it for the whole app.
 - **Admin page:** assets are read per request (kept on purpose: edit and reload).
+- **Admin page, many people:** each person's lane is about 120 px tall shut, so past a dozen people
+  People gets long. A filter by name, or showing only lanes with something marked, would help then.
 
 From the admin page revamp, left out on purpose.
 
