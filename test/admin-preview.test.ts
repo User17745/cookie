@@ -1,6 +1,5 @@
 // `pnpm admin:preview` (scripts/admin-preview.ts) and the fixture it shares with the tests
 // (test/fixtures/admin-state.ts): each scenario served by the real admin server, as the page reads it.
-import { readFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -42,7 +41,8 @@ describe("the preview's scenarios, through the admin server", () => {
     expect(s.people).toEqual([]);
     expect(s.runs).toEqual([]);
     expect(s.log).toEqual([]);
-    expect(page.attentionItems(s)).toEqual([]);
+    expect(page.needsYou(s)).toEqual([]);
+    expect(page.smallerNotes(s)).toEqual([]);
   });
 
   it("healthy: people online and invited, requests, a recent backup, and nothing needing attention", async () => {
@@ -52,20 +52,21 @@ describe("the preview's scenarios, through the admin server", () => {
     expect(s.invites).toHaveLength(1);
     expect(s.runs.length).toBeGreaterThan(0);
     expect(page.backupState(s.backup, s.now)).toMatchObject({ kind: "ok" });
-    expect(page.attentionItems(s)).toEqual([]);
+    expect(page.needsYou(s)).toEqual([]);
+    expect(page.smallerNotes(s)).toEqual([]);
   });
 
-  it("degraded: every kind of attention item, each pointing at a section of the page", async () => {
+  it("degraded: every kind of thing that needs the admin, and every smaller thing, each with somewhere to go", async () => {
     const s = await stateOf("degraded");
-    const items = page.attentionItems(s);
+    const items = page.needsYou(s);
     const keys = items.map((i: any) => i.key.split(":")[0]);
-    for (const k of ["slack", "connections", "setting", "revoked", "backup", "quota", "quota-near", "held", "input", "unacked", "failed", "offline", "invites"])
-      expect(keys, k).toContain(k);
-    // Each "Show" goes to a section of the page, or to a row it draws (checked in the DOM tests).
-    const html = readFileSync(path.join(dir, "admin.html"), "utf8");
-    for (const i of items)
-      if (/^#(person|held|run)-/.test(i.href)) expect(i.href).toMatch(/^#[\w-]+$/);
-      else expect(html, i.href).toMatch(new RegExp(`<section id="${i.href.slice(1)}"`));
+    expect(keys).toEqual(["slack", "setting", "revoked", "backup", "offline", "input", "invites"]);
+    const notes = page.smallerNotes(s).map((n: any) => n.key.split(":")[0]);
+    for (const k of ["quota", "quota-near", "unacked", "changed", "failed"]) expect(notes, k).toContain(k);
+    // A link goes to a row the page draws (checked in the DOM tests); evidence names settings the relay has.
+    for (const i of items) if (i.show) expect(i.show.href).toMatch(/^#(person|run)-[\w-]+$/);
+    const settings = new Set(s.settings.map((x) => x.key));
+    for (const i of items) if (i.evidence && i.evidence !== "log") for (const k of i.evidence.settings) expect(settings, k).toContain(k);
     expect(s.people.find((p) => p.revokedButConnected)).toBeTruthy();
     expect(s.log.length).toBeGreaterThan(100);
   });

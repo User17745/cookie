@@ -1,40 +1,47 @@
+/* The admin page and its sign-in page. System fonts only and no images (the page's CSP allows
+   neither). Colours are tokens, with a dark set for a dark OS setting. */
 :root {
   color-scheme: light dark;
-  --bg: #f6f7f9;
+  --bg: #f4f3f8;
   --panel: #ffffff;
-  --text: #1c2026;
-  --muted: #667080;
-  --line: #e3e6ea;
-  --accent: #2f6fde;
+  --sunk: #eceaf3;
+  --text: #1c1a36;
+  --muted: #5a5875;
+  --line: #d9d6e6;
+  /* The line people and requests travel along; also links and focus. */
+  --accent: #4338ca;
   --on-accent: #ffffff;
-  --ok: #17703d;
-  --ok-bg: #e5f5ec;
-  --warn: #9a6200;
-  --warn-bg: #fff3dc;
-  --bad: #c0392b;
-  --bad-bg: #fdeaea;
-  --idle-bg: #eef0f3;
+  --ok: #0a6e52;
+  --ok-bg: #e2f4ec;
+  --warn: #8a5200;
+  --warn-mark: #e09a12;
+  --warn-bg: #fdf3dc;
+  --bad: #b80f2e;
+  --bad-bg: #fcebee;
+  --idle-bg: #eceaf3;
   /* Borders of inputs and buttons: darker than --line, so controls stand out. */
-  --control-border: #8a93a0;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --control-border: #8d8aa6;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Segoe UI Mono", "Roboto Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #121418;
-    --panel: #1b1e24;
-    --text: #e6e8eb;
-    --muted: #949cab;
-    --line: #2c313a;
-    --accent: #6ea1ff;
-    --on-accent: #0b1220;
-    --ok: #5fd08f;
-    --ok-bg: #17321f;
-    --warn: #f0b952;
-    --warn-bg: #3a2c10;
-    --bad: #ff7b6e;
-    --bad-bg: #3d1a18;
-    --idle-bg: #262a31;
-    --control-border: #5a6372;
+    --bg: #14132a;
+    --panel: #1d1c3a;
+    --sunk: #272650;
+    --text: #ecebfa;
+    --muted: #aaa8c8;
+    --line: #37355f;
+    --accent: #aba2ff;
+    --on-accent: #14132a;
+    --ok: #63d6ad;
+    --ok-bg: #173a33;
+    --warn: #ffc65c;
+    --warn-mark: #ffc65c;
+    --warn-bg: #352d22;
+    --bad: #ff7b91;
+    --bad-bg: #3b1a31;
+    --idle-bg: #272650;
+    --control-border: #6b6994;
   }
 }
 
@@ -46,55 +53,47 @@ body {
   background: var(--bg);
   color: var(--text);
   font:
-    14px / 1.45 system-ui,
+    15px / 1.45 system-ui,
     -apple-system,
     "Segoe UI",
+    Roboto,
+    "Helvetica Neue",
     sans-serif;
   /* Times and counts that tick keep their width. */
   font-variant-numeric: tabular-nums;
 }
-.top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px 20px;
-  padding: 14px 16px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
-}
-.title {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
+h1,
+h2,
+h3,
+h4,
+p,
+dl,
+dd {
+  margin: 0;
 }
 h1 {
-  font-size: 18px;
-  margin: 0;
+  font-size: 16px;
 }
 h2 {
-  font-size: 16px;
-  margin: 0;
+  font-size: 21px;
+  letter-spacing: -0.01em;
 }
-/* A card's own heading (inside Now and System). */
 h3 {
   font-size: 16px;
-  margin: 0;
 }
-/* A sub-heading inside a card. */
+/* A sub-heading inside a section. */
 h4 {
-  font-size: 13px;
-  margin: 18px 0 8px;
-  color: var(--muted);
-  font-weight: 600;
+  font-size: 14px;
+  margin: 14px 0 6px;
 }
-/* "All clear · checked 10:05", in place of the pills when nothing needs attention. */
-.summary {
-  margin: 0;
-  color: var(--ok);
-  font-weight: 600;
+a {
+  color: var(--accent);
+  text-underline-offset: 2px;
 }
-.refresh {
-  margin-left: auto;
+code,
+pre {
+  font-family: var(--mono);
+  font-size: 0.9em;
 }
 .muted {
   color: var(--muted);
@@ -102,22 +101,235 @@ h4 {
 }
 .hint {
   color: var(--muted);
-  margin: 6px 0 12px;
-  max-width: 70ch;
+  font-size: 13px;
+  margin: 6px 0 10px;
+  max-width: 72ch;
 }
-code {
-  font-family: var(--mono);
-  font-size: 12px;
+/* Only for screen readers. */
+.vh {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.skip {
+  position: absolute;
+  left: -999px;
+}
+.skip:focus {
+  left: 8px;
+  top: 8px;
+  z-index: 4;
+  background: var(--panel);
+  padding: 6px 10px;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* An author display rule beats the browser's [hidden]: the pause form (a grid) needs saying. */
+[hidden],
+form.stack[hidden] {
+  display: none;
 }
 
-.pills {
+/* ---- Buttons and fields ---- */
+button {
+  padding: 6px 12px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+button:hover {
+  border-color: var(--text);
+}
+button.primary {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--bg);
+}
+button.danger {
+  color: var(--bad);
+}
+button.danger:hover {
+  border-color: var(--bad);
+  background: var(--bad-bg);
+}
+button.ghost {
+  border-color: var(--line);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* A link that reads as a button (a queue item's "Go to Sam", "Show"). */
+.button-link {
+  display: inline-block;
+  padding: 6px 12px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.button-link:hover {
+  border-color: var(--text);
+}
+/* Buttons that open something in place carry a chevron that turns when it's open. */
+.show::after,
+.idlink::after,
+.namelink::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+  margin: 0 2px 3px 8px;
+}
+.show[aria-expanded="true"]::after,
+.idlink[aria-expanded="true"]::after,
+.namelink[aria-expanded="true"]::before {
+  transform: rotate(-135deg);
+  margin-bottom: -1px;
+}
+.namelink,
+.idlink {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.namelink:hover,
+.idlink:hover {
+  text-decoration: underline;
+  border: 0;
+}
+.namelink::before {
+  margin: 0 9px 3px 1px;
+}
+.idlink {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: normal;
+  color: var(--accent);
+}
+.idlink::after {
+  width: 5px;
+  height: 5px;
+  margin-left: 6px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+label {
+  font-size: 13px;
+  font-weight: 600;
+}
+input[type="text"],
+input:not([type]),
+select,
+textarea {
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+input[aria-invalid="true"]:not([type]) {
+  border-color: var(--bad);
+}
+form.inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+form.stack {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  margin-top: 10px;
+  background: var(--sunk);
+  border-radius: 8px;
+}
+form.stack .hint {
+  margin: 0;
+}
+/* A form field's own error (see fieldError in admin.js). */
+.field-error {
+  color: var(--bad);
+  font-size: 13px;
+}
+.field-error:not(:empty) {
+  margin-top: 4px;
+}
+.row {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  margin-top: 8px;
 }
+
+/* ---- States: a shape and a word, so colour is never the only sign ---- */
+.state {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.state .shape {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.state.ok {
+  color: var(--ok);
+}
+.state.ok .shape {
+  background: var(--ok);
+}
+.state.warn {
+  color: var(--warn);
+}
+.state.warn .shape {
+  border-radius: 1px;
+  background: var(--warn-mark);
+  transform: rotate(45deg);
+}
+.state.bad {
+  color: var(--bad);
+}
+.state.bad .shape {
+  border-radius: 1px;
+  background: var(--bad);
+}
+/* Pills: History's labels and steps, settings' problems. */
 .pill {
   display: inline-block;
-  padding: 2px 9px;
+  padding: 1px 8px;
   border-radius: 999px;
   font-size: 12px;
   background: var(--idle-bg);
@@ -136,21 +348,72 @@ code {
   color: var(--bad);
 }
 
-/* The header, the message banners and the section links stay at the top while the page scrolls. */
+/* ---- The bar, banners and action results: they stay at the top while the page scrolls ---- */
 .sticky {
   position: sticky;
   top: 0;
   z-index: 2;
 }
+.bar {
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.bar-in {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 9px 24px;
+}
+.bar .muted {
+  font-size: 13px;
+}
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin-left: 8px;
+}
+.tabs a {
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.tabs a:hover {
+  background: var(--idle-bg);
+}
+.tabs a[aria-current] {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.session {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+.conn-chip {
+  padding: 2px 9px;
+  border-radius: 4px;
+  background: var(--bad);
+  color: var(--panel);
+  font-size: 13px;
+  font-weight: 700;
+}
 .banner {
   margin: 0;
-  padding: 10px 16px;
+  padding: 10px 24px;
   background: var(--idle-bg);
   color: var(--text);
 }
 .banner.bad {
   background: var(--bad-bg);
   color: var(--bad);
+  font-weight: 600;
 }
 .banner.warn {
   background: var(--warn-bg);
@@ -178,198 +441,588 @@ code {
   /* A click dismisses it (admin.js). */
   cursor: pointer;
 }
-/*
- * While the relay can't be reached, the last data stays up at full contrast (dimming it made muted
- * text unreadable): the red #stale banner says how old it is, and admin.js turns the buttons off.
- */
 
-/* Only for screen readers. */
-.vh {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
-}
-
-.card.attention {
-  border-color: var(--warn);
-}
-.attention ul {
-  margin: 10px 0 0;
-  padding: 0;
-  list-style: none;
-}
-.attention li {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--line);
-}
-.attention li:last-child {
-  border-bottom: none;
-}
-.dot {
-  flex: none;
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--warn);
-}
-.dot.bad {
-  background: var(--bad);
-}
-
-.tabs {
-  display: flex;
-  gap: 4px;
-  overflow-x: auto;
-  padding: 8px 16px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--line);
-}
-.tabs a {
-  color: var(--text);
-  text-decoration: none;
-  padding: 4px 10px;
-  border-radius: 6px;
-  white-space: nowrap;
-}
-.tabs a:hover {
-  background: var(--idle-bg);
-}
-.tabs a[aria-current] {
-  box-shadow: inset 0 -2px 0 var(--accent);
-  font-weight: 600;
-}
-
+/* ---- The page: the main column, and a rail beside it ---- */
 main {
-  padding: 0 16px 40px;
-  max-width: 1200px;
+  max-width: 1280px;
   margin: 0 auto;
+  padding: 24px 24px 64px;
+}
+.deck {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 8px 40px;
+  align-items: start;
+}
+.now,
+.block {
+  grid-column: 1;
+}
+.rail {
+  grid-column: 2;
+  grid-row: 1 / span 4;
+  display: grid;
+  gap: 28px;
+}
+.block {
+  margin-top: 40px;
+}
+.rail h2 {
+  font-size: 16px;
 }
 section,
-tr {
-  /* Room for the sticky header when a link scrolls to a section or a row. */
-  scroll-margin-top: 150px;
-}
-.card {
-  margin-top: 20px;
-  padding: 16px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-}
-/* Now and System: a heading over their cards, no panel of their own. */
-.group {
-  margin-top: 28px;
-}
-.group-title {
-  font-size: 13px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
-}
-.group > .card:first-of-type {
-  margin-top: 10px;
-}
-/* A folded card (Slack quota, Settings, Relay log): its heading is the toggle. */
-details.fold > summary {
-  cursor: pointer;
-}
-details.fold > summary h3 {
-  display: inline;
-}
-/* The row a "Show" link went to. */
-tr:target td {
-  background: var(--warn-bg);
-}
-/* History's filter chips. */
-.chips {
-  border: none;
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0 0 8px;
-}
-button.chip {
-  border-radius: 999px;
-  padding: 3px 12px;
-  color: var(--muted);
-}
-button.chip[aria-pressed="true"] {
-  border-color: var(--accent);
-  background: var(--idle-bg);
-  color: var(--text);
-}
-/* A request that opens into its steps. */
-details.trail summary {
-  cursor: pointer;
-}
-ol.steps {
-  margin: 6px 0;
-  padding-left: 18px;
-  font-family: system-ui, sans-serif;
-  color: var(--text);
-}
-ol.steps li {
-  margin: 2px 0;
-}
-details.trail p {
-  margin: 4px 0;
-  font-family: system-ui, sans-serif;
-}
-.stage {
-  display: block;
-  margin-top: 2px;
-  font-size: 12px;
-}
-/* A form field's own error (see fieldError in admin.js). */
-.field-error {
-  margin: 4px 0 0;
-  color: var(--bad);
-  font-size: 13px;
-}
-.field-error:empty {
-  margin: 0;
-}
-input[aria-invalid="true"]:not([type]) {
-  border-color: var(--bad);
-}
-/* The phone's connection chip: shown in the tab bar there (see the phone rules). */
-.conn-chip {
-  display: none;
+article,
+li[id] {
+  /* Room for the sticky bar when a link scrolls to a section or a row. */
+  scroll-margin-top: 90px;
 }
 .head {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px 16px;
+}
+.panel {
+  margin-top: 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
 }
 
+/* ---- The verdict and the queue ---- */
+#verdict {
+  font-size: 38px;
+  line-height: 1.1;
+  font-weight: 750;
+  letter-spacing: -0.025em;
+}
+#verdict.calm {
+  font-size: 48px;
+}
+#verdict .aside {
+  display: block;
+  margin-top: 8px;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--warn);
+}
+.verdict-sub {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 16px;
+  max-width: 70ch;
+}
+.queue {
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.item {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) auto;
+  gap: 4px 16px;
+  align-items: center;
+  padding: 10px 16px 10px 13px;
+  border-left: 4px solid var(--warn-mark);
+}
+.item.bad {
+  border-left-color: var(--bad);
+}
+.item + .item {
+  border-top: 1px solid var(--line);
+}
+.item .what p {
+  font-size: 14px;
+  color: var(--muted);
+}
+.item .what .next {
+  margin-top: 2px;
+}
+.what-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 2px 16px;
+}
+.clock {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.clock strong {
+  color: var(--text);
+  font-size: 16px;
+}
+.action {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  justify-self: end;
+  min-width: 150px;
+}
+.aside-link {
+  font-size: 13px;
+}
+.evidence {
+  display: grid;
+  gap: 8px;
+  grid-column: 2 / -1;
+  margin: 6px 0 4px;
+  padding: 12px 14px;
+  background: var(--sunk);
+  border-radius: 8px;
+}
+.evidence .hint {
+  margin: 0;
+}
+.evidence .log {
+  background: var(--panel);
+}
+/* While the relay doesn't answer, what's drawn is what it said last: its colours go grey. */
+.stale .item,
+.stale .lane.warn,
+.stale .lane.bad {
+  border-left-color: var(--muted);
+}
+.stale .item .state {
+  color: var(--muted);
+}
+.stale .item .state .shape {
+  background: var(--muted);
+}
+
+/* ---- The rail ---- */
+.rows {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.rows > li {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.rows p {
+  font-size: 13px;
+}
+.facts > li {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  justify-content: start;
+  padding: 8px 0;
+}
+.facts a {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* ---- People: a lane each ---- */
+.hint.warning {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.invite-box {
+  margin: 10px 0;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--text);
+}
+.invite-box p {
+  margin: 0 0 8px;
+}
+.invite-box label {
+  display: block;
+  margin-bottom: 3px;
+}
+.invite-box textarea {
+  width: 100%;
+  font: 12px / 1.5 var(--mono);
+  resize: vertical;
+}
+.lanes {
+  margin-top: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.lanes > .empty {
+  padding: 14px 16px;
+  color: var(--muted);
+}
+.lane {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 12px 28px;
+  padding: 14px 16px 14px 13px;
+  border-left: 4px solid transparent;
+}
+.lane + .lane {
+  border-top: 1px solid var(--line);
+}
+.lane.warn {
+  border-left-color: var(--warn-mark);
+}
+.lane.bad {
+  border-left-color: var(--bad);
+}
+.lane:target,
+li.req:target {
+  background: var(--sunk);
+}
+.lane h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 19px;
+}
+.lane h3 .id {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: normal;
+}
+.tag {
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.count {
+  padding: 0 7px;
+  border-radius: 10px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 700;
+}
+.lane.bad .count {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+.sentence {
+  margin-top: 4px;
+  font-size: 13px;
+}
+.flag {
+  margin-top: 3px;
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 600;
+}
+.flag::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  background: var(--warn-mark);
+  transform: rotate(45deg);
+}
+.lane-reqs {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  min-width: 0;
+  /* Its requests stack when this column is narrow (a laptop screen beside the rail), not only on a phone. */
+  container-type: inline-size;
+}
+.pairing {
+  margin-top: 10px;
+  padding: 9px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  font-size: 14px;
+}
+.help {
+  margin-top: 12px;
+}
+.help summary {
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+/* ---- The track: one drawing for a person's stages and a request's route ---- */
+.track {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.stop {
+  position: relative;
+  display: grid;
+  align-content: start;
+  padding: 18px 10px 0 0;
+  font-size: 12px;
+}
+.stop::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: -100%;
+  right: 100%;
+  margin-left: 12px;
+  border-top: 2px solid var(--accent);
+}
+.stop:first-child::before {
+  display: none;
+}
+.stop.todo::before {
+  border-top: 2px dotted var(--muted);
+}
+.stop.bad::before {
+  border-top: 2px dashed var(--bad);
+}
+.dot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.stop.ok .dot {
+  background: var(--ok);
+}
+.stop.todo .dot {
+  background: var(--panel);
+  border: 2px solid var(--muted);
+}
+.stop.open .dot {
+  background: var(--panel);
+  border: 4px solid var(--accent);
+}
+.stop.warn .dot {
+  border-radius: 2px;
+  background: var(--warn-mark);
+  transform: rotate(45deg) scale(0.9);
+}
+.stop.bad .dot {
+  border-radius: 2px;
+  background: var(--bad);
+}
+.stop-label {
+  font-weight: 600;
+}
+.stop.todo .stop-label {
+  color: var(--muted);
+  font-weight: normal;
+}
+.stop.ok .stop-label {
+  color: var(--ok);
+}
+.stop.bad .stop-label,
+.stop.bad .stop-value {
+  color: var(--bad);
+}
+.stop.warn .stop-value {
+  color: var(--warn);
+}
+.stop-value {
+  font-size: 15px;
+}
+.stop-note {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.stop:has(.stop-value) .stop-label {
+  color: var(--muted);
+  font-weight: normal;
+}
+
+/* ---- Requests on a lane ---- */
+.reqs {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.req {
+  border-left: 3px solid transparent;
+  border-radius: 6px;
+}
+.req.warn {
+  background: var(--warn-bg);
+  border-left-color: var(--warn-mark);
+}
+.req.bad {
+  background: var(--bad-bg);
+  border-left-color: var(--bad);
+}
+.req-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 170px) minmax(90px, 1fr) auto auto auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 36px;
+  padding: 5px 10px;
+  font-size: 14px;
+}
+.req-row .where {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.req-row .state {
+  white-space: normal;
+}
+.req-row .when {
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+}
+/* A narrow lane: state and ID on top, where under them, then when and Drop. */
+@container (max-width: 640px) {
+  .req-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 10px;
+    padding: 7px 10px;
+  }
+  .req-row .where {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .req-row .when {
+    grid-column: 1;
+    grid-row: 3;
+    text-align: left;
+    white-space: normal;
+  }
+  .req-row button:not(.idlink) {
+    grid-column: 2;
+    grid-row: 3;
+  }
+}
+.trail {
+  display: grid;
+  gap: 8px;
+  margin: 0 6px 6px;
+  padding: 6px 14px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.req:not(.warn):not(.bad) .trail {
+  background: var(--sunk);
+  border: 0;
+}
+.trail .hint {
+  margin: 0;
+}
+/* The open part of a lane: machine, record, buttons. */
+.lane-detail {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: 0.9fr 1fr 1.6fr;
+  gap: 24px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--line);
+  font-size: 14px;
+}
+.lane-detail h4 {
+  margin-top: 0;
+}
+.lane-detail dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+}
+.lane-detail dt {
+  color: var(--muted);
+}
+.plain {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.plain li {
+  padding: 3px 0;
+}
+.act-row {
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  gap: 12px;
+  align-items: start;
+  margin-bottom: 10px;
+}
+.act-row p {
+  font-size: 13px;
+}
+/* Room for "Working…", so a button doesn't change width while its action runs. */
+.act-row button,
+.req-row button,
+.rows button {
+  min-width: 6.5em;
+}
+
+/* ---- Tables, History and the Relay part ---- */
 .scroll {
   overflow-x: auto;
 }
 /* Long lists scroll inside their section rather than stretching the page. */
 .scroll.capped {
-  max-height: 420px;
+  max-height: 480px;
   overflow-y: auto;
 }
-.scroll:focus-visible,
-.log:focus-visible,
-a:focus-visible,
-summary:focus-visible,
-input:focus-visible,
-textarea:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+#history .panel {
+  padding: 4px 16px 8px;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+th,
+td {
+  padding: 8px 12px 8px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+th {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  border-bottom-color: var(--text);
+}
+tr:last-child td {
+  border-bottom: none;
+}
+td.id {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+/* An empty table is one short line, no header. */
+td.empty {
+  color: var(--muted);
+  padding: 4px 0;
+  border-bottom: none;
 }
 .who {
   display: flex;
@@ -381,158 +1034,171 @@ textarea:focus-visible {
   font-family: var(--mono);
   font-size: 12px;
 }
-table {
-  width: 100%;
-  border-collapse: collapse;
+/* A person inside a sentence (History's "by Priya"): on one line. */
+td span .who {
+  display: inline-flex;
+  flex-direction: row;
+  gap: 4px;
 }
-th,
-td {
-  text-align: left;
-  padding: 7px 10px;
-  border-bottom: 1px solid var(--line);
-  vertical-align: top;
-}
-th {
-  font-size: 12px;
-  color: var(--muted);
-  font-weight: 600;
-  white-space: nowrap;
-}
-tr:last-child td {
-  border-bottom: none;
-}
-td.id {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--muted);
-}
-/* An empty table is one short line, no header. */
-td.empty {
-  color: var(--muted);
-  padding: 4px 0;
-  border-bottom: none;
-}
-td.actions {
-  text-align: right;
-  white-space: nowrap;
-}
-/* Room for "Working…", so a row's button doesn't change width while its action runs. */
-td.actions button {
-  min-width: 6.5em;
-  margin: 2px 0 2px 4px;
-}
-
-form.inline {
+.chips {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
   gap: 8px;
+  margin: 10px 0 6px;
+  padding: 0;
+  border: none;
 }
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
+button.chip {
+  padding: 3px 12px;
+  border-radius: 999px;
+  border-color: var(--text);
+  background: transparent;
+  font-size: 13px;
 }
-.field label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
+button.chip[aria-pressed="true"] {
+  background: var(--text);
+  color: var(--bg);
 }
-input[type="text"],
-input:not([type]),
-select,
-textarea {
-  min-width: 0;
-  padding: 6px 9px;
-  border: 1px solid var(--control-border);
-  border-radius: 6px;
-  background: var(--bg);
-  color: var(--text);
-  font: inherit;
+/* A request that opens into its steps. */
+details.trail {
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
 }
-button {
-  padding: 6px 12px;
-  border: 1px solid var(--control-border);
-  border-radius: 6px;
-  background: var(--panel);
-  color: var(--text);
-  font: inherit;
+details.trail summary {
   cursor: pointer;
 }
-button:hover {
-  border-color: var(--accent);
+ol.steps {
+  margin: 6px 0;
+  padding-left: 18px;
+  color: var(--text);
+  font-family: system-ui, sans-serif;
 }
-button.danger {
-  color: var(--bad);
+ol.steps li {
+  margin: 2px 0;
 }
-button.danger:hover {
-  border-color: var(--bad);
-  background: var(--bad-bg);
+details.trail p {
+  margin: 4px 0;
+  font-family: system-ui, sans-serif;
 }
-button:disabled {
-  opacity: 0.5;
-  cursor: default;
+.part {
+  padding: 12px 16px;
 }
-a {
-  color: var(--accent);
+.part + .part {
+  border-top: 1px solid var(--line);
 }
-.check {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--muted);
+#backup-line .hint {
+  margin: 4px 0;
 }
-
+details.fold > summary {
+  cursor: pointer;
+}
+details.fold > summary h3 {
+  display: inline;
+}
+details.fold[open] > summary {
+  margin-bottom: 4px;
+}
+.quota-paused {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+/* Slack quota: a bar per method (a <meter>, coloured by the browser: low, high, over). */
+#quota meter {
+  width: 160px;
+  max-width: 40vw;
+  height: 12px;
+}
 .log {
   margin: 0;
   max-height: 360px;
   overflow: auto;
-  padding: 10px;
-  background: var(--bg);
-  border: 1px solid var(--line);
+  padding: 10px 12px;
+  background: var(--sunk);
   border-radius: 6px;
-  font: 12px / 1.5 var(--mono);
+  font: 12.5px / 1.55 var(--mono);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-.invite-box {
-  margin: 0 0 12px;
-  padding: 12px;
-  border-radius: 8px;
-  background: var(--warn-bg);
-  color: var(--text);
-}
-.invite-box p {
-  margin: 0 0 8px;
-}
-.invite-box label {
-  display: block;
+/* The avatar's credit (the tab's icon), at the foot of the page and the sign-in page. */
+.credit {
+  margin-top: 40px;
   font-size: 12px;
-  font-weight: 600;
-  margin-bottom: 3px;
+  color: var(--muted);
 }
-.invite-box textarea {
-  width: 100%;
-  font: 12px / 1.5 var(--mono);
-  resize: vertical;
+.credit a {
+  color: inherit;
 }
-.row {
-  display: flex;
-  gap: 6px;
-  margin-top: 8px;
+.login .credit {
+  margin-top: 14px;
+  text-align: center;
 }
 
-@media (max-width: 640px) {
-  .refresh {
-    margin-left: 0;
+/* ---- Narrower: one column, the queue first, then what's in effect, the relay, people ---- */
+/* A laptop beside the rail: a person's stages over their requests, so requests get the lane's width. */
+@media (max-width: 1200px) {
+  .lane {
+    grid-template-columns: minmax(0, 1fr);
   }
-  /* On a phone the pills scroll sideways, so the sticky header stays short. */
-  .top .pills {
-    flex-wrap: nowrap;
-    overflow-x: auto;
+}
+@media (max-width: 1000px) {
+  .deck {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rail {
+    grid-column: 1;
+    grid-row: auto;
+    margin-top: 24px;
+  }
+}
+@media (max-width: 640px) {
+  main {
+    padding: 16px 16px 48px;
+  }
+  .bar-in {
+    gap: 6px 12px;
+    padding: 8px 16px;
+  }
+  .banner {
+    padding: 10px 16px;
+  }
+  #version,
+  #updated,
+  #sessions {
+    display: none;
+  }
+  .tabs {
+    order: 3;
     width: 100%;
+    margin-left: 0;
+    overflow-x: auto;
+  }
+  #verdict {
+    font-size: 30px;
+  }
+  #verdict.calm {
+    font-size: 36px;
+  }
+  .item {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .item .action,
+  .evidence {
+    grid-column: 1 / -1;
+  }
+  .action {
+    align-items: stretch;
+    justify-self: stretch;
+  }
+  .action > button,
+  .action > .button-link {
+    width: 100%;
+    text-align: center;
   }
   form.inline {
     width: 100%;
@@ -540,60 +1206,41 @@ a {
   form.inline .field {
     flex: 1 1 100%;
   }
+  .lane-detail,
+  .act-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
   /* 16px stops phones zooming in on focus; 44px is a comfortable touch target. */
   input,
   select,
-  textarea,
-  .password-field input {
+  textarea {
     font-size: 16px;
   }
-  button,
-  .tabs a,
-  .check {
+  button:not(.namelink):not(.idlink),
+  .button-link,
+  .tabs a {
     min-height: 44px;
   }
   .tabs a {
     display: inline-flex;
     align-items: center;
   }
-  .check input {
-    width: 22px;
-    height: 22px;
-  }
-  .scroll.capped {
-    max-height: 60vh;
-  }
-  /* On a phone only the tab bar stays at the top (the header would take a quarter of the screen),
-     and action results show at the bottom, where the thumb is. */
-  .sticky {
-    display: contents;
-  }
-  .tabs {
-    position: sticky;
-    top: 0;
-    z-index: 2;
-  }
+  /* On a phone only the bar stays at the top, and action results show at the bottom, where the thumb is. */
   .toasts {
     position: fixed;
     top: auto;
     bottom: 0;
     z-index: 3;
   }
-  /* While one shows, the page can scroll its last card clear of it. */
   body:has(.toasts .banner:not(:empty)) main {
     padding-bottom: 160px;
   }
   section,
-  tr {
-    scroll-margin-top: 70px;
+  article,
+  li[id] {
+    scroll-margin-top: 110px;
   }
-  /* Connection trouble stays in view in the tab bar, where the header doesn't. */
-  .conn-chip:not([hidden]) {
-    display: inline-flex;
-    align-items: center;
-    margin-left: auto;
-  }
-  /* People as labelled cards: each cell shows its column's name (data-label, set by fill()). */
+  /* Tables become one labelled card per row: each cell shows its column's name (data-label, set by fill()). */
   table.cards thead {
     position: absolute;
     width: 1px;
@@ -609,32 +1256,27 @@ a {
     width: 100%;
   }
   table.cards tr {
-    margin-bottom: 10px;
-    padding: 6px 10px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
   }
   table.cards td {
-    padding: 4px 0;
-    border-bottom: none;
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    padding: 2px 0;
+    border: 0;
   }
-  table.cards td[data-label]:not(.actions)::before {
+  table.cards td[data-label]::before {
     content: attr(data-label);
-    display: block;
-    font-size: 12px;
-    font-weight: 600;
     color: var(--muted);
+    font-size: 13px;
   }
-  table.cards td.actions {
-    text-align: left;
-    white-space: normal;
+  table.cards td.empty {
+    display: block;
   }
-  table.cards td.actions button {
-    margin: 4px 4px 0 0;
-  }
-  .top {
-    gap: 8px 12px;
-    padding: 10px 16px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
   }
 }
 
@@ -694,27 +1336,27 @@ a {
   color: var(--text);
 }
 .password-field input:focus,
-button:focus-visible {
+.login-page button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 .password-field input[aria-invalid="true"] {
   border-color: var(--bad);
 }
-button.ghost {
+.login-page button.ghost {
   border-color: transparent;
   background: transparent;
   color: var(--muted);
 }
-button.ghost[aria-pressed="true"] {
+.login-page button.ghost[aria-pressed="true"] {
   border-color: var(--control-border);
   background: var(--idle-bg);
   color: var(--text);
 }
-button.ghost:hover {
+.login-page button.ghost:hover {
   color: var(--text);
 }
-button.primary {
+.login-page button.primary {
   margin-top: 10px;
   padding: 10px 14px;
   border-color: var(--accent);
@@ -722,13 +1364,8 @@ button.primary {
   color: var(--on-accent);
   font-weight: 600;
 }
-button.primary:hover {
+.login-page button.primary:hover {
   filter: brightness(1.06);
-}
-/* The forms' submit buttons: primary, at the size of the fields next to them. */
-form.inline button.primary {
-  margin-top: 0;
-  padding: 6px 14px;
 }
 .login-error {
   min-height: 1.45em;
@@ -750,27 +1387,4 @@ form.inline button.primary {
 .login-foot {
   margin: 14px 0 0;
   font-size: 12px;
-}
-
-/* Slack quota: a bar per method (a <meter>, colored by the browser: low, high, over). */
-#quota meter {
-  width: 160px;
-  max-width: 40vw;
-  height: 12px;
-}
-/* A warning next to a form (invites that only work on this machine). */
-.hint.warning {
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: var(--warn-bg);
-  color: var(--warn);
-}
-#backup-line .hint {
-  margin: 4px 0;
-}
-.quota-paused {
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: var(--warn-bg);
-  color: var(--warn);
 }
