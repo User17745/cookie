@@ -15,22 +15,24 @@
         <h1>Relay admin</h1>
         <span id="version" class="muted"></span>
       </div>
+      <p id="summary" class="summary" hidden></p>
       <div id="health" class="pills"></div>
-      <div class="refresh"><span id="updated" class="muted">Loading…</span> <button type="button" id="logout">Sign out</button></div>
+      <div class="refresh">
+        <span id="updated" class="muted">Loading…</span>
+        <span id="sessions" class="muted" hidden></span>
+        <button type="button" id="logout-others" class="ghost" hidden>Sign out other sessions</button>
+        <button type="button" id="logout" class="ghost">Sign out</button>
+      </div>
     </header>
     <p id="error" class="banner notice bad" role="alert"></p>
     <p id="stale" class="banner bad" hidden></p>
     <p id="health-news" class="vh" role="status" aria-live="polite"></p>
     <nav class="tabs" aria-label="Sections">
+      <a href="#now">Now</a>
       <a href="#people">People</a>
-      <a href="#waiting">Waiting</a>
-      <a href="#requests">Requests</a>
-      <a href="#pauses">Pauses</a>
-      <a href="#events">Events</a>
-      <a href="#quota">Slack quota</a>
-      <a href="#settings">Settings</a>
-      <a href="#activity">Activity</a>
-      <a href="#log-section">Log</a>
+      <a href="#history">History</a>
+      <a href="#system">System</a>
+      <span id="conn-chip" class="conn-chip pill bad" hidden></span>
     </nav>
     <div class="toasts">
       <p id="action-error" class="banner notice bad" role="alert"></p>
@@ -39,104 +41,131 @@
   </div>
 
   <main>
-    <section id="attention" class="attention" aria-labelledby="attention-title" hidden>
-      <h2 id="attention-title" tabindex="-1">Needs attention</h2>
-      <ul id="attention-list"></ul>
+    <section id="now" class="group" aria-labelledby="now-title">
+      <h2 id="now-title" class="group-title" tabindex="-1">Now</h2>
+
+      <section id="attention" class="card attention" aria-labelledby="attention-title" hidden>
+        <h3 id="attention-title" tabindex="-1">Needs attention</h3>
+        <ul id="attention-list"></ul>
+      </section>
+
+      <section id="waiting" class="card" aria-labelledby="waiting-title">
+        <h3 id="waiting-title" tabindex="-1">Waiting for a worker</h3>
+        <p id="waiting-hint" class="hint">Requests whose worker is offline.</p>
+        <div class="scroll" data-region="Waiting for a worker"><table id="held-table"></table></div>
+      </section>
+
+      <section id="requests" class="card" aria-labelledby="requests-title">
+        <div class="head">
+          <h3 id="requests-title" tabindex="-1">Requests</h3>
+          <label class="check"><input type="checkbox" id="live-only"> Live only</label>
+        </div>
+        <p class="hint">As each worker reports them: live ones, then those that changed in the last day. A worker that shows "Update needed" doesn't report its requests. A request ID that opens shows what the relay did with the messages that reached that run.</p>
+        <div class="scroll capped" data-region="Requests"><table id="runs-table"></table></div>
+      </section>
+
+      <section id="pauses" class="card" aria-labelledby="pauses-title">
+        <div class="head">
+          <h3 id="pauses-title" tabindex="-1">Pauses <span class="muted">(Slack requests only)</span></h3>
+          <form id="pause-form" class="inline" novalidate>
+            <div class="field">
+              <label for="pause-scope">Channel ID, or all</label>
+              <input id="pause-scope" name="scope" placeholder="C0123ABCD" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pause-error">
+            </div>
+            <div class="field">
+              <label for="pause-reason">Reason <span class="muted">(shown to people)</span></label>
+              <input id="pause-reason" name="reason" autocomplete="off" maxlength="200">
+            </div>
+            <div class="field">
+              <label for="pause-for">For</label>
+              <select id="pause-for" name="minutes">
+                <option value="">Until resumed</option>
+                <option value="30">30 min</option>
+                <option value="60">1 h</option>
+                <option value="240">4 h</option>
+                <option value="1440">1 day</option>
+              </select>
+            </div>
+            <button type="submit" class="primary">Pause</button>
+          </form>
+        </div>
+        <p id="pause-error" class="field-error" role="alert"></p>
+        <p id="pause-hint" class="hint">Pausing stops new Slack requests only. In a paused channel the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do <code>stop</code>, buttons and Jira/GitHub jobs.</p>
+        <div class="scroll" data-region="Pauses"><table id="pauses-table"></table></div>
+      </section>
     </section>
 
-    <section id="people" aria-labelledby="people-title">
+    <section id="people" class="card" aria-labelledby="people-title">
       <div class="head">
         <h2 id="people-title" tabindex="-1">People</h2>
         <form id="allow-form" class="inline" novalidate>
           <div class="field">
             <label for="allow-user">Slack member ID</label>
-            <input id="allow-user" name="user" placeholder="U0123ABCD" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="allow-hint">
+            <input id="allow-user" name="user" placeholder="U0123ABCD" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="allow-error allow-hint">
           </div>
-          <button type="submit">Allow and invite</button>
+          <button type="submit" class="primary">Allow and invite</button>
         </form>
       </div>
+      <p id="allow-error" class="field-error" role="alert"></p>
       <p id="allow-local" class="hint warning" hidden></p>
-      <p id="allow-hint" class="hint">Allowing someone DMs them an invite: the one-line install, which pairs their machine as them. A mention or a profile link works too. Revoking someone removes their pairing and disconnects their worker at once.</p>
+      <p id="allow-hint" class="hint">Allowing someone DMs them an invite: the one-line install, which pairs their machine as them. A mention or a profile link works too. A new invite leaves any earlier unused one working. Unpair removes their machine but keeps them on the list; Revoke removes them and disconnects their worker at once.</p>
       <div id="invite-box" class="invite-box" hidden></div>
-      <div class="scroll" data-region="People"><table id="people-table"></table></div>
+      <div class="scroll" data-region="People"><table id="people-table" class="cards"></table></div>
     </section>
 
-    <section id="waiting" aria-labelledby="waiting-title">
-      <h2 id="waiting-title" tabindex="-1">Waiting for a worker</h2>
-      <p id="waiting-hint" class="hint">Requests whose worker is offline.</p>
-      <div class="scroll" data-region="Waiting for a worker"><table id="held-table"></table></div>
+    <section id="history" class="card" aria-labelledby="history-title">
+      <h2 id="history-title" tabindex="-1">History</h2>
+      <p class="hint">Request outcomes, admin changes, security events, Slack 429s and the relay's own starts, newest first. A request opens into each step the relay took, and the worker's run when it named one.</p>
+      <fieldset id="history-chips" class="chips">
+        <legend class="vh">Show in History</legend>
+        <button type="button" class="chip" aria-pressed="true" data-chip="requests">Requests</button>
+        <button type="button" class="chip" aria-pressed="true" data-chip="admin">Admin</button>
+        <button type="button" class="chip" aria-pressed="true" data-chip="security">Security and limits</button>
+      </fieldset>
+      <p id="history-since" class="hint"></p>
+      <div class="scroll capped" data-region="History"><table id="history-table"></table></div>
     </section>
 
-    <section id="requests" aria-labelledby="requests-title">
-      <div class="head">
-        <h2 id="requests-title" tabindex="-1">Requests</h2>
-        <label class="check"><input type="checkbox" id="live-only"> Live only</label>
-      </div>
-      <p class="hint">As each worker reports them: live ones, then those that changed in the last day. A worker that shows "Update needed" doesn't report its requests.</p>
-      <div class="scroll capped" data-region="Requests"><table id="runs-table"></table></div>
-    </section>
+    <section id="system" class="group" aria-labelledby="system-title">
+      <h2 id="system-title" class="group-title" tabindex="-1">System</h2>
 
-    <section id="pauses" aria-labelledby="pauses-title">
-      <div class="head">
-        <h2 id="pauses-title" tabindex="-1">Pauses</h2>
-        <form id="pause-form" class="inline" novalidate>
-          <div class="field">
-            <label for="pause-scope">Channel ID, or all</label>
-            <input id="pause-scope" name="scope" placeholder="C0123ABCD" autocomplete="off" autocapitalize="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label for="pause-reason">Reason <span class="muted">(shown to people)</span></label>
-            <input id="pause-reason" name="reason" autocomplete="off" maxlength="200">
-          </div>
-          <button type="submit">Pause</button>
-        </form>
-      </div>
-      <p id="pause-hint" class="hint">New Slack requests in a paused channel are refused, and the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do <code>stop</code>, buttons and Jira/GitHub jobs.</p>
-      <div class="scroll" data-region="Pauses"><table id="pauses-table"></table></div>
-    </section>
+      <section id="backup" class="card" aria-labelledby="backup-title">
+        <h3 id="backup-title" tabindex="-1">Backups</h3>
+        <div id="backup-line"><p class="muted">This relay doesn't report backups.</p></div>
+      </section>
 
-    <section id="events" aria-labelledby="events-title">
-      <h2 id="events-title" tabindex="-1">Recent events</h2>
-      <h3>Request outcomes</h3>
-      <div class="scroll capped" data-region="Request outcomes"><table id="outcomes-table"></table></div>
-      <h3>Security and rate limits</h3>
-      <div class="scroll capped" data-region="Security events and rate limits"><table id="security-table"></table></div>
-    </section>
+      <section id="quota" class="card" aria-labelledby="quota-title">
+        <details class="fold">
+          <summary><h3 id="quota-title" tabindex="-1">Slack quota</h3></summary>
+          <p class="hint">Every worker shares this app's Slack limits. On a 429, Slack pauses one of the relay's two clients (reads or posts) for a while. Each 429 is in <a href="#history">History</a>.</p>
+          <p id="quota-pause" class="muted"></p>
+          <h4>Top callers</h4>
+          <p class="hint">Anyone whose worker went over its own call budget is listed too. Those calls were refused, and the worker tries them again later. Budget left is their emptiest budget now.</p>
+          <div class="scroll" data-region="Top callers"><table id="quota-owners"></table></div>
+          <h4>Calls per method</h4>
+          <p class="hint">Calls in the last minute per method, against Slack's documented limit for its tier (approximate: Slack lets short bursts through).</p>
+          <div class="scroll" data-region="Calls per method"><table id="quota-methods"></table></div>
+          <p id="quota-edits" class="hint"></p>
+        </details>
+      </section>
 
-    <section id="quota" aria-labelledby="quota-title">
-      <h2 id="quota-title" tabindex="-1">Slack quota</h2>
-      <p class="hint">Every worker shares this app's Slack limits. On a 429, Slack pauses one of the relay's two clients (reads or posts) for a while.</p>
-      <p id="quota-pause" class="muted"></p>
-      <h3>Recent rate limits</h3>
-      <div class="scroll" data-region="Recent rate limits"><table id="quota-limits"></table></div>
-      <h3>Top callers <span id="owners-window" class="muted"></span></h3>
-      <p class="hint">Anyone whose worker went over its own call budget in the last hour is listed too. Those calls were refused, and the worker tries them again later.</p>
-      <div class="scroll" data-region="Top callers"><table id="quota-owners"></table></div>
-      <details class="dev">
-        <summary>Developer counters</summary>
-        <p class="hint">Calls in the last minute per method, against Slack's documented limit for its tier (approximate: Slack lets short bursts through).</p>
-        <div class="scroll" data-region="Calls per method"><table id="quota-methods"></table></div>
-        <p id="quota-edits" class="hint"></p>
-      </details>
-    </section>
+      <section id="settings" class="card" aria-labelledby="settings-title">
+        <details class="fold">
+          <summary><h3 id="settings-title" tabindex="-1">Settings</h3></summary>
+          <p class="hint">From the relay's <code>.env</code>, read at start. Tokens show only whether they're set, and paths in the home folder start with <code>~</code>. Settings are read-only here: change them in <code>.env</code> and restart the relay.</p>
+          <div id="settings-warnings"></div>
+          <p id="restart-line" class="hint" hidden></p>
+          <div class="scroll" data-region="Settings"><table id="settings-table"></table></div>
+        </details>
+      </section>
 
-    <section id="settings" aria-labelledby="settings-title">
-      <h2 id="settings-title" tabindex="-1">Settings</h2>
-      <p class="hint">From the relay's <code>.env</code>, read at start. Tokens show only whether they're set, and paths in the home folder start with <code>~</code>. Settings are read-only here: change them in <code>.env</code> and restart the relay.</p>
-      <div id="backup-line" hidden></div>
-      <div class="scroll" data-region="Settings"><table id="settings-table"></table></div>
-    </section>
-
-    <section id="activity" aria-labelledby="activity-title">
-      <h2 id="activity-title" tabindex="-1">Activity</h2>
-      <p class="hint">Admin changes, from this page and the relay's command line, newest first.</p>
-      <div class="scroll capped" data-region="Admin changes"><table id="audit-table"></table></div>
-    </section>
-
-    <section id="log-section" aria-labelledby="log-title">
-      <h2 id="log-title" tabindex="-1">Relay log</h2>
-      <p class="hint">The latest lines since the relay started. Times are UTC, as the relay writes them.</p>
-      <pre id="log" class="log" data-region="Relay log">Loading…</pre>
+      <section id="log-section" class="card" aria-labelledby="log-title">
+        <details class="fold">
+          <summary><h3 id="log-title" tabindex="-1">Relay log</h3></summary>
+          <p class="hint">The latest lines since the relay started. Times are UTC, as the relay writes them.</p>
+          <pre id="log" class="log" data-region="Relay log">Loading…</pre>
+        </details>
+      </section>
     </section>
   </main>
 </body>

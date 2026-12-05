@@ -569,7 +569,7 @@ describe("relay", () => {
       // The page draws it with textContent and a <meter> (the CSP allows no inline style).
       const js = await (await get("/admin.js")).text();
       expect(js).toContain("drawQuota");
-      expect(js).toContain("Refused (last hour)");
+      expect(js).toContain("Budget left");
       expect(js).not.toMatch(/innerHTML|style\s*=|\.style\./);
       expect(await (await get("/")).text()).toContain('id="quota"');
     });

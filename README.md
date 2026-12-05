@@ -121,9 +121,9 @@ For a relay the installer set up, use the command form its summary prints instea
 
 While it runs, the admin page at `http://127.0.0.1:8788` (this machine only; set
 `RELAY_ADMIN_PASSWORD`, 12+ characters, in `.env` and restart to turn it on) shows who's set up,
-what each worker is doing, what's waiting, the settings and recent activity, with allow, revoke,
-pause, resume, drop and back up now (its server also takes unpair, cancel invites and sign out
-other sessions, which the page's controls come to next). See [docs/RELAY.md](docs/RELAY.md#admin-page).
+what each worker is doing, what's waiting, the settings and recent activity, with allow, send a new
+invite, cancel invites, unpair, revoke, pause (for a while or until resumed), resume, drop, back up
+now and sign out other sessions. See [docs/RELAY.md](docs/RELAY.md#admin-page).
 
 The Slack app comes from [slack-manifest.yaml](slack-manifest.yaml). The tunnel setup is in
 [docs/HOSTING.md](docs/HOSTING.md#3-give-it-an-address-teammates-can-reach). Since v0.17.0 the manifest turns on the Home tab and the

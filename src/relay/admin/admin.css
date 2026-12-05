@@ -50,6 +50,8 @@ body {
     -apple-system,
     "Segoe UI",
     sans-serif;
+  /* Times and counts that tick keep their width. */
+  font-variant-numeric: tabular-nums;
 }
 .top {
   display: flex;
@@ -73,10 +75,22 @@ h2 {
   font-size: 16px;
   margin: 0;
 }
+/* A card's own heading (inside Now and System). */
 h3 {
+  font-size: 16px;
+  margin: 0;
+}
+/* A sub-heading inside a card. */
+h4 {
   font-size: 13px;
   margin: 18px 0 8px;
   color: var(--muted);
+  font-weight: 600;
+}
+/* "All clear · checked 10:05", in place of the pills when nothing needs attention. */
+.summary {
+  margin: 0;
+  color: var(--ok);
   font-weight: 600;
 }
 .refresh {
@@ -233,14 +247,98 @@ main {
   max-width: 1200px;
   margin: 0 auto;
 }
-section {
+section,
+tr {
+  /* Room for the sticky header when a link scrolls to a section or a row. */
+  scroll-margin-top: 150px;
+}
+.card {
   margin-top: 20px;
   padding: 16px;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
-  /* Room for the sticky header when a section link scrolls to it. */
-  scroll-margin-top: 150px;
+}
+/* Now and System: a heading over their cards, no panel of their own. */
+.group {
+  margin-top: 28px;
+}
+.group-title {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.group > .card:first-of-type {
+  margin-top: 10px;
+}
+/* A folded card (Slack quota, Settings, Relay log): its heading is the toggle. */
+details.fold > summary {
+  cursor: pointer;
+}
+details.fold > summary h3 {
+  display: inline;
+}
+/* The row a "Show" link went to. */
+tr:target td {
+  background: var(--warn-bg);
+}
+/* History's filter chips. */
+.chips {
+  border: none;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+button.chip {
+  border-radius: 999px;
+  padding: 3px 12px;
+  color: var(--muted);
+}
+button.chip[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--idle-bg);
+  color: var(--text);
+}
+/* A request that opens into its steps. */
+details.trail summary {
+  cursor: pointer;
+}
+ol.steps {
+  margin: 6px 0;
+  padding-left: 18px;
+  font-family: system-ui, sans-serif;
+  color: var(--text);
+}
+ol.steps li {
+  margin: 2px 0;
+}
+details.trail p {
+  margin: 4px 0;
+  font-family: system-ui, sans-serif;
+}
+.stage {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+}
+/* A form field's own error (see fieldError in admin.js). */
+.field-error {
+  margin: 4px 0 0;
+  color: var(--bad);
+  font-size: 13px;
+}
+.field-error:empty {
+  margin: 0;
+}
+input[aria-invalid="true"] {
+  border-color: var(--bad);
+}
+/* The phone's connection chip: shown in the tab bar there (see the phone rules). */
+.conn-chip {
+  display: none;
 }
 .head {
   display: flex;
@@ -277,14 +375,6 @@ textarea:focus-visible {
   font-family: var(--mono);
   font-size: 12px;
 }
-details.dev {
-  margin-top: 18px;
-}
-details.dev summary {
-  cursor: pointer;
-  color: var(--muted);
-  font-weight: 600;
-}
 table {
   width: 100%;
   border-collapse: collapse;
@@ -310,14 +400,20 @@ td.id {
   font-size: 12px;
   color: var(--muted);
 }
+/* An empty table is one short line, no header. */
 td.empty {
   color: var(--muted);
-  text-align: center;
-  padding: 16px;
+  padding: 4px 0;
+  border-bottom: none;
 }
 td.actions {
   text-align: right;
   white-space: nowrap;
+}
+/* Room for "Working…", so a row's button doesn't change width while its action runs. */
+td.actions button {
+  min-width: 6.5em;
+  margin: 2px 0 2px 4px;
 }
 
 form.inline {
@@ -339,6 +435,7 @@ form.inline {
 }
 input[type="text"],
 input:not([type]),
+select,
 textarea {
   min-width: 0;
   padding: 6px 9px;
@@ -365,6 +462,7 @@ button.danger {
 }
 button.danger:hover {
   border-color: var(--bad);
+  background: var(--bad-bg);
 }
 button:disabled {
   opacity: 0.5;
@@ -438,6 +536,7 @@ a {
   }
   /* 16px stops phones zooming in on focus; 44px is a comfortable touch target. */
   input,
+  select,
   textarea,
   .password-field input {
     font-size: 16px;
@@ -474,8 +573,54 @@ a {
     bottom: 0;
     z-index: 3;
   }
-  section {
+  section,
+  tr {
     scroll-margin-top: 70px;
+  }
+  /* Connection trouble stays in view in the tab bar, where the header doesn't. */
+  .conn-chip:not([hidden]) {
+    display: inline-flex;
+    align-items: center;
+    margin-left: auto;
+  }
+  /* People as labelled cards: each cell shows its column's name (data-label, set by fill()). */
+  table.cards thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  table.cards,
+  table.cards tbody,
+  table.cards tr,
+  table.cards td {
+    display: block;
+    width: 100%;
+  }
+  table.cards tr {
+    margin-bottom: 10px;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  table.cards td {
+    padding: 4px 0;
+    border-bottom: none;
+  }
+  table.cards td[data-label]:not(.actions)::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  table.cards td.actions {
+    text-align: left;
+    white-space: normal;
+  }
+  table.cards td.actions button {
+    margin: 4px 4px 0 0;
   }
   .top {
     gap: 8px 12px;
@@ -569,6 +714,11 @@ button.primary {
 }
 button.primary:hover {
   filter: brightness(1.06);
+}
+/* The forms' submit buttons: primary, at the size of the fields next to them. */
+form.inline button.primary {
+  margin-top: 0;
+  padding: 6px 14px;
 }
 .login-error {
   min-height: 1.45em;

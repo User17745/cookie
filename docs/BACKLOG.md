@@ -140,6 +140,10 @@ changes when every own-PR `/cook` enrols.
   (`socketEvents` keeps flapping from pushing out request rows); a recorded drop always gets its
   return.
 - An installer dry run with no relay `.env` yet still says the admin password is in that file.
+- The quota's in-memory list of the latest 429s (`quota.recentLimits`) is
+  still in `/api/state`, but the page no longer draws it: History shows the 429s from the `events`
+  table, which survive a restart. It can go once nothing else reads it.
+- On a phone only People becomes cards; the other tables scroll sideways.
 
 ## Rejected
 

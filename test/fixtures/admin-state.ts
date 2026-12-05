@@ -15,6 +15,8 @@ export const NEWCOMER = "U0ALEX001";
 export const GONE = "U0GONE001";
 export const CHANNEL = "C0123ABCD";
 export const DESIGN = "C0DESIGN1";
+/** Priya's DM with the bot. */
+export const PRIYA_DM = "D0PRIYA01";
 /** Placeholder names for the placeholder IDs. */
 export const NAMES: Record<string, string> = { [ADMIN]: "Robin", [PERSON]: "Priya", [OTHER]: "Sam", [NEWCOMER]: "Alex" };
 /** The fixtures' clock: 1 December 2026, 10:00 UTC. */
@@ -137,17 +139,21 @@ export interface AdminFixture {
 }
 
 /** Settings as the page lists them: placeholders only. */
-const SETTINGS = [
-  { key: "SLACK_BOT_TOKEN", value: "set" },
-  { key: "SLACK_APP_TOKEN", value: "set" },
-  { key: "RELAY_ADMIN_SLACK_ID", value: ADMIN },
-  { key: "RELAY_ADMIN_PASSWORD", value: "set" },
-  { key: "RELAY_ADMIN_HOSTS", value: "none" },
-  { key: "RELAY_PUBLIC_URL", value: "https://relay.example" },
-  { key: "RELAY_PORT", value: "8787" },
-  { key: "RELAY_ADMIN_PORT", value: "8788" },
-  { key: "RELAY_DB", value: "~/relay-example/relay.db" },
+const SETTINGS: AdminOptions["settings"] = [
+  { key: ".env", value: "~/relay-example/.env" },
+  { key: "SLACK_BOT_TOKEN", value: "set", source: "env" },
+  { key: "SLACK_APP_TOKEN", value: "set", source: "env" },
+  { key: "RELAY_ADMIN_SLACK_ID", value: ADMIN, source: "env" },
+  { key: "RELAY_ADMIN_PASSWORD", value: "set", source: "env" },
+  { key: "RELAY_ADMIN_HOSTS", value: "none", source: "default" },
+  { key: "RELAY_PUBLIC_URL", value: "https://relay.example", source: "env" },
+  { key: "RELAY_PORT", value: "8787", source: "default" },
+  { key: "RELAY_ADMIN_PORT", value: "8788", source: "default" },
+  { key: "RELAY_QUIET_MS", value: "1500", source: "env", problem: '"soon" isn\'t a number of milliseconds; using 1500' },
+  { key: "RELAY_DB", value: "~/relay-example/relay.db", source: "default" },
 ];
+/** How the preview's made-up relay says to restart (a checkout's). */
+const RESTART = "pnpm relay start (after stopping the relay that's running)";
 
 /**
  * The admin page's data for one scenario, on a fixed clock (`now`, FIXTURE_NOW by default):
@@ -166,6 +172,7 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
   const line = (ms: number, text: string) => log.push(`${new Date(ms).toISOString()} ${text}`);
   let backup: BackupView = { enabled: true, lastOkAt: null, lastError: null, lastErrorAt: null, kept: 0 };
   let invitesLocalOnly = false;
+  let settingsWarnings: string[] = [];
 
   if (scenario !== "empty") {
     // Who's allowed, invited and paired.
@@ -233,7 +240,7 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     fake.view.drops = { [OTHER]: { count24h: 4, recent: [{ at: now - 40 * MIN, reason: "connection lost (code 1006)" }] } };
     db.replaceRuns(PERSON, [
       { id: "r-input-1", status: "needs_input", source: "slack", channel: CHANNEL, startedAt: now - 30 * MIN, updatedAt: now - 10 * MIN, turns: 1 },
-      { id: "r-long-1", status: "running", source: "slack", channel: CHANNEL, startedAt: now - 2 * HOUR, updatedAt: now - 5 * MIN, turns: 3 },
+      { id: "r-long-1", status: "running", source: "slack", channel: PRIYA_DM, startedAt: now - 2 * HOUR, updatedAt: now - 5 * MIN, turns: 3 },
     ]);
     // Two requests waiting for Sam's worker, one about to be dropped.
     fake.view.held = [
@@ -246,6 +253,7 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     db.recordSecurityLine(`security revoked_key_used user=${GONE}`);
     // What the server side of the revamp adds: an accepted run, the relay's own events, and the
     // newer audit actions (invites cancelled, other sessions signed out, a timed pause that ran out).
+    db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "q-acc", detail: "delivered" });
     db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "q-acc", detail: "accepted run=r-input-1" });
     db.recordEvent({ kind: "relay", detail: "started version=0.47.0" });
     db.recordEvent({ kind: "relay", detail: "slack_disconnected" });
@@ -256,6 +264,16 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     db.expirePauses();
     db.pause("*", "Slack incident", ADMIN);
     fake.view.pairingWaiting = 1;
+    fake.dms = { [PRIYA_DM]: PERSON };
+    // Priya paired a new machine in place of her old one (the note's address is masked on the page).
+    db.audit("pair", PERSON, PERSON, "by invite; from 203.0.113.5; replaced the machine paired before");
+    // Slack's reads close to their tier's limit.
+    fake.quota.methods = [
+      { method: "chat.postMessage", client: "posts", lastMinute: 12, tier: 4, limit: 100 },
+      { method: "conversations.history", client: "reads", lastMinute: 45, tier: 3, limit: 50 },
+    ];
+    fake.quota.topOwners = [{ owner: PERSON, calls: 60, refused: 3, refusedBy: { read: 3 }, lowest: { family: "read", tokens: 2.5, capacity: 40 } }];
+    settingsWarnings = ["RELAY_ADMIN_HOSTS lists relay.example, RELAY_PUBLIC_URL's own host: the admin page is wherever the public address reaches."];
     fake.quota.paused = [{ client: "posts", until: now + 30_000 }];
     fake.quota.recentLimits = [{ at: now - 15 * MIN, client: "posts", method: "chat.postMessage", retrySec: 30 }];
     backup = { enabled: true, lastOkAt: now - 30 * HOUR, lastError: "disk full", lastErrorAt: now - 6 * HOUR, kept: 3 };
@@ -273,6 +291,8 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
       relay: fake.relay,
       db,
       settings: SETTINGS,
+      settingsWarnings,
+      restartCommand: scenario === "empty" ? undefined : RESTART,
       invitesLocalOnly,
       startedAt: now - 26 * HOUR,
       recentLog: () => log,

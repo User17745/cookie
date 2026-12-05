@@ -65,8 +65,9 @@ describe("the page's scripts", () => {
 
   it("lets focus land on each section's heading after an action, without putting headings in the tab order", () => {
     const html = source("admin.html");
-    const headings = [...html.matchAll(/<h2 [^>]*>/g)].map((m) => m[0]);
-    expect(headings.length).toBeGreaterThan(5);
+    // h2 for the four parts and People and History, h3 for the cards inside Now and System.
+    const headings = [...html.matchAll(/<h[23] [^>]*>/g)].map((m) => m[0]);
+    expect(headings.length).toBeGreaterThan(10);
     for (const h of headings) expect(h).toContain('tabindex="-1"');
     const js = source("admin.js");
     // Revoke, Resume and Drop put focus back once the refresh is drawn.
@@ -94,10 +95,12 @@ describe("the ids admin.html and admin.js share", () => {
   const html = () => source("admin.html");
   const ids = () => new Set([...html().matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]!));
 
-  it("every nav link goes to a section on the page", () => {
+  it("every nav link goes to a section on the page: the four parts, in page order", () => {
     const nav = /<nav [^>]*>([\s\S]*?)<\/nav>/.exec(html())![1]!;
     const targets = [...nav.matchAll(/href="([^"]*)"/g)].map((m) => m[1]!);
-    expect(targets.length).toBeGreaterThan(3);
+    expect(targets).toEqual(["#now", "#people", "#history", "#system"]);
+    const order = targets.map((t) => html().indexOf(`<section id="${t.slice(1)}"`));
+    expect(order).toEqual([...order].sort((a, b) => a - b));
     for (const t of targets) expect(html(), t).toMatch(new RegExp(`<section id="${t.slice(1)}"`));
   });
 
@@ -215,7 +218,7 @@ describe("what the page derives from the state", () => {
   it("an unpaired person's invite: sent with its expiry, expired (audit shows one, none open), or none", () => {
     const invites = [{ user: PERSON, expiresAt: now + 20 * HOUR, actor: "admin page" }];
     const audit = [{ at: now - HOUR, action: "invite", target: "U0OTHER01", actor: "admin page", detail: null }];
-    expect(page.inviteState(PERSON, invites, audit)).toEqual({ kind: "sent", expiresAt: now + 20 * HOUR });
+    expect(page.inviteState(PERSON, invites, audit)).toEqual({ kind: "open", expiresAt: now + 20 * HOUR });
     expect(page.inviteState("U0OTHER01", invites, audit)).toEqual({ kind: "expired" });
     expect(page.inviteState("U0NOBODY1", invites, audit)).toEqual({ kind: "none" });
   });
@@ -227,6 +230,8 @@ describe("what the page derives from the state", () => {
     // Paired with that invite (or after it), then unpaired: not an expired invite, just not paired.
     expect(page.inviteState(PERSON, [], [row(now - HOUR, "pair"), row(now - 2 * HOUR, "invite")])).toEqual({ kind: "none" });
     expect(page.inviteState(PERSON, [], [row(now - HOUR, "unpair"), row(now - 3 * HOUR, "pair"), row(now - 4 * HOUR, "invite")])).toEqual({ kind: "none" });
+    // Cancelled invites aren't expired ones.
+    expect(page.inviteState(PERSON, [], [row(now, "invite_cancelled"), row(now - HOUR, "invite")])).toEqual({ kind: "none" });
     // A newer invite after all that is expired again.
     expect(page.inviteState(PERSON, [], [row(now, "invite"), row(now - HOUR, "unpair"), row(now - 4 * HOUR, "invite")])).toEqual({ kind: "expired" });
   });
@@ -241,14 +246,14 @@ describe("what the page derives from the state", () => {
     expect(page.backupState({ ...b, lastOkAt: now - 25 * HOUR }, now)).toMatchObject({ kind: "ok", text: "3 backups kept" });
   });
 
-  it("redraws Settings when the backup goes out of date, though the backup itself didn't change", () => {
+  it("redraws Backups when the backup goes out of date, though the backup itself didn't change", () => {
     const backup = { enabled: true, kept: 3, lastOkAt: 1_000, lastError: null };
-    const fresh = page.settingsData({ settings: [], backup, now: 1_000 + HOUR });
-    const later = page.settingsData({ settings: [], backup, now: 1_000 + 27 * HOUR });
+    const fresh = page.backupData({ backup, now: 1_000 + HOUR });
+    const later = page.backupData({ backup, now: 1_000 + 27 * HOUR });
     expect(later.backupState).toMatchObject({ kind: "warn", stale: true });
     const cache = new Map();
-    expect(page.changed(cache, "settings", fresh)).toBe(true);
-    expect(page.changed(cache, "settings", later)).toBe(true);
+    expect(page.changed(cache, "backup", fresh)).toBe(true);
+    expect(page.changed(cache, "backup", later)).toBe(true);
   });
 
   it("counts paired workers online (amber when one is offline) and those not paired, leaving out revoked ones", () => {
@@ -271,6 +276,10 @@ describe("what the page derives from the state", () => {
   it("labels audit actions and request outcomes for people", () => {
     expect(page.auditLabel("allow")).toBe("Allowed");
     expect(page.auditLabel("replaced")).toBe("Connection replaced");
+    // Written before the DM is tried, so it says the invite was made, not sent.
+    expect(page.auditLabel("invite")).toBe("Invite created");
+    expect(page.auditLabel("invite_cancelled")).toBe("Invites cancelled");
+    expect(page.auditLabel("logout_others")).toBe("Signed out other sessions");
     expect(page.auditLabel("something_new")).toBe("something_new");
     expect(page.outcomeLabel("queued")).toEqual(["Waiting for a worker", "warn"]);
     expect(page.outcomeLabel("dropped_by_admin")[0]).toBe("Dropped by the admin");
@@ -282,14 +291,19 @@ describe("what the page derives from the state", () => {
     now,
     relay: { checks: { slack: true, db: true }, slackConnectionsStatus: "ok", adminId: ADMIN },
     names: { [PERSON]: "Priya" },
+    dmUsers: {} as Record<string, string>,
     people: [] as any[],
     runs: [] as any[],
     held: [] as any[],
-    quota: { paused: [] as any[] },
+    quota: { paused: [] as any[], methods: [] as any[] },
     backup: null as any,
     invitesLocalOnly: false,
-    limits: { queueTtlMs: 2 * MIN },
+    settingsWarnings: [] as string[],
+    limits: { queueTtlMs: 2 * MIN, stuckUnackedMs: 5 * MIN, failedRecentMs: HOUR, quotaWarnShare: 0.8 },
   });
+  /** Where a "Show" link may go: a section of admin.html, a row the page draws, or a Slack thread. */
+  const pointsSomewhere = (href: string) =>
+    /^https:\/\//.test(href) || /^#(person|held|run)-/.test(href) || new RegExp(`<section id="${href.slice(1)}"`).test(source("admin.html"));
 
   it("needs attention: nothing when all is well", () => {
     expect(page.attentionItems(calm())).toEqual([]);
@@ -303,7 +317,7 @@ describe("what the page derives from the state", () => {
       { user: "U0GONE001", paired: false, connected: true, staleRuns: 0, revokedButConnected: true },
     ];
     s.held = [{ owner: PERSON, id: "h1", at: now - MIN, channel: CHANNEL, trigger: "dm", messages: 1 }];
-    s.runs = [{ owner: PERSON, status: "needs_input", channel: CHANNEL }];
+    s.runs = [{ owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL }];
     s.quota.paused = [{ client: "posts", until: now + 30_000 }];
     s.backup = { enabled: true, lastOkAt: now - 30 * HOUR, lastError: null, lastErrorAt: null, kept: 1 };
     s.invitesLocalOnly = true;
@@ -316,13 +330,14 @@ describe("what the page derives from the state", () => {
     expect(texts).toMatch(/Priya's worker is offline with 2 requests on hold/);
     expect(texts).toMatch(/Priya's request in C0123ABCD needs input/);
     expect(texts).toMatch(/RELAY_PUBLIC_URL/);
-    expect(items.find((i: any) => /waiting for a worker/.test(i.text))).toMatchObject({ href: "#waiting", until: now + MIN });
+    // Show lands on the row itself.
+    expect(items.find((i: any) => /waiting for a worker/.test(i.text))).toMatchObject({ href: `#held-${PERSON}-h1`, until: now + MIN });
+    expect(items.find((i: any) => /needs input/.test(i.text))).toMatchObject({ href: `#run-${PERSON}-r1` });
     expect(items.find((i: any) => /throttling/.test(i.text))).toMatchObject({ until: now + 30_000 });
     expect(items.find((i: any) => /newest backup/.test(i.text))).toMatchObject({ at: now - 30 * HOUR });
     // The relay's own problems point at its log, not the header: every "Show" goes to a section.
     expect(items.find((i: any) => /Slack is disconnected/.test(i.text))).toMatchObject({ href: "#log-section" });
-    const html = source("admin.html");
-    for (const i of items) expect(html, i.href).toMatch(new RegExp(`<section id="${i.href.slice(1)}"`));
+    for (const i of items) expect(pointsSomewhere(i.href), i.href).toBe(true);
     // Most serious first.
     expect(items[0].kind).toBe("bad");
     expect(items.at(-1).kind).toBe("warn");
@@ -622,5 +637,202 @@ describe("what pausing tells the sender", () => {
       if (was === undefined) delete process.env.BOT_NAME;
       else process.env.BOT_NAME = was;
     }
+  });
+});
+
+describe("the revamp's helpers", () => {
+  const now = 1_000 * HOUR;
+  /** A state with only what these helpers read. */
+  const base = () =>
+    ({
+      now,
+      relay: { checks: { slack: true, db: true }, slackConnectionsStatus: "ok", adminId: ADMIN },
+      names: { [PERSON]: "Priya" } as Record<string, string>,
+      dmUsers: {} as Record<string, string>,
+      people: [] as any[],
+      runs: [] as any[],
+      held: [] as any[],
+      events: [] as any[],
+      audit: [] as any[],
+      quota: { paused: [] as any[], methods: [] as any[] },
+      backup: null,
+      invitesLocalOnly: false,
+      settingsWarnings: [] as string[],
+      limits: { queueTtlMs: 2 * MIN, stuckUnackedMs: 5 * MIN, failedRecentMs: HOUR, quotaWarnShare: 0.8 },
+    }) as any;
+
+  it("span says whole hours from an hour up (the quota's column headers)", () => {
+    expect(page.span(59 * MIN)).toBe("59 min");
+    expect(page.span(60 * MIN)).toBe("1 h");
+    expect(page.span(75 * MIN)).toBe("1 h 15 min");
+  });
+
+  it("stuck requests: an unacknowledged one past the limit, and failed runs in the last hour only", () => {
+    const s = base();
+    s.people = [
+      { user: PERSON, connected: true, oldestUnackedAt: now - 6 * MIN },
+      { user: "U0SAM0001", connected: true, oldestUnackedAt: now - 4 * MIN },
+      { user: "U0OFF0001", connected: false, oldestUnackedAt: now - HOUR },
+    ];
+    s.runs = [
+      { owner: PERSON, id: "f1", status: "failed", channel: CHANNEL, updatedAt: now - 50 * MIN },
+      { owner: PERSON, id: "f2", status: "failed", channel: CHANNEL, updatedAt: now - 2 * HOUR },
+      { owner: PERSON, id: "d1", status: "done", channel: CHANNEL, updatedAt: now },
+    ];
+    expect(page.stuckItems(s)).toEqual([
+      { kind: "warn", key: `unacked:${PERSON}`, text: "Priya's worker hasn't acknowledged a request sent", href: `#person-${PERSON}`, at: now - 6 * MIN },
+      { kind: "warn", key: `failed:${PERSON}:f1`, text: "Priya's request in C0123ABCD failed", href: `#run-${PERSON}-f1`, at: now - 50 * MIN },
+    ]);
+    // They're in Needs attention too.
+    expect(page.attentionItems(s).map((i: any) => i.key)).toEqual([`unacked:${PERSON}`, `failed:${PERSON}:f1`]);
+  });
+
+  it("warns when a Slack method's last minute reaches the share of its tier, not before, and never for an untiered one", () => {
+    const s = base();
+    s.quota.methods = [
+      { method: "conversations.history", client: "reads", lastMinute: 40, tier: 3, limit: 50 },
+      { method: "users.info", client: "reads", lastMinute: 39, tier: 3, limit: 50 },
+      { method: "chat.postMessage", client: "posts", lastMinute: 500, tier: null, limit: null },
+    ];
+    expect(page.quotaItems(s)).toEqual([expect.objectContaining({ key: "quota-near:conversations.history", kind: "warn", href: "#quota" })]);
+    expect(page.quotaItems(s)[0].text).toContain("40 of about 50");
+  });
+
+  it("a settings warning from the relay is urgent and points at Settings", () => {
+    const s = base();
+    s.settingsWarnings = ["RELAY_ADMIN_HOSTS lists the public address"];
+    expect(page.attentionItems(s)).toEqual([{ kind: "bad", key: "setting:0", text: "RELAY_ADMIN_HOSTS lists the public address", href: "#settings" }]);
+  });
+
+  it("a request needing input goes to its Slack thread when the worker gave an https link, else to its row", () => {
+    const s = base();
+    s.runs = [
+      { owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, link: "https://example.slack.com/archives/C0123ABCD/p1" },
+      { owner: PERSON, id: "r2", status: "needs_input", channel: CHANNEL, link: "javascript:alert(1)" },
+    ];
+    const [a, b] = page.attentionItems(s);
+    expect(a).toMatchObject({ href: "https://example.slack.com/archives/C0123ABCD/p1", external: true });
+    expect(b).toMatchObject({ href: `#run-${PERSON}-r2`, external: false });
+  });
+
+  it("names a DM channel by whose DM it is, and leaves other channels as IDs", () => {
+    const s = base();
+    s.dmUsers = { D0PRIYA01: PERSON, D0STRANG1: "U0STRANGE" };
+    expect(page.channelText(s, "D0PRIYA01")).toBe("DM with Priya");
+    expect(page.channelText(s, "D0STRANG1")).toBe("DM with U0STRANGE");
+    expect(page.channelText(s, CHANNEL)).toBe(CHANNEL);
+    expect(page.channelText(s, null)).toBe("–");
+    s.held = [{ owner: PERSON, id: "h1", at: now, channel: "D0PRIYA01", trigger: "dm", messages: 1 }];
+    expect(page.attentionItems(s)[0].text).toContain("Priya's request in DM with Priya");
+  });
+
+  it("row ids keep only letters, digits, _ and -", () => {
+    expect(page.rowId("run", PERSON, "r-1")).toBe(`run-${PERSON}-r-1`);
+    expect(page.rowId("held", PERSON, "a b/c#d")).toBe(`held-${PERSON}-a_b_c_d`);
+  });
+
+  it("a re-pair onto a new machine in the last week shows; a replaced connection or an old re-pair doesn't", () => {
+    const row = (at: number, action: string, detail: string | null) => ({ at, action, target: PERSON, actor: PERSON, detail });
+    const repair = "by invite; from [address]; replaced the machine paired before";
+    expect(page.machineChangedAt(PERSON, [row(now - HOUR, "pair", repair)], now)).toBe(now - HOUR);
+    expect(page.machineChangedAt(PERSON, [row(now - HOUR, "pair", "by invite; from [address]")], now)).toBeNull();
+    expect(page.machineChangedAt(PERSON, [row(now - HOUR, "replaced", "a connection replaced one")], now)).toBeNull();
+    expect(page.machineChangedAt(PERSON, [row(now - 8 * 24 * HOUR, "pair", repair)], now)).toBeNull();
+    // The newest re-pair counts, even with an ordinary pairing after it (the audit log is newest first).
+    expect(
+      page.machineChangedAt(PERSON, [row(now - HOUR, "pair", "by code"), row(now - 2 * HOUR, "pair", repair), row(now - 3 * HOUR, "pair", repair)], now),
+    ).toBe(now - 2 * HOUR);
+  });
+
+  it.each([
+    ["0.46.0", "0.47.0", "behind"],
+    ["0.47.0", "0.47.0", null],
+    ["0.48.1", "0.47.0", "newer"],
+    ["0.9.0", "0.10.0", "behind"],
+    ["1.0.0", "0.99.99", "newer"],
+    ["unknown", "0.47.0", null],
+    ["0.47.0-dev", "0.47.0", null],
+    [null, "0.47.0", null],
+    ["0.46.0", "unknown", null],
+  ])("a worker on %s with the relay on %s: %s", (worker, relay, want) => {
+    expect(page.versionBehind(worker, relay)).toBe(want);
+  });
+
+  it("labels each kind of event for History", () => {
+    expect(page.eventLabel({ kind: "request", detail: "delivered" })).toEqual(["Delivered", "ok", ""]);
+    expect(page.eventLabel({ kind: "request", detail: "accepted run=r-9" })).toEqual(["Accepted by the worker", "ok", "run r-9"]);
+    expect(page.eventLabel({ kind: "security", detail: "revoked_key_used user=U0GONE001" })).toEqual(["Security", "bad", "revoked_key_used user=U0GONE001"]);
+    expect(page.eventLabel({ kind: "rate_limit", detail: "client=posts method=chat.update retry_sec=30" })[0]).toBe("Slack 429");
+    expect(page.eventLabel({ kind: "relay", detail: "started version=0.47.0 commit=abc1234" })).toEqual(["Relay started", "", "v0.47.0 (abc1234)"]);
+    expect(page.eventLabel({ kind: "relay", detail: "started version=0.47.0" })).toEqual(["Relay started", "", "v0.47.0"]);
+    expect(page.eventLabel({ kind: "relay", detail: "slack_disconnected" })).toEqual(["Slack socket dropped", "warn", ""]);
+    expect(page.eventLabel({ kind: "relay", detail: "slack_reconnected" })).toEqual(["Slack socket back", "ok", ""]);
+    expect(page.eventLabel({ kind: "relay", detail: "something_new" })).toEqual(["Relay", "", "something_new"]);
+  });
+
+  it("History: events and admin changes in one list, newest first, and how far back each group goes", () => {
+    const s = {
+      events: [
+        { at: now - MIN, kind: "request", user: PERSON, channel: CHANNEL, requestId: "q1", detail: "delivered" },
+        { at: now - 3 * HOUR, kind: "rate_limit", user: null, channel: null, requestId: null, detail: "client=posts" },
+        { at: now - 2 * HOUR, kind: "relay", user: null, channel: null, requestId: null, detail: "started version=0.47.0" },
+      ],
+      audit: [{ at: now - 30 * MIN, action: "allow", target: PERSON, actor: "admin page", detail: null }],
+    };
+    const entries = page.historyEntries(s);
+    expect(entries.map((e: any) => [e.group, e.at])).toEqual([
+      ["requests", now - MIN],
+      ["admin", now - 30 * MIN],
+      ["security", now - 2 * HOUR],
+      ["security", now - 3 * HOUR],
+    ]);
+    expect(page.historySince(entries)).toEqual({ requests: now - MIN, admin: now - 30 * MIN, security: now - 3 * HOUR });
+    expect(page.historySince([])).toEqual({ requests: null, admin: null, security: null });
+  });
+
+  it("a request's trail: its steps by request ID, and the run only when the worker named it", () => {
+    const ev = (at: number, requestId: string, detail: string, user = PERSON) => ({ at, kind: "request", user, channel: CHANNEL, requestId, detail });
+    const s = {
+      events: [
+        ev(now - MIN, "q1", "accepted run=r1"),
+        ev(now - 2 * MIN, "q1", "delivered"),
+        ev(now - 3 * MIN, "q1", "queued"),
+        ev(now - MIN, "q2", "delivered"),
+        ev(now, "q3", "accepted run=r1", "U0SAM0001"),
+        { at: now, kind: "security", user: PERSON, channel: null, requestId: "q1", detail: "x" },
+      ],
+    };
+    const t = page.requestTrail(s, "q1");
+    expect(t.steps.map((e: any) => e.detail)).toEqual(["queued", "delivered", "accepted run=r1"]);
+    expect(t.runIds).toEqual(["r1"]);
+    // A delivery with no accepted step names no run: no guessing from time or channel.
+    expect(page.requestTrail(s, "q2").runIds).toEqual([]);
+    // From the run's side: only its own owner's deliveries.
+    expect(page.runRequests(s, { owner: PERSON, id: "r1" })).toEqual(["q1"]);
+    expect(page.runRequests(s, { owner: PERSON, id: "r2" })).toEqual([]);
+  });
+
+  it("says whether a revoked or unpaired person was told", () => {
+    expect(page.toldText("Revoked Priya", true)).toEqual(["Revoked Priya; they were told in a DM.", "ok"]);
+    expect(page.toldText("Revoked Priya", false)).toEqual(["Revoked Priya, but they couldn't be told: Slack refused the DM.", "warn"]);
+    expect(page.toldText("Revoked Priya", null)).toEqual(["Revoked Priya. They had no machine paired, so no DM was sent.", "ok"]);
+    expect(page.toldText("Revoked Priya", undefined)).toEqual(["Revoked Priya.", "ok"]);
+  });
+
+  it("a top caller's budget left, or Full when every budget is", () => {
+    expect(page.budgetText({ family: "read", tokens: 2.7, capacity: 40 })).toBe("2 of 40 read");
+    expect(page.budgetText(undefined)).toBe("Full");
+  });
+
+  it("the phone's connection chip: nothing while connected, how long it's been offline otherwise", () => {
+    expect(page.connectionChip("", now - MIN, now)).toBe("");
+    expect(page.connectionChip("network error", now - 80_000, now)).toBe("Offline 1 min 20 s");
+    expect(page.connectionChip("network error", 0, now)).toBe("Offline");
+  });
+
+  it("the pause confirm says how long, and still says what the notice says", () => {
+    const q = page.pauseQuestion("in C0123ABCD", "for 1 h");
+    expect(q).toMatch(/^Pause new requests in C0123ABCD for 1 h\?/);
+    expect(q).toMatch(/try again later/);
   });
 });

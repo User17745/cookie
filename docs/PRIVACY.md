@@ -73,7 +73,7 @@ permalinks, so keep that place as private as the relay host.
 | Each person's call budget: tokens left, times of refused calls | No content | Until the bucket is full again and an hour has passed with no refusal |
 | Slack event IDs (to drop repeats) | No content | 1 hour |
 | A status-line edit waiting to be merged into the next one (its text and buttons) | Masked when sent | Up to about 30 s, or until it's replaced |
-| Slack quota counts: calls per method, calls per person's worker, 429s (method, wait, when). Shown on the admin page | No content | 1 minute per method, 10 minutes per person, the latest 20 429s |
+| Slack quota counts: calls per method, calls per person's worker, 429s (method, wait, when). The counts are shown on the admin page; its History shows the 429s from the `events` table | No content | 1 minute per method, 10 minutes per person, the latest 20 429s |
 | Each person's worker disconnections: when and why. Shown on the admin page | No content | The latest 5, and a count for the last day |
 
 **What a worker can read from Slack.** Only the conversation it was called into (a thread, or up

@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AdminState, state } from "../src/relay/admin.ts";
-import { adminFixture, OTHER, PERSON, type Scenario } from "./fixtures/admin-state.ts";
+import { adminFixture, DESIGN, NEWCOMER, OTHER, PERSON, PRIYA_DM, type Scenario } from "./fixtures/admin-state.ts";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "relay", "admin");
 const body = /<body>([\s\S]*)<\/body>/.exec(readFileSync(path.join(dir, "admin.html"), "utf8"))![1]!;
@@ -98,7 +98,7 @@ describe("the admin page in a browser", () => {
   it("starts on its own and draws every section from the state", async () => {
     await open(states.healthy);
     expect(requests[0]).toMatchObject({ path: "/api/state", method: "GET" });
-    expect(rows("people-table").map((r) => r.querySelector("td")!.textContent)).toEqual([
+    expect(rows("people-table").map((r) => r.querySelector(".who")!.textContent)).toEqual([
       "RobinRelay adminU0ADMIN01",
       "PriyaU0123ABCD",
       "SamU0SAM0001",
@@ -110,20 +110,37 @@ describe("the admin page in a browser", () => {
     expect(rows("runs-table").length).toBe(states.healthy.runs.length);
     expect(rows("pauses-table").map((r) => r.textContent)).toEqual([expect.stringContaining("release freeze")]);
     expect($("attention").hidden).toBe(true);
-    expect($("health").textContent).toContain("Slack connected");
+    // Nothing wrong: no pills for what's fine, one line saying so instead.
+    expect($("health").textContent).not.toMatch(/Slack connected|Database OK|paired workers online|backups kept/);
+    expect($("summary").hidden).toBe(false);
+    expect($("summary").textContent).toMatch(/^All clear · checked /);
+    expect(document.title).toBe("Relay admin");
     expect($("log").textContent).toContain("request r-run-1");
   });
 
-  it("lists what needs attention, each with a Show link to its section", async () => {
+  it("lists what needs attention, each with a Show link to its section or the row itself", async () => {
     await open(states.degraded);
     expect($("attention").hidden).toBe(false);
     const items = [...$("attention-list").querySelectorAll("li")];
     expect(items.length).toBeGreaterThan(8);
     for (const li of items) {
       const href = li.querySelector("a")!.getAttribute("href")!;
-      expect(document.querySelector(`section${href}`), href).not.toBeNull();
+      expect(document.getElementById(href.slice(1)), href).not.toBeNull();
     }
     expect(items[0]!.className).toBe("bad");
+    // Severity in words for screen readers (the dot is hidden from them).
+    expect(items[0]!.querySelector(".vh")!.textContent).toBe("Urgent: ");
+    expect(items.at(-1)!.querySelector(".vh")!.textContent).toBe("Warning: ");
+    // The count is in the tab's title; the all-clear line is gone.
+    expect(document.title).toBe(`(${items.length}) Relay admin`);
+    expect($("summary").hidden).toBe(true);
+    // Rows a Show link lands on: the waiting request, the stuck worker, the failed run.
+    const held = items.find((li) => li.textContent!.includes("waiting for a worker"))!.querySelector("a")!;
+    expect(held.getAttribute("href")).toBe(`#held-${OTHER}-q-1`);
+    expect(document.getElementById(`held-${OTHER}-q-1`)!.closest("table")!.id).toBe("held-table");
+    expect(items.some((li) => li.textContent!.includes("Priya's worker hasn't acknowledged a request sent 7 min ago"))).toBe(true);
+    expect(items.some((li) => /Sam's request in C0DESIGN1 failed/.test(li.textContent!))).toBe(true);
+    expect(items.some((li) => li.textContent!.includes("conversations.history made 45 of about 50"))).toBe(true);
   });
 
   it("an empty relay says so in each table instead of drawing nothing", async () => {
@@ -194,9 +211,9 @@ describe("the admin page in a browser", () => {
     expect($("health").textContent).not.toContain("waiting for Confirm");
   });
 
-  it("with no request in the latest events, says just that (not since the relay started)", async () => {
+  it("an empty History says nothing is recorded yet (not since the relay started)", async () => {
     await open(states.empty);
-    expect(rows("outcomes-table").map((r) => r.textContent)).toEqual(["No requests in the latest events."]);
+    expect(rows("history-table").map((r) => r.textContent)).toEqual(["Nothing recorded yet."]);
   });
 
   it("while invites point at this machine only, the Allow form warns and asks before sending", async () => {
@@ -225,7 +242,7 @@ describe("the admin page in a browser", () => {
   it("Back up now, from the failing-backups item: posts, says which file, and the item goes", async () => {
     await open(states.degraded);
     expect(button("backup:attention").textContent).toBe("Back up now");
-    expect(button("backup:settings").textContent).toBe("Back up now");
+    expect(button("backup:line").textContent).toBe("Back up now");
     const line = $("backup-line").textContent!;
     expect(line).toContain("Backup failing");
     expect(line).toContain("Press Back up now, or run the relay's backup command on its host.");
@@ -240,13 +257,13 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect(button("backup:attention")).toBeNull());
     expect($("backup-line").textContent).not.toContain("Press Back up now");
     // Focus moves to the backup line's own button, not the page.
-    expect((document.activeElement as HTMLElement).dataset.key).toBe("backup:settings");
+    expect((document.activeElement as HTMLElement).dataset.key).toBe("backup:line");
   });
 
   it("a relay without Back up now shows no button, and the next step names the command", async () => {
     await open({ ...states.degraded, canBackUp: false });
     expect(button("backup:attention")).toBeNull();
-    expect(button("backup:settings")).toBeNull();
+    expect(button("backup:line")).toBeNull();
     expect($("backup-line").textContent).toContain("Run the relay's backup command on its host.");
   });
 
@@ -264,12 +281,16 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(true));
     expect(button(`revoke:${OTHER}`).disabled).toBe(true);
     expect(submit().disabled).toBe(true);
-    expect(button("backup:settings").disabled).toBe(true);
+    expect(button("backup:line").disabled).toBe(true);
+    // On a phone, the tab bar's chip says it too.
+    expect($("conn-chip").hidden).toBe(false);
+    expect($("conn-chip").textContent).toMatch(/^Offline \d+ s$/);
     // The input stays usable; the logout button too.
     expect((document.getElementById("allow-user") as HTMLInputElement).disabled).toBe(false);
     expect(($("logout") as HTMLButtonElement).disabled).toBe(false);
     answer(json({ ok: true }));
     await vi.waitFor(() => expect(button(`revoke:${PERSON}`).textContent).toBe("Revoke"));
+    expect($("conn-chip").hidden).toBe(false);
     expect(button(`revoke:${PERSON}`).disabled).toBe(true);
     // Back again: every button works.
     serving.state = states.healthy;
@@ -298,5 +319,251 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(false));
     expect($("error").textContent).toBe("");
     expect($("stale").hidden).toBe(true);
+    expect($("conn-chip").hidden).toBe(true);
+  });
+  it("the page is one scroll in four parts, each with its nav link", async () => {
+    await open(states.healthy);
+    const nav = [...document.querySelectorAll("nav.tabs a")].map((a) => a.getAttribute("href"));
+    expect(nav).toEqual(["#now", "#people", "#history", "#system"]);
+    for (const id of ["attention", "waiting", "requests", "pauses"]) expect($(id).closest("section#now"), id).not.toBeNull();
+    for (const id of ["backup", "quota", "settings", "log-section"]) expect($(id).closest("section#system"), id).not.toBeNull();
+    // Quota, settings and the log start folded; a link into one opens it.
+    const fold = $("settings").querySelector("details")!;
+    expect(fold.open).toBe(false);
+    const link = document.createElement("a");
+    link.href = "#settings";
+    document.body.append(link);
+    link.click();
+    expect(fold.open).toBe(true);
+  });
+
+  it("while the tab is hidden it reads the state once a minute, not every few seconds", async () => {
+    await open(states.healthy);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    const before = requests.length;
+    await vi.advanceTimersByTimeAsync(states.healthy.limits.refreshHintMs * 2);
+    expect(requests.length).toBe(before);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(requests.length).toBe(before + 1);
+    hidden.mockRestore();
+  });
+
+  it("People: each row says when they were added and paired, and the cells carry their column's name for the phone's cards", async () => {
+    await open(states.healthy);
+    const priya = $(`person-${PERSON}`);
+    expect(priya.textContent).toContain("Added 29 days ago · paired 29 days ago");
+    expect([...priya.querySelectorAll("td")].map((td) => td.getAttribute("data-label"))).toEqual([
+      "Person",
+      "Machine",
+      "Version",
+      "Live",
+      "Waiting",
+      "Drops (24 h)",
+      "Actions",
+    ]);
+    expect(priya.getAttribute("role")).toBe("row");
+    expect($("people-table").getAttribute("role")).toBe("table");
+    // Alex was invited and hasn't paired: the invite is "open", with a new-invite and a cancel button.
+    expect($(`person-${NEWCOMER}`).textContent).toContain("Invite open expires in");
+    expect(button(`invite:${NEWCOMER}`).textContent).toBe("Send new invite");
+    expect(button(`cancel:${NEWCOMER}`).textContent).toBe("Cancel invite");
+    expect(button(`unpair:${NEWCOMER}`)).toBeNull();
+    // Priya is paired: Unpair, no invite buttons. The relay's admin can unpair but not be revoked.
+    expect(button(`unpair:${PERSON}`).getAttribute("aria-label")).toBe("Unpair Priya's machine");
+    expect(button(`invite:${PERSON}`)).toBeNull();
+    expect(button("unpair:U0ADMIN01")).not.toBeNull();
+  });
+
+  it("Send new invite on a row sends the same invite as the form, and asks first while invites only work here", async () => {
+    await open(states.healthy);
+    serving.action = () => json({ ok: true, sent: true, alreadyAllowed: true, paired: false });
+    button(`invite:${NEWCOMER}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Invite sent to Alex."));
+    expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/allow", body: { user: NEWCOMER } });
+    expect(confirm).not.toHaveBeenCalled();
+    await open({ ...states.healthy, invitesLocalOnly: true });
+    confirm.mockReturnValue(false);
+    const posts = requests.filter((r) => r.method === "POST").length;
+    button(`invite:${NEWCOMER}`).click();
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Send anyway?"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests.filter((r) => r.method === "POST").length).toBe(posts);
+  });
+
+  it("Unpair and Cancel invite ask first, send their action and say what happened", async () => {
+    await open(states.healthy);
+    serving.action = (name) => (name === "unpair" ? json({ ok: true, told: false }) : json({ ok: true, cancelled: 2 }));
+    button(`unpair:${PERSON}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Unpaired Priya's machine, but they couldn't be told: Slack refused the DM."));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("They stay on the list"));
+    expect(requests.find((r) => r.path === "/api/unpair")).toMatchObject({ method: "POST", body: { user: PERSON } });
+    button(`cancel:${NEWCOMER}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Cancelled 2 open invites for Alex."));
+    expect(requests.find((r) => r.path === "/api/cancel_invites")).toMatchObject({ body: { user: NEWCOMER } });
+  });
+
+  it.each([
+    [true, "Revoked Priya; they were told in a DM."],
+    [null, "Revoked Priya. They had no machine paired, so no DM was sent."],
+  ])("revoke says whether they were told (told: %s)", async (told, text) => {
+    await open(states.healthy);
+    serving.action = () => json({ ok: true, told });
+    button(`revoke:${PERSON}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe(text));
+  });
+
+  it("a wrong member ID or channel shows on its field, not in a toast, until it's edited", async () => {
+    await open(states.healthy);
+    const input = document.getElementById("allow-user") as HTMLInputElement;
+    input.value = "#general";
+    ($("allow-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("allow-error").textContent).toMatch(/U0123ABCD/));
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(input.getAttribute("aria-describedby")).toContain("allow-error");
+    expect(document.activeElement).toBe(input);
+    expect($("action-error").textContent).toBe("");
+    expect(requests.some((r) => r.method === "POST")).toBe(false);
+    input.value = "U0";
+    input.dispatchEvent(new Event("input"));
+    expect($("allow-error").textContent).toBe("");
+    expect(input.hasAttribute("aria-invalid")).toBe(false);
+    const scope = document.getElementById("pause-scope") as HTMLInputElement;
+    scope.value = "general";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("pause-error").textContent).toMatch(/not its name/));
+    expect(scope.getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("a timed pause sends whole minutes and says how long; one until resumed sends none", async () => {
+    await open(states.healthy);
+    serving.action = () => json({ ok: true, replaced: false, until: states.healthy.now + 3600_000 });
+    (document.getElementById("pause-scope") as HTMLInputElement).value = "C0NEW0001";
+    (document.getElementById("pause-for") as HTMLSelectElement).value = "60";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Paused in C0NEW0001 for 1 h."));
+    expect(requests.find((r) => r.path === "/api/pause")!.body).toEqual({ scope: "C0NEW0001", reason: "", minutes: 60 });
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/^Pause new requests in C0NEW0001 for 1 h\?/));
+    expect((document.getElementById("pause-for") as HTMLSelectElement).value).toBe("");
+    (document.getElementById("pause-scope") as HTMLInputElement).value = "all";
+    ($("pause-form") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect(requests.filter((r) => r.path === "/api/pause")).toHaveLength(2));
+    expect(requests.filter((r) => r.path === "/api/pause")[1]!.body).toEqual({ scope: "all", reason: "" });
+  });
+
+  it("Pauses: Slack only, when each ends, and a channel's row says the pause everywhere covers it too", async () => {
+    await open(states.degraded);
+    expect($("pauses-title").textContent).toContain("Slack requests only");
+    const rowsText = rows("pauses-table").map((r) => r.textContent!);
+    expect(rowsText.find((t) => t.includes(DESIGN))).toContain("Also covered by the pause everywhere");
+    expect(rowsText.find((t) => t.startsWith("Everywhere"))).toContain("All Slack channels");
+    expect(rowsText.every((t) => t.includes("When resumed"))).toBe(true);
+    await open({ ...states.healthy, pauses: [{ scope: DESIGN, reason: null, at: states.healthy.now, until: states.healthy.now + 42 * 60_000 }] });
+    expect(rows("pauses-table")[0]!.textContent).toContain("in 42 min");
+    expect(rows("pauses-table")[0]!.textContent).not.toContain("Also covered");
+  });
+
+  it("History: one list with chips per kind, how far back each goes, and the relay's own events in words", async () => {
+    await open(states.degraded);
+    const text = () => rows("history-table").map((r) => r.textContent!);
+    expect(text().some((t) => t.includes("Relay started") && t.includes("v0.47.0"))).toBe(true);
+    expect(text().some((t) => t.includes("Slack socket dropped"))).toBe(true);
+    expect(text().some((t) => t.includes("Slack 429"))).toBe(true);
+    expect(text().some((t) => t.includes("Invites cancelled"))).toBe(true);
+    expect($("history-since").textContent).toMatch(/^Requests since .+ · admin changes since .+ · security and limits since .+$/);
+    // The quota no longer keeps its own list of 429s.
+    expect(document.getElementById("quota-limits")).toBeNull();
+    const chip = document.querySelector<HTMLButtonElement>('[data-chip="admin"]')!;
+    chip.click();
+    expect(chip.getAttribute("aria-pressed")).toBe("false");
+    expect(text().some((t) => t.includes("Invites cancelled"))).toBe(false);
+    expect($("history-since").textContent).not.toContain("admin changes");
+    // The chips aren't row buttons: going stale doesn't turn them off.
+    expect(chip.hasAttribute("data-key")).toBe(false);
+  });
+
+  it("a request opens into its trail, and the run the worker named links to its row; it stays open across redraws", async () => {
+    await open(states.degraded);
+    const summary = () => [...$("history-table").querySelectorAll<HTMLElement>("summary")].find((x) => x.textContent === "q-acc")!;
+    const details = () => summary().parentElement as HTMLDetailsElement;
+    expect(details().textContent).toContain("Delivered");
+    expect(details().textContent).toContain("Accepted by the worker");
+    const run = details().querySelector("a")!;
+    expect(run.getAttribute("href")).toBe(`#run-${PERSON}-r-input-1`);
+    expect(document.getElementById(`run-${PERSON}-r-input-1`)).not.toBeNull();
+    // The run's own row opens into the same steps.
+    const runRow = $(`run-${PERSON}-r-input-1`);
+    expect(runRow.querySelector("details summary")!.textContent).toBe("r-input-1");
+    expect(runRow.querySelector("details")!.textContent).toContain("Accepted by the worker");
+    // A request no worker named a run for opens into its steps only.
+    const expired = [...$("history-table").querySelectorAll<HTMLElement>("summary")].find((x) => x.textContent === "q-0")!.parentElement!;
+    expect(expired.textContent).toContain("Dropped: no worker in time");
+    expect(expired.textContent).not.toContain("Worker run");
+    details().open = true;
+    details().dispatchEvent(new Event("toggle"));
+    serving.state = { ...states.degraded, audit: [...states.degraded.audit, { at: 1, action: "allow", target: OTHER, actor: "admin page", detail: null }] };
+    await nextPoll();
+    await vi.waitFor(() => expect(rows("history-table").some((r) => r.textContent!.includes("Allowed"))).toBe(true));
+    expect(details().open).toBe(true);
+  });
+
+  it("names a DM channel by whose DM it is", async () => {
+    await open(states.degraded);
+    expect($(`run-${PERSON}-r-long-1`).textContent).toContain("DM with Priya");
+    expect($(`run-${PERSON}-r-long-1`).textContent).toContain(PRIYA_DM);
+  });
+
+  it("flags a worker behind the relay's release and a person who paired a new machine, without showing its address", async () => {
+    await open({ ...states.degraded, relay: { ...states.degraded.relay, version: "0.48.0" } });
+    const priya = $(`person-${PERSON}`).textContent!;
+    expect(priya).toContain("Behind (relay v0.48.0)");
+    expect(priya).toContain("Machine changed");
+    expect(priya).not.toMatch(/address|203\.0/);
+    await open(states.healthy);
+    expect($(`person-${PERSON}`).textContent).not.toContain("Behind");
+    expect($(`person-${PERSON}`).textContent).not.toContain("Machine changed");
+  });
+
+  it("Settings: where each value comes from, its problem, warnings and the restart command", async () => {
+    await open(states.degraded);
+    const settings = rows("settings-table").map((r) => r.textContent!);
+    expect(settings.find((t) => t.startsWith("RELAY_PORT"))).toContain("Default");
+    expect(settings.find((t) => t.startsWith("SLACK_BOT_TOKEN"))).toContain(".env");
+    expect(settings.find((t) => t.startsWith("RELAY_QUIET_MS"))).toContain("isn't a number");
+    expect($("settings-warnings").textContent).toContain("RELAY_ADMIN_HOSTS lists relay.example");
+    expect($("restart-line").hidden).toBe(false);
+    expect($("restart-line").querySelector("code")!.textContent).toBe(states.degraded.restartCommand);
+    await open(states.empty);
+    expect($("restart-line").hidden).toBe(true);
+  });
+
+  it("Slack quota: each column's window, and each top caller's budget left", async () => {
+    await open(states.degraded);
+    const head = [...$("quota-owners").querySelectorAll("th")].map((th) => th.textContent);
+    expect(head).toEqual(["Person", "Calls (last 10 min)", "Refused (last 1 h)", "Budget left"]);
+    expect(rows("quota-owners")[0]!.textContent).toContain("2 of 40 read");
+    await open(states.healthy);
+    expect(rows("quota-owners")[0]!.textContent).toContain("Full");
+  });
+
+  it("with other sessions signed in, offers to sign them out and says how many went", async () => {
+    await open(states.healthy);
+    expect($("logout-others").hidden).toBe(true);
+    await open({ ...states.healthy, sessions: 3 });
+    expect($("sessions").textContent).toBe("3 sessions signed in");
+    serving.action = () => json({ ok: true, signedOut: 2 });
+    serving.state = { ...states.healthy, sessions: 1 };
+    $("logout-others").click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Signed out 2 other sessions."));
+    expect(requests.find((r) => r.method === "POST")).toMatchObject({ path: "/api/logout_others", body: {} });
+    await vi.waitFor(() => expect($("logout-others").hidden).toBe(true));
+  });
+
+  it("a request needing input links straight to its Slack thread", async () => {
+    const link = "https://example.slack.com/archives/C0123ABCD/p1700000000000100";
+    await open({ ...states.degraded, runs: states.degraded.runs.map((r) => (r.status === "needs_input" ? { ...r, link } : r)) });
+    const a = [...$("attention-list").querySelectorAll("a")].find((x) => x.getAttribute("href") === link)!;
+    expect(a.textContent).toBe("Open in Slack");
+    expect(a.getAttribute("rel")).toBe("noopener noreferrer");
   });
 });

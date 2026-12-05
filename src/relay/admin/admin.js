@@ -7,11 +7,18 @@
 //
 // Type-checked with JSDoc (tsconfig.admin.json, run by `pnpm typecheck`): the state and each
 // action's answer have the server's own types, so a renamed field fails the check here.
+//
+// The page is one scroll in four parts (admin.html): Now (what needs attention, waiting and live
+// requests, pauses), People, History and System (backups, quota, settings, log; the last three
+// folded). Section ids are a contract with the nav links, the "Show" links and the tests.
 
 /** @typedef {import("../admin.ts").AdminState} AdminState */
 /** @typedef {import("../admin.ts").AdminAnswers} AdminAnswers */
 /** @typedef {AdminState["people"][number]} Person */
 /** @typedef {AdminState["held"][number]} Held */
+/** @typedef {AdminState["runs"][number]} Run */
+/** @typedef {AdminState["events"][number]} RelayEvent */
+/** @typedef {AdminState["audit"][number]} AuditRow */
 
 /** The worker protocol revision that reports its requests (protocol.ts REVISION.runReports). */
 const RUN_REPORTS_REVISION = 4;
@@ -23,11 +30,19 @@ const NOTICE_MS = 15000;
 const BACKUP_STALE_MS = 26 * 3600_000;
 /** Used until the first state says how often to refresh (state.limits.refreshHintMs). */
 const DEFAULT_REFRESH_MS = 5000;
+/** How often the page reads the state while its tab is hidden (for the count in the tab's title). */
+export const HIDDEN_REFRESH_MS = 60_000;
+/** A re-pair onto a new machine this recent shows on the person's row. */
+const MACHINE_CHANGED_MS = 7 * 24 * 3600_000;
+/** The tab's title; a count of what needs attention goes in front of it. */
+const TITLE = "Relay admin";
 const ACTIVE = new Set(["queued", "running", "needs_input"]);
 const MEMBER_ID = /^[UW][A-Z0-9]{6,}$/;
 const SCOPE_ID = /^(?:[CGD][A-Z0-9]{6,}|all)$/;
 /** A Slack ID as it appears in a Slack link's path. */
 const ID_IN_LINK = /^[UWCGD][A-Z0-9]{6,}$/;
+/** A plain release version, the only kind versionBehind compares. */
+const PLAIN_VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
 
 const STATUS = {
   queued: ["Queued", "warn"],
@@ -53,7 +68,9 @@ const OUTCOMES = {
 const AUDIT_ACTIONS = {
   allow: "Allowed",
   revoke: "Revoked",
-  invite: "Invite sent",
+  // Written when the invite is made, before the DM is tried: the DM's fate is in the action's answer.
+  invite: "Invite created",
+  invite_cancelled: "Invites cancelled",
   pause: "Paused",
   resume: "Resumed",
   drop: "Dropped a request",
@@ -61,6 +78,7 @@ const AUDIT_ACTIONS = {
   unpair: "Unpaired",
   replaced: "Connection replaced",
   backup: "Backed up",
+  logout_others: "Signed out other sessions",
 };
 
 /** Shown on the Allow form while invites point at this machine only (state.invitesLocalOnly). */
@@ -73,9 +91,10 @@ export const LOCAL_INVITE_CONFIRM = "Invites currently point at this machine onl
  * What pausing does, as the confirm says it. It says what the sender's notice says (lines.ts,
  * relayLines.paused): not passed on, try again later; work already running and `stop` carry on.
  * @param {string} place "everywhere" or "in C0123ABCD"
+ * @param {string} [length] how long, e.g. "for 1 h"; until resumed when left out
  */
-export function pauseQuestion(place) {
-  return `Pause new requests ${place}? This stops new Slack requests only: the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do stop, buttons and Jira/GitHub jobs.`;
+export function pauseQuestion(place, length) {
+  return `Pause new requests ${place}${length ? ` ${length}` : ""}? This stops new Slack requests only: the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do stop, buttons and Jira/GitHub jobs.`;
 }
 
 // ---- Pure helpers (exported for the tests) ------------------------------------------------------
@@ -96,7 +115,7 @@ export function span(ms) {
   if (s < 60) return `${s} s`;
   if (s < 600) return s % 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s / 60} min`;
   const m = Math.round(s / 60);
-  if (m < 90) return `${m} min`;
+  if (m < 60) return `${m} min`;
   if (m >= 48 * 60) return `${Math.round(m / 1440)} days`;
   return m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h`;
 }
@@ -169,17 +188,50 @@ export function changed(cache, name, data) {
 }
 
 /**
- * Where an unpaired person's invite stands: "sent" (with when it expires), "expired" (none is open,
+ * Where an unpaired person's invite stands: "open" (with when it expires), "expired" (none is open,
  * and the audit log's latest invite for them is newer than any pairing or unpairing of theirs: it
  * expired unused), or "none" (no invite, or they paired or unpaired since it).
  */
 export function inviteState(user, invites, audit) {
   const open = invites.find((i) => i.user === user);
-  if (open) return { kind: "sent", expiresAt: open.expiresAt };
+  if (open) return { kind: "open", expiresAt: open.expiresAt };
   const latest = (actions) => Math.max(-Infinity, ...audit.filter((a) => a.target === user && actions.includes(a.action)).map((a) => a.at));
   const invited = latest(["invite"]);
-  if (invited > -Infinity && invited > latest(["pair", "unpair"])) return { kind: "expired" };
+  if (invited > -Infinity && invited > latest(["pair", "unpair", "invite_cancelled"])) return { kind: "expired" };
   return { kind: "none" };
+}
+
+/**
+ * When this person last paired a new machine in place of the one paired before (a 'pair' audit row
+ * that says so), within the last week; null when they didn't. Only re-pairs count: a 'replaced' row
+ * is the same machine on a new connection, which ordinary network changes cause. It never reads or
+ * returns the note itself, which holds the machine's address.
+ * @param {string} user
+ * @param {AuditRow[]} audit
+ * @param {number} now
+ * @returns {number | null}
+ */
+export function machineChangedAt(user, audit, now) {
+  const row = audit.find((a) => a.target === user && a.action === "pair" && /replaced the machine paired before/.test(a.detail ?? ""));
+  return row && now - row.at <= MACHINE_CHANGED_MS ? row.at : null;
+}
+
+/**
+ * "behind" when the worker's version is older than the relay's, "newer" when it's newer, null when
+ * they're the same or either isn't a plain x.y.z (a dev copy, "unknown").
+ * @param {string | null | undefined} worker
+ * @param {string | null | undefined} relay
+ * @returns {"behind" | "newer" | null}
+ */
+export function versionBehind(worker, relay) {
+  const a = PLAIN_VERSION.exec(worker ?? "");
+  const b = PLAIN_VERSION.exec(relay ?? "");
+  if (!a || !b) return null;
+  for (let i = 1; i <= 3; i++) {
+    const d = Number(a[i]) - Number(b[i]);
+    if (d) return d < 0 ? "behind" : "newer";
+  }
+  return null;
 }
 
 /** The backup pill: text and color, or null when the relay doesn't report backups. */
@@ -239,15 +291,159 @@ export function outcomeLabel(detail) {
   return OUTCOMES[detail] ?? [detail ?? "", ""];
 }
 
+/** The run a worker said a request started or joined ("accepted run=<id>"), or null. */
+export function acceptedRun(detail) {
+  return /^accepted run=(\S+)/.exec(detail ?? "")?.[1] ?? null;
+}
+
+/**
+ * An event as the History list says it: [label, pill color, note]. The note is the part worth
+ * reading next to the label ("" when there's none).
+ * @param {Pick<RelayEvent, "kind" | "detail">} e
+ * @returns {[string, string, string]}
+ */
+export function eventLabel(e) {
+  const detail = e.detail ?? "";
+  if (e.kind === "request") {
+    const run = acceptedRun(detail);
+    if (run) return ["Accepted by the worker", "ok", `run ${run}`];
+    const [label, kind] = outcomeLabel(e.detail);
+    return [label, kind, ""];
+  }
+  if (e.kind === "security") return ["Security", "bad", detail];
+  if (e.kind === "rate_limit") return ["Slack 429", "warn", detail];
+  if (e.kind === "relay") {
+    const started = /^started version=(\S+)(?: commit=(\S+))?/.exec(detail);
+    if (started) return ["Relay started", "", `v${started[1]}${started[2] ? ` (${started[2]})` : ""}`];
+    if (detail === "slack_disconnected") return ["Slack socket dropped", "warn", ""];
+    if (detail === "slack_reconnected") return ["Slack socket back", "ok", ""];
+    return ["Relay", "", detail];
+  }
+  return [e.kind, "", detail];
+}
+
+/**
+ * One History list from the events and the audit log, newest first. `group`: "requests" (request
+ * outcomes), "admin" (audited changes) or "security" (security lines, Slack 429s, the relay's own
+ * starts and socket drops). Each entry has its event or its audit row.
+ * @param {Pick<AdminState, "events" | "audit">} s
+ * @returns {Array<{ group: "requests" | "admin" | "security", at: number, event?: RelayEvent, audit?: AuditRow }>}
+ */
+export function historyEntries(s) {
+  /** @type {Array<{ group: "requests" | "admin" | "security", at: number, event?: RelayEvent, audit?: AuditRow }>} */
+  const all = [];
+  for (const e of s.events) all.push({ group: e.kind === "request" ? "requests" : "security", at: e.at, event: e });
+  for (const a of s.audit) all.push({ group: "admin", at: a.at, audit: a });
+  return all.sort((a, b) => b.at - a.at);
+}
+
+/**
+ * How far back each History group goes: the oldest entry's time, or null when it has none. The
+ * events and the audit log are read with different limits, so each group reaches back its own way.
+ */
+export function historySince(entries) {
+  /** @type {Record<string, number | null>} */
+  const since = { requests: null, admin: null, security: null };
+  for (const e of entries) if (since[e.group] === null || e.at < /** @type {number} */ (since[e.group])) since[e.group] = e.at;
+  return since;
+}
+
+/**
+ * A request's trail: the relay's steps for one request ID (oldest first) and the runs a worker said
+ * it started or joined for it. Delivery and run are kept apart: a run is named only by an
+ * "accepted run=" step, never guessed from times or channels.
+ * @param {Pick<AdminState, "events">} s
+ * @param {string} requestId
+ */
+export function requestTrail(s, requestId) {
+  const steps = s.events.filter((e) => e.kind === "request" && e.requestId === requestId).sort((a, b) => a.at - b.at);
+  const runIds = [...new Set(steps.map((e) => acceptedRun(e.detail)).filter((x) => x !== null))];
+  return { steps, runIds };
+}
+
+/**
+ * The request IDs whose delivery a worker said went into this run (its "accepted run=" steps), so
+ * a run can open into what the relay did with the messages that reached it.
+ * @param {Pick<AdminState, "events">} s
+ * @param {Pick<Run, "owner" | "id">} run
+ */
+export function runRequests(s, run) {
+  const ids = s.events.filter((e) => e.kind === "request" && e.user === run.owner && acceptedRun(e.detail) === run.id).map((e) => e.requestId);
+  return [...new Set(ids.filter((x) => typeof x === "string"))];
+}
+
+/**
+ * A channel as the page shows it: "DM with <name>" for a DM channel whose owner the relay knows
+ * (state.dmUsers), else its ID. Other channels' names are never looked up.
+ * @param {Pick<AdminState, "dmUsers" | "names">} s
+ * @param {string | null | undefined} channel
+ */
+export function channelText(s, channel) {
+  if (!channel) return "–";
+  const who = s.dmUsers?.[channel];
+  return who ? `DM with ${s.names[who] || who}` : channel;
+}
+
+/** A row's id on the page: kind and parts, with anything but letters, digits, _ and - made _. */
+export function rowId(kind, ...parts) {
+  return `${kind}-${parts.join("-")}`.replace(/[^\w-]/g, "_");
+}
+
 /** A person's name, or their ID when the relay doesn't know it. */
 /** @type {(s: AdminState, id: string) => string} */
 const nameIn = (s, id) => s.names[id] || id;
 
 /**
+ * Requests that look stuck, as attention items: (a) a connected worker that hasn't acknowledged a
+ * request sent at least limits.stuckUnackedMs ago (it acks once it has saved one, which can wait
+ * behind the one before), and (b) runs that failed within limits.failedRecentMs.
+ * @param {AdminState} s
+ */
+export function stuckItems(s) {
+  const items = [];
+  for (const p of s.people)
+    if (p.connected && p.oldestUnackedAt && s.now - p.oldestUnackedAt >= s.limits.stuckUnackedMs)
+      items.push({
+        kind: "warn",
+        key: `unacked:${p.user}`,
+        text: `${nameIn(s, p.user)}'s worker hasn't acknowledged a request sent`,
+        href: `#${rowId("person", p.user)}`,
+        at: p.oldestUnackedAt,
+      });
+  for (const x of s.runs)
+    if (x.status === "failed" && s.now - x.updatedAt <= s.limits.failedRecentMs)
+      items.push({
+        kind: "warn",
+        key: `failed:${x.owner}:${x.id}`,
+        text: `${nameIn(s, x.owner)}'s request in ${channelText(s, x.channel)} failed`,
+        href: `#${rowId("run", x.owner, x.id)}`,
+        at: x.updatedAt,
+      });
+  return items;
+}
+
+/**
+ * Slack methods whose last minute is at least limits.quotaWarnShare of their tier's limit, as
+ * attention items: a warning before Slack starts answering 429.
+ * @param {AdminState} s
+ */
+export function quotaItems(s) {
+  return s.quota.methods
+    .filter((m) => m.limit && m.lastMinute >= m.limit * s.limits.quotaWarnShare)
+    .map((m) => ({
+      kind: "warn",
+      key: `quota-near:${m.method}`,
+      text: `${m.method} made ${m.lastMinute} of about ${m.limit} calls Slack allows a minute: close to being throttled.`,
+      href: "#quota",
+    }));
+}
+
+/**
  * What needs the admin's attention, most serious first, from one state. Each item: `kind` (bad or
  * warn), `key` (what it's about, unique among the items, so focus can follow its "Show" link across
- * redraws), `text`, where to look (`href`), and a time to show after the text: `until` (time left)
- * or `at` (how long ago). Empty when all is well.
+ * redraws), `text`, where to look (`href`: a section or row on the page, or the request's Slack
+ * thread for one needing input), and a time to show after the text: `until` (time left) or `at`
+ * (how long ago). Empty when all is well.
  * @param {AdminState} s
  */
 export function attentionItems(s) {
@@ -267,27 +463,45 @@ export function attentionItems(s) {
     );
   if (r.slackConnectionsStatus === "unknown")
     add("warn", "connections-unknown", "Slack didn't say how many connections this app has, so a second relay would go unnoticed.", "#log-section");
+  for (const [i, w] of (s.settingsWarnings ?? []).entries()) add("bad", `setting:${i}`, w, "#settings");
   for (const p of s.people.filter((x) => x.revokedButConnected))
     add(
       "bad",
       `revoked:${p.user}`,
       `${nameIn(s, p.user)} isn't on the list, but their worker is still connected. The relay closes it at its next check.`,
-      "#people",
+      `#${rowId("person", p.user)}`,
     );
   const b = backupState(s.backup, s.now);
   // With "Back up now" on this relay, the item carries the button too (`backup`).
   const backUp = s.canBackUp ? { backup: true } : {};
-  if (b?.problem) add("bad", "backup", `Backups are failing: ${b.problem}`, "#settings", backUp);
-  else if (b?.stale) add("warn", "backup", "The newest backup is from", "#settings", { at: s.backup?.lastOkAt, ...backUp });
+  if (b?.problem) add("bad", "backup", `Backups are failing: ${b.problem}`, "#backup", backUp);
+  else if (b?.stale) add("warn", "backup", "The newest backup is from", "#backup", { at: s.backup?.lastOkAt, ...backUp });
   for (const q of s.quota.paused) add("warn", `quota:${q.client}`, `Slack is throttling the relay's ${q.client}. They resume in`, "#quota", { until: q.until });
+  items.push(...quotaItems(s));
   for (const h of s.held)
-    add("warn", `held:${h.owner}:${h.id}`, `${nameIn(s, h.owner)}'s request in ${h.channel} is waiting for a worker. It's dropped in`, "#waiting", {
-      until: h.at + s.limits.queueTtlMs,
-    });
-  for (const x of s.runs.filter((run) => run.status === "needs_input"))
-    add("warn", `input:${x.owner}:${x.id}`, `${nameIn(s, x.owner)}'s request in ${x.channel} needs input.`, "#requests");
+    add(
+      "warn",
+      `held:${h.owner}:${h.id}`,
+      `${nameIn(s, h.owner)}'s request in ${channelText(s, h.channel)} is waiting for a worker. It's dropped in`,
+      `#${rowId("held", h.owner, h.id)}`,
+      { until: h.at + s.limits.queueTtlMs },
+    );
+  for (const x of s.runs.filter((run) => run.status === "needs_input")) {
+    // The next step is in the Slack thread: Show goes there when the worker gave its link.
+    const thread = x.link && /^https:\/\//.test(x.link) ? x.link : null;
+    add(
+      "warn",
+      `input:${x.owner}:${x.id}`,
+      `${nameIn(s, x.owner)}'s request in ${channelText(s, x.channel)} needs input.`,
+      thread ?? `#${rowId("run", x.owner, x.id)}`,
+      {
+        external: Boolean(thread),
+      },
+    );
+  }
+  items.push(...stuckItems(s));
   for (const p of s.people.filter((x) => x.paired && !x.connected && x.staleRuns > 0))
-    add("warn", `offline:${p.user}`, `${nameIn(s, p.user)}'s worker is offline with ${plural(p.staleRuns, "request")} on hold.`, "#people");
+    add("warn", `offline:${p.user}`, `${nameIn(s, p.user)}'s worker is offline with ${plural(p.staleRuns, "request")} on hold.`, `#${rowId("person", p.user)}`);
   if (s.invitesLocalOnly)
     add(
       "warn",
@@ -295,7 +509,8 @@ export function attentionItems(s) {
       "RELAY_PUBLIC_URL is on this machine only, so invites work only for a worker here. Set it to the relay's public address.",
       "#settings",
     );
-  return items;
+  // Most serious first, keeping the order above within each kind.
+  return [...items.filter((i) => i.kind === "bad"), ...items.filter((i) => i.kind !== "bad")];
 }
 
 // ---- The page -----------------------------------------------------------------------------------
@@ -326,6 +541,10 @@ let dataStale = false;
 let lastHealth = null;
 /** @type {Record<string, ReturnType<typeof setTimeout>>} */
 const noticeTimers = {};
+/** Which History groups show (the chips' state). */
+const historyShown = { requests: true, admin: true, security: true };
+/** Request trails the admin opened (by their summary's data-key), kept open across redraws. */
+const openTrails = new Set();
 
 /**
  * The page's element with this id. Throws when there's none, so an id renamed in admin.html but not
@@ -388,6 +607,13 @@ function person(id, extra) {
   return el("span", { class: "who" }, el("span", { text: name }), extra ?? null, name !== id ? el("span", { class: "id muted", text: id }) : null);
 }
 
+/** A channel cell: "DM with <name>" for a known DM channel (its ID under it), else the ID. */
+function channel(id) {
+  if (!last || !id) return id ?? "–";
+  const text = channelText(last, id);
+  return text === id ? el("span", { class: "id", text: id }) : el("span", { class: "who" }, el("span", { text }), el("span", { class: "id muted", text: id }));
+}
+
 /**
  * A row's button. `key` names it across redraws (focus and in-flight state follow the key).
  * @param {{ key: string, text: string, label: string, danger?: boolean, onclick: (e: MouseEvent) => void }} b
@@ -407,28 +633,50 @@ function rowButton({ key, text, label, danger, onclick }) {
 }
 
 /**
- * "Back up now", on the backup line ("settings") or the failing-backups item ("attention").
- * @param {"settings" | "attention"} where
+ * "Back up now", on the backup line ("line") or the failing-backups item ("attention").
+ * @param {"line" | "attention"} where
  */
 const backupButton = (where) =>
   rowButton({ key: `backup:${where}`, text: "Back up now", label: "Back up now", onclick: (e) => backUp(/** @type {HTMLElement} */ (e.currentTarget)) });
 
-/** Fills a table: a header row, then rows (arrays of cells), or one "empty" row. A header { hidden } is for screen readers only. */
+/**
+ * Fills a table: a header row, then rows, or just one short "empty" line. A row is an array of
+ * cells, or { id, cells } to give it an id a "Show" link can land on. A header { hidden } is for
+ * screen readers only. Each cell carries its column's name (data-label), which a table with class
+ * "cards" shows on a phone, where its rows become cards; such a table also gets explicit roles,
+ * since a table restyled as blocks loses them in some browsers.
+ */
 function fill(table, headers, rows, empty) {
+  if (!rows.length) {
+    table.replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: empty }))));
+    return;
+  }
+  const cards = table.classList.contains("cards");
+  const role = (r) => (cards ? r : undefined);
+  const labels = headers.map((h) => (typeof h === "string" ? h : h.hidden));
   const head = headers.map((h) =>
-    typeof h === "string" ? el("th", { scope: "col", text: h }) : el("th", { scope: "col" }, el("span", { class: "vh", text: h.hidden })),
+    typeof h === "string"
+      ? el("th", { scope: "col", role: role("columnheader"), text: h })
+      : el("th", { scope: "col", role: role("columnheader") }, el("span", { class: "vh", text: h.hidden })),
   );
-  table.replaceChildren(el("thead", {}, el("tr", {}, head)));
-  const body = el("tbody");
-  if (!rows.length) body.append(el("tr", {}, el("td", { class: "empty", colspan: headers.length, text: empty })));
-  for (const cells of rows)
+  if (cards) table.setAttribute("role", "table");
+  table.replaceChildren(el("thead", { role: role("rowgroup") }, el("tr", { role: role("row") }, head)));
+  const body = el("tbody", { role: role("rowgroup") });
+  for (const row of rows) {
+    const { id, cells } = Array.isArray(row) ? { id: undefined, cells: row } : row;
     body.append(
       el(
         "tr",
-        {},
-        cells.map((c) => (c instanceof HTMLElement && c.tagName === "TD" ? c : el("td", {}, c))),
+        { id, role: role("row") },
+        cells.map((c, i) => {
+          const td = c instanceof HTMLElement && c.tagName === "TD" ? c : el("td", {}, c);
+          td.setAttribute("data-label", labels[i] ?? "");
+          if (cards) td.setAttribute("role", "cell");
+          return td;
+        }),
       ),
     );
+  }
   table.append(body);
 }
 
@@ -450,6 +698,23 @@ export function focusAfterRedraw(key, before, after) {
   return same[Math.min(Math.max(was, 0), same.length - 1)];
 }
 
+/** A section's heading (h2 for People and History, h3 for the cards inside Now and System). */
+const heading = (root) => find(root, "h2, h3");
+
+/**
+ * Opens what a link to `#id` points into: the folded <details> around it, or the one a folded
+ * section (Slack quota, Settings, Relay log) starts with, so "Show" never lands on a closed fold.
+ * @param {string} id
+ */
+function reveal(id) {
+  const target = id ? document.getElementById(id) : null;
+  if (!target) return;
+  const around = target.closest("details");
+  if (around) /** @type {HTMLDetailsElement} */ (around).open = true;
+  const fold = target.querySelector(":scope > details.fold");
+  if (fold) /** @type {HTMLDetailsElement} */ (fold).open = true;
+}
+
 /**
  * Draws one section when its data changed, keeping keyboard focus in it when it's rebuilt under
  * it (see focusAfterRedraw). With nothing left to focus, the section's heading (tabindex="-1" in
@@ -466,7 +731,7 @@ function section(name, data, draw) {
   if (!key) return;
   const next = focusAfterRedraw(key, before, keys());
   if (next) return find(root, `[data-key="${CSS.escape(next)}"]`)?.focus();
-  root.querySelector("h2")?.focus();
+  heading(root)?.focus();
 }
 
 /**
@@ -478,13 +743,18 @@ function restoreFocus(key, sectionId) {
   const active = document.activeElement;
   if (active && active !== document.body) return;
   const same = find(document, `[data-key="${CSS.escape(key)}"]`);
-  (same ?? $(sectionId).querySelector("h2"))?.focus();
+  (same ?? heading($(sectionId)))?.focus();
 }
 
 // ---- Sections -----------------------------------------------------------------------------------
 
-/** @param {AdminState} s */
-function drawHealth(s) {
+/**
+ * The header: version, the pills for what isn't fine (fine ones are left out), and the summary,
+ * "All clear" with when it was checked when nothing needs attention.
+ * @param {AdminState} s
+ * @param {number} attention how many attention items there are
+ */
+function drawHealth(s, attention) {
   const r = s.relay;
   const workers = workerCounts(s.people);
   const live = s.runs.filter((x) => ACTIVE.has(x.status)).length;
@@ -494,7 +764,7 @@ function drawHealth(s) {
       ? pill(`${r.slackConnections ?? "Extra"} Slack connections`, "bad")
       : r.slackConnectionsStatus === "unknown"
         ? pill("Slack connections unknown", "warn")
-        : pill("1 Slack connection", "ok");
+        : null;
   const data = {
     r,
     workers,
@@ -507,21 +777,26 @@ function drawHealth(s) {
   section("health", data, () => {
     $("version").replaceChildren(`v${r.version}${r.commit ? ` (${r.commit})` : ""} · protocol ${r.protocol.speaks} · up `, time(r.startedAt, "for"));
     const pills = [
-      pill(r.checks.slack ? "Slack connected" : "Slack disconnected", r.checks.slack ? "ok" : "bad"),
+      r.checks.slack ? null : pill("Slack disconnected", "bad"),
       connections,
-      pill(r.checks.db ? "Database OK" : "Database error", r.checks.db ? "ok" : "bad"),
-      pill(workers.text, workers.kind),
+      r.checks.db ? null : pill("Database error", "bad"),
+      workers.kind === "ok" ? null : pill(workers.text, workers.kind),
       workers.notPaired ? pill(`${workers.notPaired} not paired`) : null,
-      pill(plural(live, "live request"), live ? "ok" : ""),
-      r.delivering ? pill(`${r.delivering} being delivered`, "ok") : null,
+      live ? pill(plural(live, "live request")) : null,
+      r.delivering ? pill(`${r.delivering} being delivered`) : null,
       s.held.length ? pill(`${s.held.length} waiting for a worker`, "warn") : null,
       s.pauses.length ? pill(plural(s.pauses.length, "pause"), "warn") : null,
       ...s.quota.paused.map((p) => pill(`Slack ${p.client} paused`, "warn")),
       r.pairingWaiting ? pill(`${plural(r.pairingWaiting, "machine")} showing a pairing code`, "warn") : null,
-      backup ? pill(backup.text, backup.kind) : null,
+      backup && backup.kind !== "ok" ? pill(backup.text, backup.kind) : null,
     ];
-    $("health").replaceChildren(...pills.filter(Boolean));
+    $("health").replaceChildren(...pills.filter((p) => p !== null));
   });
+  // Outside the section cache: the time changes on every read.
+  const summary = $("summary");
+  summary.hidden = attention > 0;
+  const text = attention ? "" : `All clear · checked ${new Date(lastOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  if (summary.textContent !== text) summary.textContent = text;
   // Health changes are announced once, through their own hidden status region (the pills themselves
   // are silent), so they never replace an action's result or move the page.
   const now = [r.checks.slack ? "Slack connected" : "Slack disconnected", r.checks.db ? "Database OK" : "Database error", workers.text];
@@ -533,10 +808,22 @@ function drawHealth(s) {
   lastHealth = now;
 }
 
-/** @param {AdminState} s */
-function drawAttention(s) {
-  const items = attentionItems(s);
-  section("attention", { items, names: s.names }, () => {
+/**
+ * "N sessions signed in" with "Sign out other sessions", when there's more than this one.
+ * @param {AdminState} s
+ */
+function drawSessions(s) {
+  const others = s.sessions > 1;
+  const label = $("sessions");
+  label.hidden = !others;
+  const text = others ? `${s.sessions} sessions signed in` : "";
+  if (label.textContent !== text) label.textContent = text;
+  $("logout-others").hidden = !others;
+}
+
+/** @param {ReturnType<typeof attentionItems>} items */
+function drawAttention(items) {
+  section("attention", { items }, () => {
     $("attention").hidden = !items.length;
     $("attention-list").replaceChildren(
       ...items.map((item) =>
@@ -547,11 +834,15 @@ function drawAttention(s) {
           el(
             "span",
             {},
+            // The dot's color is the only other sign of how serious it is, and it's hidden from screen readers.
+            el("span", { class: "vh", text: item.kind === "bad" ? "Urgent: " : "Warning: " }),
             item.text,
             item.until ? [" ", time(item.until, "left"), "."] : null,
             item.at ? [" ", time(item.at), "."] : null,
             " ",
-            el("a", { href: item.href, "data-key": `show:${item.key}`, text: "Show" }),
+            item.external
+              ? el("a", { href: item.href, target: "_blank", rel: "noopener noreferrer", "data-key": `show:${item.key}`, text: "Open in Slack" })
+              : el("a", { href: item.href, "data-key": `show:${item.key}`, text: "Show" }),
             item.backup ? [" ", backupButton("attention")] : null,
           ),
         ),
@@ -567,7 +858,7 @@ function drawAttention(s) {
  */
 function inviteCell(s, p) {
   const invite = inviteState(p.user, s.invites, s.audit);
-  if (invite.kind === "sent") return el("span", {}, pill("Invite sent", "warn"), " expires in ", time(invite.expiresAt, "left"));
+  if (invite.kind === "open") return el("span", {}, pill("Invite open", "warn"), " expires in ", time(invite.expiresAt, "left"));
   if (invite.kind === "expired") return pill("Invite expired", "bad");
   return pill("Not paired");
 }
@@ -579,10 +870,45 @@ function inviteCell(s, p) {
 function machineCell(s, p) {
   if (p.revokedButConnected) return pill("Revoked, still connected", "bad");
   if (!p.paired) return inviteCell(s, p);
+  const changedAt = machineChangedAt(p.user, s.audit, s.now);
+  const changedNote = changedAt ? el("div", {}, pill("Machine changed", "warn"), " ", time(changedAt)) : null;
   if (p.connected)
-    return el("span", {}, pill("Online", "ok"), " since ", time(p.since), p.unacked ? el("div", {}, pill(`${p.unacked} unacknowledged`, "warn")) : null);
-  if (p.lastSeen === null) return pill("Paired, never connected");
-  return el("span", {}, pill("Offline", "bad"), " · last seen ", time(p.lastSeen), p.closeReason ? el("div", { class: "muted", text: p.closeReason }) : null);
+    return el(
+      "span",
+      {},
+      pill("Online", "ok"),
+      " since ",
+      time(p.since),
+      p.unacked ? el("div", {}, pill(`${p.unacked} unacknowledged`, "warn")) : null,
+      changedNote,
+    );
+  if (p.lastSeen === null) return el("span", {}, pill("Paired, never connected"), changedNote);
+  return el(
+    "span",
+    {},
+    pill("Offline", "bad"),
+    " · last seen ",
+    time(p.lastSeen),
+    p.closeReason ? el("div", { class: "muted", text: p.closeReason }) : null,
+    changedNote,
+  );
+}
+
+/**
+ * The version cell: the worker's version, "Update needed" when its protocol can't report requests,
+ * and "Behind" when it's older than the relay's release.
+ * @param {AdminState} s
+ * @param {Person} p
+ */
+function versionCell(s, p) {
+  const behind = versionBehind(p.version, s.relay.version) === "behind";
+  return el(
+    "span",
+    {},
+    p.version ? `v${p.version}` : "–",
+    needsUpdate(p.protocol) ? el("div", {}, pill("Update needed", "warn")) : null,
+    behind ? el("div", { title: "Re-run the install command on their machine to update it." }, pill(`Behind (relay v${s.relay.version})`, "warn")) : null,
+  );
 }
 
 /** @param {Person} p */
@@ -598,10 +924,68 @@ function dropsCell(p) {
   return el("span", {}, String(p.drops.count24h), latest ? el("div", { class: "muted" }, time(latest.at), `: ${latest.reason}`) : null);
 }
 
+/**
+ * A person's row buttons: Send new invite (not paired), Cancel invite (one open), Unpair (a
+ * machine paired) and Revoke (not for the relay's own admin).
+ * @param {AdminState} s
+ * @param {Person} p
+ * @param {boolean} isAdmin
+ */
+function personButtons(s, p, isAdmin) {
+  if (p.revokedButConnected) return actionsCell();
+  const name = nameOf(p.user);
+  const open = s.invites.some((i) => i.user === p.user);
+  return actionsCell(
+    p.paired
+      ? null
+      : rowButton({
+          key: `invite:${p.user}`,
+          text: "Send new invite",
+          label: `Send ${name} a new invite`,
+          onclick: (e) => inviteAgain(p, /** @type {HTMLElement} */ (e.currentTarget)),
+        }),
+    open
+      ? rowButton({
+          key: `cancel:${p.user}`,
+          text: "Cancel invite",
+          label: `Cancel ${name}'s open invites`,
+          danger: true,
+          onclick: (e) => cancelInvites(p, /** @type {HTMLElement} */ (e.currentTarget)),
+        })
+      : null,
+    p.paired
+      ? rowButton({
+          key: `unpair:${p.user}`,
+          text: "Unpair",
+          label: `Unpair ${name}'s machine`,
+          danger: true,
+          onclick: (e) => unpair(p, /** @type {HTMLElement} */ (e.currentTarget)),
+        })
+      : null,
+    isAdmin
+      ? null
+      : rowButton({
+          key: `revoke:${p.user}`,
+          text: "Revoke",
+          label: `Revoke ${name}`,
+          danger: true,
+          onclick: (e) => revoke(p, /** @type {HTMLElement} */ (e.currentTarget)),
+        }),
+  );
+}
+
 /** @param {AdminState} s */
 function drawPeople(s) {
-  const invites = s.audit.filter((a) => a.action === "invite");
-  const data = { people: s.people, invites: s.invites, auditInvites: invites, names: s.names, adminId: s.relay.adminId, localOnly: s.invitesLocalOnly };
+  const invites = s.audit.filter((a) => ["invite", "pair", "unpair", "invite_cancelled"].includes(a.action));
+  const data = {
+    people: s.people,
+    invites: s.invites,
+    audit: invites,
+    names: s.names,
+    adminId: s.relay.adminId,
+    relayVersion: s.relay.version,
+    localOnly: s.invitesLocalOnly,
+  };
   section("people", data, () => {
     const local = $("allow-local");
     local.hidden = !s.invitesLocalOnly;
@@ -611,36 +995,95 @@ function drawPeople(s) {
       ["Person", "Machine", "Version", "Live", "Waiting", "Drops (24 h)", ACTIONS_HEADER],
       s.people.map((p) => {
         const isAdmin = normalizeSlackId(p.user) === normalizeSlackId(s.relay.adminId);
-        return [
-          person(p.user, isAdmin ? pill("Relay admin") : null),
-          machineCell(s, p),
-          el("span", {}, p.version ? `v${p.version}` : "–", needsUpdate(p.protocol) ? el("div", {}, pill("Update needed", "warn")) : null),
-          liveCell(p),
-          String(p.held),
-          dropsCell(p),
-          isAdmin
-            ? actionsCell()
-            : actionsCell(
-                rowButton({
-                  key: `revoke:${p.user}`,
-                  text: "Revoke",
-                  label: `Revoke ${nameOf(p.user)}`,
-                  danger: true,
-                  onclick: (e) => revoke(p, /** @type {HTMLElement} */ (e.currentTarget)),
-                }),
-              ),
-        ];
+        const stage =
+          p.addedAt || p.pairedAt
+            ? el(
+                "span",
+                { class: "stage muted" },
+                p.addedAt ? ["Added ", time(p.addedAt)] : null,
+                p.addedAt && p.pairedAt ? " · " : null,
+                p.pairedAt ? ["paired ", time(p.pairedAt)] : null,
+              )
+            : null;
+        return {
+          id: rowId("person", p.user),
+          cells: [
+            el("span", {}, person(p.user, isAdmin ? pill("Relay admin") : null), stage),
+            machineCell(s, p),
+            versionCell(s, p),
+            liveCell(p),
+            String(p.held),
+            dropsCell(p),
+            personButtons(s, p, isAdmin),
+          ],
+        };
       }),
       "Nobody is allowed yet.",
     );
   });
 }
 
+/**
+ * A run's Request ID cell: the ID, opening into the relay's steps for the requests the worker said
+ * went into it, when it said so.
+ * @param {AdminState} s
+ * @param {Run} x
+ */
+function runIdCell(s, x) {
+  const ids = runRequests(s, x);
+  if (!ids.length) return el("td", { class: "id", text: x.id });
+  const steps = ids.flatMap((id) => requestTrail(s, id).steps).sort((a, b) => a.at - b.at);
+  return el("td", { class: "id" }, trail(`trail:run:${x.owner}:${x.id}`, x.id, [stepList(steps)]));
+}
+
+/**
+ * A folded trail: a <details> whose open state is kept across redraws (openTrails).
+ * @param {string} key
+ * @param {string} label
+ * @param {Array<HTMLElement | string | null>} body
+ */
+function trail(key, label, body) {
+  return el(
+    "details",
+    {
+      class: "trail",
+      open: openTrails.has(key),
+      ontoggle: (/** @type {Event} */ e) => {
+        if (/** @type {HTMLDetailsElement} */ (e.currentTarget).open) openTrails.add(key);
+        else openTrails.delete(key);
+      },
+    },
+    el("summary", { "data-key": key, text: label }),
+    ...body,
+  );
+}
+
+/** @param {RelayEvent[]} steps */
+function stepList(steps) {
+  return el(
+    "ol",
+    { class: "steps" },
+    steps.map((e) => {
+      const [label, kind, note] = eventLabel(e);
+      return el(
+        "li",
+        {},
+        time(e.at),
+        " ",
+        pill(label, kind),
+        note ? ` ${note}` : "",
+        e.requestId ? el("span", { class: "muted", text: ` (${e.requestId})` }) : null,
+      );
+    }),
+  );
+}
+
 /** @param {AdminState} s */
 function drawRuns(s) {
   const liveOnly = /** @type {HTMLInputElement} */ ($("live-only")).checked;
   const runs = s.runs.filter((x) => !liveOnly || ACTIVE.has(x.status));
-  section("requests", { runs, liveOnly, names: s.names }, () =>
+  const steps = s.events.filter((e) => e.kind === "request");
+  section("requests", { runs, liveOnly, names: s.names, dms: s.dmUsers, steps }, () =>
     fill(
       $("runs-table"),
       ["Person", "State", "From", "Where", "Started", "Last change", "Turns", "Request ID"],
@@ -654,18 +1097,12 @@ function drawRuns(s) {
         );
         const at =
           x.link && /^https:\/\//.test(x.link)
-            ? el("a", { href: x.link, target: "_blank", rel: "noopener noreferrer", "data-key": `link:${x.id}`, text: x.channel })
-            : x.channel;
-        return [
-          person(x.owner),
-          state,
-          x.source === "jira" ? "Jira" : "Slack",
-          at,
-          time(x.startedAt),
-          time(x.updatedAt),
-          String(x.turns),
-          el("td", { class: "id", text: x.id }),
-        ];
+            ? el("a", { href: x.link, target: "_blank", rel: "noopener noreferrer", "data-key": `link:${x.id}`, text: channelText(s, x.channel) })
+            : channel(x.channel);
+        return {
+          id: rowId("run", x.owner, x.id),
+          cells: [person(x.owner), state, x.source === "jira" ? "Jira" : "Slack", at, time(x.startedAt), time(x.updatedAt), String(x.turns), runIdCell(s, x)],
+        };
       }),
       liveOnly ? "Nothing running." : "No requests reported in the last day.",
     ),
@@ -674,29 +1111,32 @@ function drawRuns(s) {
 
 /** @param {AdminState} s */
 function drawHeld(s) {
-  section("waiting", { held: s.held, names: s.names, ttl: s.limits.queueTtlMs }, () => {
+  section("waiting", { held: s.held, names: s.names, dms: s.dmUsers, ttl: s.limits.queueTtlMs }, () => {
     $("waiting-hint").textContent =
       `Requests whose worker is offline. Each waits up to ${span(s.limits.queueTtlMs)} for the worker to connect, then the sender is told it wasn't delivered.`;
     fill(
       $("held-table"),
       ["Person", "Where", "Why", "Messages", "Waiting", "Dropped in", ACTIONS_HEADER],
-      s.held.map((h) => [
-        person(h.owner),
-        h.channel,
-        { dm: "DM", mention: "Mention", solo: "Own channel" }[h.trigger] || h.trigger,
-        String(h.messages),
-        time(h.at, "for"),
-        time(h.at + s.limits.queueTtlMs, "left"),
-        actionsCell(
-          rowButton({
-            key: `drop:${h.owner}:${h.id}`,
-            text: "Drop",
-            label: `Drop ${nameOf(h.owner)}'s request`,
-            danger: true,
-            onclick: (e) => drop(h, /** @type {HTMLElement} */ (e.currentTarget)),
-          }),
-        ),
-      ]),
+      s.held.map((h) => ({
+        id: rowId("held", h.owner, h.id),
+        cells: [
+          person(h.owner),
+          channel(h.channel),
+          { dm: "DM", mention: "Mention", solo: "Own channel" }[h.trigger] || h.trigger,
+          String(h.messages),
+          time(h.at, "for"),
+          time(h.at + s.limits.queueTtlMs, "left"),
+          actionsCell(
+            rowButton({
+              key: `drop:${h.owner}:${h.id}`,
+              text: "Drop",
+              label: `Drop ${nameOf(h.owner)}'s request`,
+              danger: true,
+              onclick: (e) => drop(h, /** @type {HTMLElement} */ (e.currentTarget)),
+            }),
+          ),
+        ],
+      })),
       "Nothing is waiting for a worker.",
     );
   });
@@ -704,14 +1144,18 @@ function drawHeld(s) {
 
 /** @param {AdminState} s */
 function drawPauses(s) {
-  section("pauses", { pauses: s.pauses }, () =>
+  const everywhere = s.pauses.some((p) => p.scope === "*");
+  section("pauses", { pauses: s.pauses, names: s.names, dms: s.dmUsers }, () =>
     fill(
       $("pauses-table"),
-      ["Where", "Reason", "Since", ACTIONS_HEADER],
+      ["Where", "Reason", "Since", "Ends", ACTIONS_HEADER],
       s.pauses.map((p) => [
-        p.scope === "*" ? el("strong", { text: "Everywhere" }) : el("span", { class: "id", text: p.scope }),
+        p.scope === "*"
+          ? el("span", {}, el("strong", { text: "Everywhere" }), el("div", { class: "muted", text: "All Slack channels" }))
+          : el("span", {}, channel(p.scope), everywhere ? el("div", { class: "muted", text: "Also covered by the pause everywhere" }) : null),
         p.reason || "–",
         time(p.at),
+        p.until ? el("span", {}, "in ", time(p.until, "left")) : "When resumed",
         actionsCell(
           rowButton({
             key: `resume:${p.scope}`,
@@ -726,30 +1170,75 @@ function drawPauses(s) {
   );
 }
 
+/** An audit target or actor: a person, "everywhere" for a pause on everything, a channel, or as recorded. */
+function auditWho(v) {
+  if (MEMBER_ID.test(v)) return person(v);
+  if (v === "*") return "Everywhere";
+  if (/^[CGD][A-Z0-9]{6,}$/.test(v)) return channel(v);
+  return v;
+}
+
+/**
+ * A History request row's Request ID: it opens into every step the relay took for that request,
+ * and the worker's run when the worker named one.
+ * @param {AdminState} s
+ * @param {RelayEvent} e
+ */
+function requestCell(s, e) {
+  if (!e.requestId) return "–";
+  const { steps, runIds } = requestTrail(s, e.requestId);
+  const runs = runIds.map((id) => {
+    const run = s.runs.find((x) => x.owner === e.user && x.id === id);
+    if (!run) return el("p", { class: "muted", text: `Worker run ${id} (no longer reported)` });
+    const [label, kind] = STATUS[run.status] || [run.status, ""];
+    return el("p", {}, "Worker run ", el("a", { href: `#${rowId("run", run.owner, run.id)}`, text: run.id }), " ", pill(label, kind));
+  });
+  return el("td", { class: "id" }, trail(`trail:${e.requestId}:${e.at}:${e.detail ?? ""}`, e.requestId, [stepList(steps), ...runs]));
+}
+
 /** @param {AdminState} s */
-function drawEvents(s) {
-  const requests = s.events.filter((e) => e.kind === "request");
-  const other = s.events.filter((e) => e.kind !== "request");
-  section("events", { events: s.events, names: s.names }, () => {
+function drawHistory(s) {
+  const entries = historyEntries(s);
+  const shown = entries.filter((x) => historyShown[x.group]);
+  const data = {
+    events: s.events,
+    audit: s.audit,
+    names: s.names,
+    dms: s.dmUsers,
+    shown: { ...historyShown },
+    runs: s.runs.map((r) => [r.owner, r.id, r.status]),
+  };
+  section("history", data, () => {
+    const since = historySince(entries);
+    const parts = [
+      ["requests", "Requests"],
+      ["admin", "admin changes"],
+      ["security", "security and limits"],
+    ]
+      .filter(([g]) => historyShown[g])
+      .map(([g, label]) => (since[g] ? [label, " since ", time(/** @type {number} */ (since[g]))] : [label, ": none"]));
+    $("history-since").replaceChildren(...parts.flatMap((p, i) => (i ? [" · ", ...p] : p)));
+    for (const chip of document.querySelectorAll("#history-chips [data-chip]"))
+      chip.setAttribute("aria-pressed", String(historyShown[chip.getAttribute("data-chip") ?? ""] ?? false));
     fill(
-      $("outcomes-table"),
-      ["When", "Outcome", "Person", "Where", "Request ID"],
-      requests.map((e) => {
-        const [label, kind] = outcomeLabel(e.detail);
-        return [time(e.at), pill(label, kind), e.user ? person(e.user) : "–", e.channel ?? "–", el("td", { class: "id", text: e.requestId ?? "–" })];
+      $("history-table"),
+      ["When", "What", "Who", "Where", "Detail"],
+      shown.map((x) => {
+        if (x.audit) {
+          const a = x.audit;
+          return [time(a.at), auditLabel(a.action), auditWho(a.target), "–", el("span", {}, "by ", auditWho(a.actor), a.detail ? ` · ${a.detail}` : "")];
+        }
+        const e = /** @type {RelayEvent} */ (x.event);
+        const [label, kind, note] = eventLabel(e);
+        return [
+          time(e.at),
+          pill(label, kind),
+          e.user ? person(e.user) : "–",
+          channel(e.channel),
+          e.kind === "request" ? requestCell(s, e) : el("td", { class: "id", text: note || "–" }),
+        ];
       }),
-      "No requests in the latest events.",
-    );
-    fill(
-      $("security-table"),
-      ["When", "Kind", "Person", "Detail"],
-      other.map((e) => [
-        time(e.at),
-        e.kind === "security" ? pill("Security", "bad") : pill("Rate limit", "warn"),
-        e.user ? person(e.user) : "–",
-        el("td", { class: "id", text: e.detail ?? "" }),
-      ]),
-      "No security events or rate limits recorded.",
+      entries.length ? "Nothing in the groups shown." : "Nothing recorded yet.",
     );
   });
 }
@@ -761,13 +1250,20 @@ function refusedText(o) {
   return parts.length ? `${o.refused} (${parts.join(", ")})` : String(o.refused);
 }
 
+/** Their emptiest budget now ("3 of 40 read"), or "Full" when every one is. */
+export function budgetText(lowest) {
+  return lowest ? `${Math.floor(lowest.tokens)} of ${lowest.capacity} ${lowest.family}` : "Full";
+}
+
 /**
  * The "Slack quota" section: per-method bars (a <meter>, since the CSP allows no inline styles).
  * @param {AdminState} s
  */
 function drawQuota(s) {
   const q = s.quota;
-  section("quota", { q, names: s.names, window: s.limits.ownerWindowMs }, () => {
+  // The 429s themselves are in History (the rate_limit events), so quota.recentLimits isn't drawn.
+  const shown = { methods: q.methods, paused: q.paused, topOwners: q.topOwners, edits: q.edits };
+  section("quota", { shown, names: s.names, window: s.limits.ownerWindowMs, refusals: s.limits.refusalWindowMs }, () => {
     const pause = $("quota-pause");
     pause.replaceChildren(
       ...(q.paused.length
@@ -775,17 +1271,10 @@ function drawQuota(s) {
         : ["Slack isn't throttling the relay."]),
     );
     pause.className = q.paused.length ? "quota-paused" : "muted";
-    $("owners-window").textContent = `(last ${span(s.limits.ownerWindowMs)})`;
-    fill(
-      $("quota-limits"),
-      ["When", "Method", "Client", "Wait"],
-      q.recentLimits.map((r) => [time(r.at), el("td", { class: "id", text: r.method }), r.client, `${r.retrySec} s`]),
-      "No rate limits since the relay started.",
-    );
     fill(
       $("quota-owners"),
-      ["Person", "Calls", "Refused (last hour)"],
-      q.topOwners.map((o) => [person(o.owner), String(o.calls), refusedText(o)]),
+      ["Person", `Calls (last ${span(s.limits.ownerWindowMs)})`, `Refused (last ${span(s.limits.refusalWindowMs)})`, "Budget left"],
+      q.topOwners.map((o) => [person(o.owner), String(o.calls), refusedText(o), budgetText(o.lowest)]),
       "No worker calls lately.",
     );
     fill(
@@ -801,7 +1290,7 @@ function drawQuota(s) {
               min: 0,
               max: m.limit,
               low: m.limit * 0.6,
-              high: m.limit * 0.85,
+              high: m.limit * s.limits.quotaWarnShare,
               optimum: 0,
               value: Math.min(m.lastMinute, m.limit),
               title: `${m.lastMinute} of about ${m.limit} a minute`,
@@ -817,68 +1306,60 @@ function drawQuota(s) {
 }
 
 /**
- * What the Settings section is drawn from: the settings, the backup, and the backup's state now,
- * which changes with the clock alone (a backup goes out of date after 26 h).
- * @param {AdminState} s
+ * What the Backups section is drawn from: the backup, and its state now, which changes with the
+ * clock alone (a backup goes out of date after 26 h).
+ * @param {Pick<AdminState, "backup" | "now" | "canBackUp" | "restoreDocsUrl">} s
  */
-export function settingsData(s) {
-  return { settings: s.settings, backup: s.backup, backupState: backupState(s.backup, s.now), canBackUp: s.canBackUp, docs: s.restoreDocsUrl };
+export function backupData(s) {
+  return { backup: s.backup, backupState: backupState(s.backup, s.now), canBackUp: s.canBackUp, docs: s.restoreDocsUrl };
 }
 
 /** @param {AdminState} s */
-function drawSettings(s) {
-  section("settings", settingsData(s), () => {
+function drawBackup(s) {
+  section("backup", backupData(s), () => {
     const b = backupState(s.backup, s.now);
     const backup = s.backup;
     const line = $("backup-line");
-    line.hidden = !b;
-    if (b && backup) {
-      const step = backupNextStep(backup, s.now, s.canBackUp);
-      line.replaceChildren(
-        el(
-          "p",
-          {},
-          "Backups: ",
-          pill(b.text, b.kind),
-          backup.lastOkAt ? [" newest ", time(backup.lastOkAt)] : null,
-          backup.lastError ? [" · last error ", time(backup.lastErrorAt), `: ${backup.lastError}`] : null,
-          s.canBackUp ? [" ", backupButton("settings")] : null,
-        ),
-        step ? el("p", { class: "hint", text: step }) : null,
-        el(
-          "p",
-          { class: "hint" },
-          "Backups are on the same disk as relay.db, so copy the folder (RELAY_BACKUP_DIR) somewhere else too. ",
-          el("a", { href: s.restoreDocsUrl, target: "_blank", rel: "noopener noreferrer", text: "How to restore one" }),
-        ),
-      );
-    }
-    fill(
-      $("settings-table"),
-      ["Setting", "Value"],
-      s.settings.map((x) => [el("td", { class: "id", text: x.key }), x.value]),
-      "No settings reported.",
+    if (!b || !backup) return line.replaceChildren(el("p", { class: "muted", text: "This relay doesn't report backups." }));
+    const step = backupNextStep(backup, s.now, s.canBackUp);
+    line.replaceChildren(
+      el(
+        "p",
+        {},
+        pill(b.text, b.kind),
+        backup.lastOkAt ? [" newest ", time(backup.lastOkAt)] : null,
+        backup.lastError ? [" · last error ", time(backup.lastErrorAt), `: ${backup.lastError}`] : null,
+        s.canBackUp ? [" ", backupButton("line")] : null,
+      ),
+      step ? el("p", { class: "hint", text: step }) : null,
+      el(
+        "p",
+        { class: "hint" },
+        "Backups are on the same disk as relay.db, so copy the folder (RELAY_BACKUP_DIR) somewhere else too. ",
+        el("a", { href: s.restoreDocsUrl, target: "_blank", rel: "noopener noreferrer", text: "How to restore one" }),
+      ),
     );
   });
 }
 
-/** An audit target or actor: a person, "everywhere" for a pause on everything, or as recorded. */
-function auditWho(v) {
-  if (MEMBER_ID.test(v)) return person(v);
-  if (v === "*") return "Everywhere";
-  return v;
-}
-
 /** @param {AdminState} s */
-function drawActivity(s) {
-  section("activity", { audit: s.audit, names: s.names }, () =>
+function drawSettings(s) {
+  section("settings", { settings: s.settings, warnings: s.settingsWarnings, restart: s.restartCommand }, () => {
+    $("settings-warnings").replaceChildren(...s.settingsWarnings.map((w) => el("p", { class: "hint warning", text: w })));
+    const restart = $("restart-line");
+    restart.hidden = !s.restartCommand;
+    restart.replaceChildren(...(s.restartCommand ? ["After changing .env, restart the relay: ", el("code", { text: s.restartCommand })] : []));
     fill(
-      $("audit-table"),
-      ["When", "Change", "Who or where", "By", "Note"],
-      s.audit.map((a) => [time(a.at), auditLabel(a.action), auditWho(a.target), auditWho(a.actor), a.detail || "–"]),
-      "No admin changes recorded yet.",
-    ),
-  );
+      $("settings-table"),
+      ["Setting", "Value", "From"],
+      s.settings.map((x) => [
+        el("td", { class: "id", text: x.key }),
+        el("span", {}, x.value, x.problem ? el("div", {}, pill(x.problem, "warn")) : null),
+        x.source === "env" ? ".env" : x.source === "default" ? "Default" : "–",
+      ]),
+      "No settings reported.",
+    );
+  });
 }
 
 /** @param {AdminState} s */
@@ -893,16 +1374,19 @@ function drawLog(s) {
 
 /** @param {AdminState} s */
 function draw(s) {
-  drawHealth(s);
-  drawAttention(s);
-  drawPeople(s);
+  const items = attentionItems(s);
+  document.title = items.length ? `(${items.length}) ${TITLE}` : TITLE;
+  drawHealth(s, items.length);
+  drawSessions(s);
+  drawAttention(items);
   drawHeld(s);
   drawRuns(s);
   drawPauses(s);
-  drawEvents(s);
+  drawPeople(s);
+  drawHistory(s);
+  drawBackup(s);
   drawQuota(s);
   drawSettings(s);
-  drawActivity(s);
   drawLog(s);
   $("updated").textContent = `Updated ${new Date(lastOkAt).toLocaleTimeString()}`;
 }
@@ -965,9 +1449,16 @@ export function connectionAlert(problem) {
   return problem ? `Can't reach the relay: ${problem}. Is it running?` : "";
 }
 
+/** The phone tab bar's short chip while the relay can't be reached: "Offline" and for how long. */
+export function connectionChip(problem, lastOk, now) {
+  if (!problem) return "";
+  return lastOk ? `Offline ${span(now - lastOk)}` : "Offline";
+}
+
 /**
  * The connection banners. The alert (#error) is written only when the problem changes, so a screen
- * reader hears it once; how old the data is (#stale, not a live region) is kept up to date by tick.
+ * reader hears it once; how old the data is (#stale, not a live region) is kept up to date by tick,
+ * as is the phone's chip, which stays in view where the header doesn't.
  */
 function showConnection() {
   const stale = Boolean(connectionProblem);
@@ -981,6 +1472,10 @@ function showConnection() {
   const age = $("stale");
   age.hidden = !(stale && lastOkAt);
   if (!age.hidden) age.textContent = `Showing data from ${new Date(lastOkAt).toLocaleTimeString()} (${span(Date.now() - lastOkAt)} ago).`;
+  const chip = $("conn-chip");
+  const chipText = connectionChip(connectionProblem, lastOkAt, Date.now());
+  chip.hidden = !chipText;
+  if (chip.textContent !== chipText) chip.textContent = chipText;
 }
 
 /** Once a second: relative times and the stale banner catch up with the clock. */
@@ -992,13 +1487,14 @@ function tick() {
   if (connectionProblem) showConnection();
 }
 
+/** The next read: every few seconds while the tab shows, every minute while it's hidden (for the title's count). */
 function schedule() {
   clearTimeout(timer);
-  if (document.hidden) return;
+  const wait = document.hidden ? HIDDEN_REFRESH_MS : (last?.limits.refreshHintMs ?? DEFAULT_REFRESH_MS);
   timer = setTimeout(async () => {
     await refresh();
     schedule();
-  }, last?.limits.refreshHintMs ?? DEFAULT_REFRESH_MS);
+  }, wait);
 }
 
 // ---- Changes ------------------------------------------------------------------------------------
@@ -1020,6 +1516,19 @@ function notice(text, kind = "ok") {
 /** Empties a message area. It stays in the page (empty, so it takes no room) for screen readers to keep listening to. */
 function clearNotice(id) {
   $(id).textContent = "";
+}
+
+/**
+ * A form field's own error, under the form, as the sign-in page does it: the field is marked
+ * invalid and described by the error (its aria-describedby lists it), until the next edit.
+ * @param {HTMLInputElement} input
+ * @param {HTMLElement} message
+ * @param {string} text "" clears it
+ */
+function fieldError(input, message, text) {
+  message.textContent = text;
+  if (text) input.setAttribute("aria-invalid", "true");
+  else input.removeAttribute("aria-invalid");
 }
 
 /** Marks controls busy while an action is in flight; a row's button keeps the state across redraws. */
@@ -1089,31 +1598,75 @@ function failed(what, answer) {
   else notice(`Couldn't ${what}: ${answer.data.error || `the relay answered ${answer.status}`}.`, "error");
 }
 
-async function allow(form) {
-  if (dataStale) return;
-  const input = form.elements.user;
-  const parsed = memberIdFrom(input.value);
-  if (parsed.problem !== undefined) {
-    notice(parsed.problem, "error");
-    return input.focus();
-  }
-  const { id } = parsed;
+/**
+ * Whether the person was told, after a revoke or unpair: `told` is true (DMed), false (Slack
+ * refused the DM), null (no DM: they never paired a machine) or missing (an older relay).
+ * @param {string} done e.g. "Revoked Priya"
+ * @param {boolean | null | undefined} told
+ * @returns {[string, "ok" | "warn"]}
+ */
+export function toldText(done, told) {
+  if (told === true) return [`${done}; they were told in a DM.`, "ok"];
+  if (told === false) return [`${done}, but they couldn't be told: Slack refused the DM.`, "warn"];
+  if (told === null) return [`${done}. They had no machine paired, so no DM was sent.`, "ok"];
+  return [`${done}.`, "ok"];
+}
+
+/**
+ * Sends someone an invite (the Allow form and a row's "Send new invite"): asks first when it would
+ * replace a paired machine or only works on this machine, then says whether the DM went or shows
+ * the invite to send by hand. Returns the answer, or null when it wasn't sent.
+ * @param {string} id
+ * @param {(busy: boolean) => void} busy
+ */
+async function sendInvite(id, busy) {
   const known = last?.people.find((p) => p.user === id && !p.revokedButConnected);
-  if (known?.paired && !window.confirm(`${nameOf(id)} is already paired; a new invite replaces their machine if they use it. Send anyway?`)) return;
-  if (last?.invitesLocalOnly && !window.confirm(LOCAL_INVITE_CONFIRM)) return;
-  setFormBusy(form, true);
+  if (known?.paired && !window.confirm(`${nameOf(id)} is already paired; a new invite replaces their machine if they use it. Send anyway?`)) return null;
+  if (last?.invitesLocalOnly && !window.confirm(LOCAL_INVITE_CONFIRM)) return null;
+  busy(true);
   const answer = await send("allow", { user: id });
-  setFormBusy(form, false);
-  input.focus();
-  if (!answer) return;
-  if (!answer.ok) return failed(`allow ${id}`, answer);
-  input.value = "";
+  busy(false);
+  if (!answer) return null;
+  if (!answer.ok) {
+    failed(`invite ${nameOf(id)}`, answer);
+    return answer;
+  }
   const d = answer.data;
   if (d.sent) {
     hideInvite();
     notice(`Invite sent to ${nameOf(id)}.`);
   } else showInvite(id, d);
+  return answer;
+}
+
+async function allow(form) {
+  if (dataStale) return;
+  const input = form.elements.user;
+  const parsed = memberIdFrom(input.value);
+  if (parsed.problem !== undefined) {
+    fieldError(input, $("allow-error"), parsed.problem);
+    return input.focus();
+  }
+  fieldError(input, $("allow-error"), "");
+  const answer = await sendInvite(parsed.id, (busy) => setFormBusy(form, busy));
+  if (!answer) return;
+  if (!document.activeElement || document.activeElement === document.body) input.focus();
+  if (!answer.ok) return;
+  input.value = "";
   await refresh();
+}
+
+/**
+ * A row's "Send new invite": the same invite the Allow form sends. An earlier unused one still works.
+ * @param {Person} p
+ * @param {HTMLElement} button
+ */
+async function inviteAgain(p, button) {
+  const key = button.dataset.key ?? `invite:${p.user}`;
+  const answer = await sendInvite(p.user, (busy) => setBusy(key, busy));
+  if (!answer) return;
+  await refresh();
+  restoreFocus(key, "people");
 }
 
 /**
@@ -1174,8 +1727,49 @@ async function revoke(p, button) {
   const answer = await send("revoke", { user: p.user });
   setBusy(key, false);
   if (!answer) return;
-  if (answer.ok) notice(`Revoked ${name}.`);
+  if (answer.ok) notice(...toldText(`Revoked ${name}`, answer.data.told));
   else failed(`revoke ${name}`, answer);
+  await refresh();
+  restoreFocus(key, "people");
+}
+
+/**
+ * @param {Person} p
+ * @param {HTMLElement} button
+ */
+async function unpair(p, button) {
+  const name = nameOf(p.user);
+  if (
+    !window.confirm(
+      `Unpair ${name}'s machine? Their worker is disconnected now and its key removed. They stay on the list: a new invite pairs a machine again.`,
+    )
+  )
+    return;
+  const key = button.dataset.key;
+  setBusy(key, true);
+  const answer = await send("unpair", { user: p.user });
+  setBusy(key, false);
+  if (!answer) return;
+  if (answer.ok) notice(...toldText(`Unpaired ${name}'s machine`, answer.data.told));
+  else failed(`unpair ${name}`, answer);
+  await refresh();
+  restoreFocus(key, "people");
+}
+
+/**
+ * @param {Person} p
+ * @param {HTMLElement} button
+ */
+async function cancelInvites(p, button) {
+  const name = nameOf(p.user);
+  if (!window.confirm(`Cancel ${name}'s open invites? A link they already have stops working. They stay on the list.`)) return;
+  const key = button.dataset.key;
+  setBusy(key, true);
+  const answer = await send("cancel_invites", { user: p.user });
+  setBusy(key, false);
+  if (!answer) return;
+  if (answer.ok) notice(`Cancelled ${plural(answer.data.cancelled ?? 0, "open invite")} for ${name}.`);
+  else failed(`cancel ${name}'s invites`, answer);
   await refresh();
   restoreFocus(key, "people");
 }
@@ -1185,21 +1779,27 @@ async function pause(form) {
   const f = form.elements;
   const parsed = scopeFrom(f.scope.value);
   if (parsed.problem !== undefined) {
-    notice(parsed.problem, "error");
+    fieldError(f.scope, $("pause-error"), parsed.problem);
     return f.scope.focus();
   }
+  fieldError(f.scope, $("pause-error"), "");
   const { scope } = parsed;
   const place = scope === "all" ? "everywhere" : `in ${scope}`;
-  if (!window.confirm(pauseQuestion(place))) return;
+  // The server takes a whole number of minutes; "" (until resumed) sends none.
+  const minutes = f.minutes.value ? Number(f.minutes.value) : undefined;
+  const length = minutes ? `for ${span(minutes * 60_000)}` : undefined;
+  if (!window.confirm(pauseQuestion(place, length))) return;
   setFormBusy(form, true);
-  const answer = await send("pause", { scope, reason: f.reason.value.trim() });
+  const answer = await send("pause", { scope, reason: f.reason.value.trim(), ...(minutes ? { minutes } : {}) });
   setFormBusy(form, false);
   f.scope.focus();
   if (!answer) return;
   if (!answer.ok) return failed(`pause ${place}`, answer);
   f.scope.value = "";
   f.reason.value = "";
-  notice(answer.data.replaced ? `Updated the pause ${place}.` : `Paused ${place}.`);
+  f.minutes.value = "";
+  const what = answer.data.replaced ? `Updated the pause ${place}` : `Paused ${place}`;
+  notice(length ? `${what} ${length}.` : `${what}.`);
   await refresh();
 }
 
@@ -1246,7 +1846,7 @@ async function drop(h, button) {
  * @param {HTMLElement} button
  */
 async function backUp(button) {
-  const key = button.dataset.key ?? "backup:settings";
+  const key = button.dataset.key ?? "backup:line";
   setBusy(key, true);
   const answer = await send("backup", {});
   setBusy(key, false);
@@ -1255,7 +1855,20 @@ async function backUp(button) {
   else notice(`Backed up to ${answer.data.file}. ${plural(answer.data.kept ?? 0, "backup")} kept.`);
   await refresh();
   // The attention item goes once the backup is fresh: focus then goes to the backup line's button.
-  restoreFocus(find(document, `[data-key="${CSS.escape(key)}"]`) ? key : "backup:settings", "settings");
+  restoreFocus(find(document, `[data-key="${CSS.escape(key)}"]`) ? key : "backup:line", "backup");
+}
+
+/** "Sign out other sessions": ends every admin page session but this one. */
+async function logoutOthers() {
+  const button = /** @type {HTMLButtonElement} */ ($("logout-others"));
+  if (!window.confirm("Sign out every other admin page session (another browser or a phone left signed in)? This one stays signed in.")) return;
+  button.disabled = true;
+  const answer = await send("logout_others", {});
+  button.disabled = false;
+  if (!answer) return;
+  if (answer.ok) notice(`Signed out ${plural(answer.data.signedOut ?? 0, "other session")}.`);
+  else failed("sign out the other sessions", answer);
+  await refresh();
 }
 
 async function logout() {
@@ -1297,8 +1910,25 @@ function start() {
     e.preventDefault();
     pause(e.currentTarget);
   });
+  // A field's error goes as soon as it's edited.
+  $("allow-user").addEventListener("input", (e) => fieldError(/** @type {HTMLInputElement} */ (e.currentTarget), $("allow-error"), ""));
+  $("pause-scope").addEventListener("input", (e) => fieldError(/** @type {HTMLInputElement} */ (e.currentTarget), $("pause-error"), ""));
   $("logout").addEventListener("click", logout);
+  $("logout-others").addEventListener("click", logoutOthers);
   $("live-only").addEventListener("change", () => last && drawRuns(last));
+  $("history-chips").addEventListener("click", (e) => {
+    const chip = /** @type {HTMLElement} */ (e.target).closest("[data-chip]");
+    const group = chip?.getAttribute("data-chip");
+    if (!group || !(group in historyShown)) return;
+    historyShown[group] = !historyShown[group];
+    if (last) drawHistory(last);
+  });
+  // A link into a folded section (a "Show" link, a nav link) opens the fold first.
+  document.addEventListener("click", (e) => {
+    const a = /** @type {HTMLElement} */ (e.target).closest?.("a[href^='#']");
+    if (a) reveal((a.getAttribute("href") ?? "").slice(1));
+  });
+  window.addEventListener("hashchange", () => reveal(window.location.hash.slice(1)));
   // A state that arrived during a selection is drawn once the selection ends.
   document.addEventListener("selectionchange", () => pending && !selecting() && show(pending));
   document.addEventListener("visibilitychange", () => {
@@ -1306,7 +1936,10 @@ function start() {
     schedule();
   });
   setInterval(tick, 1000);
-  refresh().then(schedule);
+  refresh().then(() => {
+    reveal(window.location.hash.slice(1));
+    schedule();
+  });
 }
 
 if (typeof document !== "undefined") {

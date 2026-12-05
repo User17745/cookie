@@ -609,9 +609,9 @@ or run is touched, so it's safe to use while sorting out a noisy channel.
 
 ## Admin page
 
-The relay serves a page for all of the above, with allow, revoke, pause, resume, drop and back up
-now. Its server also takes `unpair`, `cancel_invites` and `logout_others` (sign out other
-sessions), whose controls the page doesn't have yet.
+The relay serves a page for all of the above, with allow (and a new invite from a person's row),
+cancel invites, unpair, revoke, pause (for a while or until resumed), resume, drop, back up now and
+sign out other sessions.
 
 **Quick start**, on the relay's machine:
 
@@ -687,52 +687,80 @@ own machine is never locked out by it.
 relay's user on its host is an admin, whatever the page's password.
 
 **What it shows.** The page reads the relay's state every 5 seconds while its tab is visible (5
-seconds after the last read finished), and at once when the tab is shown again. Its sections:
+seconds after the last read finished), at once when the tab is shown again, and once a minute while
+it's hidden, so the tab's title can show how many things need attention (`(3) Relay admin`). It's
+one scroll in four parts, each with a link in the bar at the top: Now, People, History and System.
 
 - **At the top:** the relay's version (and git commit, when its folder is a git clone), protocol and
-  uptime; health pills; and a warning when Slack reports more than one connection for the app (see
-  "One relay per Slack app" below).
-- **People:** everyone allowed, whether their machine is paired and connected now, its version and
-  protocol, their live and waiting requests. Allow someone (which DMs them an invite, see "With an
-  invite" above), or revoke them (which closes their worker at once). A revoke DMs anyone who had a
-  machine paired, connected or not; its answer says whether Slack took the DM (`told`; null when
-  someone only allowed or invited wasn't DMed). The state also carries when each person was added
-  and their machine paired, and when the oldest request sent to their worker and not yet
-  acknowledged was sent; `unpair` and `cancel_invites` do what the commands above do. The relay's
-  own admin can't be revoked. A worker still connected after a revoke from the command line shows until the relay
-  closes it (at its next ping, within 30 s). Requests a disconnected worker last reported as live
-  are counted apart from live ones, since they may be out of date.
-- **Requests:** what each worker reports (protocol 4, below): state, Slack or Jira, where, when it
-  started and last changed, turns, and whether its status line is on hold. Workers on protocol 3 or
-  older don't report, so they show none. Reports not updated for a day are deleted, unless their
-  worker is connected.
-- **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told, and
-  the drop is audited).
-- **Pauses**, with pause and resume (see `pause` above). The sender of a refused request is told it
-  wasn't passed on and to try again later. Their notice includes the pause's reason, with personal
-  details masked as in anything else the relay posts.
-- **Slack quota:** calls in the last minute per method, with a bar against Slack's documented
-  limit for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar),
-  the latest 429s (method, client, wait), whether the reads or posts client is paused and for how
-  long, the top callers by worker calls in the last 10 minutes (with the calls their own budget
-  refused in the last hour; see "Per-owner budget" under "Rate limits"), and how many
-  status-line edits were merged (Slack calls saved), sent after waiting, or are waiting now. It's in
-  memory: a restart starts it again.
-- **Settings** from `.env`, read by one parser (`src/relay/settings.ts`) that the relay itself
-  runs with, so each row is the value in effect. The state also says where each came from (the
-  `.env` or the default) and, for a value that couldn't be used, what's wrong and what's used
-  instead (it's logged at start too). Tokens and the password show only as set or missing; paths in the home folder, the `.env`
-  file's included, start with `~`. A `RELAY_ADMIN_HOSTS` entry that is `RELAY_PUBLIC_URL`'s own host
-  and port is flagged in the state's `settingsWarnings` and logged at start (it would put the page
-  wherever the public address reaches). The page's
-  state also carries the command that restarts the relay so a changed `.env` takes effect: `launchctl kickstart
-  -k gui/$(id -u)/com.cookiebot.relay` (macOS), `systemctl --user restart cookiebot-relay.service`
-  (Linux), `schtasks /End` then `/Run /TN cookiebot-relay` (Windows) for an installer-made relay,
-  else `pnpm relay start` after stopping the one running. Then the backup line: how backups stand, the next step when there's one,
-  and **Back up now**, which does what `pnpm relay backup` does. It makes at most one backup a
-  minute, since each one pushes the oldest out past `RELAY_BACKUP_KEEP`. It's audited as `backup`
-  with the file's name. A failed backup also offers it on its Needs-attention item.
-- **Activity:** the audit log (the latest 100 changes) and the relay's latest 200 log lines.
+  uptime, and a pill for each thing that isn't fine (Slack disconnected, a worker offline, requests
+  waiting, pauses …). Fine things get no pill: when nothing needs attention, one line says
+  `All clear · checked 10:05`. With other admin page sessions signed in, it says how many, with
+  **Sign out other sessions** (audited as `logout_others` with the count, never where they were).
+- **Now:**
+  - **Needs attention**, most serious first, each with a **Show** link to the row it's about (the
+    waiting request, the person, the run), or **Open in Slack** for a request that needs input when
+    its worker gave the thread's link. Screen readers hear "Urgent:" or "Warning:" first. Besides
+    the relay's own problems, it lists a request sent to a worker and not acknowledged for 5 minutes,
+    a run that failed in the last hour, a Slack method at 80% or more of its tier's limit in the last
+    minute, and a `RELAY_ADMIN_HOSTS` entry that is the public address (below).
+  - **Waiting for a worker:** requests held for an offline worker, with Drop (the sender is told, and
+    the drop is audited).
+  - **Requests:** what each worker reports (protocol 4, below): state, Slack or Jira, where, when it
+    started and last changed, turns, and whether its status line is on hold. Workers on protocol 3 or
+    older don't report, so they show none. Reports not updated for a day are deleted, unless their
+    worker is connected. A run whose worker named it when acknowledging a request (`accepted run=`,
+    below) opens into the relay's steps for that request.
+  - **Pauses**, with pause (until resumed, or for 30 minutes to a day) and resume (see `pause` above).
+    A pause stops new Slack requests only. The sender of a refused request is told it wasn't passed
+    on and to try again later (and until when, for a timed pause). Their notice includes the pause's
+    reason, with personal details masked as in anything else the relay posts. A channel's row says
+    when the pause everywhere covers it too.
+- **People:** everyone allowed, when they were added and their machine paired, whether it's
+  connected now, its version and protocol (with **Behind** when it's older than the relay's
+  release, and **Machine changed** for a week after they paired a new machine in place of the old
+  one; never its address), their live and waiting requests. Allow someone (which DMs them an invite,
+  see "With an invite" above), or from their row: **Send new invite** (not paired yet; an earlier
+  unused invite still works), **Cancel invite**, **Unpair** (removes their machine, keeps them on the
+  list) and **Revoke** (removes them and closes their worker at once). Unpair and revoke DM anyone
+  who had a machine paired, connected or not, and the page says whether Slack took the DM; someone
+  only allowed or invited isn't DMed. The relay's own admin can't be revoked. A worker still
+  connected after a revoke from the command line shows until the relay closes it (at its next ping,
+  within 30 s). Requests a disconnected worker last reported as live are counted apart from live
+  ones, since they may be out of date. On a phone, each person is a card.
+- **History:** request outcomes, admin changes (the audit log, the latest 100), security lines,
+  Slack 429s and the relay's own starts and Slack socket drops in one list, newest first, with chips
+  to show or hide Requests, Admin and Security and limits, and how far back each goes. A request
+  opens into every step the relay took for it, and the worker's run when the worker named one.
+  Channels are IDs, except a DM with the bot, shown as `DM with <name>` from the relay's own record
+  of DMs (no other channel names are looked up).
+- **System:**
+  - **Backups:** how they stand, the next step when there's one, and **Back up now**, which does what
+    `pnpm relay backup` does. It makes at most one backup a minute, since each one pushes the oldest
+    out past `RELAY_BACKUP_KEEP`. It's audited as `backup` with the file's name. A failed backup also
+    offers it on its Needs-attention item.
+  - **Slack quota** (folded): whether the reads or posts client is paused and for how long; the top
+    callers by worker calls in the last 10 minutes, with the calls their own budget refused in the
+    last hour (see "Per-owner budget" under "Rate limits") and their emptiest budget now (`2 of 40
+    read`, or Full); calls in the last minute per method, with a bar against Slack's documented limit
+    for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar); and how
+    many status-line edits were merged (Slack calls saved), sent after waiting, or are waiting now.
+    It's in memory: a restart starts it again. The 429s themselves are in History.
+  - **Settings** (folded), from `.env`, read by one parser (`src/relay/settings.ts`) that the relay
+    itself runs with, so each row is the value in effect, where it came from (the `.env` or the
+    default) and, for a value that couldn't be used, what's wrong and what's used instead (it's
+    logged at start too). Tokens and the password show only as set or missing; paths in the home
+    folder, the `.env` file's included, start with `~`. A `RELAY_ADMIN_HOSTS` entry that is
+    `RELAY_PUBLIC_URL`'s own host and port is flagged here and in Needs attention, and logged at start
+    (it would put the page wherever the public address reaches). Under the warnings, the command that
+    restarts the relay so a changed `.env` takes effect: `launchctl kickstart -k
+    gui/$(id -u)/com.cookiebot.relay` (macOS), `systemctl --user restart cookiebot-relay.service`
+    (Linux), `schtasks /End` then `/Run /TN cookiebot-relay` (Windows) for an installer-made relay,
+    else `pnpm relay start` after stopping the one running.
+  - **Relay log** (folded): its latest 200 lines.
+
+A link into a folded part (a Show link, or a link to `#settings`) opens it. While the relay can't
+be reached, the page keeps the last data with a banner saying how old it is, turns its buttons off,
+and on a phone shows `Offline 2 min` in the bar at the top.
 
 The log lines, audit notes and event details the page is sent have no network addresses. A security
 line's `ip=`, `previous_ip=` and `from=` fields are dropped, any other IPv4 or IPv6 address becomes

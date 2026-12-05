@@ -59,9 +59,13 @@ describe("the preview's scenarios, through the admin server", () => {
     const s = await stateOf("degraded");
     const items = page.attentionItems(s);
     const keys = items.map((i: any) => i.key.split(":")[0]);
-    for (const k of ["slack", "connections", "revoked", "backup", "quota", "held", "input", "offline", "invites"]) expect(keys, k).toContain(k);
+    for (const k of ["slack", "connections", "setting", "revoked", "backup", "quota", "quota-near", "held", "input", "unacked", "failed", "offline", "invites"])
+      expect(keys, k).toContain(k);
+    // Each "Show" goes to a section of the page, or to a row it draws (checked in the DOM tests).
     const html = readFileSync(path.join(dir, "admin.html"), "utf8");
-    for (const i of items) expect(html, i.href).toMatch(new RegExp(`<section id="${i.href.slice(1)}"`));
+    for (const i of items)
+      if (/^#(person|held|run)-/.test(i.href)) expect(i.href).toMatch(/^#[\w-]+$/);
+      else expect(html, i.href).toMatch(new RegExp(`<section id="${i.href.slice(1)}"`));
     expect(s.people.find((p) => p.revokedButConnected)).toBeTruthy();
     expect(s.log.length).toBeGreaterThan(100);
   });
