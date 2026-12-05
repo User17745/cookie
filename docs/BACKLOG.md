@@ -174,6 +174,8 @@ changes when every own-PR `/cook` enrols.
   still in `/api/state`, but the page no longer draws it: History shows the 429s from the `events`
   table, which survive a restart. It can go once nothing else reads it.
 - On a phone only People becomes cards; the other tables scroll sideways.
+- Settings shows the restart command, but the page doesn't notice when `.env` changed since the
+  relay started.
 
 ## Rejected
 

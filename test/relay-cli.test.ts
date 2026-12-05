@@ -239,6 +239,9 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     for (const cmd of ["start", "status", "allow", "invite", "revoke", "unpair", "uninvite", "list", "audit", "events", "pause", "resume", "backup"])
       expect(r.stdout).toMatch(new RegExp(`^  ${cmd}\\b`, "m"));
     expect(r.stdout).toContain(`Database: ${dbFile}`);
+    // The same words as the RELAY.md table: Slack requests only, and what unpair also takes.
+    expect(r.stdout).toMatch(/^ {2}pause .*new Slack requests/m);
+    expect(r.stdout).toMatch(/^ {2}unpair .*cancel their open invites/m);
   });
 
   it("an unknown command says so on stderr, with a guess, and exits 1", async () => {
