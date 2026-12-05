@@ -695,8 +695,10 @@ seconds after the last read finished), and at once when the tab is shown again. 
 
 The log lines, audit notes and event details the page is sent have no network addresses. A security
 line's `ip=`, `previous_ip=` and `from=` fields are dropped, any other IPv4 or IPv6 address becomes
-`[address]`, and personal details are masked as in Slack text, so a screenshot of the page is safe
-to share. The log file itself keeps everything, for working out a lockout.
+`[address]`, and personal details (emails, phone numbers …) are masked as in Slack text. The rest
+of the page is shown as it is: names and member IDs, the settings (`RELAY_ADMIN_HOSTS`,
+`RELAY_PUBLIC_URL`), and a failed backup's error, which can name a folder. The log file itself keeps
+everything, for working out a lockout.
 
 **Settings stay read-only on the page.** A page action may only do what allow, revoke, pause,
 resume, drop and backup already do. These keys never become page actions: the Slack tokens, the

@@ -14,7 +14,7 @@ import { expandHome, loadSettings } from "../config.ts";
 import { DEFAULT_EMOJI, brand, docUrl, relayHome } from "../brand.ts";
 import { adminPasswordProblem, adminPortFrom, adminServer, homePath, isLoopbackUrl, normalizeSlackId, parseAdminHosts, relayCli } from "./admin.ts";
 import { splitCalls } from "./quota.ts";
-import { BackupStatus, backupNow, backupSettings, listBackups, scheduleBackups } from "./backup.ts";
+import { BackupStatus, backupFromPage, backupNow, backupSettings, listBackups, scheduleBackups } from "./backup.ts";
 import { SlackConnections } from "./connections.ts";
 import { VERSION, gitCommit } from "../version.ts";
 
@@ -261,19 +261,7 @@ async function start(): Promise<void> {
           log,
           recentLog: () => recentLog,
           backup: () => backupStatus.view(),
-          // "Back up now" on the page: like `pnpm relay backup`, and it clears a failure it fixes.
-          runBackup: () => {
-            try {
-              const { file, removed } = backupNow({ db, dir: backups.dir, keep: backups.keep, now: Date.now() });
-              backupStatus.succeeded();
-              log(`backed up the database to ${file} from the admin page${removed.length ? ` (removed ${removed.length} older)` : ""}`);
-              return { file: path.basename(file), kept: listBackups(backups.dir).length };
-            } catch (err) {
-              backupStatus.failed(Date.now(), err);
-              log(`couldn't back up the database to ${backups.dir} from the admin page`, err);
-              throw err;
-            }
-          },
+          runBackup: () => backupFromPage({ db, dir: backups.dir, keep: backups.keep, status: backupStatus, log }),
           settings: settings(port, adminPort, adminId),
           invitesLocalOnly: isLoopbackUrl(invite.relayUrl),
         })

@@ -663,7 +663,7 @@ const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionRe
   backup: ({ o, now, gate, log }) => {
     if (!o.runBackup) return [404, { error: "this relay doesn't make backups from the page" }];
     const wait = gate.lastBackupAt + BACKUP_GAP_MS - now;
-    if (gate.lastBackupAt && wait > 0) return [429, { error: `a backup was made less than a minute ago; try again in ${Math.ceil(wait / 1000)} s` }];
+    if (gate.lastBackupAt && wait > 0) return [429, { error: `Back up now was used less than a minute ago; try again in ${Math.ceil(wait / 1000)} s` }];
     gate.lastBackupAt = now;
     let made: { file: string; kept: number };
     try {

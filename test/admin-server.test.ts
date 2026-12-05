@@ -396,7 +396,7 @@ describe("admin server", () => {
       now += BACKUP_GAP_MS - 1000;
       const again = await change("backup", "{}");
       expect(again.status).toBe(429);
-      expect(JSON.parse(again.text).error).toBe("a backup was made less than a minute ago; try again in 1 s");
+      expect(JSON.parse(again.text).error).toBe("Back up now was used less than a minute ago; try again in 1 s");
       expect(backupsMade).toBe(1);
       now += 1000;
       expect((await change("backup", "{}")).status).toBe(200);

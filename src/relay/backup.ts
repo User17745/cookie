@@ -167,6 +167,33 @@ export class BackupStatus {
 }
 
 /**
+ * One backup now, for the admin page's "Back up now": like `pnpm relay backup`, but in the running
+ * relay, so `status` hears how it went (a success clears an earlier failure). Logs either way.
+ * @returns the new file's name (no folder) and how many backups the folder holds now
+ * @throws when the backup fails, after recording and logging why
+ */
+export function backupFromPage(o: {
+  db: RelayDb;
+  dir: string;
+  keep: number;
+  status: BackupStatus;
+  log: (line: string, err?: unknown) => void;
+  now?: () => number;
+}): { file: string; kept: number } {
+  const now = o.now ?? Date.now;
+  try {
+    const { file, removed } = backupNow({ db: o.db, dir: o.dir, keep: o.keep, now: now() });
+    o.status.succeeded();
+    o.log(`backed up the database to ${file} from the admin page${removed.length ? ` (removed ${removed.length} older)` : ""}`);
+    return { file: path.basename(file), kept: listBackups(o.dir).length };
+  } catch (err) {
+    o.status.failed(now(), err);
+    o.log(`couldn't back up the database to ${o.dir} from the admin page`, err);
+    throw err;
+  }
+}
+
+/**
  * The running relay's daily backup: checks at once and then every hour, and backs up when the
  * newest backup is a day old. Checking (rather than a plain 24-hour timer) means a relay that
  * restarts often still backs up once a day, and doesn't push older copies out with every start.
