@@ -175,6 +175,8 @@ code {
 .toasts .banner:not(:empty) {
   pointer-events: auto;
   box-shadow: 0 2px 6px rgb(0 0 0 / 0.15);
+  /* A click dismisses it (admin.js). */
+  cursor: pointer;
 }
 /*
  * While the relay can't be reached, the last data stays up at full contrast (dimming it made muted
@@ -576,6 +578,10 @@ a {
     top: auto;
     bottom: 0;
     z-index: 3;
+  }
+  /* While one shows, the page can scroll its last card clear of it. */
+  body:has(.toasts .banner:not(:empty)) main {
+    padding-bottom: 160px;
   }
   section,
   tr {

@@ -490,7 +490,7 @@ machine; the admin page says so. Set it to the relay's public address before inv
 To revoke: the admin clicks Revoke on the admin page or runs `pnpm relay revoke U0123ABCD`, or the
 person DMs `unpair`. The relay's own admin (`RELAY_ADMIN_SLACK_ID`) can't be revoked: change that
 setting instead. Pairing again
-replaces the old key. Pairing by code, unpairing and revoking all cancel the person's open invite.
+replaces the old key. Pairing by code, unpairing a paired machine and revoking all cancel the person's open invite (unpairing someone with no machine paired changes nothing; `uninvite` or Cancel invite takes an invite back).
 
 **Telling people what happened to their machine.** The bot DMs the person:
 
@@ -538,7 +538,7 @@ On Windows: `$env:RELAY_ENV_FILE="$env:USERPROFILE\.cookiebot-relay\.env"; & nod
 | `list [--json]` | Who's allowed, paired and online, and what's paused (`--json` adds when each was added and paired) |
 | `audit [n] [--json]` | The latest n admin changes (default 50, at most 1000), times in UTC |
 | `events [n] [--kind k] [--request <id>] [--json]` | The latest n events (default 50, at most 1000), times in UTC; see "Request outcomes and events" below |
-| `pause <C…\|all> [reason] [--for 30m\|1h\|2d] [--yes]` | Holds back new Slack requests in a channel, or everywhere; with `--for`, until then |
+| `pause <C…\|all> [reason] [--for 30m\|1h\|2d] [--yes]` | Refuses new Slack requests in a channel, or everywhere (the sender is told to try again later); with `--for`, until then |
 | `resume <C…\|all>` | Lets new requests through again |
 | `backup` | Copies `relay.db` into the backup folder now |
 | `help` | The list above |
@@ -588,8 +588,8 @@ who, what and when, plus a short note (a pause's reason; a drop's request ID; fo
 machine's IP address, and "replaced the machine paired before"). Never a key, a code or message
 text. `audit --json` gives the rows with ISO times.
 
-**`unpair`** is for a lost or replaced laptop: the machine's key, run reports and open invites go
-and a running relay closes its worker within 30 s (the person is DMed that their pairing was
+**`unpair`** is for a lost or replaced laptop: the machine's key, run reports and open invites go,
+requests waiting for that worker are dropped (their senders aren't told), and a running relay closes its worker within 30 s (the person is DMed that their pairing was
 removed), but the person stays on the list, so `invite` pairs them again. **`uninvite`** takes back
 an invite sent to the wrong place: the person and any machine they paired stay.
 
@@ -758,7 +758,9 @@ one scroll in four parts, each with a link in the bar at the top: Now, People, H
     restarts the relay so a changed `.env` takes effect: `launchctl kickstart -k
     gui/$(id -u)/com.cookiebot.relay` (macOS), `systemctl --user restart cookiebot-relay.service`
     (Linux), `schtasks /End` then `/Run /TN cookiebot-relay` (Windows) for an installer-made relay,
-    else `pnpm relay start` after stopping the one running.
+    else `pnpm relay start` after stopping the one running. A relay run by hand under a service of
+    its own name (HOSTING.md, a server that only runs the relay) is restarted through that service;
+    the page says so under the command.
   - **Relay log** (folded): its latest 200 lines.
 
 A link into a folded part (a Show link, or a link to `#settings`) opens it. While the relay can't
@@ -767,10 +769,10 @@ and on a phone shows `Offline 2 min` in the bar at the top.
 
 The log lines, audit notes and event details the page is sent have no network addresses. A security
 line's `ip=`, `previous_ip=` and `from=` fields are dropped, any other IPv4 or IPv6 address becomes
-`[address]`, and personal details (emails, phone numbers …) are masked as in Slack text. The rest
-of the page is shown as it is: names and member IDs, the settings (`RELAY_ADMIN_HOSTS`,
-`RELAY_PUBLIC_URL`), and a failed backup's error, which can name a folder. The log file itself keeps
-everything, for working out a lockout.
+`[address]`, and personal details (emails, phone numbers …) are masked as in Slack text. Paths in
+the home folder start with `~` there too, and in a failed backup's error. The rest of the page is
+shown as it is: names and member IDs and the settings (`RELAY_ADMIN_HOSTS`, `RELAY_PUBLIC_URL`). The
+log file itself keeps everything, for working out a lockout.
 
 **Settings stay read-only on the page.** A page action may only do what allow, revoke, unpair,
 cancel invites, pause, resume, drop, backup and signing out sessions already do. These keys never become page actions: the Slack tokens, the

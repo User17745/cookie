@@ -788,15 +788,16 @@ export class Relay {
    */
   async unpair(user: string, actor: string): Promise<{ unpaired: boolean; told: boolean | null }> {
     const had = this.#o.db.unpair(user);
+    const conn = this.#conns.get(user);
+    // Nothing paired and nothing connected: nothing changes (their invites and waiting requests stay).
+    if (!had && !conn) return { unpaired: false, told: null };
     this.#edits.dropOwner(user);
     this.#dropQueued(user);
     if (had) this.#o.db.audit("unpair", user, actor);
-    const conn = this.#conns.get(user);
     if (conn) {
       conn.closeWhy = "unpaired by the admin";
       conn.ws.close(CLOSE.revoked, "unpaired");
     }
-    if (!had && !conn) return { unpaired: false, told: null };
     this.#onceToday(user, "closed-revoked");
     const text = conn ? relayLines.closedUnpaired(this.#o.adminId) : relayLines.unpairedOffline(this.#o.adminId);
     return { unpaired: true, told: await this.#dm(user, text) };

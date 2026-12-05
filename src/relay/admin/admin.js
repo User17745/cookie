@@ -97,7 +97,35 @@ export function pauseQuestion(place, length) {
   return `Pause new requests ${place}${length ? ` ${length}` : ""}? This stops new Slack requests only: the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do stop, buttons and Jira/GitHub jobs.`;
 }
 
+/**
+ * What unpairing does, as its confirm says it: with the machine go its live requests and the ones
+ * waiting for it, whose senders aren't told (relay.ts unpair drops them as revoke does).
+ * @param {string} name
+ * @param {{ connected: boolean, live: number, staleRuns: number, held: number }} p
+ */
+export function unpairQuestion(name, p) {
+  const live = p.connected ? p.live : p.staleRuns;
+  const drops = live || p.held ? ` ${plural(live, "live request")} stop and ${plural(p.held, "waiting request")} are dropped (their senders aren't told).` : "";
+  return `Unpair ${name}'s machine? Their worker is disconnected now and its key removed.${drops} They stay on the list: a new invite pairs a machine again.`;
+}
+
 // ---- Pure helpers (exported for the tests) ------------------------------------------------------
+
+/**
+ * The link when it's a Slack permalink (https on slack.com or a subdomain), else null: only these
+ * become "Open in Slack" links. The relay checks the same when it stores them (protocol.ts isSlackLink).
+ * @param {string | null | undefined} link
+ */
+export function slackLink(link) {
+  if (!link || link.length > 500 || !/^https:\/\/[^\s"<>]+$/.test(link)) return null;
+  try {
+    const u = new URL(link);
+    const ok = u.protocol === "https:" && !u.username && !u.password && !u.port && (u.hostname === "slack.com" || u.hostname.endsWith(".slack.com"));
+    return ok ? link : null;
+  } catch {
+    return null;
+  }
+}
 
 /** "just now", "4 min ago", "3 h ago", "2 days ago"; "" when there's no time. */
 export function ago(ms, now) {
@@ -488,7 +516,7 @@ export function attentionItems(s) {
     );
   for (const x of s.runs.filter((run) => run.status === "needs_input")) {
     // The next step is in the Slack thread: Show goes there when the worker gave its link.
-    const thread = x.link && /^https:\/\//.test(x.link) ? x.link : null;
+    const thread = slackLink(x.link);
     add(
       "warn",
       `input:${x.owner}:${x.id}`,
@@ -698,6 +726,21 @@ export function focusAfterRedraw(key, before, after) {
   return same[Math.min(Math.max(was, 0), same.length - 1)];
 }
 
+/**
+ * Where focus goes after a row's action (Drop, Revoke, Unpair, Cancel invite, Resume) by data-key:
+ * the same control when it's still there; else another control in the same row (the key's part
+ * after the first ":", e.g. Revoke once Unpair has gone from that person's row); else, the row
+ * having gone, as focusAfterRedraw picks (the next Drop). Null when there's none.
+ * @param {string} key
+ * @param {string[]} before the section's keys before the action
+ * @param {string[]} after the section's keys now
+ */
+export function focusAfterAction(key, before, after) {
+  if (after.includes(key)) return key;
+  const row = (k) => k.slice(k.indexOf(":") + 1);
+  return after.find((k) => row(k) === row(key)) ?? focusAfterRedraw(key, before, after);
+}
+
 /** A section's heading (h2 for People and History, h3 for the cards inside Now and System). */
 const heading = (root) => find(root, "h2, h3");
 
@@ -707,13 +750,32 @@ const heading = (root) => find(root, "h2, h3");
  * @param {string} id
  */
 function reveal(id) {
-  const target = id ? document.getElementById(id) : null;
+  let target = id ? document.getElementById(id) : null;
+  if (!target && showAllRuns(id)) {
+    target = document.getElementById(id);
+    target?.scrollIntoView?.();
+  }
   if (!target) return;
   const around = target.closest("details");
   if (around) /** @type {HTMLDetailsElement} */ (around).open = true;
   const fold = target.querySelector(":scope > details.fold");
   if (fold) /** @type {HTMLDetailsElement} */ (fold).open = true;
   markNav(target);
+}
+
+/**
+ * A link to a run's row (a failed run's Show, History's "Worker run") while "Live only" hides it:
+ * unticks the box and redraws the runs so the row is there. False when `id` isn't a run the last
+ * state has, or the box is already off.
+ * @param {string} id
+ */
+function showAllRuns(id) {
+  const liveOnly = /** @type {HTMLInputElement} */ ($("live-only"));
+  if (!id.startsWith("run-") || !liveOnly.checked || !last) return false;
+  if (!last.runs.some((x) => rowId("run", x.owner, x.id) === id)) return false;
+  liveOnly.checked = false;
+  drawRuns(last);
+  return true;
 }
 
 /**
@@ -732,33 +794,57 @@ function markNav(target) {
 
 /**
  * Draws one section when its data changed, keeping keyboard focus in it when it's rebuilt under
- * it (see focusAfterRedraw). With nothing left to focus, the section's heading (tabindex="-1" in
- * admin.html, so it can take focus without being in the tab order) takes it.
+ * it (see focusAfterAction). With nothing left to focus, the section's heading (tabindex="-1" in
+ * admin.html, so it can take focus without being in the tab order) takes it, or the Now heading
+ * when the section went hidden (see fallbackHeading).
  */
 function section(name, data, draw) {
   if (!changed(drawn, name, data)) return;
   const root = $(name);
   const active = document.activeElement;
   const key = active instanceof HTMLElement && root.contains(active) ? active.dataset.key : undefined;
-  const keys = () => [...root.querySelectorAll("[data-key]")].map((n) => n.getAttribute("data-key"));
-  const before = key ? keys() : [];
+  const before = key ? keysIn(root) : [];
   draw();
   if (!key) return;
-  const next = focusAfterRedraw(key, before, keys());
+  const next = focusAfterAction(key, before, keysIn(root));
   if (next) return find(root, `[data-key="${CSS.escape(next)}"]`)?.focus();
-  heading(root)?.focus();
+  fallbackHeading(root)?.focus();
 }
 
 /**
  * After a row's action and the refresh that follows. The pressed button was disabled while the
- * action ran, so focus fell to the page itself: it goes back to the control with the same key when
- * that's still there, else to the section's heading. Focus somewhere else is left alone.
+ * action ran, so focus fell to the page itself (or stayed on a control that's gone or off). It goes
+ * to the control focusAfterAction picks from the section's keys before the action (`before`) and
+ * now, else to the section's heading (see fallbackHeading). Focus somewhere else is left alone.
+ * @param {string} key
+ * @param {string} sectionId
+ * @param {string[]} [before]
  */
-function restoreFocus(key, sectionId) {
+function restoreFocus(key, sectionId, before = []) {
   const active = document.activeElement;
-  if (active && active !== document.body) return;
+  const lost = !active || active === document.body || !active.isConnected || (active instanceof HTMLButtonElement && active.disabled);
+  if (!lost) return;
+  const root = $(sectionId);
   const same = find(document, `[data-key="${CSS.escape(key)}"]`);
-  (same ?? heading($(sectionId)))?.focus();
+  const next = same ? null : focusAfterAction(key, before, keysIn(root));
+  (same ?? (next ? find(root, `[data-key="${CSS.escape(next)}"]`) : null) ?? fallbackHeading(root))?.focus();
+}
+
+/** The data-keys of a section's controls, in page order. */
+function keysIn(root) {
+  return [...root.querySelectorAll("[data-key]")].map((n) => n.getAttribute("data-key") ?? "");
+}
+
+/**
+ * The heading focus falls back to: the section's own, or, when the section is hidden (Needs
+ * attention once its last item goes), the heading of the part it's in (Now), which can take focus.
+ * @param {HTMLElement} root
+ */
+function fallbackHeading(root) {
+  const hidden = root.closest("[hidden]");
+  if (!hidden) return heading(root);
+  const part = hidden.parentElement?.closest("section");
+  return part ? heading(part) : null;
 }
 
 // ---- Sections -----------------------------------------------------------------------------------
@@ -1112,10 +1198,10 @@ function drawRuns(s) {
           x.heldAt ? pill("On hold (worker offline)", "warn") : pill(label, kind),
           x.heldAt ? el("div", { class: "muted" }, "since ", time(x.heldAt)) : null,
         );
-        const at =
-          x.link && /^https:\/\//.test(x.link)
-            ? el("a", { href: x.link, target: "_blank", rel: "noopener noreferrer", "data-key": `link:${x.id}`, text: channelText(s, x.channel) })
-            : channel(x.channel);
+        const link = slackLink(x.link);
+        const at = link
+          ? el("a", { href: link, target: "_blank", rel: "noopener noreferrer", "data-key": `link:${x.id}`, text: channelText(s, x.channel) })
+          : channel(x.channel);
         return {
           id: rowId("run", x.owner, x.id),
           cells: [person(x.owner), state, x.source === "jira" ? "Jira" : "Slack", at, time(x.startedAt), time(x.updatedAt), String(x.turns), runIdCell(s, x)],
@@ -1365,7 +1451,17 @@ function drawSettings(s) {
     $("settings-warnings").replaceChildren(...s.settingsWarnings.map((w) => el("p", { class: "hint warning", text: w })));
     const restart = $("restart-line");
     restart.hidden = !s.restartCommand;
-    restart.replaceChildren(...(s.restartCommand ? ["After changing .env, restart the relay: ", el("code", { text: s.restartCommand })] : []));
+    // The command is a guess from how the relay was started (RELAY_ENV_FILE set: the installer's
+    // service); a relay run by hand under a service of its own name is restarted through that.
+    restart.replaceChildren(
+      ...(s.restartCommand
+        ? [
+            "After changing .env, restart the relay: ",
+            el("code", { text: s.restartCommand }),
+            ". If you run it under a service of your own, restart that instead.",
+          ]
+        : []),
+    );
     fill(
       $("settings-table"),
       ["Setting", "Value", "From"],
@@ -1520,8 +1616,8 @@ function schedule() {
 
 /**
  * A message about an action, in its own place: "error" goes to the alert under the header,
- * anything else ("ok", "info", "warn") to the polite status region. Each clears after NOTICE_MS,
- * and a successful action clears the last error.
+ * anything else ("ok", "info", "warn") to the polite status region. Each clears after NOTICE_MS or
+ * when it's clicked, and a successful action clears the last error.
  */
 function notice(text, kind = "ok") {
   const target = kind === "error" ? $("action-error") : $("status");
@@ -1742,6 +1838,7 @@ async function revoke(p, button) {
   if (!window.confirm(`Revoke ${name} (${p.user})? Their pairing is removed and their worker disconnected now.${stops} They'd need a new invite to come back.`))
     return;
   const key = button.dataset.key;
+  const before = keysIn($("people"));
   setBusy(key, true);
   const answer = await send("revoke", { user: p.user });
   setBusy(key, false);
@@ -1749,7 +1846,7 @@ async function revoke(p, button) {
   if (answer.ok) notice(...toldText(`Revoked ${name}`, answer.data.told));
   else failed(`revoke ${name}`, answer);
   await refresh();
-  restoreFocus(key, "people");
+  restoreFocus(key, "people", before);
 }
 
 /**
@@ -1758,13 +1855,9 @@ async function revoke(p, button) {
  */
 async function unpair(p, button) {
   const name = nameOf(p.user);
-  if (
-    !window.confirm(
-      `Unpair ${name}'s machine? Their worker is disconnected now and its key removed. They stay on the list: a new invite pairs a machine again.`,
-    )
-  )
-    return;
+  if (!window.confirm(unpairQuestion(name, p))) return;
   const key = button.dataset.key;
+  const before = keysIn($("people"));
   setBusy(key, true);
   const answer = await send("unpair", { user: p.user });
   setBusy(key, false);
@@ -1772,7 +1865,7 @@ async function unpair(p, button) {
   if (answer.ok) notice(...toldText(`Unpaired ${name}'s machine`, answer.data.told));
   else failed(`unpair ${name}`, answer);
   await refresh();
-  restoreFocus(key, "people");
+  restoreFocus(key, "people", before);
 }
 
 /**
@@ -1783,6 +1876,7 @@ async function cancelInvites(p, button) {
   const name = nameOf(p.user);
   if (!window.confirm(`Cancel ${name}'s open invites? A link they already have stops working. They stay on the list.`)) return;
   const key = button.dataset.key;
+  const before = keysIn($("people"));
   setBusy(key, true);
   const answer = await send("cancel_invites", { user: p.user });
   setBusy(key, false);
@@ -1790,7 +1884,7 @@ async function cancelInvites(p, button) {
   if (answer.ok) notice(`Cancelled ${plural(answer.data.cancelled ?? 0, "open invite")} for ${name}.`);
   else failed(`cancel ${name}'s invites`, answer);
   await refresh();
-  restoreFocus(key, "people");
+  restoreFocus(key, "people", before);
 }
 
 async function pause(form) {
@@ -1829,6 +1923,7 @@ async function pause(form) {
 async function resume(scope, button) {
   const place = scope === "all" ? "everywhere" : `in ${scope}`;
   const key = button.dataset.key;
+  const before = keysIn($("pauses"));
   setBusy(key, true);
   const answer = await send("resume", { scope });
   setBusy(key, false);
@@ -1838,7 +1933,7 @@ async function resume(scope, button) {
   else if (answer.data.stillPausedEverywhere) notice(`Resumed ${place}, but the pause on everywhere still refuses new requests there.`, "warn");
   else notice(`Resumed ${place}.`);
   await refresh();
-  restoreFocus(key, "pauses");
+  restoreFocus(key, "pauses", before);
 }
 
 /**
@@ -1849,6 +1944,7 @@ async function drop(h, button) {
   const name = nameOf(h.owner);
   if (!window.confirm(`Drop this request from ${name}? They're told it wasn't delivered.`)) return;
   const key = button.dataset.key;
+  const before = keysIn($("waiting"));
   setBusy(key, true);
   const answer = await send("drop", { owner: h.owner, id: h.id });
   setBusy(key, false);
@@ -1857,7 +1953,7 @@ async function drop(h, button) {
   else if (answer.data.told === false) notice("Dropped, but the sender couldn't be told.", "warn");
   else notice("Dropped.");
   await refresh();
-  restoreFocus(key, "waiting");
+  restoreFocus(key, "waiting", before);
 }
 
 /**
@@ -1932,6 +2028,14 @@ function start() {
   // A field's error goes as soon as it's edited.
   $("allow-user").addEventListener("input", (e) => fieldError(/** @type {HTMLInputElement} */ (e.currentTarget), $("allow-error"), ""));
   $("pause-scope").addEventListener("input", (e) => fieldError(/** @type {HTMLInputElement} */ (e.currentTarget), $("pause-error"), ""));
+  // A tap on an action's message dismisses it (on a phone it covers the bottom of the screen), but
+  // not when it ends a text selection, so its text can still be copied.
+  for (const id of ["action-error", "status"])
+    $(id).addEventListener("click", () => {
+      if (window.getSelection()?.isCollapsed === false) return;
+      clearTimeout(noticeTimers[id]);
+      clearNotice(id);
+    });
   $("logout").addEventListener("click", logout);
   $("logout-others").addEventListener("click", logoutOthers);
   $("live-only").addEventListener("change", () => last && drawRuns(last));

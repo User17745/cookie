@@ -149,7 +149,9 @@ export const RELAY_SERVICES = {
 /**
  * How to restart the relay so a changed .env takes effect: the service command for an
  * installer-made relay (`installed`: RELAY_ENV_FILE is set), else the start command in a checkout
- * (after stopping the one running). No paths, so it can be shown on the page as is.
+ * (after stopping the one running). No paths, so it can be shown on the page as is. A relay run by
+ * hand with RELAY_ENV_FILE under a service of its own (docs/HOSTING.md) gets the installer's
+ * command too: the page says to restart that service instead.
  */
 export function restartCommand(o: { installed: boolean; platform: NodeJS.Platform }): string {
   if (!o.installed) return "pnpm relay start (after stopping the relay that's running)";

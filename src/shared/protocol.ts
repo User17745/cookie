@@ -104,6 +104,21 @@ export interface RunReport {
   link?: string;
 }
 
+/**
+ * A Slack permalink: https on slack.com or one of its subdomains (a workspace's own). The admin page
+ * labels these "Open in Slack", so a link anywhere else isn't kept. admin.js `slackLink` checks the
+ * same (a test keeps the two alike).
+ */
+export function isSlackLink(link: string): boolean {
+  if (link.length > 500 || !/^https:\/\/[^\s"<>]+$/.test(link)) return false;
+  try {
+    const u = new URL(link);
+    return u.protocol === "https:" && !u.username && !u.password && !u.port && (u.hostname === "slack.com" || u.hostname.endsWith(".slack.com"));
+  } catch {
+    return false;
+  }
+}
+
 /** Most reports kept per worker; a worker sends its live requests and the latest finished ones. */
 export const MAX_RUN_REPORTS = 100;
 
@@ -132,7 +147,7 @@ export function cleanRunReports(raw: unknown): RunReport[] {
       turns: typeof turns === "number" && Number.isSafeInteger(turns) && turns >= 0 && turns < 100_000 ? turns : 0,
       ...(typeof statusTs === "string" && /^\d{10}\.\d{6}$/.test(statusTs) ? { statusTs } : {}),
       ...(startedAt ? { startedAt } : {}),
-      ...(typeof link === "string" && link.length <= 500 && /^https:\/\/[^\s"<>]+$/.test(link) ? { link } : {}),
+      ...(typeof link === "string" && isSlackLink(link) ? { link } : {}),
     });
   }
   return out;

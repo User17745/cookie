@@ -449,13 +449,12 @@ export class RelayDb {
    * and pauses() already leave them out.
    */
   expirePauses(): string[] {
-    const ended = (this.#db.prepare(`SELECT scope FROM pauses WHERE until IS NOT NULL AND until <= ?`).all(this.#now()) as Array<{ scope: string }>).map(
-      (r) => r.scope,
-    );
-    for (const scope of ended) {
-      this.#db.prepare(`DELETE FROM pauses WHERE scope = ?`).run(scope);
-      this.audit("resume", scope, "expired");
-    }
+    // One statement, so a pause renewed meanwhile (`relay pause` runs in another process) can't be
+    // deleted as if it had expired: only rows still past their end go.
+    const ended = (
+      this.#db.prepare(`DELETE FROM pauses WHERE until IS NOT NULL AND until <= ? RETURNING scope`).all(this.#now()) as Array<{ scope: string }>
+    ).map((r) => r.scope);
+    for (const scope of ended) this.audit("resume", scope, "expired");
     return ended;
   }
 
@@ -495,13 +494,17 @@ export class RelayDb {
     ).map((r) => ({ user: r.user, paired: !!r.paired }));
   }
 
-  /** Drops the person's key and cancels their open invites. Returns true if they had a key. */
+  /**
+   * Drops the person's key and cancels their open invites. Returns true if they had a key. With no
+   * key it changes nothing (an invited-but-unpaired person keeps their invite: cancelInvites is for that).
+   */
   unpair(user: string): boolean {
+    if (Number(this.#db.prepare(`DELETE FROM keys WHERE user = ?`).run(user).changes) === 0) return false;
     // Their worker's reports go too: nothing of theirs is shown once they've no paired machine.
     this.#db.prepare(`DELETE FROM runs WHERE owner = ?`).run(user);
     // An unused invite would pair a machine as them again, so it goes too.
     this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
-    return Number(this.#db.prepare(`DELETE FROM keys WHERE user = ?`).run(user).changes) > 0;
+    return true;
   }
 
   /** The owner of a key, if it's paired and they're still allowed. */

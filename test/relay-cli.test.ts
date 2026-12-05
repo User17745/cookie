@@ -240,7 +240,7 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
       expect(r.stdout).toMatch(new RegExp(`^  ${cmd}\\b`, "m"));
     expect(r.stdout).toContain(`Database: ${dbFile}`);
     // The same words as the RELAY.md table: Slack requests only, and what unpair also takes.
-    expect(r.stdout).toMatch(/^ {2}pause .*new Slack requests/m);
+    expect(r.stdout).toMatch(/^ {2}pause .*refuse new Slack requests/m);
     expect(r.stdout).toMatch(/^ {2}unpair .*cancel their open invites/m);
   });
 
@@ -478,7 +478,9 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     const before = Date.now();
     const r = await relay(["pause", CHANNEL, "release", "freeze", "--for", "1h"]);
     expect(r.code).toBe(0);
-    expect(r.stdout).toMatch(/New requests in C0123ABCD are held back now, until \d{4}-\d\d-\d\d \d\d:\d\d UTC\./);
+    expect(r.stdout).toMatch(
+      /New Slack requests in C0123ABCD are refused now, until \d{4}-\d\d-\d\d \d\d:\d\d UTC; the sender is told to try again later\. Work already running, stop, buttons and Jira\/GitHub jobs carry on\./,
+    );
     const db = openDb();
     const [p] = db.pauses();
     expect(p).toMatchObject({ scope: CHANNEL, reason: "release freeze" });
@@ -522,6 +524,22 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
       ["invite_cancelled", OTHER, "admin", "2 open"],
       ["unpair", PERSON, "admin", null],
     ]);
+    after.close();
+  });
+
+  it("unpair on someone invited but not paired changes nothing: their invite still works and nothing is audited", async () => {
+    const db = openDb();
+    db.allow(PERSON, "admin");
+    const { token } = db.createInvite(PERSON, "admin");
+    const audited = db.auditLog().length;
+    db.close();
+    const r = await relay(["unpair", PERSON, "--yes"]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(`${PERSON} has no machine paired.`);
+    const after = openDb();
+    expect(after.pendingInvites().map((i) => i.user)).toEqual([PERSON]);
+    expect(after.auditLog()).toHaveLength(audited);
+    expect(after.redeemInvite(token, hashKey("k2"))).toMatchObject({ ok: true, user: PERSON });
     after.close();
   });
 

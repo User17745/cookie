@@ -2020,6 +2020,15 @@ describe("relay", () => {
         expect(dmsTo(PRIYA).at(-1)).toBe(relayLines.unpairedOffline(ADMIN));
         expect(relayLines.unpairedOffline(ADMIN)).not.toMatch(/disconnected/);
       });
+
+      it("unpair on someone invited but never paired changes nothing: the invite stays, nothing is audited", async () => {
+        db.allow(BHANU, "admin");
+        db.createInvite(BHANU, "admin");
+        const audited = db.auditLog().length;
+        expect(await relay.unpair(BHANU, "admin page")).toEqual({ unpaired: false, told: null });
+        expect(db.pendingInvites().map((i) => i.user)).toEqual([BHANU]);
+        expect(db.auditLog()).toHaveLength(audited);
+      });
     });
 
     describe("open invites", () => {

@@ -89,8 +89,9 @@ shared with another organisation".
 codes, worker machines' IP addresses on pairing and connection security lines, and for admin page
 sign-ins the address they came from and the host name used. No message text. The admin page shows
 the latest 200 lines, with addresses and personal details masked: a security line's `ip=`,
-`previous_ip=` and `from=` dropped, any other address shown as `[address]`. The audit notes and event
-details it shows are masked the same way. The log file keeps everything.
+`previous_ip=` and `from=` dropped, any other address shown as `[address]`, and paths in the home
+folder starting with `~` (so a screenshot doesn't carry the account's name). The audit notes and
+event details it shows are masked the same way. The log file keeps everything.
 
 ## On each worker's machine
 

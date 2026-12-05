@@ -4,14 +4,16 @@
 // happy-dom, is in admin-dom.test.ts; the server side in admin-server.test.ts and relay.test.ts
 // ("admin page").
 import { readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { isIP } from "node:net";
-import { homePath, masked, normalizeSlackId as serverNormalizeSlackId, state, type AdminState } from "../src/relay/admin.ts";
+import { homeInText, homePath, masked, normalizeSlackId as serverNormalizeSlackId, state, type AdminState } from "../src/relay/admin.ts";
 import { ADDRESS_MASK, maskAddresses, RelayDb } from "../src/relay/db.ts";
 import { adminFixture } from "./fixtures/admin-state.ts";
 import { relayLines } from "../src/copy/lines.ts";
+import { cleanRunReports, isSlackLink } from "../src/shared/protocol.ts";
 import { Relay, type RelaySlack } from "../src/relay/relay.ts";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "relay", "admin");
@@ -78,7 +80,7 @@ describe("the page's scripts", () => {
       ["resume", "pauses"],
       ["drop", "waiting"],
     ])
-      expect(js).toMatch(new RegExp(`async function ${action}\\([^]*?await refresh\\(\\);\\n  restoreFocus\\(key, "${sectionId}"\\);`));
+      expect(js).toMatch(new RegExp(`async function ${action}\\([^]*?await refresh\\(\\);\\n  restoreFocus\\(key, "${sectionId}", before\\);`));
     // Links the redraw rebuilds carry a key, so focus stays on them.
     expect(js).toMatch(/"data-key": `link:\$\{x\.id\}`/);
     expect(js).toMatch(/"data-key": `show:\$\{item\.key\}`/);
@@ -200,6 +202,13 @@ describe("keyboard focus after a redraw", () => {
   });
   it("gives up (the heading takes it) when no control of that kind is left", () => {
     expect(page.focusAfterRedraw("drop:U1:a", ["drop:U1:a"], ["resume:all"])).toBeNull();
+  });
+  it("after an action, prefers another control in the same row before one in the next row", () => {
+    const people = ["unpair:U1", "revoke:U1", "unpair:U2", "revoke:U2"];
+    expect(page.focusAfterAction("unpair:U1", people, ["invite:U1", "revoke:U1", "unpair:U2", "revoke:U2"])).toBe("invite:U1");
+    expect(page.focusAfterAction("revoke:U1", people, ["unpair:U2", "revoke:U2"])).toBe("revoke:U2");
+    expect(page.focusAfterAction("drop:U1:b", before, ["drop:U1:a", "drop:U2:c"])).toBe("drop:U2:c");
+    expect(page.focusAfterAction("resume:C1", ["resume:C1"], [])).toBeNull();
   });
 });
 
@@ -536,6 +545,32 @@ describe("the page and the relay's commands read Slack IDs the same way", () => 
   });
 });
 
+describe("Slack links", () => {
+  it.each([
+    ["https://example.slack.com/archives/C0123ABCD/p1712345678901234", true],
+    ["https://org.enterprise.slack.com/archives/C0123ABCD/p1", true],
+    ["https://slack.com/archives/C0123ABCD", true],
+    ["https://evil.example/login", false],
+    ["https://x.slack.com@evil.example/", false],
+    ["https://slack.com.evil.example/x", false],
+    ["https://evilslack.com/x", false],
+    ["https://x.slack.com:8443/x", false],
+    ["http://x.slack.com/x", false],
+    ["javascript:alert(1)", false],
+    [`https://x.slack.com/${"a".repeat(500)}`, false],
+    ["", false],
+  ])("%s is a Slack link: %s, on both sides", (link, ok) => {
+    expect(isSlackLink(link)).toBe(ok);
+    expect(page.slackLink(link)).toBe(ok ? link : null);
+  });
+
+  it("a worker's run report keeps only a Slack link", () => {
+    const run = (link: string) => ({ id: "r1", status: "needs_input", source: "slack", channel: "C0123ABCD", updatedAt: 1, turns: 0, link });
+    expect(cleanRunReports([run("https://x.slack.com/archives/C0123ABCD/p1")])[0]!.link).toBe("https://x.slack.com/archives/C0123ABCD/p1");
+    expect(cleanRunReports([run("https://evil.example/login")])[0]).not.toHaveProperty("link");
+  });
+});
+
 describe("paths on the page", () => {
   it.each([
     ["/home/someone/.relay/relay.db", "/home/someone", "~/.relay/relay.db"],
@@ -586,6 +621,35 @@ describe("what the page is sent has no network addresses", () => {
     expect(s.log[1]).toBe(`2026-12-01 09:01:00  worker connected for U0123ABCD from ${ADDRESS_MASK} (v0.47.0)`);
     expect(log).toEqual(before);
     expect(addresses(before.join("\n"))).toHaveLength(2);
+  });
+
+  it("paths under the home folder show with ~ in any text, whole folder names only", () => {
+    const home = "/home/someone";
+    expect(homeInText(`backed up the database to ${home}/.relay-example/backups/relay-1.db`, home)).toBe(
+      "backed up the database to ~/.relay-example/backups/relay-1.db",
+    );
+    expect(homeInText(`EACCES: permission denied, open '${home}/.relay-example/x'`, home)).toBe("EACCES: permission denied, open '~/.relay-example/x'");
+    expect(homeInText(`cd ${home}`, home)).toBe("cd ~");
+    expect(homeInText("/home/someone/x", "/home/some")).toBe("/home/someone/x");
+    expect(homeInText("/srv/home/someone/x", home)).toBe("/srv/home/someone/x");
+    expect(homeInText("C:\\Users\\someone\\relay.db", "C:\\Users\\someone")).toBe("~\\relay.db");
+    expect(homeInText("/any/path", "")).toBe("/any/path");
+    expect(masked(`couldn't back up the database to ${home}/b`, home)).toBe("couldn't back up the database to ~/b");
+  });
+
+  it("the log and a backup error in /api/state show home-folder paths with ~", async () => {
+    const f = adminFixture("healthy");
+    const folder = path.join(os.homedir(), ".relay-example", "backups");
+    const backup = { enabled: true, lastOkAt: null, lastError: `EACCES: permission denied, mkdir '${folder}'`, lastErrorAt: 1, kept: 0 };
+    const s = await state({
+      ...f.options,
+      password: "unused",
+      recentLog: () => [`backed up the database to ${folder}/relay-1.db from the admin page`],
+      backup: () => backup,
+    });
+    expect(JSON.stringify(s)).not.toContain(os.homedir());
+    expect(s.log.at(-1)).toBe("backed up the database to ~/.relay-example/backups/relay-1.db from the admin page");
+    expect(s.backup!.lastError).toBe("EACCES: permission denied, mkdir '~/.relay-example/backups'");
   });
 });
 
@@ -812,6 +876,15 @@ describe("the revamp's helpers", () => {
     // From the run's side: only its own owner's deliveries.
     expect(page.runRequests(s, { owner: PERSON, id: "r1" })).toEqual(["q1"]);
     expect(page.runRequests(s, { owner: PERSON, id: "r2" })).toEqual([]);
+  });
+
+  it("the unpair confirm says the requests waiting for that worker are dropped, untold", () => {
+    expect(page.unpairQuestion("Priya", { connected: true, live: 0, staleRuns: 0, held: 0 })).toBe(
+      "Unpair Priya's machine? Their worker is disconnected now and its key removed. They stay on the list: a new invite pairs a machine again.",
+    );
+    expect(page.unpairQuestion("Priya", { connected: false, live: 0, staleRuns: 1, held: 2 })).toContain(
+      " 1 live request stop and 2 waiting requests are dropped (their senders aren't told).",
+    );
   });
 
   it("says whether a revoked or unpaired person was told", () => {

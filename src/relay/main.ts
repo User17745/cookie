@@ -365,7 +365,7 @@ const COMMANDS: Record<string, { args: string; about: string }> = {
     args: "[n] [--kind request|security|rate_limit|relay] [--request <id>] [--json]",
     about: "the latest n events (default 50, at most 1000): request outcomes, security lines, Slack 429s, relay starts and Slack socket drops",
   },
-  pause: { args: "<C…|all> [reason] [--for 30m|1h|2d] [--yes]", about: "hold back new Slack requests in a channel, or everywhere (--for: until then)" },
+  pause: { args: "<C…|all> [reason] [--for 30m|1h|2d] [--yes]", about: "refuse new Slack requests in a channel, or everywhere (--for: until then)" },
   resume: { args: "<C…|all>", about: "let new requests through again" },
   backup: { args: "", about: "copy relay.db into the backup folder now" },
   help: { args: "", about: "this list" },
@@ -531,7 +531,7 @@ async function admin(cmd: string, args: string[]): Promise<void> {
         : cmd === "unpair"
           ? `Unpair ${user}'s machine? They stay on the list.`
           : cmd === "pause" && scope === "*"
-            ? "Pause new requests everywhere?"
+            ? "Pause new Slack requests everywhere? They are refused (the sender is told to try again later), not queued."
             : "";
     if (question && !(await confirm(question))) return fail("Nothing changed.");
   }
@@ -547,7 +547,7 @@ async function admin(cmd: string, args: string[]): Promise<void> {
       const until = pauseMs === undefined ? undefined : Date.now() + pauseMs;
       const replaced = db.pause(scope, words.slice(1).join(" ").trim() || undefined, "admin", until);
       console.log(
-        `New requests ${where} are held back now${until ? `, until ${utc(until)}` : ""}${replaced ? " (it was paused already; the reason and end are updated)" : ""}. Runs already going carry on. Undo: ${CLI} resume ${scope === "*" ? "all" : scope}`,
+        `New Slack requests ${where} are refused now${until ? `, until ${utc(until)}` : ""}${replaced ? " (it was paused already; the reason and end are updated)" : ""}; the sender is told to try again later. Work already running, stop, buttons and Jira/GitHub jobs carry on. Undo: ${CLI} resume ${scope === "*" ? "all" : scope}`,
       );
       return;
     }

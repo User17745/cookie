@@ -539,6 +539,20 @@ describe("admin server", () => {
       // The first one (from beforeEach) has expired; the later one is all that's left.
       expect(JSON.parse((await send("GET", "/api/state", { cookie: later })).text).sessions).toBe(1);
     });
+
+    it("signing out other sessions counts (and audits) only live ones, though expired ones go too", async () => {
+      // The beforeEach session and this one expire; `mine` and `phone` are live.
+      await signIn(PASSWORD);
+      now += SESSION_MS / 2;
+      const mine = String((await signIn(PASSWORD)).headers["set-cookie"]).split(";")[0]!;
+      await signIn(PASSWORD);
+      now += SESSION_MS / 2 + 1;
+      expect(JSON.parse((await send("GET", "/api/state", { cookie: mine })).text).sessions).toBe(2);
+      const r = await change("logout_others", "{}", { cookie: mine });
+      expect(JSON.parse(r.text)).toEqual({ ok: true, signedOut: 1 });
+      expect(db.auditLog(1)[0]!.detail).toBe("1 signed out");
+      expect(JSON.parse((await send("GET", "/api/state", { cookie: mine })).text).sessions).toBe(1);
+    });
   });
 
   describe("state for the page", () => {

@@ -161,6 +161,72 @@ describe("the admin page in a browser", () => {
     expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`);
   });
 
+  it("after Drop, focus goes to the next Drop, not the section's heading", async () => {
+    await open(states.degraded);
+    const pressed = button(`drop:${OTHER}:q-1`);
+    pressed.focus();
+    serving.action = () => {
+      serving.state = { ...states.degraded, held: states.degraded.held.filter((h) => h.id !== "q-1") };
+      return json({ ok: true, told: true });
+    };
+    pressed.click();
+    // A browser moves focus to the page when the focused button is turned off (setBusy); happy-dom
+    // doesn't (nor does it blur a disabled button), so it's moved there by hand.
+    pressed.disabled = false;
+    pressed.blur();
+    expect(document.activeElement).toBe(document.body);
+    await vi.waitFor(() => expect($("status").textContent).toBe("Dropped."));
+    await vi.waitFor(() => expect(button(`drop:${OTHER}:q-1`)).toBeNull());
+    await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`));
+  });
+
+  it("after Unpair, focus stays in that person's row (its first control now: Send new invite)", async () => {
+    await open(states.healthy);
+    const pressed = button(`unpair:${PERSON}`);
+    pressed.focus();
+    serving.action = () => {
+      serving.state = { ...states.healthy, people: states.healthy.people.map((p) => (p.user === PERSON ? { ...p, paired: false, connected: false } : p)) };
+      return json({ ok: true, told: true });
+    };
+    pressed.click();
+    pressed.disabled = false;
+    pressed.blur();
+    expect(document.activeElement).toBe(document.body);
+    await vi.waitFor(() => expect(button(`unpair:${PERSON}`)).toBeNull());
+    await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`invite:${PERSON}`));
+  });
+
+  it("a failed run's Show link unticks Live only, so its row is there to land on", async () => {
+    await open(states.degraded);
+    const liveOnly = $("live-only") as HTMLInputElement;
+    liveOnly.checked = true;
+    liveOnly.dispatchEvent(new Event("change"));
+    const show = [...$("attention-list").querySelectorAll("li")].find((li) => / failed/.test(li.textContent!))!.querySelector("a")!;
+    const id = show.getAttribute("href")!.slice(1);
+    expect(document.getElementById(id)).toBeNull();
+    show.click();
+    expect(liveOnly.checked).toBe(false);
+    expect(document.getElementById(id)!.closest("table")!.id).toBe("runs-table");
+    // A link to a live run, or to no run at all, leaves the box alone.
+    liveOnly.checked = true;
+    liveOnly.dispatchEvent(new Event("change"));
+    window.location.hash = "#run-nobody-x";
+    window.dispatchEvent(new Event("hashchange"));
+    expect(liveOnly.checked).toBe(true);
+  });
+
+  it("when the last attention item goes while its link has focus, focus goes to the Now heading", async () => {
+    const one = { ...states.healthy, held: [states.degraded.held[0]!] };
+    await open(one);
+    const links = [...$("attention-list").querySelectorAll("a")];
+    expect(links).toHaveLength(1);
+    links[0]!.focus();
+    serving.state = states.healthy;
+    await nextPoll();
+    await vi.waitFor(() => expect($("attention").hidden).toBe(true));
+    expect(document.activeElement).toBe($("now-title"));
+  });
+
   it("revoke asks first, then sends the change as the page does and says it's done", async () => {
     await open(states.healthy);
     button(`revoke:${PERSON}`).click();
@@ -173,6 +239,14 @@ describe("the admin page in a browser", () => {
       headers: { "content-type": "application/json", "x-relay-admin": "1" },
       body: { user: PERSON },
     });
+  });
+
+  it("an action's message goes when it's clicked (on a phone it covers the bottom of the screen)", async () => {
+    await open(states.healthy);
+    button(`revoke:${PERSON}`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Revoked Priya."));
+    $("status").click();
+    expect($("status").textContent).toBe("");
   });
 
   it("an invite that didn't go: says why and shows the message to send by hand, with focus on it", async () => {
@@ -543,6 +617,7 @@ describe("the admin page in a browser", () => {
     expect($("settings-warnings").textContent).toContain("RELAY_ADMIN_HOSTS lists relay.example");
     expect($("restart-line").hidden).toBe(false);
     expect($("restart-line").querySelector("code")!.textContent).toBe(states.degraded.restartCommand);
+    expect($("restart-line").textContent).toContain("If you run it under a service of your own, restart that instead.");
     await open(states.empty);
     expect($("restart-line").hidden).toBe(true);
   });

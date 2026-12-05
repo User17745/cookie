@@ -32,6 +32,7 @@ import { readFileSync } from "node:fs";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PING_MS, QUEUE_TTL_MS, type DropHistory, type InviteResult, type Readiness, type Relay } from "./relay.ts";
@@ -272,6 +273,18 @@ export function homePath(p: string, home: string): string {
   if (p === base) return "~";
   for (const sep of ["/", "\\"]) if (p.startsWith(base + sep)) return `~${sep}${p.slice(base.length + 1)}`;
   return p;
+}
+
+/**
+ * `homePath` for paths inside a text (a log line, an error message): every path under the home
+ * folder `home` starts with `~` instead. Only a whole folder name matches, so `/home/some` leaves
+ * `/home/someone/…` alone.
+ */
+export function homeInText(text: string, home: string): string {
+  const base = home.replace(/[\\/]+$/, "");
+  if (!base) return text;
+  const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(new RegExp(`(?<![\\w.~/\\\\-])${escaped}(?=[\\/\\\\]|$|[^\\w.-])`, "g"), "~");
 }
 
 /**
@@ -790,12 +803,13 @@ const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionRe
     return [200, { ok: true, file, kept: made.kept }];
   },
   /** Ends every session but the caller's (a phone left signed in). Audited with the count, never where they were. */
-  logout_others: ({ o, gate, session }) => {
+  logout_others: ({ o, gate, session, now }) => {
+    // Every other token goes; only live ones count (as liveSessions does), so the audit doesn't claim expired ones.
     let signedOut = 0;
-    for (const token of [...gate.sessions.keys()]) {
+    for (const [token, until] of [...gate.sessions]) {
       if (token === session) continue;
       gate.sessions.delete(token);
-      signedOut++;
+      if (until >= now) signedOut++;
     }
     o.db.audit("logout_others", "admin page", ADMIN_ACTOR, `${signedOut} signed out`);
     return [200, { ok: true, signedOut }];
@@ -920,11 +934,17 @@ export interface AdminState {
 /**
  * Text as the page shows it from the log, the audit log and the events: no network addresses
  * (a security line's ip=/previous_ip=/from= fields go, any other address becomes [address]), and
- * personal details masked as in Slack text (redact.ts). The page is for one admin, but it ends up
- * in screenshots; the relay's log file keeps everything, for working out a lockout.
+ * personal details masked as in Slack text (redact.ts), and paths under the home folder (`home`)
+ * shown with `~` (homeInText). The page is for one admin, but it ends up in screenshots; the
+ * relay's log file keeps everything, for working out a lockout.
  */
-export function masked(text: string): string {
-  return maskAddresses(redactText(stripAddressFields(text)));
+export function masked(text: string, home: string = os.homedir()): string {
+  return maskAddresses(redactText(stripAddressFields(homeInText(text, home))));
+}
+
+/** The backup status as the page shows it: its last error masked like the log (it can quote the backup folder's path). */
+function backupShown(b: BackupView | null): BackupView | null {
+  return b?.lastError ? { ...b, lastError: masked(b.lastError) } : b;
 }
 
 /**
@@ -1019,7 +1039,7 @@ export async function state(o: AdminOptions, extra: { sessions?: number } = {}):
     quota,
     audit,
     events,
-    backup: o.backup?.() ?? null,
+    backup: backupShown(o.backup?.() ?? null),
     canBackUp: Boolean(o.runBackup),
     restoreDocsUrl: RESTORE_DOCS,
     settings: o.settings,
@@ -1040,7 +1060,10 @@ export async function state(o: AdminOptions, extra: { sessions?: number } = {}):
       pingMs: PING_MS,
       maxPauseMs: MAX_PAUSE_MS,
     },
-    log: o.recentLog().slice(-LOG_LINES).map(masked),
+    log: o
+      .recentLog()
+      .slice(-LOG_LINES)
+      .map((line) => masked(line)),
   };
 }
 
