@@ -27,7 +27,7 @@ type AdminView = ReturnType<Relay["adminView"]>;
 
 /** What the fake relay was asked to do, with who asked (the `actor` the admin server passed). */
 export interface RelayCall {
-  method: "invite" | "revoke" | "dropHeld";
+  method: "invite" | "revoke" | "unpair" | "dropHeld";
   user: string;
   actor: string;
 }
@@ -40,6 +40,12 @@ export interface FakeRelay {
   quota: QuotaView;
   /** What `invite` answers; by default the DM went, as on a working relay. Swap it per test. */
   invite: (user: string, actor: string) => Promise<InviteResult>;
+  /** Whether a revoke or unpair DM gets through (Slack took it); true by default. */
+  dmWorks: boolean;
+  /** Names the relay already knows without asking Slack (cachedName). */
+  cached: Record<string, string>;
+  /** DM channels the relay has seen, by channel: whose DM with the bot it is. */
+  dms: Record<string, string>;
 }
 
 /** A quiet relay's live view: Slack and the database fine, nobody connected, nothing held. */
@@ -66,6 +72,9 @@ const quietQuota = (): QuotaView => ({ methods: [], recentLimits: [], paused: []
 export function fakeRelay(db: RelayDb, adminId = ADMIN, names: Record<string, string> = {}): FakeRelay {
   const fake: FakeRelay = {
     calls: [],
+    dmWorks: true,
+    cached: {},
+    dms: {},
     view: quietView(adminId),
     quota: quietQuota(),
     invite: async (user, actor) => {
@@ -82,12 +91,27 @@ export function fakeRelay(db: RelayDb, adminId = ADMIN, names: Record<string, st
         fake.calls.push({ method: "invite", user, actor });
         return fake.invite(user, actor);
       },
-      revoke: (user: string, actor: string) => {
+      // As the relay does: a DM only for someone with a machine paired or connected.
+      revoke: async (user: string, actor: string) => {
         fake.calls.push({ method: "revoke", user, actor });
+        const connected = fake.view.connected.some((c) => c.owner === user);
+        const paired = db.hasKey(user);
         fake.view.connected = fake.view.connected.filter((c) => c.owner !== user);
         fake.view.held = fake.view.held.filter((h) => h.owner !== user);
-        return db.revoke(user, actor);
+        const removed = db.revoke(user, actor) || connected;
+        return { removed, told: paired || connected ? fake.dmWorks : null };
       },
+      unpair: async (user: string, actor: string) => {
+        fake.calls.push({ method: "unpair", user, actor });
+        const connected = fake.view.connected.some((c) => c.owner === user);
+        fake.view.connected = fake.view.connected.filter((c) => c.owner !== user);
+        fake.view.held = fake.view.held.filter((h) => h.owner !== user);
+        const had = db.unpair(user);
+        if (had) db.audit("unpair", user, actor);
+        return had || connected ? { unpaired: true, told: fake.dmWorks } : { unpaired: false, told: null };
+      },
+      cachedName: (user: string) => fake.cached[user],
+      dmUser: (channel: string) => fake.dms[channel],
       dropHeld: async (owner: string, id: string, actor: string) => {
         fake.calls.push({ method: "dropHeld", user: owner, actor });
         const before = fake.view.held.length;
@@ -159,7 +183,7 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     db.audit("invite", NEWCOMER, "admin page");
     at(now - 3 * HOUR);
     for (const user of [ADMIN, PERSON, OTHER]) db.workerConnected(user, { version: "0.47.0", protocol: 6 });
-    fake.view.connected = [ADMIN, PERSON, OTHER].map((owner) => ({ owner, unacked: 0 }));
+    fake.view.connected = [ADMIN, PERSON, OTHER].map((owner) => ({ owner, unacked: 0, oldestUnackedAt: null }));
     // What their workers report.
     at(now - MIN);
     db.replaceRuns(PERSON, [
@@ -202,9 +226,9 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     ]);
     db.workerDisconnected(OTHER, "connection lost (code 1006)");
     fake.view.connected = [
-      { owner: ADMIN, unacked: 0 },
-      { owner: PERSON, unacked: 2 },
-      { owner: GONE, unacked: 0 },
+      { owner: ADMIN, unacked: 0, oldestUnackedAt: null },
+      { owner: PERSON, unacked: 2, oldestUnackedAt: now - 7 * MIN },
+      { owner: GONE, unacked: 0, oldestUnackedAt: null },
     ];
     fake.view.drops = { [OTHER]: { count24h: 4, recent: [{ at: now - 40 * MIN, reason: "connection lost (code 1006)" }] } };
     db.replaceRuns(PERSON, [

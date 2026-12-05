@@ -23,6 +23,7 @@ import {
   READ_GRANT_MAX_MS,
   READ_GRANT_MS,
   MAX_SENDS,
+  PING_MS,
   STALE_RUN_MS,
   type RelaySlack,
 } from "../src/relay/relay.ts";
@@ -508,7 +509,9 @@ describe("relay", () => {
     /** A GET with a chosen Host header (fetch always sends the real one). */
     const withHost = (host: string) =>
       new Promise<number>((resolve, reject) => {
-        const req = httpRequest({ host: "127.0.0.1", port, path: "/api/state", headers: { host, cookie } }, (res) => {
+        // Through a listed proxy host the session cookie has the __Host- prefix (see cookieName).
+        const local = /^(127\.0\.0\.1|localhost):/.test(host);
+        const req = httpRequest({ host: "127.0.0.1", port, path: "/api/state", headers: { host, cookie: local ? cookie : `__Host-${cookie}` } }, (res) => {
           res.resume();
           resolve(res.statusCode!);
         });
@@ -557,8 +560,8 @@ describe("relay", () => {
       expect(q.recentLimits).toEqual([{ at: now, client: "reads", method: "conversations.history", retrySec: 30 }]);
       expect(q.paused).toEqual([{ client: "reads", until: now + 30_000 }]);
       expect(q.topOwners).toEqual([
-        { owner: PRIYA, calls: 4, refused: 0, refusedBy: {} },
-        { owner: BHANU, calls: 2, refused: 0, refusedBy: {} },
+        { owner: PRIYA, calls: 4, refused: 0, refusedBy: {}, lowest: expect.objectContaining({ tokens: expect.any(Number) }) },
+        { owner: BHANU, calls: 2, refused: 0, refusedBy: {}, lowest: expect.objectContaining({ tokens: expect.any(Number) }) },
       ]);
       expect(q.edits).toEqual({ waiting: 1, saved: 1, delayed: 0 });
       expect(JSON.stringify(q)).not.toContain("secret plans");
@@ -572,7 +575,7 @@ describe("relay", () => {
     });
 
     it("needs the password: signed out, it shows only the sign-in page", async () => {
-      expect(cookie).toMatch(/^relay_admin=[\w-]{40,}$/);
+      expect(cookie).toMatch(/^relay_admin_\d+=[\w-]{40,}$/);
       // Sign-ins say where they came from.
       expect(security).toEqual([`security admin_login from=127.0.0.1 host=127.0.0.1:${port}`]);
       const out = await get("/", "");
@@ -581,7 +584,7 @@ describe("relay", () => {
       // The page's own script isn't served signed out: any path gets the sign-in page instead.
       expect(await (await get("/admin.js", "")).text()).toContain('id="login-form"');
       expect((await get("/login.js", "")).headers.get("content-type")).toContain("javascript");
-      expect((await change("allow", { user: BHANU }, { [ADMIN_HEADER]: "1", Cookie: "relay_admin=" + "x".repeat(43) })).status).toBe(401);
+      expect((await change("allow", { user: BHANU }, { [ADMIN_HEADER]: "1", Cookie: cookie.replace(/=.*/, "=") + "x".repeat(43) })).status).toBe(401);
       expect(db.isAllowed(BHANU)).toBe(false);
       // The cookie can't be read by script and isn't sent from other sites.
       const set = (await signIn(PASSWORD)).headers.get("set-cookie")!;
@@ -930,10 +933,10 @@ describe("relay", () => {
         const res = await change("resume", body);
         return { status: res.status, body: await res.json() };
       };
-      expect(await pause({ scope: CHAN, reason: "release freeze" })).toEqual({ status: 200, body: { ok: true, replaced: false } });
-      expect(db.pausedFor(CHAN)).toEqual({ scope: CHAN, reason: "release freeze" });
-      expect(await pause({ scope: CHAN, reason: "still frozen" })).toEqual({ status: 200, body: { ok: true, replaced: true } });
-      expect(await pause({ scope: "all" })).toEqual({ status: 200, body: { ok: true, replaced: false } });
+      expect(await pause({ scope: CHAN, reason: "release freeze" })).toEqual({ status: 200, body: { ok: true, replaced: false, until: null } });
+      expect(db.pausedFor(CHAN)).toEqual({ scope: CHAN, reason: "release freeze", until: null });
+      expect(await pause({ scope: CHAN, reason: "still frozen" })).toEqual({ status: 200, body: { ok: true, replaced: true, until: null } });
+      expect(await pause({ scope: "all" })).toEqual({ status: 200, body: { ok: true, replaced: false, until: null } });
       // The channel's own pause goes, but the one on everything still holds it back.
       expect(await resume({ scope: CHAN })).toEqual({ status: 200, body: { ok: true, stillPausedEverywhere: true } });
       expect(await resume({ scope: CHAN })).toEqual({ status: 404, body: { error: "it wasn't paused" } });
@@ -1068,7 +1071,8 @@ describe("relay", () => {
       db.audit("pause", "*", PRIYA);
       const s = (await (await get("/api/state")).json()) as Record<string, any>;
       expect(s.invites).toEqual([{ user: BHANU, expiresAt: now + INVITE_TTL_MS, actor: "admin page" }]);
-      expect(s.limits).toEqual({ queueTtlMs: QUEUE_TTL_MS, ownerWindowMs: 10 * 60_000, lockMs: LOCK_MS, maxLockMs: MAX_LOCK_MS, refreshHintMs: 5000 });
+      expect(s.limits).toMatchObject({ queueTtlMs: QUEUE_TTL_MS, ownerWindowMs: 10 * 60_000, lockMs: LOCK_MS, maxLockMs: MAX_LOCK_MS, refreshHintMs: 5000 });
+      expect(s.limits).toMatchObject({ refusalWindowMs: 3600_000, stuckUnackedMs: 5 * 60_000, failedRecentMs: 3600_000, quotaWarnShare: 0.8, pingMs: PING_MS });
       expect(s.relay.adminId).toBe(ADMIN);
       expect(s.invitesLocalOnly).toBe(false);
       // PRIYA is only an actor in the audit log, and still gets her name.
@@ -1229,7 +1233,7 @@ describe("relay", () => {
       await waitFor(() => w.got.requests.length === 2);
       expect(db.resume(CHAN, "admin")).toBe(true);
       db.pause("*", undefined, "admin");
-      expect(db.pausedFor(SOLO)).toEqual({ scope: "*", reason: null });
+      expect(db.pausedFor(SOLO)).toEqual({ scope: "*", reason: null, until: null });
       expect(db.resume("*", "admin")).toBe(true);
       expect(db.resume("*", "admin")).toBe(false);
       expect(
@@ -1562,7 +1566,7 @@ describe("relay", () => {
       await waitFor(() => k1.got.closed);
       expect(k1.got.closed!.code).toBe(CLOSE.revoked);
       expect(k2.got.closed).toBeNull();
-      expect(relay.adminView().connected).toEqual([{ owner: PRIYA, unacked: 0 }]);
+      expect(relay.adminView().connected).toEqual([{ owner: PRIYA, unacked: 0, oldestUnackedAt: null }]);
       // The new machine is theirs: no "unpaired" or "revoked" DM about the old key.
       const told = slack
         .of("chat.postMessage")
@@ -1946,7 +1950,7 @@ describe("relay", () => {
         expect(slack.texts().at(-1)).toBe(relayLines.unpaired);
         expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedRevoked(ADMIN) || t === relayLines.closedUnpaired(ADMIN))).toEqual([]);
         const again = await pairPriya(KEY_B);
-        relay.revoke(PRIYA, "admin page");
+        await relay.revoke(PRIYA, "admin page");
         await waitFor(() => again.got.fatal);
         await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedRevoked(ADMIN)));
       });
@@ -1960,6 +1964,54 @@ describe("relay", () => {
         await waitFor(() => w.got.fatal);
         await waitFor(() => dmsTo(PRIYA).includes(relayLines.closedUnpaired(ADMIN)));
         expect(dmsTo(PRIYA)).not.toContain(relayLines.closedRevoked(ADMIN));
+      });
+
+      it("revoked while connected: told once, though the closing worker may still send", async () => {
+        const w = await pairPriya();
+        expect(await relay.revoke(PRIYA, "admin page")).toEqual({ removed: true, told: true });
+        await waitFor(() => w.got.fatal);
+        await relay.sweep();
+        relay.ping();
+        await new Promise((r) => setTimeout(r, 30));
+        expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedRevoked(ADMIN) || t === relayLines.removedOffline(ADMIN))).toEqual([
+          relayLines.closedRevoked(ADMIN),
+        ]);
+      });
+
+      it("revoked while offline: told they were removed; never paired: no DM (told null); a failed DM: told false", async () => {
+        const w = await pairPriya();
+        w.client.stop();
+        await waitFor(() => !relay.adminView().connected.length);
+        expect(await relay.revoke(PRIYA, "admin page")).toEqual({ removed: true, told: true });
+        expect(dmsTo(PRIYA)).toContain(relayLines.removedOffline(ADMIN));
+        expect(relayLines.removedOffline(ADMIN)).not.toMatch(/disconnected/);
+        // Only allowed (or invited): nothing ever ran for them, so nothing to tell.
+        db.allow(BHANU);
+        db.createInvite(BHANU, "admin");
+        const before = slack.of("chat.postMessage").length;
+        expect(await relay.revoke(BHANU, "admin page")).toEqual({ removed: true, told: null });
+        expect(slack.of("chat.postMessage")).toHaveLength(before);
+        expect(await relay.revoke(BHANU, "admin page")).toEqual({ removed: false, told: null });
+        // Slack refuses the DM: the page can say they weren't told.
+        const again = await pairPriya(KEY_B);
+        again.client.stop();
+        await waitFor(() => !relay.adminView().connected.length);
+        const real = slack.call.bind(slack);
+        slack.call = (method, args) =>
+          method === "chat.postMessage" ? Promise.reject(Object.assign(new Error("cannot_dm_bot"), { data: { error: "cannot_dm_bot" } })) : real(method, args);
+        expect(await relay.revoke(PRIYA, "admin page")).toEqual({ removed: true, told: false });
+      });
+
+      it("unpaired from the admin page: stays on the list, their worker is closed and told; nothing paired is a no", async () => {
+        const w = await pairPriya();
+        expect(await relay.unpair(PRIYA, "admin page")).toEqual({ unpaired: true, told: true });
+        await waitFor(() => w.got.fatal);
+        expect(db.isAllowed(PRIYA)).toBe(true);
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(db.auditLog(1)[0]).toMatchObject({ action: "unpair", target: PRIYA, actor: "admin page" });
+        expect(dmsTo(PRIYA).filter((t) => t === relayLines.closedUnpaired(ADMIN))).toHaveLength(1);
+        expect(db.roster().find((r) => r.user === PRIYA)?.closeReason).toBe("unpaired by the admin");
+        expect(await relay.unpair(PRIYA, "admin page")).toEqual({ unpaired: false, told: null });
       });
     });
 
@@ -2395,6 +2447,80 @@ describe("relay", () => {
       expect(slack.texts("chat.postEphemeral").at(-1)).toContain("paused");
     });
 
+    /** A paired worker whose `onRequest` saves each request as the run `runId(request)` gives (none: no run). */
+    async function savingWorker(runId: (r: WorkerRequest) => string | undefined) {
+      db.allow(PRIYA);
+      const got: WorkerRequest[] = [];
+      const client = new RelayClient({
+        url,
+        key: KEY_A,
+        onPairCode: (code) => void pairWith(PRIYA, DM_PRIYA, code),
+        onHello: () => {},
+        onRequest: (r, saved) => {
+          got.push(r);
+          saved(runId(r));
+        },
+        onFatal: () => {},
+        log: () => {},
+      });
+      clients.push(client);
+      client.start();
+      await waitFor(() => client.connected);
+      return { client, got };
+    }
+
+    it("records the run a worker's ack names, as accepted with that run; no run or a bad ID records nothing", async () => {
+      const runs = ["run-1", undefined, "bad id!"];
+      const w = await savingWorker(() => runs[w.got.length - 1]);
+      for (const [i, text] of ["first.", "second.", "third."].entries()) {
+        await dm(PRIYA, DM_PRIYA, text);
+        await waitFor(() => w.got.length === i + 1);
+      }
+      await waitFor(() => w.got.length === 3 && !relay.adminView().connected[0]!.unacked);
+      const accepted = db.events(50).filter((e) => e.detail?.startsWith("accepted"));
+      expect(accepted).toEqual([{ at: now, kind: "request", user: PRIYA, channel: DM_PRIYA, requestId: w.got[0]!.id, detail: "accepted run=run-1" }]);
+      expect(relayLog).toContain(`request accepted user=${PRIYA} id=${w.got[0]!.id} run=run-1`);
+    });
+
+    it("an ack for a request the relay isn't holding records nothing, whatever run it names", async () => {
+      const w = await pairPriya();
+      const raw = rawWorker(KEY_A);
+      await waitFor(() => raw.got.messages.some((m) => m.type === "hello"));
+      raw.ws.send(JSON.stringify({ type: "ack", id: "never-sent", runId: "run-x" }));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(db.events(50).filter((e) => e.detail?.startsWith("accepted"))).toEqual([]);
+      void w;
+    });
+
+    it("says when the oldest unacknowledged request was sent, for the admin page", async () => {
+      const w = await hangingWorker();
+      expect(relay.adminView().connected[0]!.oldestUnackedAt).toBeNull();
+      const first = now;
+      await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
+      await waitFor(() => w.got.length === 1);
+      now += 60_000;
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> another.`, ts: ts() });
+      await waitFor(() => w.got.length === 2);
+      expect(relay.adminView().connected[0]).toMatchObject({ unacked: 2, oldestUnackedAt: first });
+    });
+
+    it("a timed pause tells the sender when it ends, and the sweep ends it", async () => {
+      const w = await pairPriya();
+      const until = now + 3600_000;
+      db.pause(CHAN, undefined, "admin", until);
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> deploy it.`, ts: ts() });
+      await waitFor(() => outcomes().includes("paused"));
+      expect(slack.texts("chat.postEphemeral").at(-1)).toBe(relayLines.paused(undefined, until));
+      expect(relayLines.paused(undefined, until)).toContain(`<!date^${Math.floor(until / 1000)}^`);
+      now = until;
+      await relay.sweep();
+      expect(db.pauses()).toEqual([]);
+      expect(db.auditLog(1)[0]).toMatchObject({ action: "resume", target: CHAN, actor: "expired" });
+      expect(relayLog).toContain(`pause on ${CHAN} ended (its time was up)`);
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> now?`, ts: ts() });
+      await waitFor(() => w.got.requests.length === 1);
+    });
+
     it("drops a revoked person's queued requests at once and without a 'wasn't delivered' notice", async () => {
       const w = await pairPriya();
       w.client.stop();
@@ -2413,7 +2539,7 @@ describe("relay", () => {
       const w = await hangingWorker();
       await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
       await waitFor(() => w.got.length === 1);
-      expect(relay.revoke(PRIYA, ADMIN)).toBe(true);
+      expect(await relay.revoke(PRIYA, ADMIN)).toEqual({ removed: true, told: true });
       await waitFor(() => !relay.adminView().connected.length);
       await waitFor(() => outcomes().at(-1) === "dropped_revoked");
       // Before: it went back in the queue, and two minutes later its sender heard it "wasn't delivered".
@@ -4219,13 +4345,22 @@ describe("relay", () => {
       for (let i = 0; i <= DEFAULT_BUDGETS.read.capacity; i++) await relay.callFor(PRIYA, "conversations.history", { channel: CHAN }).catch(() => {});
       await relay.callFor(BHANU, "users.info", { user: PRIYA });
       // Refused calls aren't counted as calls (before: they inflated "Calls"), only as refusals.
+      // `lowest`: each one's emptiest budget now (PRIYA's post bucket is empty).
       expect(relay.quotaView().topOwners).toEqual([
-        { owner: PRIYA, calls: capacity + DEFAULT_BUDGETS.read.capacity, refused: 3, refusedBy: { post: 2, read: 1 } },
-        { owner: BHANU, calls: 1, refused: 0, refusedBy: {} },
+        {
+          owner: PRIYA,
+          calls: capacity + DEFAULT_BUDGETS.read.capacity,
+          refused: 3,
+          refusedBy: { post: 2, read: 1 },
+          lowest: { family: "post", tokens: 0, capacity },
+        },
+        { owner: BHANU, calls: 1, refused: 0, refusedBy: {}, lowest: expect.objectContaining({ tokens: expect.any(Number) }) },
       ]);
       // Past the top callers' 10 minutes, someone refused in the last hour is still listed.
       now += 11 * 60_000;
-      expect(relay.quotaView().topOwners).toEqual([{ owner: PRIYA, calls: 0, refused: 3, refusedBy: { post: 2, read: 1 } }]);
+      expect(relay.quotaView().topOwners).toEqual([
+        { owner: PRIYA, calls: 0, refused: 3, refusedBy: { post: 2, read: 1 }, lowest: expect.objectContaining({ family: expect.any(String) }) },
+      ]);
     });
 
     it("gives history and thread reads a tighter budget than posts", async () => {

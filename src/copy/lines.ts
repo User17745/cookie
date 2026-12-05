@@ -255,8 +255,9 @@ export const relayLines = {
    * (an ID can't be copied by renaming yourself, and plain text notifies nobody).
    */
   forOwner: (name: string, id: string) => (name && name !== id ? `for ${name} (${id})` : `for ${id}`),
-  paused: (reason?: string) =>
-    `New requests are paused here for now${reason ? ` (${reason})` : ""}, so I haven't passed this on. Work already running carries on, and \`stop\` still works. Try again later.`,
+  /** `until`: when a timed pause ends by itself (see `pnpm relay pause --for`). */
+  paused: (reason?: string, until?: number) =>
+    `New requests are paused here ${until ? `until ${slackTime(until)}` : "for now"}${reason ? ` (${reason})` : ""}, so I haven't passed this on. Work already running carries on, and \`stop\` still works. Try again later.`,
   external: `This channel is shared with another organisation, so I haven't passed this on. Ask me in one of this workspace's own channels, or in a DM.`,
   /** A sender whose Slack team isn't this workspace's (a guest from elsewhere, or on Enterprise Grid a sibling workspace). */
   externalSender: (admin: string) =>
@@ -318,7 +319,10 @@ export const relayLines = {
     `Your ${brand.name} was disconnected: its version is too old for this relay. To update it, run the install command from your invite again (or see ${guide}).`,
   /** The person was removed from the list while their worker was connected (4003). */
   closedRevoked: (admin: string) => `Your ${brand.name} was disconnected: you were removed from its list. Ask <@${admin}> if that's a mistake.`,
-  /** The person's pairing was removed from outside the running relay while connected (4003). */
+  /** The person was removed from the list while their worker was offline (a revoke from the admin page). */
+  removedOffline: (admin: string) =>
+    `You were removed from ${brand.name}'s list, so your machine won't get requests from here any more. Ask <@${admin}> if that's a mistake.`,
+  /** The person's pairing was removed from outside the running relay while connected (4003), or by the admin. */
   closedUnpaired: (admin: string) =>
     `Your ${brand.name} was disconnected: its pairing was removed. If you didn't do that, tell <@${admin}>. To pair again, ask them for a new invite.`,
   /**

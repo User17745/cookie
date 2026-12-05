@@ -44,7 +44,7 @@ export const DEFAULT_BUDGETS: Record<CallFamily, BucketSpec> = {
 };
 
 /** Refusals are counted over this window for `stats`. */
-const REFUSAL_WINDOW_MS = 60 * 60_000;
+export const REFUSAL_WINDOW_MS = 60 * 60_000;
 /** At most this many refusal times are kept per bucket (enough to count an hour of them). */
 const MAX_REFUSALS_KEPT = 10_000;
 

@@ -147,7 +147,7 @@ export interface RelayClientOptions {
    * A request from the owner. It's acknowledged (the relay stops holding it) when the returned
    * promise settles, or earlier when `saved` is called; if nothing is returned, at once.
    */
-  onRequest: (req: WorkerRequest, saved: () => void) => unknown;
+  onRequest: (req: WorkerRequest, saved: (runId?: string) => void) => unknown;
   /** The owner used a widget on one of this worker's messages. */
   onAction?: (event: WidgetEvent) => void;
   /** The owner opened the bot's Home tab. */
@@ -347,17 +347,22 @@ export class RelayClient implements SlackTransport {
         // connection is down is lost; the relay then resends, and the `#seen` check acks it.
         this.#handling.add(id);
         let acked = false;
-        const ack = () => {
+        // `runId`: the run it started or joined, for the relay's admin page (see the ack message).
+        const ack = (runId?: string) => {
           if (acked) return;
           acked = true;
           this.#handling.delete(id);
-          this.#send({ type: "ack", id });
+          this.#send({ type: "ack", id, ...(typeof runId === "string" && runId ? { runId } : {}) });
         };
         let out: unknown;
         try {
           out = this.#o.onRequest({ id, trigger: msg.trigger, messages: msg.messages, ...(msg.solo ? { solo: true } : {}) }, ack);
         } finally {
-          if (out instanceof Promise) out.then(ack, ack);
+          if (out instanceof Promise)
+            out.then(
+              () => ack(),
+              () => ack(),
+            );
           else ack();
         }
         return;

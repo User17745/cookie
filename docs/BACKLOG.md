@@ -46,7 +46,7 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
   admin page invites someone already paired; `relay invite` prints the token; `#pairAttempts` is
   never pruned; the pairing rate limit and the IP shown come from `CF-Connecting-IP`, trusted from
   any caller (only non-addresses are rejected); unacknowledged requests go to the machine that
-  replaced the old one; a revoke while the worker is offline sends no DM.
+  replaced the old one.
 - **Worker IP addresses** are now kept in audit rows, security log lines and DMs (PRIVACY.md). This
   is a new personal detail and needs the owner's sign-off.
 - **Masking gaps:** a forwarded message's `author_subname`, `attachments[].footer`, `mailto:`/`tel:`
@@ -77,7 +77,7 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
 - **Not run:** the runbooks for moving the relay and for the release layout.
 - **Budgets are per person:** each person's Tier 3 refill is under Slack's limit, but several busy
   workers together can still go over it for the whole app.
-- **Admin page:** the session cookie isn't scoped to the port, and assets are read per request.
+- **Admin page:** assets are read per request (kept on purpose: edit and reload).
 
 ## Known gaps (low severity)
 
@@ -127,13 +127,18 @@ changes when every own-PR `/cook` enrols.
 
 - A revoked person whose worker is still connected shows with no roster details (since, last seen,
   version): `relay.db` has no read of the `workers` row for someone not allowed.
-- Names aren't looked up for the member IDs in the events history (up to 200 `users.info` calls).
+- Member IDs only in the events history get a name only when the relay already knows it (no
+  `users.info` call for them): a stranger refused in a security line shows as an ID.
 - The quota's per-person calls still count a call later refused on the `lookup` budget (it shows
   under `refusedBy.lookup` too).
 - `resume` on the command line for something not paused exits 0 ("weren't paused"); the page answers 404.
 - A used invite's row is kept (marked used), so a second use of the same link is refused as "used".
-- No automated test covers the clean stop, the security-line and backup wiring in `main.ts`: they
-  need a live Slack start.
+- No automated test covers the clean stop, the security-line, backup, settings-problem and
+  relay-start wiring in `main.ts`: they need a live Slack start (the parts it calls, `relaySettings`
+  and `socketEvents`, are tested on their own).
+- A Slack socket that drops and comes back within a minute of its last recorded change isn't
+  recorded (`socketEvents` keeps flapping from pushing out request rows); a drop that lasts is
+  recorded at the next change after the minute.
 - An installer dry run with no relay `.env` yet still says the admin password is in that file.
 
 ## Rejected

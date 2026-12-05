@@ -256,6 +256,23 @@ describe("admin server", () => {
         audit: "drop",
       },
       backup: { body: {}, audit: "backup" },
+      unpair: {
+        setup: () => {
+          db.allow(PERSON, "admin");
+          db.redeemInvite(db.createInvite(PERSON, "admin").token, "key-person");
+        },
+        body: { user: PERSON },
+        audit: "unpair",
+      },
+      cancel_invites: {
+        setup: () => {
+          db.allow(PERSON, "admin");
+          db.createInvite(PERSON, "admin");
+        },
+        body: { user: PERSON },
+        audit: "invite_cancelled",
+      },
+      logout_others: { body: {}, audit: "logout_others" },
     };
     const snapshot = () => ({
       roster: db.roster(),
@@ -332,9 +349,13 @@ describe("admin server", () => {
 
     it("the session cookie is HttpOnly, SameSite=Strict, for the whole site, for 12 hours; Secure only through a listed proxy", async () => {
       const local = String((await signIn(PASSWORD)).headers["set-cookie"]);
-      expect(local).toMatch(new RegExp(`^relay_admin=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}$`));
+      expect(local).toMatch(new RegExp(`^relay_admin_${port}=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}$`));
+      // Through the proxy: the __Host- prefix (Secure, Path=/, no Domain), still the page's own port.
       const proxied = String((await signIn(PASSWORD, viaProxy("100.64.0.1"))).headers["set-cookie"]);
-      expect(proxied).toMatch(new RegExp(`^relay_admin=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}; Secure$`));
+      expect(proxied).toMatch(
+        new RegExp(`^__Host-relay_admin_${port}=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}; Secure$`),
+      );
+      expect(proxied).not.toContain("Domain");
       // Two sign-ins, two different sessions.
       expect(proxied.split(";")[0]).not.toBe(local.split(";")[0]);
     });
@@ -342,19 +363,72 @@ describe("admin server", () => {
     it("sign-out clears the cookie with the same attributes, and ends the session", async () => {
       const out = await send("POST", "/logout", { "content-type": "application/json", [ADMIN_HEADER]: "1", cookie }, "{}");
       expect(out.status).toBe(200);
-      expect(out.headers["set-cookie"]).toEqual(["relay_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"]);
+      expect(out.headers["set-cookie"]).toEqual([`relay_admin_${port}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`]);
       expect((await send("GET", "/api/state", { cookie })).status).toBe(401);
       const proxied = await send("POST", "/logout", { "content-type": "application/json", [ADMIN_HEADER]: "1", host: PROXY }, "{}");
-      expect(proxied.headers["set-cookie"]).toEqual(["relay_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure"]);
+      expect(proxied.headers["set-cookie"]).toEqual([`__Host-relay_admin_${port}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure`]);
+    });
+
+    it("the proxy's cookie name and the local one aren't interchangeable", async () => {
+      const token = cookie.slice(cookie.indexOf("=") + 1);
+      expect((await send("GET", "/api/state", { cookie: `__Host-relay_admin_${port}=${token}`, host: PROXY })).status).toBe(200);
+      expect((await send("GET", "/api/state", { cookie: `relay_admin_${port}=${token}`, host: PROXY })).status).toBe(401);
+      expect((await send("GET", "/api/state", { cookie: `__Host-relay_admin_${port}=${token}` })).status).toBe(401);
+    });
+
+    it("two pages on one machine keep their own sessions in one browser (one cookie jar)", async () => {
+      const second = adminServer({ ...opts });
+      await new Promise<void>((r) => second.listen(0, "127.0.0.1", r));
+      const port2 = (second.address() as AddressInfo).port;
+      try {
+        /** A browser's cookie jar for 127.0.0.1: cookies by name, whatever the port (as browsers keep them). */
+        const jar = new Map<string, string>();
+        const keep = (set: string | string[] | undefined) => {
+          for (const c of [set ?? []].flat()) {
+            const [pair] = c.split(";");
+            const i = pair!.indexOf("=");
+            jar.set(pair!.slice(0, i), pair!.slice(i + 1));
+          }
+        };
+        const header = () => [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
+        const on = (p: number, method: string, path: string, body?: string) =>
+          new Promise<Answer>((resolve, reject) => {
+            const req = httpRequest(
+              { host: "127.0.0.1", port: p, path, method, agent, headers: { "content-type": "application/json", [ADMIN_HEADER]: "1", cookie: header() } },
+              (res) => {
+                let text = "";
+                res.on("data", (c) => (text += c));
+                res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers, text }));
+              },
+            );
+            req.on("error", reject);
+            req.end(body);
+          });
+        keep((await on(port, "POST", "/login", JSON.stringify({ password: PASSWORD }))).headers["set-cookie"]);
+        keep((await on(port2, "POST", "/login", JSON.stringify({ password: PASSWORD }))).headers["set-cookie"]);
+        expect([...jar.keys()].sort()).toEqual([`relay_admin_${port}`, `relay_admin_${port2}`].sort());
+        expect((await on(port, "GET", "/api/state")).status).toBe(200);
+        expect((await on(port2, "GET", "/api/state")).status).toBe(200);
+        // Signing out of one leaves the other signed in.
+        keep((await on(port2, "POST", "/logout", "{}")).headers["set-cookie"]);
+        expect((await on(port2, "GET", "/api/state")).status).toBe(401);
+        expect((await on(port, "GET", "/api/state")).status).toBe(200);
+      } finally {
+        await new Promise((r) => second.close(r));
+      }
     });
 
     it("finds the session cookie among other cookies, and only under its own name", async () => {
-      const token = cookie.slice("relay_admin=".length);
-      expect((await send("GET", "/api/state", { cookie: `theme=dark; other=1; relay_admin=${token}` })).status).toBe(200);
-      expect((await send("GET", "/api/state", { cookie: `theme=dark;relay_admin=${token}; last=x` })).status).toBe(200);
-      expect((await send("GET", "/api/state", { cookie: `xrelay_admin=${token}` })).status).toBe(401);
-      expect((await send("GET", "/api/state", { cookie: `theme=relay_admin=${token}` })).status).toBe(401);
-      expect((await send("GET", "/api/state", { cookie: "relay_admin=" + "a".repeat(43) })).status).toBe(401);
+      const name = `relay_admin_${port}`;
+      const token = cookie.slice(`${name}=`.length);
+      expect((await send("GET", "/api/state", { cookie: `theme=dark; other=1; ${name}=${token}` })).status).toBe(200);
+      expect((await send("GET", "/api/state", { cookie: `theme=dark;${name}=${token}; last=x` })).status).toBe(200);
+      expect((await send("GET", "/api/state", { cookie: `x${name}=${token}` })).status).toBe(401);
+      expect((await send("GET", "/api/state", { cookie: `theme=${name}=${token}` })).status).toBe(401);
+      expect((await send("GET", "/api/state", { cookie: `${name}=${"a".repeat(43)}` })).status).toBe(401);
+      // Another port's cookie (another relay's page) isn't this page's session.
+      expect((await send("GET", "/api/state", { cookie: `relay_admin_${port + 1}=${token}` })).status).toBe(401);
+      expect((await send("GET", "/api/state", { cookie: `relay_admin=${token}` })).status).toBe(401);
     });
   });
 
@@ -373,11 +447,139 @@ describe("admin server", () => {
     it("revokes someone with an open invite, and 404s once nothing of theirs is left", async () => {
       db.allow(PERSON);
       db.createInvite(PERSON, "admin");
-      expect((await change("revoke", JSON.stringify({ user: PERSON }))).status).toBe(200);
+      const r = await change("revoke", JSON.stringify({ user: PERSON }));
+      expect(r.status).toBe(200);
+      // Never paired: no DM, so the page can say there was nobody's machine to tell.
+      expect(JSON.parse(r.text)).toEqual({ ok: true, told: null });
       expect(db.pendingInvites()).toEqual([]);
       const again = await change("revoke", JSON.stringify({ user: PERSON }));
       expect(again.status).toBe(404);
       expect(JSON.parse(again.text)).toEqual({ error: "they aren't on the list, paired or invited" });
+    });
+
+    it("says whether someone with a machine was told: their DM went, or it didn't", async () => {
+      db.allow(PERSON);
+      db.redeemInvite(db.createInvite(PERSON, "admin").token, "key-person");
+      expect(JSON.parse((await change("revoke", JSON.stringify({ user: PERSON }))).text)).toEqual({ ok: true, told: true });
+      db.allow(PERSON);
+      db.redeemInvite(db.createInvite(PERSON, "admin").token, "key-person");
+      fake.dmWorks = false;
+      expect(JSON.parse((await change("revoke", JSON.stringify({ user: PERSON }))).text)).toEqual({ ok: true, told: false });
+    });
+  });
+
+  describe("unpair and cancel invites", () => {
+    it("unpair keeps the person on the list, says whether they were told, and 404s with nothing paired", async () => {
+      db.allow(PERSON);
+      db.redeemInvite(db.createInvite(PERSON, "admin").token, "key-person");
+      const r = await change("unpair", JSON.stringify({ user: PERSON }));
+      expect(r.status).toBe(200);
+      expect(JSON.parse(r.text)).toEqual({ ok: true, told: true });
+      expect(db.isAllowed(PERSON)).toBe(true);
+      expect(db.hasKey(PERSON)).toBe(false);
+      const again = await change("unpair", JSON.stringify({ user: PERSON }));
+      expect(again.status).toBe(404);
+      expect(JSON.parse(again.text)).toEqual({ error: "they have no machine paired" });
+      expect((await change("unpair", JSON.stringify({ user: "nobody" }))).status).toBe(400);
+    });
+
+    it("cancel_invites cancels open invites only, and 404s with none open", async () => {
+      db.allow(PERSON);
+      db.createInvite(PERSON, "admin");
+      db.createInvite(PERSON, "admin");
+      const r = await change("cancel_invites", JSON.stringify({ user: PERSON }));
+      expect(JSON.parse(r.text)).toEqual({ ok: true, cancelled: 2 });
+      expect(db.isAllowed(PERSON)).toBe(true);
+      expect(db.pendingInvites()).toEqual([]);
+      expect(db.auditLog(1)[0]).toMatchObject({ action: "invite_cancelled", target: PERSON, actor: ADMIN_ACTOR, detail: "2 open" });
+      const again = await change("cancel_invites", JSON.stringify({ user: PERSON }));
+      expect(again.status).toBe(404);
+      expect(JSON.parse(again.text)).toEqual({ error: "they have no open invite" });
+    });
+  });
+
+  describe("timed pauses", () => {
+    it("minutes sets when it ends; left out, it holds until resumed", async () => {
+      const r = await change("pause", JSON.stringify({ scope: CHANNEL, minutes: 60 }));
+      expect(JSON.parse(r.text)).toEqual({ ok: true, replaced: false, until: now + 3600_000 });
+      expect(db.pauses()[0]).toMatchObject({ scope: CHANNEL, until: now + 3600_000 });
+      const s = JSON.parse((await send("GET", "/api/state", { cookie })).text);
+      expect(s.pauses[0].until).toBe(now + 3600_000);
+      expect(JSON.parse((await change("pause", JSON.stringify({ scope: CHANNEL, minutes: null }))).text)).toEqual({ ok: true, replaced: true, until: null });
+      expect(db.pauses()[0]!.until).toBeNull();
+    });
+
+    it.each([[0], [-5], [1.5], ["60"], [7 * 24 * 60 + 1], [true]])("minutes=%j is refused, and nothing is paused", async (minutes) => {
+      const r = await change("pause", JSON.stringify({ scope: "all", minutes }));
+      expect(r.status).toBe(400);
+      expect(JSON.parse(r.text).error).toMatch(/^a pause lasts 1 to 10080 minutes/);
+      expect(db.pauses()).toEqual([]);
+    });
+  });
+
+  describe("sessions", () => {
+    it("counts the sessions signed in, and signs out every other one, keeping this one", async () => {
+      const other = String((await signIn(PASSWORD)).headers["set-cookie"]).split(";")[0]!;
+      const third = String((await signIn(PASSWORD, viaProxy("100.64.0.1"))).headers["set-cookie"]).split(";")[0]!;
+      const state = async () => JSON.parse((await send("GET", "/api/state", { cookie })).text);
+      expect((await state()).sessions).toBe(3);
+      const r = await change("logout_others", "{}");
+      expect(JSON.parse(r.text)).toEqual({ ok: true, signedOut: 2 });
+      expect((await send("GET", "/api/state", { cookie: other })).status).toBe(401);
+      expect((await send("GET", "/api/state", { cookie: third, host: PROXY })).status).toBe(401);
+      expect((await state()).sessions).toBe(1);
+      // Audited with the count only: no hosts, no addresses.
+      expect(db.auditLog(1)[0]).toEqual({ at: now, action: "logout_others", target: "admin page", actor: ADMIN_ACTOR, detail: "2 signed out" });
+    });
+
+    it("an expired session isn't counted", async () => {
+      now += SESSION_MS / 2;
+      const later = String((await signIn(PASSWORD)).headers["set-cookie"]).split(";")[0]!;
+      now += SESSION_MS / 2 + 1;
+      // The first one (from beforeEach) has expired; the later one is all that's left.
+      expect(JSON.parse((await send("GET", "/api/state", { cookie: later })).text).sessions).toBe(1);
+    });
+  });
+
+  describe("state for the page", () => {
+    const read = async () => JSON.parse((await send("GET", "/api/state", { cookie })).text);
+
+    it("names DM channels by whose DM it is, and event users from names already known, without asking Slack", async () => {
+      db.recordEvent({ kind: "request", user: PERSON, channel: "D0PERSON1", requestId: "q-1", detail: "delivered" });
+      db.recordSecurityLine("security refused_sender user=U0STRANGE1");
+      db.recordSecurityLine("security refused_sender user=U0UNKNOWN1");
+      fake.dms = { D0PERSON1: PERSON };
+      fake.cached = { U0STRANGE1: "Stranger" };
+      const s = await read();
+      expect(s.dmUsers).toEqual({ D0PERSON1: PERSON });
+      expect(s.names.U0STRANGE1).toBe("Stranger");
+      expect(s.names.U0UNKNOWN1).toBe("U0UNKNOWN1");
+    });
+
+    it("passes on the oldest unacknowledged request, the setting warnings and the restart command", async () => {
+      db.allow(PERSON);
+      fake.view.connected = [{ owner: PERSON, unacked: 2, oldestUnackedAt: now - 7 * 60_000 }];
+      let s = await read();
+      expect(s.people.find((p: { user: string }) => p.user === PERSON)).toMatchObject({ unacked: 2, oldestUnackedAt: now - 7 * 60_000, addedAt: now });
+      expect(s.settingsWarnings).toEqual([]);
+      expect(s.restartCommand).toBeNull();
+      await new Promise((r) => server.close(r));
+      server = adminServer({
+        ...opts,
+        settingsWarnings: ["RELAY_ADMIN_HOSTS lists relay.example"],
+        restartCommand: "systemctl --user restart example-relay.service",
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      port = (server.address() as AddressInfo).port;
+      cookie = String((await signIn(PASSWORD)).headers["set-cookie"]).split(";")[0]!;
+      s = await read();
+      expect(s.settingsWarnings).toEqual(["RELAY_ADMIN_HOSTS lists relay.example"]);
+      expect(s.restartCommand).toBe("systemctl --user restart example-relay.service");
+    });
+
+    it("an accepted event keeps its run ID through the masking", async () => {
+      db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "q-1", detail: "accepted run=mabc123-1f2e3d" });
+      expect((await read()).events[0]).toMatchObject({ requestId: "q-1", detail: "accepted run=mabc123-1f2e3d" });
     });
   });
 

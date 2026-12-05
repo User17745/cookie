@@ -442,7 +442,19 @@ describe("admin.js reads only what /api/state has", () => {
     expect(s.relay).toHaveProperty("adminId", ADMIN);
     expect(["ok", "extra", "unknown"]).toContain(s.relay.slackConnectionsStatus);
     for (const k of ["checks", "version", "protocol", "startedAt", "delivering", "pairingWaiting"]) expect(s.relay).toHaveProperty(k);
-    expect(Object.keys(s.limits).sort()).toEqual(["lockMs", "maxLockMs", "ownerWindowMs", "queueTtlMs", "refreshHintMs"]);
+    expect(Object.keys(s.limits).sort()).toEqual([
+      "failedRecentMs",
+      "lockMs",
+      "maxLockMs",
+      "maxPauseMs",
+      "ownerWindowMs",
+      "pingMs",
+      "queueTtlMs",
+      "quotaWarnShare",
+      "refreshHintMs",
+      "refusalWindowMs",
+      "stuckUnackedMs",
+    ]);
     const person = s.people.find((p) => p.user === PERSON)!;
     for (const k of [
       "paired",
@@ -453,6 +465,9 @@ describe("admin.js reads only what /api/state has", () => {
       "protocol",
       "closeReason",
       "unacked",
+      "oldestUnackedAt",
+      "addedAt",
+      "pairedAt",
       "live",
       "staleRuns",
       "held",

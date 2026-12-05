@@ -5,17 +5,18 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import bolt from "@slack/bolt";
-import { INVITE_TTL_MS, RelayDb, ago, rosterLine } from "./db.ts";
+import { EVENT_KINDS, type EventKind, INVITE_TTL_MS, RelayDb, ago, rosterLine } from "./db.ts";
 import { relayLines } from "../copy/lines.ts";
 import { DEFAULT_SCRIPT_BASE, FOLLOW_UP_ACTIONS, PING_MS, Relay, SECRET_ACTION, SECRET_VIEW } from "./relay.ts";
 import { WIDGET_ACTION_ID, WIDGET_VIEW } from "../slack/widgets.ts";
 import { logRateLimits } from "../slack/transport.ts";
-import { expandHome, loadSettings } from "../config.ts";
-import { DEFAULT_EMOJI, brand, docUrl, relayHome } from "../brand.ts";
-import { adminPasswordProblem, adminPortFrom, adminServer, homePath, isLoopbackUrl, normalizeSlackId, parseAdminHosts, relayCli } from "./admin.ts";
+import { loadSettings } from "../config.ts";
+import { brand, relayHome } from "../brand.ts";
+import { adminPasswordProblem, adminServer, isLoopbackUrl, normalizeSlackId, parseDuration, relayCli } from "./admin.ts";
 import { splitCalls } from "./quota.ts";
-import { BackupStatus, backupFromPage, backupNow, backupSettings, listBackups, scheduleBackups } from "./backup.ts";
-import { SlackConnections } from "./connections.ts";
+import { BackupStatus, backupFromPage, backupNow, listBackups, scheduleBackups } from "./backup.ts";
+import { SlackConnections, socketEvents } from "./connections.ts";
+import { relaySettings, restartCommand } from "./settings.ts";
 import { VERSION, gitCommit } from "../version.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -28,9 +29,13 @@ const CLI = relayCli({ envFile: process.env.RELAY_ENV_FILE, mainPath: fileURLToP
 
 const env = process.env;
 const USER = /^[UW][A-Z0-9]{6,}$/;
+/** Where the settings live, for settings.ts. */
+const places = { envFile, home: os.homedir(), relayHome: relayHome() };
+/** The settings as every command uses them (see settings.ts); bad values have fallen back to defaults. */
+const settings = relaySettings(env, places);
 // Kept out of the worker's home (brand.ts) so uninstalling a worker on the same machine keeps every pairing.
-const dbPath = path.resolve(expandHome(env.RELAY_DB?.trim() || path.join(relayHome(), "relay.db")));
-const backups = backupSettings(env, relayHome());
+const dbPath = settings.values.dbPath;
+const backups = settings.values.backups;
 
 function need(key: string): string {
   const v = env[key]?.trim();
@@ -69,12 +74,7 @@ function inviteSettings(): { scriptBase: string; relayUrl: string; skills?: stri
     console.error(`RELAY_SKILLS must be a GitHub repo as owner/name (got "${skills}")`);
     process.exit(1);
   }
-  return { scriptBase: env.RELAY_SCRIPT_BASE?.trim() || DEFAULT_SCRIPT_BASE, relayUrl, skills };
-}
-
-/** RELAY_ALLOW_EXTERNAL=on: take requests in channels shared with other organisations (off by default). */
-function allowExternal(): boolean {
-  return /^(on|true|1|yes)$/i.test(env.RELAY_ALLOW_EXTERNAL?.trim() ?? "");
+  return { scriptBase: settings.values.scriptBase || DEFAULT_SCRIPT_BASE, relayUrl, skills };
 }
 
 async function start(): Promise<void> {
@@ -94,7 +94,11 @@ async function start(): Promise<void> {
     logRateLimits(clients[scope], (m) => log(m), Date.now, { scope, onLimit: (method, sec) => relay?.rateLimited(scope, method, sec) });
   const auth = await app.client.auth.test();
   // Messages tell people to tag the bot by its real Slack handle (BOT_HANDLE overrides).
+  const slackHandle = !env.BOT_HANDLE?.trim() && auth.user ? auth.user : undefined;
   if (auth.user && !env.BOT_HANDLE) env.BOT_HANDLE = auth.user;
+  // A setting that was set wrong has fallen back to its default: say so once, at start.
+  for (const row of settings.rows) if (row.problem) log(`setting ${row.key}: ${row.problem}`);
+  for (const warning of settings.warnings) log(`warning: ${warning}`);
   const db = new RelayDb(dbPath, Date.now, (line) => log(line));
   /** Logs a line, and keeps it in relay.db's events when it's a security line (see recordSecurityLine). */
   const logAndKeep = (line: string) => {
@@ -110,8 +114,25 @@ async function start(): Promise<void> {
   // Bolt update moves it, /ready falls back to "connected once app.start() returned".
   let slackUp = false;
   const socket = (app as unknown as { receiver?: { client?: { on?: (e: string, f: (data?: unknown) => void) => void } } }).receiver?.client;
-  socket?.on?.("connected", () => (slackUp = true));
-  for (const e of ["disconnected", "reconnecting"]) socket?.on?.(e, () => (slackUp = false));
+  // Drops and returns are kept in relay.db's events too, so "a restart or a Slack drop?" has an answer later.
+  const socketChanged = socketEvents({
+    record: (detail) => {
+      try {
+        db.recordEvent({ kind: "relay", detail });
+      } catch (err) {
+        log("couldn't record a Slack connection change in relay.db", err);
+      }
+    },
+  });
+  socket?.on?.("connected", () => {
+    slackUp = true;
+    socketChanged(true);
+  });
+  for (const e of ["disconnected", "reconnecting"])
+    socket?.on?.(e, () => {
+      slackUp = false;
+      socketChanged(false);
+    });
   // A second relay on the same Slack app: Slack's hello frame says how many connections the app
   // has. Listening before app.start(), so the first hello (the one that matters after a move) is seen.
   const connections = new SlackConnections({
@@ -130,14 +151,14 @@ async function start(): Promise<void> {
     botUserId: auth.user_id ?? "",
     botId: auth.bot_id ?? undefined,
     teamId: auth.team_id ?? undefined,
-    allowExternal: allowExternal(),
+    allowExternal: settings.values.allowExternal,
     adminId,
-    quietMs: Number(env.BURST_QUIET_MS) || 15_000,
-    guideUrl: env.RELAY_GUIDE_URL?.trim() || docUrl("docs/INSTALL.md"),
+    quietMs: settings.values.quietMs,
+    guideUrl: settings.values.guideUrl,
     invite,
-    displayName: env.BOT_DISPLAY_NAME?.trim() || brand.name,
-    iconUrl: env.BOT_ICON_URL?.trim() || undefined,
-    signatureEmoji: env.BOT_EMOJI?.trim().replace(/^:|:$/g, "") || DEFAULT_EMOJI,
+    displayName: settings.values.displayName,
+    iconUrl: settings.values.iconUrl,
+    signatureEmoji: settings.values.signatureEmoji,
     slack: {
       call: splitCalls(clients),
       upload: async ({ thread_ts, ...rest }) => {
@@ -217,7 +238,7 @@ async function start(): Promise<void> {
     if (e.tab === "home" && e.user) await relay.onHomeOpened(e.user).catch(() => {});
   });
 
-  const port = Number(env.RELAY_PORT) || 8787;
+  const port = settings.values.port;
   const server = createServer();
   relay.attach(server);
   await new Promise<void>((resolve) => {
@@ -234,6 +255,11 @@ async function start(): Promise<void> {
   });
   await app.start();
   if (!socket?.on) slackUp = true;
+  try {
+    db.recordEvent({ kind: "relay", detail: `started version=${VERSION}${commit ? ` commit=${commit}` : ""}` });
+  } catch (err) {
+    log("couldn't record the start in relay.db", err);
+  }
   log(`v${VERSION}${commit ? ` (${commit})` : ""} up as <@${auth.user_id}> · listening on 127.0.0.1:${port} · db ${dbPath} · admin ${adminId}`);
   // A copy of relay.db once a day (RELAY_BACKUP=off turns it off; the backup command still works).
   const backupStatus = new BackupStatus({ enabled: backups.daily, dir: backups.dir });
@@ -242,13 +268,12 @@ async function start(): Promise<void> {
 
   // The admin page, on its own port on this machine only (never behind the tunnel). A bad setting
   // turns the page off with a log line saying why; the relay itself carries on.
-  const portSetting = adminPortFrom(env.RELAY_ADMIN_PORT);
-  if ("problem" in portSetting) log(portSetting.problem);
-  const adminPort = "port" in portSetting ? portSetting.port : 0;
+  // A bad RELAY_ADMIN_PORT was logged above (its row's problem); the page is off then.
+  const adminPort = settings.values.adminPort ?? 0;
   const password = env.RELAY_ADMIN_PASSWORD ?? "";
   const passwordProblem = adminPasswordProblem(password, envFile);
   if (adminPort > 0 && passwordProblem) log(passwordProblem);
-  const adminHosts = parseAdminHosts(env.RELAY_ADMIN_HOSTS);
+  const adminHosts = settings.values.adminHosts;
   const admin =
     adminPort > 0 && !passwordProblem
       ? adminServer({
@@ -262,7 +287,10 @@ async function start(): Promise<void> {
           recentLog: () => recentLog,
           backup: () => backupStatus.view(),
           runBackup: () => backupFromPage({ db, dir: backups.dir, keep: backups.keep, status: backupStatus, log }),
-          settings: settings(port, adminPort, adminId),
+          // Read again now that Slack has said the bot's handle.
+          settings: relaySettings(env, { ...places, slackHandle }).rows,
+          settingsWarnings: settings.warnings,
+          restartCommand: restartCommand({ installed: Boolean(process.env.RELAY_ENV_FILE), platform: process.platform }),
           invitesLocalOnly: isLoopbackUrl(invite.relayUrl),
         })
       : null;
@@ -293,34 +321,6 @@ async function start(): Promise<void> {
   };
   process.on("SIGINT", () => void stop("SIGINT"));
   process.on("SIGTERM", () => void stop("SIGTERM"));
-}
-
-/** The settings the admin page shows. Tokens show only whether they're set; paths in the home folder start with ~. */
-function settings(port: number, adminPort: number, adminId: string): Array<{ key: string; value: string }> {
-  const set = (k: string) => (env[k]?.trim() ? "set" : "missing");
-  const opt = (k: string, fallback: string) => env[k]?.trim() || `${fallback} (default)`;
-  return [
-    { key: "SLACK_BOT_TOKEN", value: set("SLACK_BOT_TOKEN") },
-    { key: "SLACK_APP_TOKEN", value: set("SLACK_APP_TOKEN") },
-    { key: "RELAY_ADMIN_SLACK_ID", value: adminId },
-    { key: "RELAY_ADMIN_PASSWORD", value: set("RELAY_ADMIN_PASSWORD") },
-    { key: "RELAY_ADMIN_HOSTS", value: env.RELAY_ADMIN_HOSTS?.trim() || "none" },
-    { key: "RELAY_PUBLIC_URL", value: env.RELAY_PUBLIC_URL?.trim() || "missing" },
-    { key: "RELAY_PORT", value: String(port) },
-    { key: "RELAY_ADMIN_PORT", value: String(adminPort) },
-    { key: "RELAY_DB", value: homePath(dbPath, os.homedir()) },
-    { key: "RELAY_GUIDE_URL", value: opt("RELAY_GUIDE_URL", "the install guide on GitHub") },
-    { key: "BOT_HANDLE", value: env.BOT_HANDLE?.trim() || "" },
-    { key: "BOT_DISPLAY_NAME", value: opt("BOT_DISPLAY_NAME", brand.name) },
-    { key: "BOT_ICON_URL", value: opt("BOT_ICON_URL", "none") },
-    { key: "BOT_EMOJI", value: opt("BOT_EMOJI", DEFAULT_EMOJI) },
-    { key: "BURST_QUIET_MS", value: opt("BURST_QUIET_MS", "15000") },
-    { key: "RELAY_ALLOW_EXTERNAL", value: allowExternal() ? "on" : "off (default)" },
-    { key: "RELAY_BACKUP", value: backups.daily ? "daily" : "off" },
-    { key: "RELAY_BACKUP_DIR", value: homePath(backups.dir, os.homedir()) },
-    { key: "RELAY_BACKUP_KEEP", value: String(backups.keep) },
-    { key: "Follow-up ask, private-value form, buttons", value: "on (set in relay.ts)" },
-  ];
 }
 
 /**
@@ -357,9 +357,15 @@ const COMMANDS: Record<string, { args: string; about: string }> = {
   allow: { args: "<U…>", about: "let someone pair a worker with a code" },
   invite: { args: "<U…>", about: "allow someone and print an invite to DM them (pairs with no code)" },
   revoke: { args: "<U…> [--yes]", about: "remove someone and their paired machine" },
+  unpair: { args: "<U…> [--yes]", about: "unpair someone's machine, keeping them on the list (a new invite pairs them again)" },
+  uninvite: { args: "<U…>", about: "cancel someone's open invites, keeping them on the list" },
   list: { args: "[--json]", about: "who's allowed, paired and online, and what's paused" },
   audit: { args: "[n] [--json]", about: "the latest n admin changes (default 50, at most 1000)" },
-  pause: { args: "<C…|all> [reason] [--yes]", about: "hold back new requests in a channel, or everywhere" },
+  events: {
+    args: "[n] [--kind request|security|rate_limit|relay] [--request <id>] [--json]",
+    about: "the latest n events (default 50, at most 1000): request outcomes, security lines, Slack 429s, relay starts",
+  },
+  pause: { args: "<C…|all> [reason] [--for 30m|1h|2d] [--yes]", about: "hold back new requests in a channel, or everywhere (--for: until then)" },
   resume: { args: "<C…|all>", about: "let new requests through again" },
   backup: { args: "", about: "copy relay.db into the backup folder now" },
   help: { args: "", about: "this list" },
@@ -369,13 +375,20 @@ const ADMIN_FLAGS: Record<string, string[]> = {
   allow: [],
   invite: [],
   revoke: ["--yes"],
+  unpair: ["--yes"],
+  uninvite: [],
   list: ["--json"],
   audit: ["--json"],
-  pause: ["--yes"],
+  events: ["--json", "--kind", "--request"],
+  pause: ["--yes", "--for"],
   resume: [],
 };
+/** Flags that take a value (`--for 1h` or `--for=1h`). */
+const VALUE_FLAGS = new Set(["--for", "--kind", "--request"]);
 /** The ones that change it. */
-const WRITES = new Set(["allow", "invite", "revoke", "pause", "resume"]);
+const WRITES = new Set(["allow", "invite", "revoke", "unpair", "uninvite", "pause", "resume"]);
+/** A request ID as `events --request` takes it. */
+const REQUEST_ID = /^[\w.:-]{1,100}$/;
 const CHANNEL = /^[CGD][A-Z0-9]{6,}$/;
 const MAX_AUDIT_ROWS = 1000;
 
@@ -385,7 +398,7 @@ function help(): void {
   console.log(`Usage: ${CLI} <command>\n`);
   for (const [name, c] of Object.entries(COMMANDS)) console.log(`  ${`${name} ${c.args}`.padEnd(width)}  ${c.about}`);
   console.log(`\nMember IDs (U…) and channel IDs (C…) can be pasted as mentions or Slack links.`);
-  console.log(`revoke, and pause all, ask first in a terminal; --yes skips that. Without a terminal (a script) they go ahead.`);
+  console.log(`revoke, unpair and pause all ask first in a terminal; --yes skips that. Without a terminal (a script) they go ahead.`);
   console.log(`Database: ${dbPath} (RELAY_DB)`);
 }
 
@@ -447,12 +460,28 @@ async function confirm(question: string): Promise<boolean> {
  * stderr) and recorded in the audit log as "admin".
  */
 async function admin(cmd: string, args: string[]): Promise<void> {
-  const flags = args.filter((a) => a.startsWith("--"));
-  const words = args.filter((a) => !a.startsWith("--"));
+  const usage = `Usage: ${CLI} ${cmd} ${COMMANDS[cmd]!.args}`.trimEnd();
+  // Flags first, with their values (`--for 1h`, `--for=1h`), so a value never reads as a word.
+  const flags: string[] = [];
+  const values: Record<string, string> = {};
+  const words: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (!a.startsWith("--")) {
+      words.push(a);
+      continue;
+    }
+    const eq = a.indexOf("=");
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    flags.push(name);
+    if (!VALUE_FLAGS.has(name)) continue;
+    const value = eq > 0 ? a.slice(eq + 1) : args[++i];
+    if (value === undefined || value === "" || value.startsWith("--")) return fail(`${usage}\n${name} needs a value.`);
+    values[name] = value;
+  }
   const allowed = ADMIN_FLAGS[cmd]!;
   const badFlag = flags.find((f) => !allowed.includes(f));
   if (badFlag) return fail(`${CLI} ${cmd} doesn't take ${badFlag}${allowed.length ? ` (it takes ${allowed.join(", ")})` : ""}.`);
-  const usage = `Usage: ${CLI} ${cmd} ${COMMANDS[cmd]!.args}`.trimEnd();
   const asJson = flags.includes("--json");
   const yes = flags.includes("--yes");
 
@@ -460,7 +489,9 @@ async function admin(cmd: string, args: string[]): Promise<void> {
   let user = "";
   let scope = "";
   let count = 50;
-  if (cmd === "allow" || cmd === "invite" || cmd === "revoke") {
+  let pauseMs: number | undefined;
+  let kind: EventKind | undefined;
+  if (cmd === "allow" || cmd === "invite" || cmd === "revoke" || cmd === "unpair" || cmd === "uninvite") {
     if (words.length !== 1) return fail(`${usage}\n${words.length ? "One member ID at a time." : "Which member? e.g. U0123ABCD"}`);
     user = normalizeSlackId(words[0]!);
     if (!USER.test(user)) return fail(`${usage}\n"${words[0]}" isn't a Slack member ID (they look like U0123ABCD).`);
@@ -469,14 +500,23 @@ async function admin(cmd: string, args: string[]): Promise<void> {
     const given = normalizeSlackId(words[0]!);
     if (given !== "all" && !CHANNEL.test(given)) return fail(`${usage}\n"${words[0]}" isn't a channel ID (they look like C0123ABCD) or "all".`);
     scope = given === "all" ? "*" : given;
+    if (values["--for"] !== undefined) {
+      pauseMs = parseDuration(values["--for"]);
+      if (pauseMs === undefined) return fail(`${usage}\n--for takes a length like 30m, 1h or 2d (1 minute to 7 days); "${values["--for"]}" isn't one.`);
+    }
   } else if (cmd === "list") {
     if (words.length) return fail(`${usage}\nlist takes no arguments.`);
-  } else if (cmd === "audit") {
-    if (words.length > 1) return fail(`${usage}\naudit takes one number at most.`);
+  } else if (cmd === "audit" || cmd === "events") {
+    if (words.length > 1) return fail(`${usage}\n${cmd} takes one number at most.`);
     if (words.length) {
       count = Number(words[0]);
       if (!/^\d+$/.test(words[0]!) || count < 1 || count > MAX_AUDIT_ROWS) return fail(`${usage}\nn is a whole number from 1 to ${MAX_AUDIT_ROWS}.`);
     }
+    if (values["--kind"] !== undefined) {
+      if (!EVENT_KINDS.includes(values["--kind"] as EventKind)) return fail(`${usage}\n--kind is one of ${EVENT_KINDS.join(", ")}.`);
+      kind = values["--kind"] as EventKind;
+    }
+    if (values["--request"] !== undefined && !REQUEST_ID.test(values["--request"])) return fail(`${usage}\n"${values["--request"]}" isn't a request ID.`);
   }
   if (cmd === "revoke" && user === normalizeSlackId(env.RELAY_ADMIN_SLACK_ID ?? "")) {
     return fail(`${user} is the relay's admin (RELAY_ADMIN_SLACK_ID); change that setting instead.`);
@@ -485,7 +525,14 @@ async function admin(cmd: string, args: string[]): Promise<void> {
   // Checked before anything is written: a bad RELAY_PUBLIC_URL stops here.
   const invite = cmd === "invite" ? inviteSettings() : undefined;
   if (process.stdin.isTTY && !yes) {
-    const question = cmd === "revoke" ? `Revoke ${user} and unpair their machine?` : cmd === "pause" && scope === "*" ? "Pause new requests everywhere?" : "";
+    const question =
+      cmd === "revoke"
+        ? `Revoke ${user} and unpair their machine?`
+        : cmd === "unpair"
+          ? `Unpair ${user}'s machine? They stay on the list.`
+          : cmd === "pause" && scope === "*"
+            ? "Pause new requests everywhere?"
+            : "";
     if (question && !(await confirm(question))) return fail("Nothing changed.");
   }
   if (WRITES.has(cmd)) console.error(`Using ${dbPath}`);
@@ -494,12 +541,27 @@ async function admin(cmd: string, args: string[]): Promise<void> {
   try {
     if (cmd === "list") return list(db, asJson);
     if (cmd === "audit") return audit(db, count, asJson);
+    if (cmd === "events") return events(db, count, { kind, requestId: values["--request"] }, asJson);
     if (cmd === "pause") {
       const where = scope === "*" ? "everywhere" : `in ${scope}`;
-      const replaced = db.pause(scope, words.slice(1).join(" ").trim() || undefined, "admin");
+      const until = pauseMs === undefined ? undefined : Date.now() + pauseMs;
+      const replaced = db.pause(scope, words.slice(1).join(" ").trim() || undefined, "admin", until);
       console.log(
-        `New requests ${where} are held back now${replaced ? " (it was paused already; the reason is updated)" : ""}. Runs already going carry on. Undo: ${CLI} resume ${scope === "*" ? "all" : scope}`,
+        `New requests ${where} are held back now${until ? `, until ${utc(until)}` : ""}${replaced ? " (it was paused already; the reason and end are updated)" : ""}. Runs already going carry on. Undo: ${CLI} resume ${scope === "*" ? "all" : scope}`,
       );
+      return;
+    }
+    if (cmd === "unpair") {
+      if (!db.unpair(user)) return fail(`${user} has no machine paired.`);
+      db.audit("unpair", user, "admin");
+      console.log(`${user}'s machine is unpaired; they're still on the list. A running relay disconnects their worker within ${PING_MS / 1000} seconds.`);
+      console.log(`To pair them again, send a new invite: ${CLI} invite ${user}`);
+      return;
+    }
+    if (cmd === "uninvite") {
+      const cancelled = db.cancelInvites(user, "admin");
+      if (!cancelled) return fail(`${user} has no open invite.`);
+      console.log(`Cancelled ${cancelled} open invite${cancelled === 1 ? "" : "s"} for ${user}; they're still on the list.`);
       return;
     }
     if (cmd === "resume") return resume(db, scope);
@@ -540,16 +602,21 @@ function list(db: RelayDb, asJson: boolean): void {
   if (asJson) {
     const people = rows.map((r) => ({
       ...r,
+      addedAt: iso(r.addedAt),
+      pairedAt: iso(r.pairedAt),
       since: iso(r.since),
       lastSeen: iso(r.lastSeen),
       stale: r.online && r.lastSeen !== null && now - r.lastSeen > staleAfter,
     }));
-    console.log(JSON.stringify({ people, pauses: pauses.map((p) => ({ ...p, at: iso(p.at) })) }, null, 2));
+    console.log(JSON.stringify({ people, pauses: pauses.map((p) => ({ ...p, at: iso(p.at), until: iso(p.until) })) }, null, 2));
     return;
   }
   if (!rows.length) console.log("Nobody is allowed yet.");
   for (const r of rows) console.log(rosterLine(r, now, staleAfter));
-  for (const p of pauses) console.log(`paused: ${p.scope === "*" ? "everywhere" : p.scope}${p.reason ? ` (${p.reason})` : ""} since ${ago(p.at, now)}`);
+  for (const p of pauses)
+    console.log(
+      `paused: ${p.scope === "*" ? "everywhere" : p.scope}${p.reason ? ` (${p.reason})` : ""} since ${ago(p.at, now)}${p.until ? `, until ${utc(p.until)}` : ""}`,
+    );
 }
 
 /** `pnpm relay audit [n]`: the latest admin changes, newest first, times in UTC. */
@@ -566,6 +633,26 @@ function audit(db: RelayDb, count: number, asJson: boolean): void {
   if (!rows.length) console.log("No admin changes recorded yet.");
   const width = Math.max(0, ...rows.map((r) => r.action.length));
   for (const r of rows) console.log(`${utc(r.at)}  ${r.action.padEnd(width)}  ${r.target}  by ${r.actor}${r.detail ? `  (${r.detail})` : ""}`);
+}
+
+/**
+ * `pnpm relay events [n]`: the latest events (filtered by kind and request first), newest first,
+ * times in UTC. IDs, outcomes and codes only: the events table keeps no message text or addresses.
+ */
+function events(db: RelayDb, count: number, filter: { kind?: EventKind; requestId?: string }, asJson: boolean): void {
+  const rows = db.eventsWhere(filter, count);
+  if (asJson)
+    return void console.log(
+      JSON.stringify(
+        rows.map((r) => ({ ...r, at: iso(r.at) })),
+        null,
+        2,
+      ),
+    );
+  if (!rows.length) console.log(filter.kind || filter.requestId ? "No events match." : "No events recorded yet.");
+  const width = Math.max(0, ...rows.map((r) => r.kind.length));
+  for (const r of rows)
+    console.log([utc(r.at), r.kind.padEnd(width), r.user, r.channel, r.requestId ? `request ${r.requestId}` : null, r.detail].filter(Boolean).join("  "));
 }
 
 /** `pnpm relay resume`: says too when a pause on everything (or on channels) still holds requests back. */
@@ -592,7 +679,7 @@ async function status(args: string[]): Promise<void> {
   const bad = args.find((a) => a !== "--json");
   if (bad) return fail(`${CLI} status takes only --json, not ${bad}.`);
   const asJson = args.includes("--json");
-  const port = Number(env.RELAY_PORT) || 8787;
+  const port = settings.values.port;
   const where = `127.0.0.1:${port}`;
   /** Down: the message on stderr, or the JSON on stdout; exit 1 either way. */
   const down = (error: string) => {

@@ -106,9 +106,11 @@ pnpm relay status             # is the relay on this machine up and ready?
 pnpm relay invite U0123ABCD   # allow a teammate and print an invite to DM them (the admin page's Allow sends it)
 pnpm relay allow U0123ABCD    # let a teammate pair with a code (their Slack member ID)
 pnpm relay revoke U0123ABCD   # remove them and their paired machine
+pnpm relay unpair U0123ABCD   # unpair their machine, keeping them on the list (uninvite: cancel open invites)
 pnpm relay list               # who's allowed, paired and online, and what's paused (--json)
 pnpm relay audit 20           # the latest admin changes (--json)
-pnpm relay pause C0123ABCD    # hold back new Slack requests in a channel ("all" for everywhere)
+pnpm relay events 20          # the latest request outcomes, security lines, 429s, relay starts (--kind, --request, --json)
+pnpm relay pause C0123ABCD    # hold back new Slack requests in a channel ("all" for everywhere; --for 1h to end by itself)
 pnpm relay resume C0123ABCD
 pnpm relay backup             # copy relay.db into the backup folder now
 pnpm relay help
@@ -120,7 +122,7 @@ For a relay the installer set up, use the command form its summary prints instea
 While it runs, the admin page at `http://127.0.0.1:8788` (this machine only; set
 `RELAY_ADMIN_PASSWORD`, 12+ characters, in `.env` and restart to turn it on) shows who's set up,
 what each worker is doing, what's waiting, the settings and recent activity, with allow, revoke,
-pause, resume, drop and back up now. See [docs/RELAY.md](docs/RELAY.md#admin-page).
+unpair, cancel invites, pause, resume, drop, back up now and sign out other sessions. See [docs/RELAY.md](docs/RELAY.md#admin-page).
 
 The Slack app comes from [slack-manifest.yaml](slack-manifest.yaml). The tunnel setup is in
 [docs/HOSTING.md](docs/HOSTING.md#3-give-it-an-address-teammates-can-reach). Since v0.17.0 the manifest turns on the Home tab and the
@@ -180,7 +182,8 @@ Node 24+ runs the TypeScript directly, so there's no build step. CI ([.github/wo
 | `src/relay/relay.ts` | The relay: pairing, routing, the reconnect queue, notices, file proxy |
 | `src/relay/policy.ts` | The allow-list of Slack calls a worker may make |
 | `src/relay/db.ts` | Relay state: allowed people, key hashes, pairing codes, who posted what |
-| `src/relay/main.ts` | `pnpm relay start / status / allow / invite / revoke / list / audit / pause / resume / backup` |
+| `src/relay/main.ts` | `pnpm relay start / status / allow / invite / revoke / unpair / uninvite / list / audit / events / pause / resume / backup` |
+| `src/relay/settings.ts` | The relay's settings from `.env`: the values it runs with and the rows the admin page shows |
 | `src/index.ts` | Worker entry: runs through the relay; `--pair`, `--doctor`, `--cleanup` |
 | `src/worker/relay-client.ts` | The worker's relay connection (key, pairing, reconnects, calls, files) |
 | `src/worker/worker.ts` | What a worker does with a request: links, files, conversation, then the supervisor |

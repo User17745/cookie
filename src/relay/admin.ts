@@ -1,5 +1,6 @@
 // The relay's admin page: who's set up, what each worker is doing, what's waiting for a worker, the
-// settings and recent activity, with allow, revoke, pause, resume, drop and back up now. It has its
+// settings and recent activity, with allow, revoke, unpair, cancel invites, pause, resume, drop,
+// back up now and sign out other sessions. It has its
 // own port on 127.0.0.1 (RELAY_ADMIN_PORT, default 8788; 0 turns it off), so the tunnel never
 // reaches it. To open it from elsewhere, put an HTTPS proxy in front (`tailscale serve`, an SSH
 // tunnel) and list its host name in RELAY_ADMIN_HOSTS. See docs/RELAY.md, "Admin page".
@@ -7,7 +8,9 @@
 // Guards, since anything on this machine and any web page in the admin's browser can reach it:
 // - a password (RELAY_ADMIN_PASSWORD in the relay's .env; without one the page stays off). Signing
 //   in gives a random session cookie (HttpOnly, SameSite=Strict) kept in memory for 12 hours; a
-//   restart signs everyone out. After 5 wrong tries from one address, sign-in from there is locked
+//   restart signs everyone out. The cookie's name carries the page's port (relay_admin_<port>, and
+//   through the HTTPS proxy __Host-relay_admin_<port>), so two relays on one machine (a dev copy
+//   next to the live one) don't sign each other's sessions out. After 5 wrong tries from one address, sign-in from there is locked
 //   for a minute, doubling with each lock after that (up to 15 minutes). After 20 from everywhere
 //   together, except straight from this machine, sign-in is locked for everyone but this machine for
 //   a minute, doubling the same way. Tries straight from this machine (see isDirect) neither count
@@ -23,20 +26,22 @@
 // - the page only ever puts text in with textContent, and its CSP allows only its own script.
 //
 // This file also holds the small checks main.ts makes on the page's settings and on `pnpm relay`
-// arguments (parseAdminHosts, adminPortFrom, adminPasswordProblem, normalizeSlackId, homePath,
-// relayCli), so they can be tested without starting a relay.
+// arguments (parseAdminHosts, adminHostOverlap, adminPortFrom, adminPasswordProblem,
+// normalizeSlackId, homePath, relayCli, parseDuration), so they can be tested without starting a relay.
 import { readFileSync } from "node:fs";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { QUEUE_TTL_MS, type DropHistory, type InviteResult, type Readiness, type Relay } from "./relay.ts";
+import { PING_MS, QUEUE_TTL_MS, type DropHistory, type InviteResult, type Readiness, type Relay } from "./relay.ts";
 import type { BackupView } from "./backup.ts";
 import { maskAddresses, securityLine, stripAddressFields, type RelayDb } from "./db.ts";
 import { redactText } from "./redact.ts";
 import { docUrl } from "../brand.ts";
 import { OWNER_WINDOW_MS, type QuotaView } from "./quota.ts";
+import { REFUSAL_WINDOW_MS } from "./budget.ts";
+import type { SettingRow } from "./settings.ts";
 import { PROTOCOL } from "../shared/protocol.ts";
 
 export const ADMIN_HEADER = "x-relay-admin";
@@ -50,6 +55,7 @@ const MAX_BODY = 10_000;
 /** How much of a too-big body is read (and thrown away) so the 413 reaches the browser; past this the connection is closed. */
 const MAX_DRAIN = 1_000_000;
 const ACTIVE = new Set(["queued", "running", "needs_input"]);
+/** The session cookie's name, before the port (see cookieName). */
 const COOKIE = "relay_admin";
 export const SESSION_MS = 12 * 3600_000;
 /** Wrong passwords from one address before sign-in is locked there, and how long the first lock lasts. */
@@ -83,6 +89,14 @@ export const BACKUP_GAP_MS = 60_000;
 const RESTORE_DOCS = docUrl("docs/RELAY.md#backups");
 /** How often the page reads /api/state (admin.js's REFRESH_MS). */
 export const REFRESH_HINT_MS = 5000;
+/** A request sent to a worker and not acknowledged for this long needs a look (Needs attention). Generous: a worker acks only once it has saved a request, which can wait behind the one before it in the same thread. */
+export const STUCK_UNACKED_MS = 5 * 60_000;
+/** Failed runs this recent show in Needs attention. */
+export const FAILED_RECENT_MS = 3600_000;
+/** A Slack method's last minute at this share of its tier's limit or more is a warning. */
+export const QUOTA_WARN_SHARE = 0.8;
+/** The longest timed pause (the pause action's `minutes`, `pnpm relay pause --for`): a week. */
+export const MAX_PAUSE_MS = 7 * 24 * 3600_000;
 /** The admin page's default port; RELAY_ADMIN_PORT=0 turns it off. */
 export const DEFAULT_ADMIN_PORT = 8788;
 /** The shortest admin page password accepted (after trimming spaces). */
@@ -107,8 +121,12 @@ const PUBLIC = new Set(["/admin.css", "/login.js"]);
 export interface AdminOptions {
   relay: Relay;
   db: RelayDb;
-  /** The relay's settings as shown on the page. Secrets are shown only as "set" or "missing". */
-  settings: Array<{ key: string; value: string }>;
+  /** The relay's settings as shown on the page (settings.ts relaySettings). Secrets are shown only as "set" or "missing". */
+  settings: SettingRow[];
+  /** Setting problems that need the admin now (relaySettings' `warnings`). */
+  settingsWarnings?: string[];
+  /** How to restart the relay so a changed .env takes effect (settings.ts restartCommand). */
+  restartCommand?: string;
   /** True when RELAY_PUBLIC_URL is on this machine only, so invites work only for workers here (see isLoopbackUrl). */
   invitesLocalOnly?: boolean;
   startedAt: number;
@@ -155,6 +173,33 @@ export function parseAdminHosts(raw: string | undefined): string[] {
         .replace(/:443$/, ""),
     )
     .filter(Boolean);
+}
+
+/**
+ * The RELAY_ADMIN_HOSTS entries (as parseAdminHosts gives them) that are RELAY_PUBLIC_URL's own
+ * host and port: listing one puts the admin page wherever the public address reaches. Ports are
+ * compared too, with the scheme's default when one is left out (443 for an admin host, which is
+ * HTTPS), so a tailnet-only `serve` port next to a public `funnel` on the same name isn't flagged.
+ */
+export function adminHostOverlap(adminHosts: string[], publicUrl: string | undefined): string[] {
+  const m = /^(https?|wss?):\/\/([^/?#\s]+)/i.exec(publicUrl?.trim() ?? "");
+  if (!m) return [];
+  const secure = /^(https|wss)$/i.test(m[1]!);
+  const withPort = (host: string, fallback: number) => (/:\d+$/.test(host) && !host.endsWith("]") ? host : `${host}:${fallback}`);
+  const pub = withPort(m[2]!.toLowerCase().replace(/^[^@]*@/, ""), secure ? 443 : 80);
+  return adminHosts.filter((h) => withPort(h.toLowerCase(), 443) === pub);
+}
+
+/**
+ * A pause length as typed (`30m`, `1h`, `2d`, or a bare number of minutes) in milliseconds, or
+ * undefined when it isn't one or is outside 1 minute to MAX_PAUSE_MS.
+ */
+export function parseDuration(raw: string): number | undefined {
+  const m = /^(\d{1,5})\s*(m|min|mins|minutes?|h|hours?|d|days?)?$/i.exec(raw.trim());
+  if (!m) return undefined;
+  const unit = (m[2] ?? "m").toLowerCase()[0];
+  const ms = Number(m[1]) * (unit === "d" ? 24 * 3600_000 : unit === "h" ? 3600_000 : 60_000);
+  return ms >= 60_000 && ms <= MAX_PAUSE_MS ? ms : undefined;
 }
 
 /** RELAY_ADMIN_PORT as a port (unset: DEFAULT_ADMIN_PORT; 0: off), or what's wrong with it. */
@@ -255,6 +300,7 @@ interface Tries {
 
 /** Sessions, the wrong-password counts and the wrong hosts seen: per server, in memory. */
 interface Gate {
+  /** Session token → when it expires. */
   sessions: Map<string, number>;
   /** By the address a sign-in comes from (see sourceOf). */
   sources: Map<string, Tries>;
@@ -362,6 +408,8 @@ interface Ctx {
   direct: boolean;
   /** "; Secure" through the HTTPS proxy, so the cookie is never sent over plain http. */
   secure: string;
+  /** The session cookie's name here (see cookieName). */
+  cookie: string;
   /** A JSON request with the x-relay-admin header, from this page's own origin. */
   fromPage: boolean;
   session: string | null;
@@ -381,6 +429,7 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
   );
   const now = (o.now ?? Date.now)();
   const origin = req.headers.origin;
+  const cookie = cookieName((server.address() as AddressInfo).port, checked.viaProxy);
   const origins = [...checked.local.map((h) => `http://${h}`), ...(o.hosts ?? []).map((h) => `https://${h}`)];
   const c: Ctx = {
     o,
@@ -393,8 +442,9 @@ async function handle(o: AdminOptions, gate: Gate, server: Server, req: Incoming
     host: checked.host,
     direct: isDirect(req, !checked.viaProxy),
     secure: checked.viaProxy ? "; Secure" : "",
+    cookie,
     fromPage: req.headers[ADMIN_HEADER] === "1" && String(req.headers["content-type"]).startsWith("application/json") && (!origin || origins.includes(origin)),
-    session: sessionOf(req, gate, now),
+    session: sessionOf(req, gate, now, cookie),
   };
   if (req.method === "POST" && c.url.pathname === "/login") return login(c);
   if (req.method === "POST" && c.url.pathname === "/logout") return logout(c);
@@ -448,8 +498,25 @@ function samePassword(given: string, real: string): boolean {
   return timingSafeEqual(h(given), h(real));
 }
 
-function sessionOf(req: IncomingMessage, gate: Gate, now: number): string | null {
-  const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{20,100})`).exec(req.headers.cookie ?? "");
+/**
+ * The session cookie's name: relay_admin_<port>, with the port this server listens on (never the
+ * proxy's), so a second relay's page on the same machine (another port) keeps its own cookie in
+ * the same browser. Through the HTTPS proxy it has the __Host- prefix (the browser then insists on
+ * Secure, Path=/ and no Domain); plain http on this machine can't use that prefix.
+ */
+export function cookieName(port: number, viaProxy: boolean): string {
+  return `${viaProxy ? "__Host-" : ""}${COOKIE}_${port}`;
+}
+
+/** Sessions that haven't expired: how many there are (the page's "signed in elsewhere" count). */
+function liveSessions(gate: Gate, now: number): number {
+  let n = 0;
+  for (const until of gate.sessions.values()) if (until >= now) n++;
+  return n;
+}
+
+function sessionOf(req: IncomingMessage, gate: Gate, now: number, cookie: string): string | null {
+  const m = new RegExp(`(?:^|;\\s*)${cookie.replace(/[^\w-]/g, "")}=([A-Za-z0-9_-]{20,100})`).exec(req.headers.cookie ?? "");
   if (!m) return null;
   const until = gate.sessions.get(m[1]!);
   if (!until || until < now) {
@@ -504,7 +571,7 @@ async function login(c: Ctx): Promise<void> {
   const token = randomBytes(32).toString("base64url");
   gate.sessions.set(token, now + SESSION_MS);
   keep(c, securityLine("admin_login", where));
-  res.setHeader("Set-Cookie", `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${c.secure}`);
+  res.setHeader("Set-Cookie", `${c.cookie}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${c.secure}`);
   return json(res, 200, { ok: true });
 }
 
@@ -522,7 +589,7 @@ function keep(c: Ctx, line: string): void {
 function logout(c: Ctx): void {
   if (!c.fromPage) return early(c, 403, { error: "sign out from the admin page" });
   if (c.session) c.gate.sessions.delete(c.session);
-  c.res.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${c.secure}`);
+  c.res.setHeader("Set-Cookie", `${c.cookie}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${c.secure}`);
   return json(c.res, 200, { ok: true });
 }
 
@@ -548,7 +615,10 @@ async function api(c: Ctx): Promise<void> {
     return file ? sendAsset(res, file) : void res.writeHead(404).end("not found");
   }
   const name = url.pathname.slice("/api/".length);
-  if (name === "state") return req.method === "GET" ? json(res, 200, await state(c.o)) : early(c, 405, { error: "use GET for /api/state" });
+  if (name === "state")
+    return req.method === "GET"
+      ? json(res, 200, await state(c.o, { sessions: liveSessions(c.gate, c.now) }))
+      : early(c, 405, { error: "use GET for /api/state" });
   const action = Object.hasOwn(ACTIONS, name) ? ACTIONS[name as keyof AdminAnswers] : undefined;
   if (!action) return early(c, 404, { error: "unknown action" });
   if (req.method !== "POST") return early(c, 405, { error: "changes are POST requests" });
@@ -556,19 +626,21 @@ async function api(c: Ctx): Promise<void> {
   const body = await readJson(req);
   if (body.problem === "too big") return json(res, 413, { error: "request too big" }, true);
   if (!body.value) return json(res, 400, { error: "bad request body" });
-  const [code, answer] = await action({ o: c.o, body: body.value, now: c.now, gate: c.gate, log: c.log });
+  const [code, answer] = await action({ o: c.o, body: body.value, now: c.now, gate: c.gate, log: c.log, session: c.session });
   return json(res, code, answer);
 }
 
 // ---- Actions ------------------------------------------------------------------------------------
 
-/** What an action gets: the server's options, the request's JSON body (an object), the clock, the server's own state and its log. */
+/** What an action gets: the server's options, the request's JSON body (an object), the clock, the server's own state, its log and the caller's session. */
 interface ActionInput {
   o: AdminOptions;
   body: Record<string, unknown>;
   now: number;
   gate: Gate;
   log: (line: string) => void;
+  /** The session token of whoever sent it. */
+  session: string;
 }
 
 /**
@@ -577,11 +649,19 @@ interface ActionInput {
  */
 export interface AdminAnswers {
   allow: { ok: true } & InviteResult;
-  revoke: { ok: true };
-  pause: { ok: true; replaced: boolean };
+  /** `told`: they were DMed why (false: Slack refused it); null when no DM was sent, because they never paired a machine. */
+  revoke: { ok: true; told: boolean | null };
+  /** `told`: as for revoke. */
+  unpair: { ok: true; told: boolean | null };
+  /** `cancelled`: how many open invites were cancelled. */
+  cancel_invites: { ok: true; cancelled: number };
+  /** `until`: when a timed pause ends by itself; null for one until resumed. */
+  pause: { ok: true; replaced: boolean; until: number | null };
   resume: { ok: true; stillPausedEverywhere?: boolean };
   drop: { ok: true; told: boolean };
   backup: { ok: true; file: string; kept: number };
+  /** `signedOut`: how many other sessions were ended. */
+  logout_others: { ok: true; signedOut: number };
 }
 
 /** An action's answer: the HTTP status and the JSON body (its AdminAnswers entry, or { error: "…" } when refused). */
@@ -603,7 +683,7 @@ const field = (body: Record<string, unknown>, key: string): string => (typeof bo
  * textContent) are in this file's header comment.
  *
  * Settings stay read-only here. An action may only do the kind of thing these already do: who's
- * allowed, pauses, waiting requests, a backup. These never become page actions: the tokens, the
+ * allowed or paired, invites, pauses, waiting requests, a backup, the page's own sessions. These never become page actions: the tokens, the
  * admin password, RELAY_ADMIN_HOSTS and the ports, RELAY_DB, RELAY_BACKUP_DIR, and what goes into
  * the invite's install line (RELAY_PUBLIC_URL, RELAY_SCRIPT_BASE, RELAY_SKILLS). A stolen session
  * could use any of them to widen who reaches the relay or to ship code to teammates. They're
@@ -620,20 +700,53 @@ const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionRe
     if (!USER.test(user)) return [400, { error: "a Slack member ID looks like U0123ABCD" }];
     return [200, { ok: true, ...(await o.relay.invite(user, ADMIN_ACTOR)) }];
   },
-  /** Revokes someone and closes their worker now. 404 when there was nothing of theirs to remove (not listed, paired, invited or connected). */
-  revoke: ({ o, body }) => {
+  /**
+   * Revokes someone and closes their worker now, DMing them why when they had a machine paired
+   * (connected or not). 404 when there was nothing of theirs to remove (not listed, paired,
+   * invited or connected).
+   */
+  revoke: async ({ o, body }) => {
     const user = field(body, "user");
     if (!USER.test(user)) return [400, { error: "bad member ID" }];
     if (normalizeSlackId(user) === normalizeSlackId(o.relay.adminView().adminId))
       return [400, { error: "that's the relay's admin (RELAY_ADMIN_SLACK_ID); change that setting instead" }];
-    return o.relay.revoke(user, ADMIN_ACTOR) ? [200, { ok: true }] : [404, { error: "they aren't on the list, paired or invited" }];
+    const { removed, told } = await o.relay.revoke(user, ADMIN_ACTOR);
+    return removed ? [200, { ok: true, told }] : [404, { error: "they aren't on the list, paired or invited" }];
   },
-  /** Holds back new requests in a channel or everywhere. `replaced`: it was paused already (the reason is replaced). */
-  pause: ({ o, body }) => {
+  /**
+   * Unpairs someone's machine and closes their worker, keeping them on the list (a new invite pairs
+   * them again). Their open invites go too. 404 when no machine was paired or connected.
+   */
+  unpair: async ({ o, body }) => {
+    const user = field(body, "user");
+    if (!USER.test(user)) return [400, { error: "bad member ID" }];
+    const { unpaired, told } = await o.relay.unpair(user, ADMIN_ACTOR);
+    return unpaired ? [200, { ok: true, told }] : [404, { error: "they have no machine paired" }];
+  },
+  /** Cancels someone's open invites, leaving them on the list and any machine they paired. 404 when they had none open. */
+  cancel_invites: ({ o, body }) => {
+    const user = field(body, "user");
+    if (!USER.test(user)) return [400, { error: "bad member ID" }];
+    const cancelled = o.db.cancelInvites(user, ADMIN_ACTOR);
+    return cancelled ? [200, { ok: true, cancelled }] : [404, { error: "they have no open invite" }];
+  },
+  /**
+   * Holds back new requests in a channel or everywhere. `minutes` (optional, a whole number up to a
+   * week): it ends by itself after that. `replaced`: it was paused already (its reason and end are replaced).
+   */
+  pause: ({ o, body, now }) => {
     const scope = field(body, "scope");
     if (!SCOPE.test(scope)) return [400, { error: `a channel ID looks like C0123ABCD, or use "all"` }];
-    const replaced = o.db.pause(scope === "all" ? "*" : scope, field(body, "reason").slice(0, MAX_REASON) || undefined, ADMIN_ACTOR);
-    return [200, { ok: true, replaced }];
+    const minutes = body.minutes;
+    let until: number | undefined;
+    if (minutes !== undefined && minutes !== null && minutes !== "") {
+      const ms = typeof minutes === "number" && Number.isInteger(minutes) ? minutes * 60_000 : NaN;
+      if (!(ms >= 60_000 && ms <= MAX_PAUSE_MS))
+        return [400, { error: `a pause lasts 1 to ${MAX_PAUSE_MS / 60_000} minutes, or leave it out to pause until resumed` }];
+      until = now + ms;
+    }
+    const replaced = o.db.pause(scope === "all" ? "*" : scope, field(body, "reason").slice(0, MAX_REASON) || undefined, ADMIN_ACTOR, until);
+    return [200, { ok: true, replaced, until: until ?? null }];
   },
   /**
    * Lets new requests through again. 404 when it wasn't paused. For a channel, `stillPausedEverywhere`
@@ -676,6 +789,17 @@ const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionRe
     o.db.audit("backup", file, ADMIN_ACTOR);
     return [200, { ok: true, file, kept: made.kept }];
   },
+  /** Ends every session but the caller's (a phone left signed in). Audited with the count, never where they were. */
+  logout_others: ({ o, gate, session }) => {
+    let signedOut = 0;
+    for (const token of [...gate.sessions.keys()]) {
+      if (token === session) continue;
+      gate.sessions.delete(token);
+      signedOut++;
+    }
+    o.db.audit("logout_others", "admin page", ADMIN_ACTOR, `${signedOut} signed out`);
+    return [200, { ok: true, signedOut }];
+  },
 };
 
 /** Every action's name (POST /api/<name>), for the tests that check each one is guarded. */
@@ -697,6 +821,8 @@ export interface AdminPerson extends Omit<RosterRow, "online"> {
   staleRuns: number;
   /** Requests waiting here for their worker to connect. */
   held: number;
+  /** When the oldest message sent to their connected worker and not acknowledged yet was sent; null with none. */
+  oldestUnackedAt: number | null;
   /** Their worker's disconnections since the relay started: how many in the last day, and the latest few. */
   drops: DropHistory;
   /**
@@ -718,6 +844,18 @@ export interface AdminLimits {
   maxLockMs: number;
   /** How often the page reads /api/state. */
   refreshHintMs: number;
+  /** Over the window quota.topOwners' `refused` counts (budget.ts REFUSAL_WINDOW_MS). */
+  refusalWindowMs: number;
+  /** An unacknowledged request this old needs a look (STUCK_UNACKED_MS). */
+  stuckUnackedMs: number;
+  /** Failed runs this recent need a look (FAILED_RECENT_MS). */
+  failedRecentMs: number;
+  /** A method's last minute at this share of its tier's limit is a warning (QUOTA_WARN_SHARE). */
+  quotaWarnShare: number;
+  /** How often the relay pings workers (relay.ts PING_MS). */
+  pingMs: number;
+  /** The longest timed pause (MAX_PAUSE_MS). */
+  maxPauseMs: number;
 }
 
 /** GET /api/state: everything the page shows, in one read. No message text, keys or invite tokens. */
@@ -734,8 +872,13 @@ export interface AdminState {
     /** What Slack's latest hello said about the app's connections: this relay alone ("ok"), more ("extra"), or nothing ("unknown"). */
     slackConnectionsStatus: "ok" | "extra" | "unknown";
   };
-  /** Real names by member ID, for everyone the page shows; the ID itself when Slack didn't answer in time. */
+  /**
+   * Real names by member ID, for everyone the page shows; the ID itself when Slack didn't answer in
+   * time. People named only in events get a name only if the relay already knew it (no lookup).
+   */
   names: Record<string, string>;
+  /** For each DM channel (D…) the page shows that the relay has seen: whose DM with the bot it is. Never other channels' names. */
+  dmUsers: Record<string, string>;
   /** Everyone allowed, then anyone revoked whose worker is still connected. */
   people: AdminPerson[];
   /** Every request workers reported, live ones first (relay.db). */
@@ -758,8 +901,14 @@ export interface AdminState {
   canBackUp: boolean;
   /** Where the docs say how to restore a backup. */
   restoreDocsUrl: string;
-  /** The relay's settings; secrets only as "set" or "missing". */
-  settings: Array<{ key: string; value: string }>;
+  /** The relay's settings: value in effect, source and any problem; secrets only as "set" or "missing". */
+  settings: SettingRow[];
+  /** Setting problems that need the admin now (e.g. RELAY_ADMIN_HOSTS naming the public address). */
+  settingsWarnings: string[];
+  /** How to restart the relay so a changed .env takes effect; null when the relay didn't say. */
+  restartCommand: string | null;
+  /** Admin page sessions signed in now, this one included. */
+  sessions: number;
   /** RELAY_PUBLIC_URL points at this machine, so invites work only for a worker on it. */
   invitesLocalOnly: boolean;
   /** Numbers the page's copy needs (timeouts, lock lengths, refresh interval). */
@@ -778,8 +927,11 @@ export function masked(text: string): string {
   return maskAddresses(redactText(stripAddressFields(text)));
 }
 
-/** Everything the page shows, in one read. Message text is never part of it: the relay doesn't keep any. */
-export async function state(o: AdminOptions): Promise<AdminState> {
+/**
+ * Everything the page shows, in one read. Message text is never part of it: the relay doesn't keep
+ * any. `extra.sessions`: the server's live session count (1 when called without one).
+ */
+export async function state(o: AdminOptions, extra: { sessions?: number } = {}): Promise<AdminState> {
   const now = (o.now ?? Date.now)();
   const view = o.relay.adminView();
   const roster = o.db.roster();
@@ -787,7 +939,21 @@ export async function state(o: AdminOptions): Promise<AdminState> {
   const quota = o.relay.quotaView();
   const audit = o.db.auditLog(AUDIT_ROWS).map((a) => ({ ...a, detail: a.detail === null ? null : masked(a.detail) }));
   const invites = o.db.pendingInvites();
+  const events = o.db.events(EVENT_ROWS).map((e) => ({ ...e, detail: e.detail === null ? null : masked(e.detail) }));
+  const pauses = o.db.pauses();
   const conns = new Map(view.connected.map((c) => [c.owner, c]));
+  // DM channels shown on the page, labelled by whose DM it is (relay.db's dms; no Slack call).
+  const dmUsers: Record<string, string> = {};
+  for (const ch of new Set([
+    ...runs.map((r) => r.channel),
+    ...view.held.map((h) => h.channel),
+    ...events.map((e) => e.channel),
+    ...pauses.map((p) => p.scope),
+  ])) {
+    if (!ch?.startsWith("D")) continue;
+    const who = o.relay.dmUser(ch);
+    if (who) dmUsers[ch] = who;
+  }
   const allowed = new Set(roster.map((r) => r.user));
   const users = new Set([
     ...allowed,
@@ -797,12 +963,17 @@ export async function state(o: AdminOptions): Promise<AdminState> {
     ...quota.topOwners.map((t) => t.owner),
     ...invites.map((i) => i.user),
     ...audit.flatMap((a) => [a.target, a.actor]).filter((id) => USER.test(id)),
+    ...Object.values(dmUsers),
   ]);
   const names: Record<string, string> = {};
   await Promise.all([...users].map(async (u) => (names[u] = await o.relay.nameOf(u).catch(() => u))));
+  // Events can name anyone (a stranger refused in a security line): only names already known, no lookups.
+  for (const e of events) if (e.user && !names[e.user]) names[e.user] = o.relay.cachedName(e.user) ?? e.user;
   const leftover = (user: string): RosterRow => ({
     user,
+    addedAt: null,
     paired: o.db.hasKey(user),
+    pairedAt: null,
     online: true,
     since: null,
     lastSeen: null,
@@ -818,6 +989,7 @@ export async function state(o: AdminOptions): Promise<AdminState> {
       ...r,
       connected,
       unacked: conns.get(r.user)?.unacked ?? 0,
+      oldestUnackedAt: conns.get(r.user)?.oldestUnackedAt ?? null,
       live: connected ? active : 0,
       staleRuns: connected ? 0 : active,
       held: view.held.filter((h) => h.owner === r.user).length,
@@ -838,20 +1010,36 @@ export async function state(o: AdminOptions): Promise<AdminState> {
       slackConnectionsStatus: view.slackConnections,
     },
     names,
+    dmUsers,
     people,
     runs,
     held: view.held,
     invites,
-    pauses: o.db.pauses(),
+    pauses,
     quota,
     audit,
-    events: o.db.events(EVENT_ROWS).map((e) => ({ ...e, detail: e.detail === null ? null : masked(e.detail) })),
+    events,
     backup: o.backup?.() ?? null,
     canBackUp: Boolean(o.runBackup),
     restoreDocsUrl: RESTORE_DOCS,
     settings: o.settings,
+    settingsWarnings: o.settingsWarnings ?? [],
+    restartCommand: o.restartCommand ?? null,
+    sessions: extra.sessions ?? 1,
     invitesLocalOnly: o.invitesLocalOnly ?? false,
-    limits: { queueTtlMs: QUEUE_TTL_MS, ownerWindowMs: OWNER_WINDOW_MS, lockMs: LOCK_MS, maxLockMs: MAX_LOCK_MS, refreshHintMs: REFRESH_HINT_MS },
+    limits: {
+      queueTtlMs: QUEUE_TTL_MS,
+      ownerWindowMs: OWNER_WINDOW_MS,
+      lockMs: LOCK_MS,
+      maxLockMs: MAX_LOCK_MS,
+      refreshHintMs: REFRESH_HINT_MS,
+      refusalWindowMs: REFUSAL_WINDOW_MS,
+      stuckUnackedMs: STUCK_UNACKED_MS,
+      failedRecentMs: FAILED_RECENT_MS,
+      quotaWarnShare: QUOTA_WARN_SHARE,
+      pingMs: PING_MS,
+      maxPauseMs: MAX_PAUSE_MS,
+    },
     log: o.recentLog().slice(-LOG_LINES).map(masked),
   };
 }

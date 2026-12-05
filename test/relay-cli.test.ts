@@ -236,7 +236,7 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
   it.each([[[]], [["help"]], [["-h"]], [["--help"]]])("%j prints one line per command and the database, and exits 0", async (args) => {
     const r = await relay(args);
     expect(r.code).toBe(0);
-    for (const cmd of ["start", "status", "allow", "invite", "revoke", "list", "audit", "pause", "resume", "backup"])
+    for (const cmd of ["start", "status", "allow", "invite", "revoke", "unpair", "uninvite", "list", "audit", "events", "pause", "resume", "backup"])
       expect(r.stdout).toMatch(new RegExp(`^  ${cmd}\\b`, "m"));
     expect(r.stdout).toContain(`Database: ${dbFile}`);
   });
@@ -392,7 +392,8 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     db.close();
     const list = JSON.parse((await relay(["list", "--json"])).stdout);
     expect(list.people).toEqual([expect.objectContaining({ user: PERSON, paired: false, since: null, lastSeen: null })]);
-    expect(list.pauses).toEqual([{ scope: CHANNEL, reason: "freeze", at: "2026-01-02T03:04:00.000Z" }]);
+    expect(list.people[0]).toMatchObject({ addedAt: "2026-01-02T03:04:00.000Z", pairedAt: null });
+    expect(list.pauses).toEqual([{ scope: CHANNEL, reason: "freeze", at: "2026-01-02T03:04:00.000Z", until: null }]);
     const audit = JSON.parse((await relay(["audit", "2", "--json"])).stdout);
     expect(audit).toEqual([
       { at: "2026-01-02T03:04:00.000Z", action: "pause", target: CHANNEL, actor: "admin", detail: "freeze" },
@@ -423,6 +424,102 @@ describe("pnpm relay", { timeout: 20_000 }, () => {
     expect(out).toMatch(new RegExp(`${PERSON}  online\\? relay hasn't heard from it since \\d+ min ago \\(is the relay running\\?\\)`));
     expect(out).toContain(`${OTHER}  online since just now`);
     expect(JSON.parse((await relay(["list", "--json"])).stdout).people.map((p: { stale: boolean }) => p.stale)).toEqual([true, false]);
+  });
+
+  it("events prints the latest events in UTC, filtered by kind and request before the limit", async () => {
+    const at = Date.UTC(2026, 0, 2, 3, 4);
+    const db = openDb(() => at);
+    db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "req-1", detail: "delivered" });
+    db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "req-1", detail: "accepted run=run-1" });
+    for (let i = 0; i < 5; i++) db.recordEvent({ kind: "rate_limit", detail: `client=posts method=chat.postMessage retry_sec=${i}` });
+    db.recordEvent({ kind: "relay", detail: "started version=1.2.3" });
+    db.close();
+    const text = (await relay(["events", "2"])).stdout.trim().split("\n");
+    expect(text).toEqual([
+      "2026-01-02 03:04 UTC  relay       started version=1.2.3",
+      "2026-01-02 03:04 UTC  rate_limit  client=posts method=chat.postMessage retry_sec=4",
+    ]);
+    // Filtered before the limit: the request's rows, though five newer rows came after them.
+    const trail = JSON.parse((await relay(["events", "2", "--request", "req-1", "--json"])).stdout);
+    expect(trail).toEqual([
+      { at: "2026-01-02T03:04:00.000Z", kind: "request", user: PERSON, channel: CHANNEL, requestId: "req-1", detail: "accepted run=run-1" },
+      { at: "2026-01-02T03:04:00.000Z", kind: "request", user: PERSON, channel: CHANNEL, requestId: "req-1", detail: "delivered" },
+    ]);
+    expect((await relay(["events", "--kind=relay"])).stdout.trim().split("\n")).toHaveLength(1);
+    expect((await relay(["events", "--kind", "security"])).stdout.trim()).toBe("No events match.");
+  });
+
+  it.each([
+    [["events", "--kind", "nope"], "--kind is one of request, security, rate_limit, relay."],
+    [["events", "--kind"], "--kind needs a value."],
+    [["events", "--request", "a b"], `"a b" isn't a request ID.`],
+    [["events", "0"], "n is a whole number from 1 to 1000."],
+    [["pause", "all", "--for", "forever"], `--for takes a length like 30m, 1h or 2d (1 minute to 7 days); "forever" isn't one.`],
+    [["pause", "all", "--for", "8d"], "--for takes a length like 30m, 1h or 2d"],
+    [["pause", "all", "--for"], "--for needs a value."],
+    [["unpair", "nobody"], `"nobody" isn't a Slack member ID`],
+    [["uninvite", PERSON, "--for", "1h"], "doesn't take --for"],
+  ])("%j is refused with what's wrong, and changes nothing", async (args, message) => {
+    makeDb();
+    const r = await relay(args);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(message);
+    const db = openDb();
+    expect(db.pauses()).toEqual([]);
+    expect(db.auditLog()).toEqual([]);
+    db.close();
+  });
+
+  it("pause --for ends by itself; its value never becomes part of the reason", async () => {
+    makeDb();
+    const before = Date.now();
+    const r = await relay(["pause", CHANNEL, "release", "freeze", "--for", "1h"]);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toMatch(/New requests in C0123ABCD are held back now, until \d{4}-\d\d-\d\d \d\d:\d\d UTC\./);
+    const db = openDb();
+    const [p] = db.pauses();
+    expect(p).toMatchObject({ scope: CHANNEL, reason: "release freeze" });
+    expect(p!.until).toBeGreaterThanOrEqual(before + 3600_000);
+    expect(p!.until).toBeLessThan(Date.now() + 3600_000 + 1000);
+    expect(db.auditLog(1)[0]!.detail).toMatch(/^release freeze; until \d{4}-.* UTC$/);
+    db.close();
+    expect((await relay(["list"])).stdout).toMatch(/paused: C0123ABCD \(release freeze\) since just now, until .* UTC/);
+    // Paused again without --for: until resumed (the old end doesn't stick).
+    expect((await relay(["pause", `--for=30m`, CHANNEL])).code).toBe(0);
+    expect((await relay(["pause", CHANNEL])).code).toBe(0);
+    const again = openDb();
+    expect(again.pauses()[0]!.until).toBeNull();
+    again.close();
+  });
+
+  it("unpair drops the machine but keeps the person on the list; uninvite cancels open invites only", async () => {
+    const db = openDb();
+    db.allow(PERSON, "admin");
+    db.redeemInvite(db.createInvite(PERSON, "admin").token, hashKey("k1"));
+    db.allow(OTHER, "admin");
+    db.createInvite(OTHER, "admin");
+    db.createInvite(OTHER, "admin");
+    db.close();
+    const unpaired = await relay(["unpair", PERSON, "--yes"]);
+    expect(unpaired.code).toBe(0);
+    expect(unpaired.stdout).toContain(`${PERSON}'s machine is unpaired; they're still on the list.`);
+    expect(unpaired.stdout).toContain(`${cli()} invite ${PERSON}`);
+    const again = await relay(["unpair", PERSON]);
+    expect(again.code).toBe(1);
+    expect(again.stderr).toContain(`${PERSON} has no machine paired.`);
+    const uninvited = await relay(["uninvite", OTHER]);
+    expect(uninvited.stdout).toContain(`Cancelled 2 open invites for ${OTHER}; they're still on the list.`);
+    expect((await relay(["uninvite", OTHER])).stderr).toContain(`${OTHER} has no open invite.`);
+    const after = openDb();
+    expect(after.isAllowed(PERSON)).toBe(true);
+    expect(after.hasKey(PERSON)).toBe(false);
+    expect(after.isAllowed(OTHER)).toBe(true);
+    expect(after.pendingInvites()).toEqual([]);
+    expect(after.auditLog(2).map((a) => [a.action, a.target, a.actor, a.detail])).toEqual([
+      ["invite_cancelled", OTHER, "admin", "2 open"],
+      ["unpair", PERSON, "admin", null],
+    ]);
+    after.close();
   });
 
   it("resume says when a pause on everything (or on channels) still holds requests back", async () => {

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { REFRESH_GRACE_MS, SlackConnections } from "../src/relay/connections.ts";
+import { DatabaseSync } from "node:sqlite";
 import { RelayDb } from "../src/relay/db.ts";
 import { relayLines } from "../src/copy/lines.ts";
 import { gitCommit } from "../src/version.ts";
@@ -152,5 +153,100 @@ describe("pnpm relay allow", () => {
     });
     // Before: it stopped at "DM the code", and nothing is paired until Confirm.
     expect(out).toContain("They run the installer, DM @cook the code it shows, then press Confirm on the bot's reply.");
+  });
+});
+
+describe("relay.db: timed pauses, cancelled invites, roster times, filtered events", () => {
+  const HOUR = 3600_000;
+  const C1 = "C0123ABCD";
+  const P = "U0123ABCD";
+  const open = () => {
+    let now = Date.UTC(2026, 11, 1, 10);
+    const db = new RelayDb(":memory:", () => now);
+    return { db, tick: (ms: number) => (now += ms), at: () => now };
+  };
+
+  it("a timed pause holds until its end, then stops counting before the sweep removes it", () => {
+    const { db, tick, at } = open();
+    db.pause(C1, "freeze", "admin", at() + HOUR);
+    expect(db.pausedFor(C1)).toEqual({ scope: C1, reason: "freeze", until: at() + HOUR });
+    expect(db.auditLog(1)[0]!.detail).toBe("freeze; until 2026-12-01 11:00 UTC");
+    tick(HOUR);
+    expect(db.pausedFor(C1)).toBeUndefined();
+    expect(db.pauses()).toEqual([]);
+    // Resuming one that's over is "wasn't paused"; the sweep ends it and audits that.
+    expect(db.resume(C1, "admin")).toBe(false);
+    expect(db.expirePauses()).toEqual([C1]);
+    expect(db.auditLog(1)[0]).toMatchObject({ action: "resume", target: C1, actor: "expired" });
+    expect(db.expirePauses()).toEqual([]);
+  });
+
+  it("an expired channel pause doesn't hide a pause on everything", () => {
+    const { db, tick, at } = open();
+    db.pause("*", "incident", "admin");
+    db.pause(C1, "freeze", "admin", at() + 60_000);
+    expect(db.pausedFor(C1)?.scope).toBe(C1);
+    tick(60_000);
+    expect(db.pausedFor(C1)).toEqual({ scope: "*", reason: "incident", until: null });
+  });
+
+  it("pausing again replaces the end too: no end means until resumed", () => {
+    const { db, tick, at } = open();
+    db.pause(C1, undefined, "admin", at() + 60_000);
+    expect(db.pause(C1, undefined, "admin")).toBe(true);
+    tick(2 * 60_000);
+    expect(db.pausedFor(C1)).toEqual({ scope: C1, reason: null, until: null });
+    // Pausing over an expired one isn't "replaced".
+    db.pause(C1, undefined, "admin", at() + 60_000);
+    tick(60_000);
+    expect(db.pause(C1, undefined, "admin")).toBe(false);
+  });
+
+  it("an older relay.db gets the pauses end column, keeping its pauses", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "relay-db-"));
+    const file = path.join(dir, "relay.db");
+    const old = new DatabaseSync(file);
+    old.exec("CREATE TABLE pauses (scope TEXT PRIMARY KEY, reason TEXT, at INTEGER NOT NULL)");
+    old.exec("INSERT INTO pauses VALUES ('*', 'old', 1)");
+    old.close();
+    const db = new RelayDb(file);
+    expect(db.pauses()).toEqual([{ scope: "*", reason: "old", at: 1, until: null }]);
+    db.close();
+  });
+
+  it("cancelInvites cancels open invites only, keeping the person listed and paired", () => {
+    const { db, tick } = open();
+    db.allow(P, "admin");
+    db.redeemInvite(db.createInvite(P, "admin").token, "key-1");
+    expect(db.cancelInvites(P, "admin")).toBe(0);
+    db.createInvite(P, "admin");
+    db.createInvite(P, "admin");
+    tick(1000);
+    expect(db.cancelInvites(P, "admin page")).toBe(2);
+    expect(db.pendingInvites()).toEqual([]);
+    expect(db.isAllowed(P)).toBe(true);
+    expect(db.hasKey(P)).toBe(true);
+    expect(db.auditLog(1)[0]).toMatchObject({ action: "invite_cancelled", target: P, actor: "admin page", detail: "2 open" });
+  });
+
+  it("the roster says when someone was added and when their machine was paired", () => {
+    const { db, tick, at } = open();
+    db.allow(P, "admin");
+    const added = at();
+    expect(db.roster()[0]).toMatchObject({ addedAt: added, pairedAt: null });
+    tick(HOUR);
+    db.redeemInvite(db.createInvite(P, "admin").token, "key-1");
+    expect(db.roster()[0]).toMatchObject({ addedAt: added, pairedAt: added + HOUR });
+  });
+
+  it("eventsWhere filters by kind and request before the limit", () => {
+    const { db } = open();
+    db.recordEvent({ kind: "request", requestId: "a", detail: "delivered" });
+    for (let i = 0; i < 5; i++) db.recordEvent({ kind: "rate_limit", detail: `n=${i}` });
+    db.recordEvent({ kind: "relay", detail: "started version=1" });
+    expect(db.eventsWhere({ requestId: "a" }, 1).map((e) => e.detail)).toEqual(["delivered"]);
+    expect(db.eventsWhere({ kind: "rate_limit" }, 2).map((e) => e.detail)).toEqual(["n=4", "n=3"]);
+    expect(db.eventsWhere({}, 1).map((e) => e.kind)).toEqual(["relay"]);
+    expect(db.eventsWhere({ kind: "security" })).toEqual([]);
   });
 });

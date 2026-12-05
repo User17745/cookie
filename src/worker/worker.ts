@@ -133,8 +133,11 @@ export class Worker {
    * Relay requests (the ones with `saved`) are remembered by id once saved or handled, so one the
    * relay resends because its acknowledgement was lost (e.g. this process restarted) is only
    * acknowledged. A request handled without `saved` isn't remembered.
+   *
+   * `saved` gets the ID of the run the request started or joined (RunReport.id), for the relay's
+   * admin page; none when it made none (a lone `stop` or `retry`, a command, a filtered message).
    */
-  handle(req: WorkerRequest, saved?: () => void): Promise<void> {
+  handle(req: WorkerRequest, saved?: (runId?: string) => void): Promise<void> {
     const { store } = this.#d;
     if (saved && store.relayRequestSeen(req.id)) {
       saved();
@@ -142,7 +145,7 @@ export class Worker {
     }
     let remembered = false;
     const remember = saved
-      ? () => {
+      ? (runId?: string) => {
           if (remembered) return;
           remembered = true;
           try {
@@ -150,12 +153,12 @@ export class Worker {
           } catch (err) {
             this.#d.log("couldn't record a handled request", err);
           }
-          saved();
+          saved(runId);
         }
       : undefined;
     const run = () =>
       this.#handle(req, remember).then(
-        () => remember?.(),
+        (runId) => remember?.(runId),
         async (err) => {
           this.#d.log("picking up a request failed", err);
           const last = req.messages.at(-1);
@@ -206,7 +209,8 @@ export class Worker {
     return `${first.channel}:${inThread ? first.thread_ts : messages.at(-1)!.ts}`;
   }
 
-  async #handle(req: WorkerRequest, saved?: () => void): Promise<void> {
+  /** Handles one request. Returns the ID of the run it joined with a follow-up, if any (a new run's goes to `saved` once it exists). */
+  async #handle(req: WorkerRequest, saved?: (runId?: string) => void): Promise<string | undefined> {
     const { slack, store, supervisor } = this.#d;
     const { botUserId, ownerId } = this.#d.identity();
     // Only the owner's own messages are requests. The relay already guarantees this; checking
@@ -309,7 +313,7 @@ export class Worker {
       // A plain reply reaches the agent but stays in Slack, even while a Jira or GitHub job waits on
       // its questions: only the ✍️ Answer form copies an answer to the ticket, issue or PR.
       await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", undefined, missedText, linked);
-      return;
+      return existing.id;
     }
 
     // A new request's thread hangs off the last message of the batch when it came at the top
@@ -362,7 +366,7 @@ export class Worker {
         const row = store.update(recent.id, { chatTs: threadTs, topLevel: 1 });
         this.#d.log(`continuing DM conversation ${row.id}`);
         await supervisor.submitFollowUp(row, requester, texts, attachments, undefined, "slack", undefined, missedText, linked);
-        return;
+        return row.id;
       }
     }
 
@@ -392,7 +396,7 @@ export class Worker {
       attachments,
       missed: missedText,
       // Saved once the row exists: starting the agent's turn can take a while.
-      onCreated: () => saved?.(),
+      onCreated: (row) => saved?.(row.id),
     });
   }
 

@@ -66,8 +66,13 @@ export type RelayToWorker =
 export type WorkerToRelay =
   /** An allow-listed Slack call, checked by the relay against the key's owner. */
   | { type: "call"; id: string; method: string; args: Record<string, unknown> }
-  /** The worker got a request; the relay stops holding it for a resend. */
-  | { type: "ack"; id: string }
+  /**
+   * The worker got a request; the relay stops holding it for a resend. `runId`: the worker's run it
+   * started or joined (see RunReport.id), for the admin page; absent when it made none (a lone
+   * `stop`, a command, a filtered message) and from workers before it. Optional, no revision: an
+   * older relay ignores it, and its absence says nothing about the worker's version.
+   */
+  | { type: "ack"; id: string; runId?: string }
   /** This worker's public key for sealed values (new each time it starts). */
   | { type: "publicKey"; key: string }
   /** A sealed value was opened and saved (ok), or couldn't be (the owner is asked to try again). */

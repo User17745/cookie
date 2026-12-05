@@ -26,8 +26,10 @@ export const BUSY_TIMEOUT_MS = 5000;
 /** The newest events kept in relay.db (request outcomes, security lines, 429s); older ones are pruned. */
 export const EVENTS_KEPT = 1000;
 
-/** What an event is about: a request's outcome, a security line, or a Slack 429. */
-export type EventKind = "request" | "security" | "rate_limit";
+/** What an event is about: a request's outcome, a security line, a Slack 429, or the relay itself (started, Slack socket down or back). */
+export type EventKind = "request" | "security" | "rate_limit" | "relay";
+/** Every EventKind, for the `pnpm relay events --kind` check. */
+export const EVENT_KINDS: readonly EventKind[] = ["request", "security", "rate_limit", "relay"];
 
 /** One stored event (see RelayDb.recordEvent). No message text. */
 export interface EventRow {
@@ -150,7 +152,10 @@ export class RelayDb {
       `CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT);`,
     );
     // Channels (or "*" for everywhere) where new requests are held back for now. See `relay pause`.
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS pauses (scope TEXT PRIMARY KEY, reason TEXT, at INTEGER NOT NULL);`);
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS pauses (scope TEXT PRIMARY KEY, reason TEXT, at INTEGER NOT NULL, until INTEGER);`);
+    // When a pause ends by itself (null: until resumed). Older databases get the column added.
+    const pauseColumns = this.#db.prepare(`PRAGMA table_info(pauses)`).all() as Array<{ name: string }>;
+    if (!pauseColumns.some((c) => c.name === "until")) this.#db.exec(`ALTER TABLE pauses ADD COLUMN until INTEGER;`);
     // Each worker's requests as it last reported them (protocol revision 4): state, place and times,
     // no text. Replaced whole on each report; a worker reports a finished one for a day. `heldAt`:
     // when the relay marked its status line on hold because the worker had gone offline.
@@ -192,6 +197,15 @@ export class RelayDb {
   /** The latest events, newest first. */
   events(limit = 200): EventRow[] {
     return this.#db.prepare(`SELECT at, kind, user, channel, requestId, detail FROM events ORDER BY rowid DESC LIMIT ?`).all(limit) as never;
+  }
+
+  /** The latest events of one kind and/or one request, newest first: filtered before the limit (for `pnpm relay events`). */
+  eventsWhere(f: { kind?: EventKind; requestId?: string }, limit = 200): EventRow[] {
+    return this.#db
+      .prepare(
+        `SELECT at, kind, user, channel, requestId, detail FROM events WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR requestId = ?2) ORDER BY rowid DESC LIMIT ?3`,
+      )
+      .all(f.kind ?? null, f.requestId ?? null, limit) as never;
   }
 
   /** Keeps only the newest `keep` events. */
@@ -318,6 +332,19 @@ export class RelayDb {
     return removed;
   }
 
+  /**
+   * Cancels the person's open invites (used or not), leaving them on the list and any machine they
+   * paired. Returns how many unused, unexpired ones it cancelled; audits `invite_cancelled` (with
+   * `actor`) when that's any.
+   */
+  cancelInvites(user: string, actor?: string): number {
+    const open = (this.#db.prepare(`SELECT COUNT(*) AS n FROM invites WHERE user = ? AND used = 0 AND expiresAt >= ?`).get(user, this.#now()) as { n: number })
+      .n;
+    this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
+    if (open && actor) this.audit("invite_cancelled", user, actor, `${open} open`);
+    return open;
+  }
+
   // ---- Audit trail ------------------------------------------------------------------------------
 
   /**
@@ -364,7 +391,11 @@ export class RelayDb {
   /** Everyone allowed, with their pairing and last known connection. */
   roster(): Array<{
     user: string;
+    /** When they were put on the list. */
+    addedAt: number | null;
     paired: boolean;
+    /** When their current machine was paired (a re-pair replaces it); null when none is. */
+    pairedAt: number | null;
     online: boolean;
     since: number | null;
     lastSeen: number | null;
@@ -375,13 +406,15 @@ export class RelayDb {
     return (
       this.#db
         .prepare(
-          `SELECT a.user, k.keyHash IS NOT NULL AS paired, w.online, w.since, w.lastSeen, w.version, w.protocol, w.closeReason
+          `SELECT a.user, a.addedAt, k.keyHash IS NOT NULL AS paired, k.pairedAt, w.online, w.since, w.lastSeen, w.version, w.protocol, w.closeReason
          FROM allowed a LEFT JOIN keys k ON k.user = a.user LEFT JOIN workers w ON w.user = a.user ORDER BY a.addedAt`,
         )
         .all() as Array<Record<string, unknown>>
     ).map((r) => ({
       user: String(r.user),
+      addedAt: (r.addedAt as number | null) ?? null,
       paired: !!r.paired,
+      pairedAt: (r.pairedAt as number | null) ?? null,
       online: !!r.online,
       since: (r.since as number | null) ?? null,
       lastSeen: (r.lastSeen as number | null) ?? null,
@@ -395,31 +428,58 @@ export class RelayDb {
 
   /**
    * Holds back new requests in a channel, or everywhere ("*"). Runs already going carry on.
-   * Returns true when that scope was paused already (its reason is replaced).
+   * `until`: when it ends by itself (see expirePauses); without it, it holds until resumed.
+   * Returns true when that scope was paused already (its reason and end are replaced).
    */
-  pause(scope: string, reason: string | undefined, actor: string): boolean {
-    const replaced = !!this.#db.prepare(`SELECT 1 FROM pauses WHERE scope = ?`).get(scope);
+  pause(scope: string, reason: string | undefined, actor: string, until?: number): boolean {
+    const replaced = !!this.#db.prepare(`SELECT 1 FROM pauses WHERE scope = ? AND (until IS NULL OR until > ?)`).get(scope, this.#now());
     this.#db
-      .prepare(`INSERT INTO pauses (scope, reason, at) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET reason = excluded.reason, at = excluded.at`)
-      .run(scope, reason ?? null, this.#now());
-    this.audit("pause", scope, actor, reason);
+      .prepare(
+        `INSERT INTO pauses (scope, reason, at, until) VALUES (?, ?, ?, ?) ON CONFLICT(scope) DO UPDATE SET reason = excluded.reason, at = excluded.at, until = excluded.until`,
+      )
+      .run(scope, reason ?? null, this.#now(), until ?? null);
+    const ends = until === undefined ? undefined : `until ${new Date(until).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    this.audit("pause", scope, actor, [reason, ends].filter(Boolean).join("; ") || undefined);
     return replaced;
   }
 
-  /** Returns false when it wasn't paused. */
+  /**
+   * Ends the pauses whose time is up: deletes them and audits each as a `resume` by "expired".
+   * Returns the scopes it ended. The running relay calls it on its sweep; until then, pausedFor
+   * and pauses() already leave them out.
+   */
+  expirePauses(): string[] {
+    const ended = (this.#db.prepare(`SELECT scope FROM pauses WHERE until IS NOT NULL AND until <= ?`).all(this.#now()) as Array<{ scope: string }>).map(
+      (r) => r.scope,
+    );
+    for (const scope of ended) {
+      this.#db.prepare(`DELETE FROM pauses WHERE scope = ?`).run(scope);
+      this.audit("resume", scope, "expired");
+    }
+    return ended;
+  }
+
+  /** Returns false when it wasn't paused (an expired pause counts as not paused). */
   resume(scope: string, actor: string): boolean {
-    const had = Number(this.#db.prepare(`DELETE FROM pauses WHERE scope = ?`).run(scope).changes) > 0;
+    const had = Number(this.#db.prepare(`DELETE FROM pauses WHERE scope = ? AND (until IS NULL OR until > ?)`).run(scope, this.#now()).changes) > 0;
     if (had) this.audit("resume", scope, actor);
     return had;
   }
 
-  /** The pause covering a channel (its own, or everywhere), if any. */
-  pausedFor(channel: string): { scope: string; reason: string | null } | undefined {
-    return this.#db.prepare(`SELECT scope, reason FROM pauses WHERE scope = ? OR scope = '*' ORDER BY scope = '*' LIMIT 1`).get(channel) as never;
+  /**
+   * The pause covering a channel (its own, or everywhere), if any. One past its end doesn't count
+   * (filtered before the channel's own is preferred, so an expired channel pause can't hide a live
+   * pause everywhere).
+   */
+  pausedFor(channel: string): { scope: string; reason: string | null; until: number | null } | undefined {
+    return this.#db
+      .prepare(`SELECT scope, reason, until FROM pauses WHERE (scope = ? OR scope = '*') AND (until IS NULL OR until > ?) ORDER BY scope = '*' LIMIT 1`)
+      .get(channel, this.#now()) as never;
   }
 
-  pauses(): Array<{ scope: string; reason: string | null; at: number }> {
-    return this.#db.prepare(`SELECT scope, reason, at FROM pauses ORDER BY at`).all() as never;
+  /** The pauses in force, oldest first. `until`: when one ends by itself, or null (until resumed). */
+  pauses(): Array<{ scope: string; reason: string | null; at: number; until: number | null }> {
+    return this.#db.prepare(`SELECT scope, reason, at, until FROM pauses WHERE until IS NULL OR until > ? ORDER BY at`).all(this.#now()) as never;
   }
 
   isAllowed(user: string): boolean {

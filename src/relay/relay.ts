@@ -355,10 +355,16 @@ interface SecretAsk {
 
 interface Held {
   req: WorkerRequest;
+  /** When it was queued (or put back in the queue after its connection closed unacknowledged). */
   at: number;
   /** Times it was sent to a worker; its reads are opened on the first only (see #sendRequest). */
   sends?: number;
+  /** When it was last sent to a worker, for the admin page's oldest unacknowledged request. */
+  sentAt?: number;
 }
+
+/** A worker run ID as an ack may carry it (the same shape as RunReport ids). */
+const RUN_ID = /^[\w.:-]{1,100}$/;
 
 /** A `pair NNNN-NNNN` DM waiting for its Confirm or Cancel. Nothing is paired until Confirm. */
 interface PairAsk {
@@ -575,7 +581,8 @@ export class Relay {
     readiness: Readiness;
     /** "unknown" when Slack's hello gave no count, "extra" when it gave more than this relay's own. */
     slackConnections: "ok" | "extra" | "unknown";
-    connected: Array<{ owner: string; unacked: number }>;
+    /** `oldestUnackedAt`: when the oldest request sent and not yet acknowledged was sent; null with none. */
+    connected: Array<{ owner: string; unacked: number; oldestUnackedAt: number | null }>;
     held: Array<{ owner: string; id: string; at: number; channel: string; trigger: Trigger; messages: number }>;
     drops: Record<string, DropHistory>;
     delivering: number;
@@ -590,7 +597,10 @@ export class Relay {
       readiness: this.readiness(),
       slackConnections: warning ? "extra" : count === undefined ? "unknown" : "ok",
       drops,
-      connected: [...this.#conns.values()].map((c) => ({ owner: c.owner, unacked: c.unacked.size })),
+      connected: [...this.#conns.values()].map((c) => {
+        const sent = [...c.unacked.values()].map((h) => h.sentAt ?? h.at);
+        return { owner: c.owner, unacked: c.unacked.size, oldestUnackedAt: sent.length ? Math.min(...sent) : null };
+      }),
       held: [...this.#queue].flatMap(([owner, items]) =>
         items.map((h) => ({
           owner,
@@ -620,14 +630,23 @@ export class Relay {
    * admin page's "Slack quota". No text.
    */
   quotaView(): QuotaView {
+    const stats = this.rateStats();
     const refused = new Map<string, Partial<Record<CallFamily, number>>>();
-    for (const b of this.rateStats()) {
+    for (const b of stats) {
       if (!b.refusedLastHour) continue;
       const by = refused.get(b.owner) ?? {};
       by[b.family] = (by[b.family] ?? 0) + b.refusedLastHour;
       refused.set(b.owner, by);
     }
-    return this.#quota.view(this.#edits.stats(), refused);
+    const view = this.#quota.view(this.#edits.stats(), refused);
+    // Each top caller's emptiest budget (tokens left of capacity). None means every one is full:
+    // the sweep forgets full buckets.
+    const share = (b: BucketStats) => b.tokens / b.capacity;
+    const topOwners = view.topOwners.map((o) => {
+      const low = stats.filter((b) => b.owner === o.owner).sort((a, b) => share(a) - share(b))[0];
+      return low ? { ...o, lowest: { family: low.family, tokens: low.tokens, capacity: low.capacity } } : o;
+    });
+    return { ...view, topOwners };
   }
 
   /** Slack answered 429 on one of the relay's clients (main.ts reports it from Bolt's event). Kept in relay.db's events too. */
@@ -709,6 +728,16 @@ export class Relay {
     return after.name;
   }
 
+  /** A person's real name if the relay already knows it (however old), else undefined. Never asks Slack. */
+  cachedName(user: string): string | undefined {
+    return this.#names.get(user)?.name;
+  }
+
+  /** The person a DM channel with the bot belongs to, if the relay has seen it (relay.db). */
+  dmUser(channel: string): string | undefined {
+    return this.#o.db.dmUser(channel);
+  }
+
   /**
    * Drops a request waiting for its worker, telling the person. `dropped` is false when it isn't
    * waiting; `told` says whether the notice to them was posted.
@@ -728,10 +757,14 @@ export class Relay {
 
   /**
    * Revokes a person, drops their requests waiting for a worker, and closes their worker's
-   * connection now (the command line can't reach it), telling them why. Returns false when there
-   * was nothing to do: not on the list, no key or invite, and no worker connected.
+   * connection now (the command line can't reach it). `removed` is false when there was nothing to
+   * do: not on the list, no key or invite, and no worker connected.
+   *
+   * Someone with a machine paired (connected or not) is DMed why. `told`: Slack took that DM; null
+   * when none was sent, because they never paired a machine (an invite or the list alone).
    */
-  revoke(user: string, actor: string): boolean {
+  async revoke(user: string, actor: string): Promise<{ removed: boolean; told: boolean | null }> {
+    const paired = this.#o.db.hasKey(user);
     const removed = this.#o.db.revoke(user, actor);
     this.#edits.dropOwner(user);
     this.#dropQueued(user);
@@ -739,9 +772,33 @@ export class Relay {
     if (conn) {
       conn.closeWhy = "key revoked";
       conn.ws.close(CLOSE.revoked, "key revoked");
-      void this.#dmOnce(user, "closed-revoked", relayLines.closedRevoked(this.#o.adminId));
     }
-    return removed || !!conn;
+    if (!paired && !conn) return { removed, told: null };
+    // Marked, so their worker's next try to connect today doesn't DM them a second time.
+    this.#onceToday(user, "closed-revoked");
+    const told = await this.#dm(user, conn ? relayLines.closedRevoked(this.#o.adminId) : relayLines.removedOffline(this.#o.adminId));
+    return { removed: removed || !!conn, told };
+  }
+
+  /**
+   * Unpairs a person's machine from the admin page, keeping them on the list (they can pair again
+   * by invite or code): drops their key, open invites, run reports and waiting requests, and closes
+   * their worker now. `unpaired` is false when they had no machine paired and none connected.
+   * `told`: as for revoke (null: nothing was paired, so no DM).
+   */
+  async unpair(user: string, actor: string): Promise<{ unpaired: boolean; told: boolean | null }> {
+    const had = this.#o.db.unpair(user);
+    this.#edits.dropOwner(user);
+    this.#dropQueued(user);
+    if (had) this.#o.db.audit("unpair", user, actor);
+    const conn = this.#conns.get(user);
+    if (conn) {
+      conn.closeWhy = "unpaired by the admin";
+      conn.ws.close(CLOSE.revoked, "unpaired");
+    }
+    if (!had && !conn) return { unpaired: false, told: null };
+    this.#onceToday(user, "closed-revoked");
+    return { unpaired: true, told: await this.#dm(user, relayLines.closedUnpaired(this.#o.adminId)) };
   }
 
   /** Worker sockets the WebSocket server still tracks (for tests: closed ones must not stay). */
@@ -1010,7 +1067,24 @@ export class Relay {
     }
     if (!this.#stillValid(conn)) return;
     if (msg.type === "ack") {
-      conn.unacked.delete(msg.id);
+      const held = conn.unacked.get(msg.id);
+      if (!held || !conn.unacked.delete(msg.id)) return;
+      // A worker that made or joined a run for it says which (RUN_ID); absent when it made none,
+      // or from a worker before this. Recorded once, on the ack that settled it.
+      const runId = typeof msg.runId === "string" && RUN_ID.test(msg.runId) ? msg.runId : undefined;
+      if (runId) {
+        const where = held.req.messages.at(-1);
+        this.#o.log(`request accepted user=${conn.owner} id=${msg.id} run=${runId}`);
+        this.#keep(() =>
+          this.#o.db.recordEvent({
+            kind: "request",
+            user: conn.owner,
+            ...(where ? { channel: where.channel } : {}),
+            requestId: msg.id,
+            detail: `accepted run=${runId}`,
+          }),
+        );
+      }
       return;
     }
     if (msg.type === "publicKey") {
@@ -1942,7 +2016,7 @@ export class Relay {
     if (!paused || onlyStop) return false;
     this.#outcome("paused", owner, last);
     // The admin typed the reason, but it's posted back to Slack: masked like anything else posted (AGENTS.md, principle 8).
-    await this.#notice(owner, last, relayLines.paused(paused.reason ? redactText(maskSecrets(paused.reason)) : undefined));
+    await this.#notice(owner, last, relayLines.paused(paused.reason ? redactText(maskSecrets(paused.reason)) : undefined, paused.until ?? undefined));
     return true;
   }
 
@@ -1952,6 +2026,7 @@ export class Relay {
     if (!held.sends) this.#grantReads(conn.owner, held.req.messages);
     if (!this.#send(conn.ws, { type: "request", ...held.req })) return false;
     held.sends = (held.sends ?? 0) + 1;
+    held.sentAt = this.#o.now();
     conn.unacked.set(held.req.id, held);
     if (held.sends === 1) this.#outcome("delivered", conn.owner, held.req.messages.at(-1)!, held.req.id);
     return true;
@@ -2028,6 +2103,8 @@ export class Relay {
       if (!d.times.length) this.#drops.delete(owner);
     }
     this.#keep(() => this.#o.db.pruneEvents());
+    // Timed pauses whose time is up (pausedFor already ignores them): deleted and audited.
+    for (const scope of this.#o.db.expirePauses()) this.#o.log(`pause on ${scope === "*" ? "everything" : scope} ended (its time was up)`);
     await this.#edits.flush();
     await this.#holdOfflineRuns(now);
     // A worker reports its runs only when they change, so a connected worker's old reports still hold.
@@ -2078,9 +2155,15 @@ export class Relay {
     }
   }
 
-  /** A DM from the bot to the person. Never throws: a failed DM mustn't stop what sent it. */
-  async #dm(user: string, text: string, channel = user): Promise<void> {
-    await this.#o.slack.call("chat.postMessage", { channel, text }).catch((err) => this.#o.log("DM failed", slackErrorCode(err) ?? err));
+  /** A DM from the bot to the person. Never throws: a failed DM mustn't stop what sent it. True when Slack took it. */
+  async #dm(user: string, text: string, channel = user): Promise<boolean> {
+    return this.#o.slack.call("chat.postMessage", { channel, text }).then(
+      () => true,
+      (err) => {
+        this.#o.log("DM failed", slackErrorCode(err) ?? err);
+        return false;
+      },
+    );
   }
 
   /** A DM sent at most once a day per person and `kind` (e.g. why their worker was disconnected). */
