@@ -14,13 +14,21 @@
   --ok: #0a6e52;
   --ok-bg: #e2f4ec;
   --warn: #8a5200;
-  --warn-mark: #e09a12;
+  --warn-mark: #b87800;
   --warn-bg: #fdf3dc;
   --bad: #b80f2e;
   --bad-bg: #fcebee;
   --idle-bg: #eceaf3;
   /* Borders of inputs and buttons: darker than --line, so controls stand out. */
   --control-border: #8d8aa6;
+  /* Type roles: a fixed scale with tight steps, and one display size for the verdict. */
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-ui: 14px;
+  --fs-body: 15px;
+  --fs-md: 17px;
+  --fs-lg: 22px;
+  --fs-xl: 32px;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Segoe UI Mono", "Roboto Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -48,12 +56,20 @@
 * {
   box-sizing: border-box;
 }
+:root {
+  accent-color: var(--accent);
+  caret-color: var(--accent);
+  scrollbar-color: var(--control-border) transparent;
+}
+::selection {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
   font:
-    15px / 1.45 system-ui,
+    var(--fs-body) / 1.45 system-ui,
     -apple-system,
     "Segoe UI",
     Roboto,
@@ -71,19 +87,27 @@ dl,
 dd {
   margin: 0;
 }
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+p {
+  text-wrap: pretty;
+}
 h1 {
-  font-size: 16px;
+  font-size: var(--fs-md);
 }
 h2 {
-  font-size: 21px;
+  font-size: var(--fs-lg);
   letter-spacing: -0.01em;
 }
 h3 {
-  font-size: 16px;
+  font-size: var(--fs-md);
 }
 /* A sub-heading inside a section. */
 h4 {
-  font-size: 14px;
+  font-size: var(--fs-ui);
   margin: 14px 0 6px;
 }
 a {
@@ -101,9 +125,9 @@ pre {
 }
 .hint {
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   margin: 6px 0 10px;
-  max-width: 72ch;
+  max-width: 65ch;
 }
 /* Only for screen readers. */
 .vh {
@@ -146,7 +170,7 @@ button {
   background: var(--panel);
   color: var(--text);
   font: inherit;
-  font-size: 14px;
+  font-size: var(--fs-ui);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -181,7 +205,7 @@ button:disabled {
   border-radius: 6px;
   background: var(--panel);
   color: var(--text);
-  font-size: 14px;
+  font-size: var(--fs-ui);
   font-weight: 600;
   text-decoration: none;
   white-space: nowrap;
@@ -190,6 +214,14 @@ button:disabled {
   border-color: var(--text);
 }
 /* Buttons that open something in place carry a chevron that turns when it's open. */
+summary {
+  list-style: none;
+  cursor: pointer;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+summary::after,
 .show::after,
 .idlink::after,
 .namelink::before {
@@ -202,11 +234,27 @@ button:disabled {
   transform: rotate(45deg);
   margin: 0 2px 3px 8px;
 }
+details[open] > summary::after,
 .show[aria-expanded="true"]::after,
 .idlink[aria-expanded="true"]::after,
 .namelink[aria-expanded="true"]::before {
   transform: rotate(-135deg);
   margin-bottom: -1px;
+}
+/* State changes are quick and only where they say something: a chevron turning, a control's hover. */
+@media (prefers-reduced-motion: no-preference) {
+  summary::after,
+  .show::after,
+  .idlink::after,
+  .namelink::before {
+    transition: transform 160ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  button,
+  .button-link {
+    transition:
+      border-color 160ms ease-out,
+      background-color 160ms ease-out;
+  }
 }
 .namelink,
 .idlink {
@@ -226,7 +274,7 @@ button:disabled {
 }
 .idlink {
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: normal;
   color: var(--accent);
 }
@@ -242,7 +290,7 @@ button:disabled {
   min-width: 0;
 }
 label {
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 input[type="text"],
@@ -280,7 +328,7 @@ form.stack .hint {
 /* A form field's own error (see fieldError in admin.js). */
 .field-error {
   color: var(--bad);
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 .field-error:not(:empty) {
   margin-top: 4px;
@@ -331,7 +379,7 @@ form.stack .hint {
   display: inline-block;
   padding: 1px 8px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   background: var(--idle-bg);
   white-space: nowrap;
 }
@@ -368,7 +416,7 @@ form.stack .hint {
   padding: 9px 24px;
 }
 .bar .muted {
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 .tabs {
   display: flex;
@@ -379,7 +427,7 @@ form.stack .hint {
   padding: 4px 8px;
   border-radius: 6px;
   color: var(--text);
-  font-size: 14px;
+  font-size: var(--fs-ui);
   font-weight: 600;
   text-decoration: none;
 }
@@ -401,12 +449,12 @@ form.stack .hint {
   border-radius: 4px;
   background: var(--bad);
   color: var(--panel);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 700;
 }
 .banner {
   margin: 0;
-  padding: 10px 24px;
+  padding: 10px max(24px, calc((100% - 1280px) / 2 + 24px));
   background: var(--idle-bg);
   color: var(--text);
 }
@@ -468,7 +516,7 @@ main {
   margin-top: 40px;
 }
 .rail h2 {
-  font-size: 16px;
+  font-size: var(--fs-md);
 }
 section,
 article,
@@ -492,18 +540,15 @@ li[id] {
 
 /* ---- The verdict and the queue ---- */
 #verdict {
-  font-size: 38px;
+  font-size: var(--fs-xl);
   line-height: 1.1;
   font-weight: 750;
   letter-spacing: -0.025em;
 }
-#verdict.calm {
-  font-size: 48px;
-}
 #verdict .aside {
   display: block;
   margin-top: 8px;
-  font-size: 21px;
+  font-size: var(--fs-lg);
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--warn);
@@ -511,7 +556,7 @@ li[id] {
 .verdict-sub {
   margin-top: 6px;
   color: var(--muted);
-  font-size: 16px;
+  font-size: var(--fs-md);
   max-width: 70ch;
 }
 .queue {
@@ -528,17 +573,13 @@ li[id] {
   grid-template-columns: 92px minmax(0, 1fr) auto;
   gap: 4px 16px;
   align-items: center;
-  padding: 10px 16px 10px 13px;
-  border-left: 4px solid var(--warn-mark);
-}
-.item.bad {
-  border-left-color: var(--bad);
+  padding: 10px 16px;
 }
 .item + .item {
   border-top: 1px solid var(--line);
 }
 .item .what p {
-  font-size: 14px;
+  font-size: var(--fs-ui);
   color: var(--muted);
 }
 .item .what .next {
@@ -553,12 +594,12 @@ li[id] {
 }
 .clock {
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   white-space: nowrap;
 }
 .clock strong {
   color: var(--text);
-  font-size: 16px;
+  font-size: var(--fs-md);
 }
 .action {
   display: flex;
@@ -569,7 +610,7 @@ li[id] {
   min-width: 150px;
 }
 .aside-link {
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 .evidence {
   display: grid;
@@ -587,16 +628,21 @@ li[id] {
   background: var(--panel);
 }
 /* While the relay doesn't answer, what's drawn is what it said last: its colours go grey. */
-.stale .item,
-.stale .lane.warn,
-.stale .lane.bad {
-  border-left-color: var(--muted);
-}
-.stale .item .state {
+.stale .item .state,
+.stale .facts .state {
   color: var(--muted);
 }
-.stale .item .state .shape {
+.stale .item .state .shape,
+.stale .facts .state .shape {
   background: var(--muted);
+}
+.stale .count {
+  background: var(--sunk);
+  color: var(--muted);
+}
+.stale .req.warn,
+.stale .req.bad {
+  background: var(--sunk);
 }
 
 /* ---- The rail ---- */
@@ -615,7 +661,7 @@ li[id] {
   border-bottom: 1px solid var(--line);
 }
 .rows p {
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 .facts > li {
   display: grid;
@@ -669,17 +715,10 @@ li[id] {
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
   gap: 12px 28px;
-  padding: 14px 16px 14px 13px;
-  border-left: 4px solid transparent;
+  padding: 14px 16px;
 }
 .lane + .lane {
   border-top: 1px solid var(--line);
-}
-.lane.warn {
-  border-left-color: var(--warn-mark);
-}
-.lane.bad {
-  border-left-color: var(--bad);
 }
 .lane:target,
 li.req:target {
@@ -690,11 +729,11 @@ li.req:target {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  font-size: 19px;
+  font-size: var(--fs-md);
 }
 .lane h3 .id {
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--fs-xs);
   font-weight: normal;
 }
 .tag {
@@ -702,7 +741,7 @@ li.req:target {
   border: 1px solid var(--line);
   border-radius: 4px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-weight: 600;
 }
 .count {
@@ -710,7 +749,7 @@ li.req:target {
   border-radius: 10px;
   background: var(--warn-bg);
   color: var(--warn);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-weight: 700;
 }
 .lane.bad .count {
@@ -719,12 +758,12 @@ li.req:target {
 }
 .sentence {
   margin-top: 4px;
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 .flag {
   margin-top: 3px;
   color: var(--warn);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 .flag::before {
@@ -749,14 +788,14 @@ li.req:target {
   padding: 9px 14px;
   border: 1px dashed var(--line);
   border-radius: 10px;
-  font-size: 14px;
+  font-size: var(--fs-ui);
 }
 .help {
   margin-top: 12px;
 }
 .help summary {
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   cursor: pointer;
 }
 
@@ -774,7 +813,7 @@ li.req:target {
   display: grid;
   align-content: start;
   padding: 18px 10px 0 0;
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 .stop::before {
   content: "";
@@ -842,11 +881,11 @@ li.req:target {
   color: var(--warn);
 }
 .stop-value {
-  font-size: 15px;
+  font-size: var(--fs-body);
 }
 .stop-note {
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--fs-xs);
 }
 .stop:has(.stop-value) .stop-label {
   color: var(--muted);
@@ -862,16 +901,13 @@ li.req:target {
   list-style: none;
 }
 .req {
-  border-left: 3px solid transparent;
   border-radius: 6px;
 }
 .req.warn {
   background: var(--warn-bg);
-  border-left-color: var(--warn-mark);
 }
 .req.bad {
   background: var(--bad-bg);
-  border-left-color: var(--bad);
 }
 .req-row {
   display: grid;
@@ -880,7 +916,7 @@ li.req:target {
   align-items: center;
   min-height: 36px;
   padding: 5px 10px;
-  font-size: 14px;
+  font-size: var(--fs-ui);
 }
 .req-row .where {
   overflow: hidden;
@@ -920,15 +956,13 @@ li.req:target {
 .trail {
   display: grid;
   gap: 8px;
-  margin: 0 6px 6px;
-  padding: 6px 14px 12px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 6px;
+  margin: 0 10px;
+  padding: 4px 0 12px;
+  border-top: 1px dashed var(--line);
 }
-.req:not(.warn):not(.bad) .trail {
-  background: var(--sunk);
-  border: 0;
+.req.warn .trail,
+.req.bad .trail {
+  border-top-color: color-mix(in srgb, currentColor 18%, transparent);
 }
 .trail .hint {
   margin: 0;
@@ -941,7 +975,7 @@ li.req:target {
   gap: 24px;
   padding-top: 14px;
   border-top: 1px dashed var(--line);
-  font-size: 14px;
+  font-size: var(--fs-ui);
 }
 .lane-detail h4 {
   margin-top: 0;
@@ -970,7 +1004,7 @@ li.req:target {
   margin-bottom: 10px;
 }
 .act-row p {
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
 /* Room for "Working…", so a button doesn't change width while its action runs. */
 .act-row button,
@@ -994,7 +1028,7 @@ li.req:target {
 table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 14px;
+  font-size: var(--fs-ui);
 }
 th,
 td {
@@ -1005,7 +1039,7 @@ td {
 }
 th {
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   white-space: nowrap;
   border-bottom-color: var(--text);
@@ -1016,7 +1050,7 @@ tr:last-child td {
 td.id {
   color: var(--muted);
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: var(--fs-xs);
 }
 /* An empty table is one short line, no header. */
 td.empty {
@@ -1032,7 +1066,7 @@ td.empty {
 }
 .who .id {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 /* A person inside a sentence (History's "by Priya"): on one line. */
 td span .who {
@@ -1053,11 +1087,24 @@ button.chip {
   border-radius: 999px;
   border-color: var(--text);
   background: transparent;
-  font-size: 13px;
+  font-size: var(--fs-sm);
 }
+/* A pressed filter says so three ways (tick, accent edge, tint), none of them the primary button's fill. */
 button.chip[aria-pressed="true"] {
-  background: var(--text);
-  color: var(--bg);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+button.chip[aria-pressed="true"]::before {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 8px;
+  margin: 0 8px 2px -1px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
 }
 /* A request that opens into its steps. */
 details.trail {
@@ -1128,7 +1175,7 @@ details.fold[open] > summary {
 /* The avatar's credit (the tab's icon), at the foot of the page and the sign-in page. */
 .credit {
   margin-top: 40px;
-  font-size: 12px;
+  font-size: var(--fs-xs);
   color: var(--muted);
 }
 .credit a {
@@ -1179,10 +1226,7 @@ details.fold[open] > summary {
     overflow-x: auto;
   }
   #verdict {
-    font-size: 30px;
-  }
-  #verdict.calm {
-    font-size: 36px;
+    font-size: 26px;
   }
   .item {
     grid-template-columns: minmax(0, 1fr);
@@ -1215,6 +1259,10 @@ details.fold[open] > summary {
   select,
   textarea {
     font-size: 16px;
+  }
+  .idlink {
+    min-height: 44px;
+    padding: 0 4px;
   }
   button:not(.namelink):not(.idlink),
   .button-link,
@@ -1268,7 +1316,7 @@ details.fold[open] > summary {
   table.cards td[data-label]::before {
     content: attr(data-label);
     color: var(--muted);
-    font-size: 13px;
+    font-size: var(--fs-sm);
   }
   table.cards td.empty {
     display: block;
@@ -1301,20 +1349,22 @@ details.fold[open] > summary {
   border-radius: 14px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
 }
+.login-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 4px;
+}
 .login-card h1 {
   font-size: 20px;
 }
 .login-card > .muted {
   margin: 0 0 14px;
 }
+/* The lock beside the heading: an icon, not a tile. */
 .login-mark {
   display: grid;
-  place-items: center;
-  width: 42px;
-  height: 42px;
-  margin-bottom: 10px;
-  border-radius: 12px;
-  background: var(--idle-bg);
+  flex: none;
   color: var(--accent);
 }
 .login-card label {

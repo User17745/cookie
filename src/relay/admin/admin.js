@@ -768,7 +768,7 @@ export function relayFacts(s, notes) {
     {
       label: "Settings",
       href: "#settings",
-      value: s.settingsWarnings.length ? plural(s.settingsWarnings.length, "warning") : "Read-only",
+      value: s.settingsWarnings.length ? `${s.settingsWarnings.length} ${s.settingsWarnings.length === 1 ? "needs" : "need"} fixing` : "Read-only",
       kind: s.settingsWarnings.length ? "bad" : "",
       more: ignored ? [[`${plural(ignored, "value")} ignored`]] : [],
     },
@@ -1180,6 +1180,52 @@ function markNav(target) {
     if (a.getAttribute("href") === `#${part.id}`) a.setAttribute("aria-current", "location");
     else a.removeAttribute("aria-current");
   }
+}
+
+/**
+ * Keeps the nav's aria-current on the part of the page in view while you scroll: the last part
+ * whose top has passed under the sticky bar, or the last part once the page can't scroll further
+ * (Relay, folded, may never reach the top). After a link to a part (a nav click, a hash on load)
+ * the mark stays on that part, whatever the jump leaves in view, until you scroll yourself.
+ */
+function markNavOnScroll() {
+  const parts = ["now", "people", "history", "relay"].map((id) => $(id));
+  let followLink = Boolean(location.hash);
+  let queued = false;
+  const update = () => {
+    queued = false;
+    if (followLink) return;
+    const page = document.documentElement;
+    const atBottom = window.innerHeight + window.scrollY >= page.scrollHeight - 2;
+    const passed = parts.filter((p) => p.getBoundingClientRect().top <= 100);
+    markNav(atBottom ? parts[parts.length - 1] : (passed[passed.length - 1] ?? parts[0]));
+  };
+  const follow = () => {
+    followLink = true;
+  };
+  // A click on a link to where the address already points scrolls without a hashchange.
+  document.addEventListener("click", (e) => {
+    if (/** @type {HTMLElement} */ (e.target).closest?.("a[href^='#']")) follow();
+  });
+  window.addEventListener("hashchange", follow);
+  for (const input of ["wheel", "touchmove", "keydown", "pointerdown"]) {
+    window.addEventListener(
+      input,
+      () => {
+        followLink = false;
+      },
+      { passive: true },
+    );
+  }
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(update);
+    },
+    { passive: true },
+  );
 }
 
 /**
@@ -2119,7 +2165,8 @@ function drawBackup(s) {
         backup.lastError ? [" · last error ", time(backup.lastErrorAt), `: ${backup.lastError}`] : null,
         s.canBackUp ? [" ", backupButton("line")] : null,
       ),
-      step ? el("p", { class: "hint", text: step }) : null,
+      // replaceChildren, unlike el(), would write a null child as the text "null".
+      ...(step ? [el("p", { class: "hint", text: step })] : []),
       el(
         "p",
         { class: "hint" },
@@ -2746,6 +2793,7 @@ function start() {
     if (a) reveal((a.getAttribute("href") ?? "").slice(1));
   });
   window.addEventListener("hashchange", () => reveal(window.location.hash.slice(1)));
+  markNavOnScroll();
   // A state that arrived during a selection is drawn once the selection ends.
   document.addEventListener("selectionchange", () => pending && !selecting() && show(pending));
   document.addEventListener("visibilitychange", () => {

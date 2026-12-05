@@ -374,6 +374,13 @@ describe("the admin page in a browser", () => {
     expect((document.activeElement as HTMLElement).dataset.key).toBe("backup:line");
   });
 
+  it("a healthy backup line has no next step, and never the text null in its place", async () => {
+    await open(states.healthy);
+    expect($("backup-line").textContent).toContain("backups kept");
+    expect($("backup-line").textContent).not.toContain("null");
+    expect($("backup-line").querySelectorAll("p.hint")).toHaveLength(1);
+  });
+
   it("a relay without Back up now shows no button, and the next step names the command", async () => {
     await open({ ...states.degraded, canBackUp: false });
     expect(button("backup:attention")).toBeNull();
@@ -475,6 +482,18 @@ describe("the admin page in a browser", () => {
     link.href = `#person-${PERSON}`;
     link.click();
     expect(current()).toEqual(["#people"]);
+    // The scroll a link causes leaves its part marked, whatever else that scroll brings into view.
+    const frame = () => new Promise((r) => requestAnimationFrame(r));
+    window.dispatchEvent(new Event("scroll"));
+    await frame();
+    expect(current()).toEqual(["#people"]);
+    // Scrolling yourself marks the part in view: here (happy-dom lays nothing out) the last one.
+    // (happy-dom sends the link's hashchange on a timer; a browser sends it right after the click.)
+    await vi.advanceTimersByTimeAsync(0);
+    window.dispatchEvent(new Event("wheel"));
+    window.dispatchEvent(new Event("scroll"));
+    await frame();
+    expect(current()).toEqual(["#relay"]);
   });
 
   it("while the tab is hidden it reads the state once a minute, not every few seconds", async () => {

@@ -976,6 +976,9 @@ describe("the revamp's helpers", () => {
       ["Relay log", "2 lines", "", "#log-section"],
     ]);
     expect(page.partsText(facts[4].more[0], now)).toBe("Busiest: chat.postMessage, 12 of about 100");
+    // A settings warning is urgent in the queue, and the rail says it needs fixing (not "1 warning" in red).
+    const warned = page.relayFacts({ ...s, settingsWarnings: ["RELAY_ADMIN_HOSTS lists the public address"] }, []);
+    expect(warned.find((f: any) => f.label === "Settings")).toMatchObject({ value: "1 needs fixing", kind: "bad" });
   });
 
   it("focus after an action skips a lane's own open/shut toggle", () => {
