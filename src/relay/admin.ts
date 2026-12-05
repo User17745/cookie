@@ -794,7 +794,7 @@ const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionRe
     try {
       made = o.runBackup();
     } catch (err) {
-      // Not counted towards the minute: a failed backup made no file, so a retry pushes nothing out.
+      // Not counted towards the minute: a failed backup normally made no file (it can fail after one, while pruning), so a retry pushes nothing out.
       log(`admin page: the backup failed: ${(err as Error)?.message ?? String(err)}`);
       return [500, { error: "the backup failed; the Backups line and the relay log say why" }];
     }
