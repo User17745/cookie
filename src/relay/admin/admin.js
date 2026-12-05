@@ -105,7 +105,8 @@ export function pauseQuestion(place, length) {
  */
 export function unpairQuestion(name, p) {
   const live = p.connected ? p.live : p.staleRuns;
-  const drops = live || p.held ? ` ${plural(live, "live request")} stop and ${plural(p.held, "waiting request")} are dropped (their senders aren't told).` : "";
+  const drops =
+    live || p.held ? ` This also stops ${plural(live, "live request")} and drops ${plural(p.held, "waiting request")} (their senders aren't told).` : "";
   return `Unpair ${name}'s machine? Their worker is disconnected now and its key removed.${drops} They stay on the list: a new invite pairs a machine again.`;
 }
 
@@ -2032,7 +2033,8 @@ function start() {
   // not when it ends a text selection, so its text can still be copied.
   for (const id of ["action-error", "status"])
     $(id).addEventListener("click", () => {
-      if (window.getSelection()?.isCollapsed === false) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.anchorNode && $(id).contains(sel.anchorNode)) return;
       clearTimeout(noticeTimers[id]);
       clearNotice(id);
     });

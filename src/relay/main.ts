@@ -531,7 +531,7 @@ async function admin(cmd: string, args: string[]): Promise<void> {
         : cmd === "unpair"
           ? `Unpair ${user}'s machine? They stay on the list.`
           : cmd === "pause" && scope === "*"
-            ? "Pause new Slack requests everywhere? They are refused (the sender is told to try again later), not queued."
+            ? "Pause new Slack requests everywhere? They are refused (the sender is told to try again later), not queued; work already running, stop, buttons and Jira/GitHub jobs carry on."
             : "";
     if (question && !(await confirm(question))) return fail("Nothing changed.");
   }

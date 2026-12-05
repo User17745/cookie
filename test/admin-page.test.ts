@@ -883,7 +883,7 @@ describe("the revamp's helpers", () => {
       "Unpair Priya's machine? Their worker is disconnected now and its key removed. They stay on the list: a new invite pairs a machine again.",
     );
     expect(page.unpairQuestion("Priya", { connected: false, live: 0, staleRuns: 1, held: 2 })).toContain(
-      " 1 live request stop and 2 waiting requests are dropped (their senders aren't told).",
+      " This also stops 1 live request and drops 2 waiting requests (their senders aren't told).",
     );
   });
 
