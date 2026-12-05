@@ -2,6 +2,7 @@
 // the relay runs with match the rows the admin page shows, bad values fall back with a problem,
 // the admin host vs public address check, pause lengths, the restart command, and the Slack socket
 // events (src/relay/connections.ts socketEvents). Pure functions: no relay, no files.
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 // The installer is plain JavaScript (no type declarations, and tsconfig has no allowJs).
 // @ts-expect-error TS7016: implicit any for a .mjs module is fine in this test.
@@ -14,8 +15,12 @@ import { DEFAULT_EMOJI, SCRIPT_BASE, brand } from "../src/brand.ts";
 
 const { RELAY_SERVICE_LABEL, RELAY_TASK_NAME, RELAY_UNIT } = installer as Record<string, string>;
 
-const HOME = "/home/someone";
-const places = { envFile: `${HOME}/.relay-example/.env`, home: HOME, relayHome: `${HOME}/.relay-example` };
+// Native paths, so the same expectations hold on Windows.
+const HOME = path.resolve("/home/someone");
+const RELAY_HOME = path.join(HOME, ".relay-example");
+/** How the page shows a path under the relay folder: `~`, then the native separator. */
+const shownRelay = (file: string) => ["~", ".relay-example", file].join(path.sep);
+const places = { envFile: path.join(RELAY_HOME, ".env"), home: HOME, relayHome: RELAY_HOME };
 const rowsOf = (env: NodeJS.ProcessEnv, extra: Partial<typeof places> & { slackHandle?: string } = {}) => {
   const r = relaySettings(env, { ...places, ...extra });
   return { ...r, row: (key: string) => r.rows.find((x) => x.key === key) };
@@ -28,8 +33,8 @@ describe("relay settings", () => {
       port: DEFAULT_RELAY_PORT,
       adminPort: 8788,
       quietMs: DEFAULT_QUIET_MS,
-      dbPath: `${HOME}/.relay-example/relay.db`,
-      backups: { daily: true, dir: `${HOME}/.relay-example/backups`, keep: DEFAULT_BACKUP_KEEP },
+      dbPath: path.join(RELAY_HOME, "relay.db"),
+      backups: { daily: true, dir: path.join(RELAY_HOME, "backups"), keep: DEFAULT_BACKUP_KEEP },
       allowExternal: false,
       displayName: brand.name,
       signatureEmoji: DEFAULT_EMOJI,
@@ -39,8 +44,8 @@ describe("relay settings", () => {
     });
     expect(warnings).toEqual([]);
     expect(rows.filter((r) => r.problem)).toEqual([]);
-    expect(rows[0]).toEqual({ key: "Settings file", value: "~/.relay-example/.env" });
-    expect(row("RELAY_DB")).toEqual({ key: "RELAY_DB", value: "~/.relay-example/relay.db", source: "default" });
+    expect(rows[0]).toEqual({ key: "Settings file", value: shownRelay(".env") });
+    expect(row("RELAY_DB")).toEqual({ key: "RELAY_DB", value: shownRelay("relay.db"), source: "default" });
     expect(row("SLACK_BOT_TOKEN")).toEqual({ key: "SLACK_BOT_TOKEN", value: "missing", source: "default" });
     for (const key of ["RELAY_SKILLS", "RELAY_SCRIPT_BASE", "RELAY_BACKUP_DIR", "BURST_QUIET_MS"]) expect(row(key)?.source, key).toBe("default");
     // The old fixed row that wasn't a setting is gone.

@@ -644,12 +644,12 @@ describe("what the page is sent has no network addresses", () => {
     const s = await state({
       ...f.options,
       password: "unused",
-      recentLog: () => [`backed up the database to ${folder}/relay-1.db from the admin page`],
+      recentLog: () => [`backed up the database to ${path.join(folder, "relay-1.db")} from the admin page`],
       backup: () => backup,
     });
     expect(JSON.stringify(s)).not.toContain(os.homedir());
-    expect(s.log.at(-1)).toBe("backed up the database to ~/.relay-example/backups/relay-1.db from the admin page");
-    expect(s.backup!.lastError).toBe("EACCES: permission denied, mkdir '~/.relay-example/backups'");
+    expect(s.log.at(-1)).toBe(`backed up the database to ${["~", ".relay-example", "backups", "relay-1.db"].join(path.sep)} from the admin page`);
+    expect(s.backup!.lastError).toBe(`EACCES: permission denied, mkdir '${["~", ".relay-example", "backups"].join(path.sep)}'`);
   });
 });
 
