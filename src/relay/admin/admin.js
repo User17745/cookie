@@ -1838,7 +1838,7 @@ async function revoke(p, button) {
   const stops = live || p.held ? ` ${plural(live, "live request")} and ${plural(p.held, "waiting request")} stop.` : "";
   if (!window.confirm(`Revoke ${name} (${p.user})? Their pairing is removed and their worker disconnected now.${stops} They'd need a new invite to come back.`))
     return;
-  const key = button.dataset.key;
+  const key = button.dataset.key ?? `revoke:${p.user}`;
   const before = keysIn($("people"));
   setBusy(key, true);
   const answer = await send("revoke", { user: p.user });
@@ -1857,7 +1857,7 @@ async function revoke(p, button) {
 async function unpair(p, button) {
   const name = nameOf(p.user);
   if (!window.confirm(unpairQuestion(name, p))) return;
-  const key = button.dataset.key;
+  const key = button.dataset.key ?? `unpair:${p.user}`;
   const before = keysIn($("people"));
   setBusy(key, true);
   const answer = await send("unpair", { user: p.user });
@@ -1876,7 +1876,7 @@ async function unpair(p, button) {
 async function cancelInvites(p, button) {
   const name = nameOf(p.user);
   if (!window.confirm(`Cancel ${name}'s open invites? A link they already have stops working. They stay on the list.`)) return;
-  const key = button.dataset.key;
+  const key = button.dataset.key ?? `cancel:${p.user}`;
   const before = keysIn($("people"));
   setBusy(key, true);
   const answer = await send("cancel_invites", { user: p.user });
@@ -1923,7 +1923,7 @@ async function pause(form) {
  */
 async function resume(scope, button) {
   const place = scope === "all" ? "everywhere" : `in ${scope}`;
-  const key = button.dataset.key;
+  const key = button.dataset.key ?? `resume:${scope}`;
   const before = keysIn($("pauses"));
   setBusy(key, true);
   const answer = await send("resume", { scope });
@@ -1944,7 +1944,7 @@ async function resume(scope, button) {
 async function drop(h, button) {
   const name = nameOf(h.owner);
   if (!window.confirm(`Drop this request from ${name}? They're told it wasn't delivered.`)) return;
-  const key = button.dataset.key;
+  const key = button.dataset.key ?? `drop:${h.owner}:${h.id}`;
   const before = keysIn($("waiting"));
   setBusy(key, true);
   const answer = await send("drop", { owner: h.owner, id: h.id });
