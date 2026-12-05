@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 // The installer is plain JavaScript (no type declarations, and tsconfig has no allowJs).
 // @ts-expect-error TS7016: implicit any for a .mjs module is fine in this test.
 import * as installer from "../scripts/install.mjs";
+import { parseAdminHosts } from "../src/relay/admin.ts";
 
 const {
   parseArgs,
@@ -2001,7 +2002,10 @@ describe("--own-relay: your own relay and worker on one machine", () => {
       "allow <member ID>",
       "invite <member ID>",
       "revoke <member ID>",
+      "unpair <member ID>",
+      "uninvite <member ID>",
       "audit [n]",
+      "events [n]",
       "pause <channel ID",
       "resume <channel ID",
       "backup",
@@ -2018,8 +2022,23 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     fill(tunnelled, "RELAY_PUBLIC_URL=https://relay.example.com\nRELAY_ADMIN_PORT=9099\n");
     const pub = await runInstall("darwin", tunnelled, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
     expect(pub.code, pub.output).toBe(0);
-    expect(pub.output).toContain("Admin page: http://127.0.0.1:9099");
+    expect(pub.output).toContain("Admin page: http://127.0.0.1:9099 (on this machine only)");
     expect(pub.output).not.toContain("won't work for teammates");
+
+    // With RELAY_ADMIN_HOSTS, the summary names those addresses too and doesn't say "this machine only".
+    const proxied = tempHome();
+    fill(proxied, "RELAY_ADMIN_HOSTS=https://Machine.tailnet.ts.net:8446/, relay-admin.example.com:443\n");
+    const viaProxy = await runInstall("darwin", proxied, ["--own-relay", "--yes"], fakeRunner(), slackFetch().f, undefined, undefined, quiet);
+    expect(viaProxy.code, viaProxy.output).toBe(0);
+    expect(viaProxy.output).toContain(
+      "Admin page: http://127.0.0.1:8788, and https://machine.tailnet.ts.net:8446, https://relay-admin.example.com through your proxy",
+    );
+    expect(viaProxy.output).not.toContain("(on this machine only)");
+  });
+
+  it("relayAdminHosts reads RELAY_ADMIN_HOSTS as the relay does", () => {
+    for (const raw of [undefined, "", " , ", "a.example", "HTTPS://Machine.tailnet.ts.net:8446/", "x.example:443, y.example:8443"])
+      expect(installer.relayAdminHosts(raw), String(raw)).toEqual(parseAdminHosts(raw));
   });
 
   it("relayAdminPort reads RELAY_ADMIN_PORT as the relay does", () => {

@@ -164,7 +164,8 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 - **Admin page:** the installer turns it on. When the relay's `.env` has no `RELAY_ADMIN_PASSWORD`
   (or one shorter than 12 characters), it writes a random one there; one you set yourself is kept as
   it is. The summary prints the address and where the password is:
-  `Admin page: http://127.0.0.1:8788 (on this machine only)`. Open it in a browser on this machine
+  `Admin page: http://127.0.0.1:8788 (on this machine only)`, or with `RELAY_ADMIN_HOSTS` set, those
+  `https://` addresses too ("through your proxy"). Open it in a browser on this machine
   and sign in with `RELAY_ADMIN_PASSWORD` from `~/.cookiebot-relay/.env`. To change the password,
   edit that line and run the install again, which restarts the relay; `RELAY_ADMIN_PORT=0` there
   turns the page off. To open it from
@@ -172,9 +173,9 @@ pairs your worker with it (`DM @<bot>: pair …`, as above).
 - **Admin commands:** the summary prints the command form and the commands, e.g.
   `RELAY_ENV_FILE="$HOME/.cookiebot-relay/.env" node ~/.cookiebot/app/src/relay/main.ts list`
   (on Windows, `$env:RELAY_ENV_FILE="…"; & node "…\main.ts" list`). It lists `list`,
-  `allow <member ID>`, `invite <member ID>`, `revoke <member ID>`, `audit [n]`,
-  `pause <channel ID | all> [reason]`, `resume <channel ID | all>`, `backup`, `status` (is the
-  relay up?) and `help`, which also lists `unpair`, `uninvite`, `events [n]` and `pause … --for 1h`.
+  `allow <member ID>`, `invite <member ID>`, `revoke <member ID>`, `unpair <member ID>`,
+  `uninvite <member ID>`, `audit [n]`, `events [n]`, `pause <channel ID | all> [reason] [--for 1h]`,
+  `resume <channel ID | all>`, `backup`, `status` (is the relay up?) and `help`.
   The relay's own messages (usage, "Undo: … resume …") print the same form. `list`, `audit` and
   `events` take `--json`; `revoke`, `unpair` and `pause all` ask first in a terminal (`--yes` skips
   that). See [RELAY.md](RELAY.md#admin-commands).
