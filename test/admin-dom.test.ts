@@ -374,6 +374,13 @@ describe("the admin page in a browser", () => {
     expect((document.activeElement as HTMLElement).dataset.key).toBe("backup:line");
   });
 
+  it("a healthy backup line has no next step, and never the text null in its place", async () => {
+    await open(states.healthy);
+    expect($("backup-line").textContent).toContain("backups kept");
+    expect($("backup-line").textContent).not.toContain("null");
+    expect($("backup-line").querySelectorAll("p.hint")).toHaveLength(1);
+  });
+
   it("a relay without Back up now shows no button, and the next step names the command", async () => {
     await open({ ...states.degraded, canBackUp: false });
     expect(button("backup:attention")).toBeNull();

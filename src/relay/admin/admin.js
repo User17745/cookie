@@ -768,7 +768,7 @@ export function relayFacts(s, notes) {
     {
       label: "Settings",
       href: "#settings",
-      value: s.settingsWarnings.length ? plural(s.settingsWarnings.length, "warning") : "Read-only",
+      value: s.settingsWarnings.length ? `${s.settingsWarnings.length} ${s.settingsWarnings.length === 1 ? "needs" : "need"} fixing` : "Read-only",
       kind: s.settingsWarnings.length ? "bad" : "",
       more: ignored ? [[`${plural(ignored, "value")} ignored`]] : [],
     },
@@ -1180,6 +1180,28 @@ function markNav(target) {
     if (a.getAttribute("href") === `#${part.id}`) a.setAttribute("aria-current", "location");
     else a.removeAttribute("aria-current");
   }
+}
+
+/**
+ * Keeps the nav's aria-current on the part of the page in view while it scrolls: the part whose
+ * top last passed under the sticky bar. Not where IntersectionObserver is missing (the tests' DOM).
+ */
+function markNavOnScroll() {
+  if (typeof IntersectionObserver === "undefined") return;
+  const parts = ["now", "people", "history", "relay"].map((id) => $(id));
+  const visible = new Set();
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) {
+        if (e.isIntersecting) visible.add(e.target);
+        else visible.delete(e.target);
+      }
+      const first = parts.find((p) => visible.has(p));
+      if (first) markNav(first);
+    },
+    { rootMargin: "-90px 0px -55% 0px" },
+  );
+  for (const p of parts) observer.observe(p);
 }
 
 /**
@@ -2119,7 +2141,8 @@ function drawBackup(s) {
         backup.lastError ? [" · last error ", time(backup.lastErrorAt), `: ${backup.lastError}`] : null,
         s.canBackUp ? [" ", backupButton("line")] : null,
       ),
-      step ? el("p", { class: "hint", text: step }) : null,
+      // replaceChildren, unlike el(), would write a null child as the text "null".
+      ...(step ? [el("p", { class: "hint", text: step })] : []),
       el(
         "p",
         { class: "hint" },
@@ -2746,6 +2769,7 @@ function start() {
     if (a) reveal((a.getAttribute("href") ?? "").slice(1));
   });
   window.addEventListener("hashchange", () => reveal(window.location.hash.slice(1)));
+  markNavOnScroll();
   // A state that arrived during a selection is drawn once the selection ends.
   document.addEventListener("selectionchange", () => pending && !selecting() && show(pending));
   document.addEventListener("visibilitychange", () => {
