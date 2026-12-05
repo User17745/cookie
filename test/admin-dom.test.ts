@@ -482,6 +482,18 @@ describe("the admin page in a browser", () => {
     link.href = `#person-${PERSON}`;
     link.click();
     expect(current()).toEqual(["#people"]);
+    // The scroll a link causes leaves its part marked, whatever else that scroll brings into view.
+    const frame = () => new Promise((r) => requestAnimationFrame(r));
+    window.dispatchEvent(new Event("scroll"));
+    await frame();
+    expect(current()).toEqual(["#people"]);
+    // Scrolling yourself marks the part in view: here (happy-dom lays nothing out) the last one.
+    // (happy-dom sends the link's hashchange on a timer; a browser sends it right after the click.)
+    await vi.advanceTimersByTimeAsync(0);
+    window.dispatchEvent(new Event("wheel"));
+    window.dispatchEvent(new Event("scroll"));
+    await frame();
+    expect(current()).toEqual(["#relay"]);
   });
 
   it("while the tab is hidden it reads the state once a minute, not every few seconds", async () => {

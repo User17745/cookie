@@ -636,6 +636,14 @@ li[id] {
 .stale .facts .state .shape {
   background: var(--muted);
 }
+.stale .count {
+  background: var(--sunk);
+  color: var(--muted);
+}
+.stale .req.warn,
+.stale .req.bad {
+  background: var(--sunk);
+}
 
 /* ---- The rail ---- */
 .rows {
@@ -1081,9 +1089,22 @@ button.chip {
   background: transparent;
   font-size: var(--fs-sm);
 }
+/* A pressed filter says so three ways (tick, accent edge, tint), none of them the primary button's fill. */
 button.chip[aria-pressed="true"] {
-  background: var(--sunk);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--text);
+  font-weight: 600;
+}
+button.chip[aria-pressed="true"]::before {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 8px;
+  margin: 0 8px 2px -1px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
 }
 /* A request that opens into its steps. */
 details.trail {
