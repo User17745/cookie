@@ -107,6 +107,16 @@ describe("the product name lives only in brand.ts", () => {
       line: /\(\?:reply\|cookie\)-result/,
       why: "the block's older name, still read from agent threads opened before it was renamed",
     },
+    {
+      file: "relay/admin/admin.html",
+      line: /Cookie icons created by Rohim - Flaticon/,
+      why: "Flaticon's own credit line for the avatar used as the tab's icon: it names their icon set, not the product",
+    },
+    {
+      file: "relay/admin/login.html",
+      line: /Cookie icons created by Rohim - Flaticon/,
+      why: "Flaticon's own credit line for the avatar used as the tab's icon: it names their icon set, not the product",
+    },
     { file: "runs/supervisor.ts", line: /\(\?:reply\|cookie\)-result/, why: "the same older block name, taken out of replies" },
     {
       file: "github/text.ts",

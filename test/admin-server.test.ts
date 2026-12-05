@@ -178,6 +178,13 @@ describe("admin server", () => {
       expect(fake.calls).toEqual([]);
     });
 
+    it("serves the tab's icon to anyone, as the sign-in page needs it too", async () => {
+      const r = await send("GET", "/favicon.png");
+      expect(r.status).toBe(200);
+      expect(r.headers["content-type"]).toBe("image/png");
+      expect(r.text.length).toBeGreaterThan(1000);
+    });
+
     it("signed in, a page path that doesn't exist is a plain 404, and a POST to a page is a 405", async () => {
       const missing = await send("GET", "/nope", { cookie });
       expect(missing.status).toBe(404);
@@ -322,7 +329,7 @@ describe("admin server", () => {
   describe("security headers and the cookie", () => {
     const HEADERS = {
       "content-security-policy":
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       "x-frame-options": "DENY",
       "x-content-type-options": "nosniff",
       "cache-control": "no-store",

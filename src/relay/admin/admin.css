@@ -1100,6 +1100,20 @@ details.fold[open] > summary {
   word-break: break-word;
 }
 
+/* The avatar's credit (the tab's icon), at the foot of the page and the sign-in page. */
+.credit {
+  margin-top: 40px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.credit a {
+  color: inherit;
+}
+.login .credit {
+  margin-top: 14px;
+  text-align: center;
+}
+
 /* ---- Narrower: one column, the queue first, then what's in effect, the relay, people ---- */
 @media (max-width: 1000px) {
   .deck {
