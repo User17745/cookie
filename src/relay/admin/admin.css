@@ -740,6 +740,9 @@ li.req:target {
   display: grid;
   gap: 8px;
   align-content: start;
+  min-width: 0;
+  /* Its requests stack when this column is narrow (a laptop screen beside the rail), not only on a phone. */
+  container-type: inline-size;
 }
 .pairing {
   margin-top: 10px;
@@ -891,6 +894,28 @@ li.req:target {
   color: var(--muted);
   text-align: right;
   white-space: nowrap;
+}
+/* A narrow lane: state and ID on top, where under them, then when and Drop. */
+@container (max-width: 640px) {
+  .req-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 10px;
+    padding: 7px 10px;
+  }
+  .req-row .where {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .req-row .when {
+    grid-column: 1;
+    grid-row: 3;
+    text-align: left;
+    white-space: normal;
+  }
+  .req-row button:not(.idlink) {
+    grid-column: 2;
+    grid-row: 3;
+  }
 }
 .trail {
   display: grid;
@@ -1115,6 +1140,12 @@ details.fold[open] > summary {
 }
 
 /* ---- Narrower: one column, the queue first, then what's in effect, the relay, people ---- */
+/* A laptop beside the rail: a person's stages over their requests, so requests get the lane's width. */
+@media (max-width: 1200px) {
+  .lane {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (max-width: 1000px) {
   .deck {
     grid-template-columns: minmax(0, 1fr);
@@ -1123,9 +1154,6 @@ details.fold[open] > summary {
     grid-column: 1;
     grid-row: auto;
     margin-top: 24px;
-  }
-  .lane {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 640px) {
@@ -1177,24 +1205,6 @@ details.fold[open] > summary {
   }
   form.inline .field {
     flex: 1 1 100%;
-  }
-  .req-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 2px 10px;
-    padding: 7px 10px;
-  }
-  .req-row .where {
-    grid-column: 1 / -1;
-    grid-row: 2;
-  }
-  .req-row .when {
-    grid-column: 1;
-    grid-row: 3;
-    text-align: left;
-  }
-  .req-row button:not(.idlink) {
-    grid-column: 2;
-    grid-row: 3;
   }
   .lane-detail,
   .act-row {

@@ -376,6 +376,26 @@ describe("what the page derives from the state", () => {
     expect(item.clock).toMatchObject({ at: now - 5 * MIN, fmt: "for", words: "offline" });
   });
 
+  it("needs you: requests waiting though their worker is connected are counted, apart from an offline worker", () => {
+    const s = calm();
+    s.people = [{ user: PERSON, paired: true, connected: true, staleRuns: 0, revokedButConnected: false }];
+    s.held = [
+      { owner: PERSON, id: "h1", at: now - MIN, channel: CHANNEL, trigger: "dm", messages: 1 },
+      { owner: PERSON, id: "h2", at: now - 30_000, channel: CHANNEL, trigger: "dm", messages: 1 },
+    ];
+    const items = page.needsYou(s);
+    expect(items.map((i: any) => i.key)).toEqual([`waiting:${PERSON}`]);
+    expect(items[0]).toMatchObject({
+      kind: "warn",
+      title: "2 requests waiting for Priya's worker",
+      clock: { at: now + MIN, fmt: "left", words: "to the first drop" },
+      show: { href: `#person-${PERSON}` },
+    });
+    expect(text(items[0].text)).toBe(
+      "Their worker is connected but hasn't taken them. Each is dropped, and its sender told, if it's still waiting after 2 min.",
+    );
+  });
+
   it("needs you: two requests with the same text still get different keys, so focus follows the right link", () => {
     const s = calm();
     s.runs = [
@@ -444,6 +464,12 @@ describe("what the page derives from the state", () => {
     expect(page.verdictLine(s, [], [])).toBe(
       "Slack is connected, the database is answering and all 2 paired workers are online. 1 request is live. The newest backup is 6 h old.",
     );
+    // Smaller things are still named under a calm heading: they aren't counted, not hidden.
+    const notes = [
+      { owner: "relay", key: "quota:posts", text: [] },
+      { owner: PERSON, key: `failed:${PERSON}:f1`, text: [] },
+    ];
+    expect(page.verdictLine(s, [], notes)).toMatch(/The newest backup is 6 h old\. 2 smaller things aren't counted: marked on the relay and Priya\.$/);
     expect(page.verdictText(0, "09:59:20")).toBe("Nothing needed you at 09:59:20");
     expect(page.verdictText(6, "09:59:20")).toBe("6 things needed you at 09:59:20");
   });

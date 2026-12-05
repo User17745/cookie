@@ -584,6 +584,21 @@ export function needsYou(s) {
       show: { href: `#${rowId("person", owner)}`, text: `Go to ${name}` },
     });
   }
+  // A request can wait while its worker is connected (sending to it failed): it's dropped all the same.
+  for (const owner of [...new Set(s.held.map((h) => h.owner).filter((o) => connected.has(o)))]) {
+    const held = s.held.filter((h) => h.owner === owner);
+    const name = nameIn(s, owner);
+    items.push({
+      kind: "warn",
+      key: `waiting:${owner}`,
+      title: `${plural(held.length, "request")} waiting for ${name}'s worker`,
+      text: [
+        `Their worker is connected but hasn't taken ${held.length === 1 ? "it" : "them"}. Each is dropped, and its sender told, if it's still waiting after ${span(s.limits.queueTtlMs)}.`,
+      ],
+      clock: { at: Math.min(...held.map((h) => h.at)) + s.limits.queueTtlMs, fmt: "left", words: "to the first drop" },
+      show: { href: `#${rowId("person", owner)}`, text: `Go to ${name}` },
+    });
+  }
   for (const x of s.runs.filter((run) => run.status === "needs_input")) {
     // The next step is in the Slack thread: the link goes there when the worker gave it.
     const thread = slackLink(x.link);
@@ -665,14 +680,14 @@ export function verdictText(n, staleAt) {
  * @param {ReturnType<typeof smallerNotes>} notes
  */
 export function verdictLine(s, items, notes) {
+  const where = [...new Set(notes.map((x) => (x.owner === "relay" ? "the relay" : nameIn(s, x.owner))))];
+  const list = where.length > 1 ? `${where.slice(0, -1).join(", ")} and ${where.at(-1)}` : where[0];
+  const smaller = notes.length ? ` ${plural(notes.length, "smaller thing")} ${notes.length === 1 ? "isn't" : "aren't"} counted: marked on ${list}.` : "";
   if (items.length) {
     const urgent = items.filter((i) => i.kind === "bad").length;
     const warnings = items.length - urgent;
     const counts = [urgent ? `${urgent} urgent` : "", warnings ? plural(warnings, "warning") : ""].filter(Boolean).join(", ");
-    if (!notes.length) return `${counts}.`;
-    const where = [...new Set(notes.map((x) => (x.owner === "relay" ? "the relay" : nameIn(s, x.owner))))];
-    const list = where.length > 1 ? `${where.slice(0, -1).join(", ")} and ${where.at(-1)}` : where[0];
-    return `${counts}. ${plural(notes.length, "smaller thing")} ${notes.length === 1 ? "isn't" : "aren't"} counted: marked on ${list}.`;
+    return `${counts}.${smaller}`;
   }
   const w = workerCounts(s.people);
   const listed = s.people.filter((p) => !p.revokedButConnected && p.paired);
@@ -687,7 +702,7 @@ export function verdictLine(s, items, notes) {
   const live = s.runs.filter((x) => ACTIVE.has(x.status)).length;
   const b = s.backup;
   const backup = !b ? "" : !b.enabled ? " The daily backup is off." : b.lastOkAt ? ` The newest backup is ${span(s.now - b.lastOkAt)} old.` : " No backup yet.";
-  return `Slack is connected, the database is answering and ${workers}. ${plural(live, "request")} ${live === 1 ? "is" : "are"} live.${backup}`;
+  return `Slack is connected, the database is answering and ${workers}. ${plural(live, "request")} ${live === 1 ? "is" : "are"} live.${backup}${smaller}`;
 }
 
 /**
@@ -1751,7 +1766,9 @@ function requestRow(s, r) {
         onclick: (e) => drop(h, /** @type {HTMLElement} */ (e.currentTarget)),
       }),
       hint: [
-        `Waiting ${span(s.now - h.at)} of ${span(s.limits.queueTtlMs)}. If ${nameOf(h.owner)}'s worker connects first, it gets the request. Otherwise, or when you drop it, the sender is told it wasn't delivered.`,
+        "Waiting ",
+        time(h.at, "for"),
+        ` of ${span(s.limits.queueTtlMs)}. If ${nameOf(h.owner)}'s worker connects first, it gets the request. Otherwise, or when you drop it, the sender is told it wasn't delivered.`,
       ],
     };
   } else if (r.kind === "stopped") {
