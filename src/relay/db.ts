@@ -598,12 +598,16 @@ export class RelayDb {
     // Read before the old key is dropped: it says whether a machine paired before is being replaced,
     // whether or not that machine is online now.
     const replaced = this.#hasOtherKey(user, peek.keyHash);
-    this.#db.prepare(`UPDATE codes SET used = 1 WHERE code = ?`).run(code);
-    // A key belongs to one person: drop it from anyone else, then (re)link it to this person.
-    this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(peek.keyHash, user);
-    this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(user, peek.keyHash, this.#now());
-    // They're paired now: an invite still open would pair another machine as them.
-    this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
+    // One transaction: a failure part way (say, after the old key is dropped) mustn't burn the code
+    // and leave the person with no key at all.
+    this.transaction(() => {
+      this.#db.prepare(`UPDATE codes SET used = 1 WHERE code = ?`).run(code);
+      // A key belongs to one person: drop it from anyone else, then (re)link it to this person.
+      this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(peek.keyHash, user);
+      this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(user, peek.keyHash, this.#now());
+      // They're paired now: an invite still open would pair another machine as them.
+      this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
+    });
     return { ok: true, keyHash: peek.keyHash, replaced };
   }
 
@@ -636,12 +640,15 @@ export class RelayDb {
     if (row.expiresAt < this.#now()) return { ok: false, reason: "expired" };
     if (!this.isAllowed(row.user)) return { ok: false, reason: "not allowed" };
     const replaced = this.#hasOtherKey(row.user, keyHash);
-    this.#db.prepare(`UPDATE invites SET used = 1 WHERE tokenHash = ?`).run(hashKey(token));
-    // Their other invites go: once paired, one still open would pair another machine as them. This
-    // one stays, marked used, so trying it again is refused as "used".
-    this.#db.prepare(`DELETE FROM invites WHERE user = ? AND tokenHash != ?`).run(row.user, hashKey(token));
-    this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(keyHash, row.user);
-    this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(row.user, keyHash, this.#now());
+    // One transaction, as in redeem: all of it happens or none, so a failure leaves the invite usable.
+    this.transaction(() => {
+      this.#db.prepare(`UPDATE invites SET used = 1 WHERE tokenHash = ?`).run(hashKey(token));
+      // Their other invites go: once paired, one still open would pair another machine as them. This
+      // one stays, marked used, so trying it again is refused as "used".
+      this.#db.prepare(`DELETE FROM invites WHERE user = ? AND tokenHash != ?`).run(row.user, hashKey(token));
+      this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(keyHash, row.user);
+      this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(row.user, keyHash, this.#now());
+    });
     return { ok: true, user: row.user, actor: row.actor ?? null, replaced };
   }
 
