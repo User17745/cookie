@@ -101,7 +101,7 @@ export function maskAddresses(text: string): string {
 }
 
 /** `replaced`: the person already had a different key paired, which this pairing replaced. */
-export type RedeemResult = { ok: true; keyHash: string; replaced: boolean } | { ok: false; reason: "unknown" | "expired" | "used" };
+export type RedeemResult = { ok: true; keyHash: string; replaced: boolean } | { ok: false; reason: "unknown" | "expired" | "used" | "not allowed" };
 
 /** `actor`: who issued the invite (null for invites made before this was recorded). */
 export type InviteRedeemResult =
@@ -315,16 +315,20 @@ export class RelayDb {
 
   /**
    * Runs `fn` as one transaction: all of its writes happen, or (when it throws) none do.
+   * It takes the write lock at the start (IMMEDIATE), so what `fn` reads can't be changed by another
+   * process (the command line, say) before `fn` writes.
    * Not nestable: `fn` mustn't call `transaction` again.
    */
   transaction<T>(fn: () => T): T {
-    this.#db.exec("BEGIN");
+    this.#db.exec("BEGIN IMMEDIATE");
     try {
       const result = fn();
       this.#db.exec("COMMIT");
       return result;
     } catch (err) {
-      this.#db.exec("ROLLBACK");
+      // Some errors (a full disk, a trigger's RAISE(ROLLBACK)) roll SQLite back by themselves.
+      // Rolling back again would throw "no transaction is active" and hide the real error.
+      if (this.#db.isTransaction) this.#db.exec("ROLLBACK");
       throw err;
     }
   }
@@ -589,22 +593,29 @@ export class RelayDb {
   /**
    * Links the code's key to `user` (whose identity Slack confirmed: they sent the code in a DM and
    * pressed Confirm). Pairing again replaces the person's old key, and cancels their open invites.
-   * `keyHash`, when given, must be the key the code was shown for. The caller checks they're allowed.
+   * `keyHash`, when given, must be the key the code was shown for. Refused when they're no longer
+   * allowed, checked here too (the caller checks first) since a revoke can land in between.
    */
   redeem(code: string, user: string, keyHash?: string): RedeemResult {
-    const peek = this.peekCode(code);
-    if (!peek.ok) return peek;
-    if (keyHash !== undefined && peek.keyHash !== keyHash) return { ok: false, reason: "unknown" };
-    // Read before the old key is dropped: it says whether a machine paired before is being replaced,
-    // whether or not that machine is online now.
-    const replaced = this.#hasOtherKey(user, peek.keyHash);
-    this.#db.prepare(`UPDATE codes SET used = 1 WHERE code = ?`).run(code);
-    // A key belongs to one person: drop it from anyone else, then (re)link it to this person.
-    this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(peek.keyHash, user);
-    this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(user, peek.keyHash, this.#now());
-    // They're paired now: an invite still open would pair another machine as them.
-    this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
-    return { ok: true, keyHash: peek.keyHash, replaced };
+    // One transaction, checks included: a revoke from the command line can't land between the checks
+    // and the writes, and a failure part way (say, after the old key is dropped) mustn't burn the
+    // code and leave the person with no key at all.
+    return this.transaction((): RedeemResult => {
+      const peek = this.peekCode(code);
+      if (!peek.ok) return peek;
+      if (keyHash !== undefined && peek.keyHash !== keyHash) return { ok: false, reason: "unknown" };
+      if (!this.isAllowed(user)) return { ok: false, reason: "not allowed" };
+      // Read before the old key is dropped: it says whether a machine paired before is being
+      // replaced, whether or not that machine is online now.
+      const replaced = this.#hasOtherKey(user, peek.keyHash);
+      this.#db.prepare(`UPDATE codes SET used = 1 WHERE code = ?`).run(code);
+      // A key belongs to one person: drop it from anyone else, then (re)link it to this person.
+      this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(peek.keyHash, user);
+      this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(user, peek.keyHash, this.#now());
+      // They're paired now: an invite still open would pair another machine as them.
+      this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
+      return { ok: true, keyHash: peek.keyHash, replaced };
+    });
   }
 
   /**
@@ -628,21 +639,25 @@ export class RelayDb {
    * still allowed. Pairing replaces their old key, as with a code.
    */
   redeemInvite(token: string, keyHash: string): InviteRedeemResult {
-    const row = this.#db.prepare(`SELECT user, expiresAt, used, actor FROM invites WHERE tokenHash = ?`).get(hashKey(token)) as
-      | { user: string; expiresAt: number; used: number; actor: string | null }
-      | undefined;
-    if (!row) return { ok: false, reason: "unknown" };
-    if (row.used) return { ok: false, reason: "used" };
-    if (row.expiresAt < this.#now()) return { ok: false, reason: "expired" };
-    if (!this.isAllowed(row.user)) return { ok: false, reason: "not allowed" };
-    const replaced = this.#hasOtherKey(row.user, keyHash);
-    this.#db.prepare(`UPDATE invites SET used = 1 WHERE tokenHash = ?`).run(hashKey(token));
-    // Their other invites go: once paired, one still open would pair another machine as them. This
-    // one stays, marked used, so trying it again is refused as "used".
-    this.#db.prepare(`DELETE FROM invites WHERE user = ? AND tokenHash != ?`).run(row.user, hashKey(token));
-    this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(keyHash, row.user);
-    this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(row.user, keyHash, this.#now());
-    return { ok: true, user: row.user, actor: row.actor ?? null, replaced };
+    // One transaction, checks included, as in redeem: a revoke can't land between the checks and the
+    // writes, and a failure leaves the invite usable.
+    return this.transaction((): InviteRedeemResult => {
+      const row = this.#db.prepare(`SELECT user, expiresAt, used, actor FROM invites WHERE tokenHash = ?`).get(hashKey(token)) as
+        | { user: string; expiresAt: number; used: number; actor: string | null }
+        | undefined;
+      if (!row) return { ok: false, reason: "unknown" };
+      if (row.used) return { ok: false, reason: "used" };
+      if (row.expiresAt < this.#now()) return { ok: false, reason: "expired" };
+      if (!this.isAllowed(row.user)) return { ok: false, reason: "not allowed" };
+      const replaced = this.#hasOtherKey(row.user, keyHash);
+      this.#db.prepare(`UPDATE invites SET used = 1 WHERE tokenHash = ?`).run(hashKey(token));
+      // Their other invites go: once paired, one still open would pair another machine as them. This
+      // one stays, marked used, so trying it again is refused as "used".
+      this.#db.prepare(`DELETE FROM invites WHERE user = ? AND tokenHash != ?`).run(row.user, hashKey(token));
+      this.#db.prepare(`DELETE FROM keys WHERE keyHash = ? OR user = ?`).run(keyHash, row.user);
+      this.#db.prepare(`INSERT INTO keys (user, keyHash, pairedAt) VALUES (?, ?, ?)`).run(row.user, keyHash, this.#now());
+      return { ok: true, user: row.user, actor: row.actor ?? null, replaced };
+    });
   }
 
   /** Unused, unexpired invites (who for, when each expires, who issued it), soonest to expire first. Never the tokens. */
