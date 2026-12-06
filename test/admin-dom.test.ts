@@ -770,6 +770,58 @@ describe("the admin page in a browser", () => {
     expect(row?.textContent).toBe("#launch-plan");
   });
 
+  it("the theme button goes System, Light, Dark and back, and is remembered", async () => {
+    localStorage.removeItem("relay-admin-theme");
+    await open(states.healthy);
+    const theme = $("theme");
+    const html = document.documentElement;
+    expect(html.dataset.theme).toBeUndefined();
+    expect(theme.getAttribute("aria-label")).toBe("Theme: System. Switch to Light");
+    expect(theme.querySelector("svg.icon")).not.toBeNull();
+    theme.click();
+    expect(html.dataset.theme).toBe("light");
+    expect(localStorage.getItem("relay-admin-theme")).toBe("light");
+    expect(theme.querySelector(".label")!.textContent).toBe("Light");
+    theme.click();
+    expect(html.dataset.theme).toBe("dark");
+    expect(theme.title).toBe("Theme: Dark. Switch to System");
+    theme.click();
+    expect(html.dataset.theme).toBeUndefined();
+    expect(localStorage.getItem("relay-admin-theme")).toBeNull();
+    // A choice made in another tab shows here too.
+    localStorage.setItem("relay-admin-theme", "dark");
+    window.dispatchEvent(new StorageEvent("storage", { key: "relay-admin-theme" }));
+    expect(html.dataset.theme).toBe("dark");
+    localStorage.removeItem("relay-admin-theme");
+    window.dispatchEvent(new StorageEvent("storage", { key: "relay-admin-theme" }));
+    expect(html.dataset.theme).toBeUndefined();
+    // A choice made earlier is shown as soon as the page opens.
+    localStorage.setItem("relay-admin-theme", "dark");
+    await open(states.healthy);
+    expect(html.dataset.theme).toBe("dark");
+    localStorage.removeItem("relay-admin-theme");
+    delete html.dataset.theme;
+  });
+
+  it("a shut lane labels only its stage that matters; opening it labels them all", async () => {
+    await open(states.healthy);
+    const shown = (lane: Element) => [...lane.querySelectorAll(".stop-label:not(.vh)")].map((x) => x.textContent);
+    const robin = lanes()[0]!;
+    expect(shown(robin)).toEqual(["Online"]);
+    // The rest are still there for screen readers, and as a tooltip.
+    expect([...robin.querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Allowed", "Invited", "Paired", "Online"]);
+    expect(robin.querySelector(".stop")!.getAttribute("title")).toBe("Allowed");
+    robin.querySelector<HTMLButtonElement>("h3 .namelink")!.click();
+    expect(shown(lanes()[0]!)).toEqual(["Allowed", "Invited", "Paired", "Online"]);
+  });
+
+  it("shows the avatar beside the page's name, as decoration", async () => {
+    await open(states.healthy);
+    const mark = document.querySelector<HTMLImageElement>(".brand .brand-mark")!;
+    expect(mark.getAttribute("src")).toBe("/favicon.png");
+    expect(mark.getAttribute("alt")).toBe("");
+  });
+
   it("buttons keep their icon when their word changes (Working…), and the bar's buttons keep a label", async () => {
     await open(states.degraded);
     const close = button("close:U0GONE001");

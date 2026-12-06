@@ -1,5 +1,5 @@
-/* The admin page and its sign-in page. System fonts only and no images (the page's CSP allows
-   neither). Colours are tokens, with a dark set for a dark OS setting. */
+/* The admin page and its sign-in page. System fonts only, and no images but the page's own (the
+   CSP allows only those). Colours are tokens, with a dark set (see "Dark" below). */
 :root {
   color-scheme: light dark;
   --bg: #f4f3f8;
@@ -46,8 +46,11 @@
   --control-h-sm: 28px;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Segoe UI Mono", "Roboto Mono", Menlo, Consolas, monospace;
 }
+/* Dark: with the OS's dark setting unless light was chosen with the page's theme button, or when
+   dark was chosen. The choice is data-theme on <html> (theme.js applies it, admin.js changes it). The
+   same colours twice, as one rule can't sit both inside and outside the media query. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #14132a;
     --panel: #1d1c3a;
     --sunk: #272650;
@@ -66,6 +69,29 @@
     --idle-bg: #272650;
     --control-border: #6b6994;
   }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #14132a;
+  --panel: #1d1c3a;
+  --sunk: #272650;
+  --text: #ecebfa;
+  --muted: #aaa8c8;
+  --line: #37355f;
+  --accent: #aba2ff;
+  --on-accent: #14132a;
+  --ok: #63d6ad;
+  --ok-bg: #173a33;
+  --warn: #ffc65c;
+  --warn-mark: #ffc65c;
+  --warn-bg: #352d22;
+  --bad: #ff7b91;
+  --bad-bg: #3b1a31;
+  --idle-bg: #272650;
+  --control-border: #6b6994;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
 * {
@@ -218,8 +244,9 @@ button.danger:hover {
   border-color: var(--bad);
   background: var(--bad-bg);
 }
+/* A quieter button (the bar's): no fill, but an edge that still shows it's a control (3:1). */
 button.ghost {
-  border-color: var(--line);
+  background: transparent;
 }
 button:disabled {
   opacity: 0.5;
@@ -449,19 +476,26 @@ form.stack .hint {
   gap: var(--sp-1);
   margin-left: var(--sp-2);
 }
+/* Tabs: the part you're in is tinted, the others muted. No underline: a bar inside a rounded
+   box curves at its ends. */
 .tabs a {
-  padding: var(--sp-1) var(--sp-2);
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-3);
   border-radius: var(--r-sm);
-  color: var(--text);
+  color: var(--muted);
   font-size: var(--fs-ui);
   font-weight: 600;
   text-decoration: none;
 }
 .tabs a:hover {
   background: var(--idle-bg);
+  color: var(--text);
 }
 .tabs a[aria-current] {
-  box-shadow: inset 0 -2px 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
 }
 .session {
   display: flex;
@@ -469,6 +503,30 @@ form.stack .hint {
   align-items: center;
   gap: var(--sp-2);
   margin-left: auto;
+}
+/* The theme button is an icon at every width (its aria-label and title say the theme). */
+#theme {
+  width: var(--control-h);
+  padding: 0;
+}
+#theme .label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+/* The avatar beside the page's name (its credit is at the foot of the page). */
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.brand-mark {
+  flex: none;
+  width: 28px;
+  height: 28px;
 }
 .conn-chip {
   padding: 2px var(--sp-2);
@@ -790,7 +848,8 @@ li.req:target {
   font-weight: 600;
 }
 .count {
-  padding: 0 var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+  line-height: 1;
   border-radius: var(--r-md);
   background: var(--warn-bg);
   color: var(--warn);
@@ -1068,7 +1127,22 @@ li.req:target {
   overflow-y: auto;
 }
 #history .panel {
-  padding: var(--sp-1) var(--sp-4) var(--sp-2);
+  padding: 0 var(--sp-4) var(--sp-2);
+}
+/* A long list scrolls inside its box with its column names kept at the top. A shadow, not a
+   border, marks the edge: a sticky cell's border scrolls away with the table. */
+.scroll.capped thead th {
+  border-bottom: none;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-top: var(--sp-2);
+  background: var(--panel);
+  box-shadow: inset 0 -1px 0 var(--text);
+}
+/* A time ("1 min ago") on one line. */
+#history-table td:first-child {
+  white-space: nowrap;
 }
 table {
   width: 100%;
@@ -1333,10 +1407,6 @@ details.fold[open] > summary {
   }
   .tabs a {
     min-height: 44px;
-  }
-  .tabs a {
-    display: inline-flex;
-    align-items: center;
   }
   /* On a phone only the bar stays at the top, and action results show at the bottom, where the thumb is. */
   .toasts {

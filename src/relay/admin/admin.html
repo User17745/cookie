@@ -7,6 +7,7 @@
   <title>Relay admin</title>
   <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="stylesheet" href="/admin.css">
+  <script src="/theme.js"></script>
   <script src="/admin.js" type="module"></script>
 </head>
 <body>
@@ -14,7 +15,10 @@
   <div class="sticky">
     <header class="bar" id="top">
       <div class="bar-in">
-        <h1>Relay admin</h1>
+        <div class="brand">
+          <img class="brand-mark" src="/favicon.png" alt="" width="28" height="28">
+          <h1>Relay admin</h1>
+        </div>
         <span id="version" class="muted"></span>
         <span id="conn-chip" class="conn-chip" hidden></span>
         <nav class="tabs" aria-label="Sections">
@@ -26,6 +30,7 @@
         <div class="session">
           <span id="updated" class="muted">Loading…</span>
           <span id="sessions" class="muted" hidden></span>
+          <button type="button" id="theme" class="ghost"><span class="label">System</span></button>
           <button type="button" id="logout-others" class="ghost" data-icon="sessions" aria-label="Sign out other sessions" title="Sign out other sessions" hidden><span class="label">Sign out other sessions</span></button>
           <button type="button" id="logout" class="ghost" data-icon="logout" aria-label="Sign out" title="Sign out"><span class="label">Sign out</span></button>
         </div>

@@ -116,6 +116,35 @@ export function unpairQuestion(name, p) {
 // ---- Pure helpers (exported for the tests) ------------------------------------------------------
 
 /**
+ * The stop a brief track labels (see track): the first that's wrong or waiting (bad, warn, open),
+ * else the furthest one reached (not "todo"), else the first.
+ * @param {Array<{ kind: string }>} stops
+ */
+export function briefStop(stops) {
+  const trouble = stops.findIndex((x) => x.kind === "bad" || x.kind === "warn" || x.kind === "open");
+  if (trouble >= 0) return trouble;
+  const reached = stops.map((x) => x.kind !== "todo").lastIndexOf(true);
+  return Math.max(reached, 0);
+}
+
+/** The page's themes, in the order the theme button goes through them. "system" follows the OS. */
+export const THEMES = /** @type {const} */ (["system", "light", "dark"]);
+/** Where this browser keeps the chosen theme (login.js reads the same key). */
+export const THEME_KEY = "relay-admin-theme";
+/** @type {Record<(typeof THEMES)[number], string>} */
+const THEME_NAMES = { system: "System", light: "Light", dark: "Dark" };
+
+/**
+ * The theme after `theme` (System, then Light, then Dark, then System again); anything unknown counts as System.
+ * @param {string | null | undefined} theme
+ * @returns {(typeof THEMES)[number]}
+ */
+export function nextTheme(theme) {
+  const i = THEMES.indexOf(/** @type {any} */ (theme));
+  return THEMES[(Math.max(i, 0) + 1) % THEMES.length];
+}
+
+/**
  * The link when it's a Slack permalink (https on slack.com or a subdomain), else null: only these
  * become "Open in Slack" links. The relay checks the same when it stores them (protocol.ts isSlackLink).
  * @param {string | null | undefined} link
@@ -1120,6 +1149,30 @@ const ICONS = {
     ["rect", { x: "8", y: "8", width: "14", height: "14", rx: "2" }],
     ["path", { d: "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" }],
   ],
+  // The theme button: the OS's setting (sun-moon), light, dark.
+  system: [
+    ["path", { d: "M12 8a2.83 2.83 0 0 0 4 4 4 4 0 1 1-4-4" }],
+    ["path", { d: "M12 2v2" }],
+    ["path", { d: "M12 20v2" }],
+    ["path", { d: "m4.9 4.9 1.4 1.4" }],
+    ["path", { d: "m17.7 17.7 1.4 1.4" }],
+    ["path", { d: "M2 12h2" }],
+    ["path", { d: "M20 12h2" }],
+    ["path", { d: "m6.3 17.7-1.4 1.4" }],
+    ["path", { d: "m19.1 4.9-1.4 1.4" }],
+  ],
+  light: [
+    ["circle", { cx: "12", cy: "12", r: "4" }],
+    ["path", { d: "M12 2v2" }],
+    ["path", { d: "M12 20v2" }],
+    ["path", { d: "m4.93 4.93 1.41 1.41" }],
+    ["path", { d: "m17.66 17.66 1.41 1.41" }],
+    ["path", { d: "M2 12h2" }],
+    ["path", { d: "M20 12h2" }],
+    ["path", { d: "m6.34 17.66-1.41 1.41" }],
+    ["path", { d: "m19.07 4.93-1.41 1.41" }],
+  ],
+  dark: [["path", { d: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" }]],
   urgent: [
     ["path", { d: "M12 16h.01" }],
     ["path", { d: "M12 8v4" }],
@@ -1525,19 +1578,25 @@ const stateWord = (text, kind = "") => el("span", { class: `state ${kind}`.trim(
  * Stops on a line, the one drawing a person's stages (allowed, invited, paired, online) and a
  * request's route (message, relay, worker, run) share. An ordered list, so a screen reader reads
  * the stops in order; "not yet" is said for a stop not reached.
+ *
+ * `brief` (a shut lane, one under another): only the stop that matters is labelled on screen (one
+ * that's wrong or waiting, else the furthest reached), so each lane doesn't repeat "Allowed,
+ * Invited, Paired, Online". The others keep their label for screen readers and as a tooltip.
  * @param {Array<{ label: string, value?: string, note?: Parts, kind: string }>} stops
  * @param {string} name what the line is, for screen readers
+ * @param {{ brief?: boolean }} [opts]
  */
-function track(stops, name) {
+function track(stops, name, { brief = false } = {}) {
+  const key = briefStop(stops);
   return el(
     "ol",
     { class: "track", "aria-label": name },
-    stops.map((stop) =>
+    stops.map((stop, i) =>
       el(
         "li",
-        { class: `stop ${stop.kind}` },
+        { class: `stop ${stop.kind}`, title: brief && i !== key ? stop.label : undefined },
         el("span", { class: "dot", "aria-hidden": "true" }),
-        el("span", { class: "stop-label", text: stop.label }),
+        el("span", { class: brief && i !== key ? "stop-label vh" : "stop-label", text: stop.label }),
         stop.value ? el("strong", { class: "stop-value", text: stop.value }) : null,
         stop.note?.length ? el("span", { class: "stop-note" }, parts(stop.note)) : null,
         stop.kind === "todo" && !stop.value ? el("span", { class: "vh", text: " (not yet)" }) : null,
@@ -1900,7 +1959,7 @@ function lane(s, owner, notes) {
         isAdmin ? el("span", { class: "tag", text: "Relay admin" }) : null,
         count ? el("span", { class: "count" }, String(count), el("span", { class: "vh", text: count === 1 ? " thing marked" : " things marked" })) : null,
       ),
-      p ? track(personStages(s, p, isOpen), `${name}'s stages`) : null,
+      p ? track(personStages(s, p, isOpen), `${name}'s stages`, { brief: !isOpen }) : null,
       el("p", { class: "sentence" }, parts(personSentence(s, p))),
       flags.map((f) => el("p", { class: "flag" }, el("span", { class: "vh", text: "Warning: " }), parts(f))),
     ),
@@ -2952,7 +3011,47 @@ function makeScrollable() {
   }
 }
 
+/** The theme this browser chose, or "system" (also when storage can't be read). */
+function savedTheme() {
+  try {
+    const t = localStorage.getItem(THEME_KEY);
+    return THEMES.includes(/** @type {any} */ (t)) ? /** @type {(typeof THEMES)[number]} */ (t) : "system";
+  } catch {
+    return "system";
+  }
+}
+
+/**
+ * Shows `theme` (data-theme on <html>; none for System, which the CSS takes from the OS) and draws
+ * the theme button: the current theme's icon and name, and what a press switches to.
+ * @param {(typeof THEMES)[number]} theme
+ */
+function showTheme(theme) {
+  if (theme === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  const button = $("theme");
+  const says = `Theme: ${THEME_NAMES[theme]}. Switch to ${THEME_NAMES[nextTheme(theme)]}`;
+  button.replaceChildren(...iconAndLabel(theme, THEME_NAMES[theme]));
+  button.setAttribute("aria-label", says);
+  button.title = says;
+}
+
 function start() {
+  showTheme(savedTheme());
+  // A theme picked in another tab of this page shows here too.
+  window.addEventListener("storage", (e) => {
+    if (e.key === THEME_KEY || e.key === null) showTheme(savedTheme());
+  });
+  $("theme").addEventListener("click", () => {
+    const theme = nextTheme(document.documentElement.dataset.theme);
+    try {
+      if (theme === "system") localStorage.removeItem(THEME_KEY);
+      else localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // No storage (a private window): the choice lasts until the page is closed.
+    }
+    showTheme(theme);
+  });
   makeScrollable();
   for (const table of document.querySelectorAll("main table"))
     table.replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "Loading…" }))));

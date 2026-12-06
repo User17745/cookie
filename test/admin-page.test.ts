@@ -705,6 +705,45 @@ describe("Slack links", () => {
   });
 });
 
+describe("a brief track (a shut lane)", () => {
+  it("labels the stop that's wrong or waiting, else the furthest reached", () => {
+    expect(page.briefStop([{ kind: "done" }, { kind: "done" }, { kind: "done" }, { kind: "ok" }])).toBe(3);
+    expect(page.briefStop([{ kind: "done" }, { kind: "open" }, { kind: "todo" }, { kind: "todo" }])).toBe(1);
+    expect(page.briefStop([{ kind: "done" }, { kind: "done" }, { kind: "done" }, { kind: "bad" }])).toBe(3);
+    expect(page.briefStop([{ kind: "bad" }, { kind: "todo" }, { kind: "todo" }, { kind: "bad" }])).toBe(0);
+    expect(page.briefStop([{ kind: "done" }, { kind: "todo" }, { kind: "todo" }, { kind: "todo" }])).toBe(0);
+    expect(page.briefStop([{ kind: "todo" }, { kind: "todo" }])).toBe(0);
+  });
+});
+
+describe("the theme", () => {
+  it("goes System, Light, Dark, then System again; anything unknown counts as System", () => {
+    expect(page.nextTheme("system")).toBe("light");
+    expect(page.nextTheme("light")).toBe("dark");
+    expect(page.nextTheme("dark")).toBe("system");
+    expect(page.nextTheme(undefined)).toBe("light");
+    expect(page.nextTheme("sepia")).toBe("light");
+  });
+
+  it("is applied before either page is drawn, from the key the admin page writes", () => {
+    expect(source("theme.js")).toContain(`localStorage.getItem("${page.THEME_KEY}")`);
+    for (const html of ["admin.html", "login.html"]) {
+      const head = /<head>([\s\S]*)<\/head>/.exec(source(html))![1]!;
+      // A plain script: a module or a deferred one would run after the first paint.
+      expect(head, html).toContain('<script src="/theme.js"></script>');
+    }
+  });
+
+  it("the dark colours are the same for the OS's dark setting and for a chosen Dark", () => {
+    const css = source("admin.css");
+    const tokens = (block: string) => [...block.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map((m) => `${m[1]}=${m[2]}`).sort();
+    const os = /:root:not\(\[data-theme="light"\]\)\s*\{([^}]*)\}/.exec(css)![1]!;
+    const chosen = /:root\[data-theme="dark"\]\s*\{([^}]*)\}/.exec(css)![1]!;
+    expect(tokens(os).length).toBeGreaterThan(10);
+    expect(tokens(chosen)).toEqual(tokens(os));
+  });
+});
+
 describe("paths on the page", () => {
   it.each([
     ["/home/someone/.relay/relay.db", "/home/someone", "~/.relay/relay.db"],
