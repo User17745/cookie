@@ -599,7 +599,10 @@ export class Supervisor {
     // The turn may be ending right now (its reply being posted): wait for that, then act on the row
     // as it is. A turn that just ended has nothing to stop; stopping it too would post "Stopped"
     // after the reply and end it a second time (GitHub would book its review twice).
-    await this.#finishing.get(row.id)?.catch(() => {});
+    // Only then: without one, nothing is awaited before the row is marked below, so a poll can't
+    // begin ending the turn in between.
+    const finishing = this.#finishing.get(row.id);
+    if (finishing) await finishing.catch(() => {});
     row = store.get(row.id) ?? row;
     if (row.status !== "running" && row.status !== "queued") {
       await slack.post(row.channel, anchorOf(row), lines.nothingToStop);

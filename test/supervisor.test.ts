@@ -1836,6 +1836,38 @@ describe("Supervisor", () => {
     expect(infos[0]!.result).toBeNull();
   });
 
+  it("a follow-up that fails to send during the turn's afterReply keeps the request failed, not done", async () => {
+    const infos: AfterReplyInfo[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let begun!: () => void;
+    const reached = new Promise<void>((r) => (begun = r));
+    make(5, false, {
+      afterReply: async (_row, info) => {
+        infos.push(info);
+        // Only the finished reply's hook waits (GitHub posting on the PR).
+        if (info.result) {
+          begun();
+          await gate;
+        }
+      },
+    });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    const ticking = sup.tick();
+    await reached;
+    t3.send = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    };
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    release();
+    await ticking;
+
+    expect(store.get(row.id)!.status).toBe("failed");
+    expect(store.get(row.id)!.pendingPrompt).toContain("also fix the footer");
+    expect(infos.map((i) => i.result?.status ?? null)).toEqual(["done", null]);
+  });
+
   it("an automatic turn doesn't replace the owner's prompt that never reached T3", async () => {
     let auto = false;
     make(5, false, { isAuto: () => auto });
