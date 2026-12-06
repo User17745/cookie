@@ -47,6 +47,10 @@ export function expiredMessage(expired) {
 
 function start() {
   watchingAvatar();
+  // On a phone the keyboard opens over the bottom of the page: keep the field and Sign in in view.
+  document
+    .getElementById("password")
+    ?.addEventListener("focus", () => setTimeout(() => document.getElementById("submit")?.scrollIntoView({ block: "nearest" }), 300));
   const form = document.getElementById("login-form");
   const input = document.getElementById("password");
   const toggle = document.getElementById("toggle");

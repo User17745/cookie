@@ -400,6 +400,15 @@ dialog.sheet {
   color: var(--text);
   box-shadow: 0 16px 48px rgb(0 0 0 / 0.3);
 }
+/* While a dialog or sheet is up, the page behind it holds still (a menu isn't modal: it follows
+   the page). Its own body scrolls without pulling the page along. */
+html:has(dialog:modal) {
+  overflow: hidden;
+}
+#panel-body,
+#pause-dialog form.stack {
+  overscroll-behavior: contain;
+}
 dialog.sheet::backdrop {
   background: rgb(10 10 25 / 0.45);
 }
@@ -1577,24 +1586,35 @@ details.fold[open] > summary {
   #verdict {
     font-size: 26px;
   }
-  /* The queue keeps its icon column; clock and controls go under the text, at their own width. */
+  /* The queue: the level's icon, what's wrong, and its controls at the top right; the clock under
+     the text, and what opens in place under both. */
   .item {
-    grid-template-columns: 20px minmax(0, 1fr);
+    grid-template-columns: 20px minmax(0, 1fr) auto;
     padding: var(--sp-3);
-  }
-  .item > * {
-    grid-column: 2;
   }
   .item > .level {
     grid-column: 1;
     grid-row: 1;
   }
-  .clock {
+  .item > .what {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .item > .action {
+    grid-column: 3;
+    grid-row: 1 / span 2;
+    flex-direction: column;
+    align-items: flex-end;
+    align-self: start;
+  }
+  .item > .clock {
+    grid-column: 2;
+    grid-row: 2;
     justify-self: start;
     padding-top: 0;
   }
-  .action {
-    justify-content: flex-start;
+  .item > .evidence {
+    grid-column: 2 / -1;
   }
   /* The dialogs are sheets from the bottom: full width, the thumb's end of the screen. */
   dialog.sheet,
@@ -1688,10 +1708,24 @@ details.fold[open] > summary {
 
 /* Sign-in page */
 .login-page {
-  min-height: 100vh;
+  /* The visible height, which shrinks as a phone's toolbars and keyboard come and go. */
+  min-height: 100dvh;
   display: grid;
   place-items: center;
   padding: var(--sp-4);
+}
+/* On a phone the card starts near the top, so the on-screen keyboard (which takes the bottom half)
+   leaves the password and Sign in in view; the page shrinks with the keyboard (login.html's
+   viewport: interactive-widget=resizes-content). */
+@media (max-width: 640px), (max-height: 700px) {
+  .login-page {
+    place-items: start center;
+    padding-top: var(--sp-5);
+  }
+  .avatar {
+    width: 72px;
+    height: 72px;
+  }
 }
 .login {
   width: 100%;
