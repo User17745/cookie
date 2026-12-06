@@ -77,7 +77,8 @@ describe("spawnRunner time limit", () => {
     expect(classifyFailure((err as Error).message)).toBe("timeout");
   });
 
-  it("follows up with SIGKILL when the command ignores SIGTERM", async () => {
+  // POSIX only: on Windows a process can't catch SIGTERM (kill ends it at once), so there's nothing to follow up.
+  it.skipIf(process.platform === "win32")("follows up with SIGKILL when the command ignores SIGTERM", async () => {
     const dir = mkdtempSync(join(tmpdir(), "t3-runner-"));
     const pidFile = join(dir, "pid");
     const termFile = join(dir, "term");
