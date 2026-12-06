@@ -46,6 +46,7 @@ export function expiredMessage(expired) {
 }
 
 function start() {
+  watchingAvatar();
   const form = document.getElementById("login-form");
   const input = document.getElementById("password");
   const toggle = document.getElementById("toggle");
@@ -136,6 +137,74 @@ function start() {
       if (!input.disabled) submit.disabled = false;
     }
   });
+}
+
+/** How far a pupil moves from the middle of its eye, in the drawing's units (the eye is r 13, the pupil r 6). */
+const PUPIL_REACH = 5;
+
+/**
+ * Where a pupil sits, looking from its eye's middle (ex, ey) toward a point (x, y): along that line,
+ * at most PUPIL_REACH away, so it never leaves the eye. All in the drawing's units.
+ * @param {number} ex
+ * @param {number} ey
+ * @param {number} x
+ * @param {number} y
+ */
+export function pupilOffset(ex, ey, x, y) {
+  const dx = x - ex;
+  const dy = y - ey;
+  const d = Math.hypot(dx, dy);
+  if (!d) return { dx: 0, dy: 0 };
+  // Close to the eye it moves less, so the pupil doesn't jump when the pointer is right on it.
+  const k = Math.min(PUPIL_REACH, d / 8) / d;
+  return { dx: Math.round(dx * k * 10) / 10, dy: Math.round(dy * k * 10) / 10 };
+}
+
+/**
+ * The avatar's eyes. They look at the pointer (a mouse, or a finger on a phone, which has no
+ * pointer to follow between touches); while the password field has focus and nothing points,
+ * at the end of what's typed; and they shut while the password is shown. It moves the pupils
+ * through SVG attributes (transform), not styles, which the CSP allows. A reduced-motion setting
+ * keeps them still and looking ahead.
+ */
+function watchingAvatar() {
+  const svg = /** @type {SVGSVGElement | null} */ (document.getElementById("avatar"));
+  const input = /** @type {HTMLInputElement} */ (document.getElementById("password"));
+  if (!svg) return;
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+  const pupils = [
+    { el: document.getElementById("pupil-l"), x: 44, y: 54 },
+    { el: document.getElementById("pupil-r"), x: 76, y: 54 },
+  ];
+  /** Looks at a point on the screen. */
+  const look = (/** @type {number} */ clientX, /** @type {number} */ clientY) => {
+    const r = svg.getBoundingClientRect();
+    if (!r.width) return;
+    // The point in the drawing's units (its viewBox is 120 wide).
+    const x = ((clientX - r.left) / r.width) * 120;
+    const y = ((clientY - r.top) / r.height) * 120;
+    for (const p of pupils) {
+      const o = pupilOffset(p.x, p.y, x, y);
+      p.el?.setAttribute("transform", `translate(${o.dx} ${o.dy})`);
+    }
+  };
+  /** Looks at the end of what's typed in the password field (roughly: its text is hidden). */
+  const lookAtTyping = () => {
+    const r = input.getBoundingClientRect();
+    const typed = Math.min(input.value.length, 30) / 30;
+    look(r.left + 12 + typed * (r.width - 24), r.top + r.height / 2);
+  };
+  document.addEventListener("pointermove", (e) => look(e.clientX, e.clientY), { passive: true });
+  document.addEventListener("pointerdown", (e) => look(e.clientX, e.clientY), { passive: true });
+  input.addEventListener("input", lookAtTyping);
+  input.addEventListener("focus", lookAtTyping);
+  // Shown password: eyes shut (the toggle sets the field's type).
+  new MutationObserver(() => svg.classList.toggle("shut", input.type === "text")).observe(input, { attributes: true, attributeFilter: ["type"] });
+  // A blink now and then.
+  setInterval(() => {
+    svg.classList.add("blink");
+    setTimeout(() => svg.classList.remove("blink"), 160);
+  }, 4200);
 }
 
 if (typeof document !== "undefined") {
