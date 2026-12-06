@@ -135,10 +135,20 @@ export interface InviteResult {
 /**
  * What happened to a request (a closed batch), recorded once per step in relay.db's events and the
  * log (see #outcome): sent to its worker, queued for it, refused (not set up, paused), or dropped
- * from the queue (waited too long, sent too often without an acknowledgement, by the admin, or
- * because its owner was revoked or unpaired).
+ * from the queue (waited too long, sent too often without an acknowledgement, by the admin,
+ * because its owner was revoked or unpaired, or because the relay shut down: the queue lives only
+ * in memory).
  */
-export type RequestOutcome = "delivered" | "queued" | "not_set_up" | "paused" | "expired" | "dropped_unacked" | "dropped_by_admin" | "dropped_revoked";
+export type RequestOutcome =
+  | "delivered"
+  | "queued"
+  | "not_set_up"
+  | "paused"
+  | "expired"
+  | "dropped_unacked"
+  | "dropped_by_admin"
+  | "dropped_revoked"
+  | "dropped_shutdown";
 
 /** A worker's recent disconnections, for the admin page: how many in the last day, and the latest few. */
 export interface DropHistory {
@@ -533,24 +543,59 @@ export class Relay {
   }
 
   /**
-   * Sends every batch still being collected, waits (up to `maxWaitMs`) for those sends to finish,
-   * then closes the worker connections. Safe to call twice.
+   * Sends every batch still being collected, waits for those sends to finish, closes the worker
+   * connections, and tells the senders of requests no worker took in time. All of it within
+   * `maxWaitMs`, so shutdown can't hang. Safe to call twice.
    */
   async stop(maxWaitMs = STOP_WAIT_MS): Promise<void> {
     for (const t of this.#timers) clearInterval(t);
     this.#timers = [];
+    let timer: NodeJS.Timeout | undefined;
+    const timeUp = new Promise((r) => (timer = setTimeout(r, maxWaitMs)));
     this.#batcher.flushAll();
     // Untagged messages are only ever asked about, never sent; on shutdown they're dropped.
     this.#maybe.discardAll();
     // A channel batch checks who's in the channel before it's sent, so it isn't sent yet: wait for it.
     // Status-line edits still waiting are sent too, so no line is left on an older text.
     const sending = [...this.#delivering, this.#edits.flush(true)];
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([Promise.allSettled(sending), new Promise((r) => (timer = setTimeout(r, maxWaitMs)))]);
-    clearTimeout(timer);
+    await Promise.race([Promise.allSettled(sending), timeUp]);
+    // The queue lives only in memory (it holds message text, so it isn't saved to disk): what's in it
+    // now is lost. Taken here, before the connections close: a closing connection would put what
+    // its worker hadn't acknowledged back in the queue.
+    const lost = this.#takeAllHeld();
     for (const c of this.#conns.values()) c.ws.close(1001);
     for (const ws of this.#pairing.values()) ws.close(1001);
     this.#wss.close();
+    // Slack is still connected (main.ts stops it after this), so the senders can be told.
+    const notices = lost.map(({ owner, held, sent }) => {
+      const where = held.req.messages.at(-1)!;
+      // Revoked or unpaired: dropped without a notice, as everywhere else.
+      if (!this.#canReceive(owner)) {
+        this.#outcome("dropped_revoked", owner, where, held.req.id);
+        return Promise.resolve();
+      }
+      this.#outcome("dropped_shutdown", owner, where, held.req.id);
+      // Sent but not acknowledged: the worker may have saved it already.
+      return this.#notice(owner, where, sent ? relayLines.maybeDroppedShutdown : relayLines.droppedShutdown);
+    });
+    await Promise.race([Promise.allSettled(notices), timeUp]);
+    clearTimeout(timer);
+  }
+
+  /**
+   * Empties the queue and every connection's unacknowledged requests, returning what was there
+   * (`sent`: it was on a connection, not yet acknowledged). Nothing awaits in between, so nothing
+   * is missed or taken twice.
+   */
+  #takeAllHeld(): Array<{ owner: string; held: Held; sent: boolean }> {
+    const taken: Array<{ owner: string; held: Held; sent: boolean }> = [];
+    for (const [owner, items] of this.#queue) for (const held of items) taken.push({ owner, held, sent: false });
+    this.#queue.clear();
+    for (const c of this.#conns.values()) {
+      for (const held of c.unacked.values()) taken.push({ owner: c.owner, held, sent: true });
+      c.unacked.clear();
+    }
+    return taken;
   }
 
   /** Whether the relay can do its job right now (GET /ready). No names, IDs or message content. */
@@ -739,16 +784,21 @@ export class Relay {
   }
 
   /**
-   * Drops a request waiting for its worker, telling the person. `dropped` is false when it isn't
-   * waiting; `told` says whether the notice to them was posted.
+   * Drops a request waiting for its worker, or sent to its live worker and not yet acknowledged
+   * (the admin page shows the oldest of those), telling the person. `dropped` is false when it's
+   * neither; `told` says whether the notice to them was posted.
    */
   async dropHeld(owner: string, id: string, actor: string): Promise<{ dropped: boolean; told: boolean }> {
     const items = this.#queue.get(owner) ?? [];
-    const held = items.find((h) => h.req.id === id);
+    const conn = this.#conns.get(owner);
+    const held = items.find((h) => h.req.id === id) ?? conn?.unacked.get(id);
     if (!held) return { dropped: false, told: false };
     const rest = items.filter((h) => h !== held);
     if (rest.length) this.#queue.set(owner, rest);
     else this.#queue.delete(owner);
+    // Out of the unacknowledged ones too, so a late ack is ignored and a closing connection doesn't
+    // queue it again.
+    conn?.unacked.delete(id);
     this.#o.db.audit("drop", owner, actor, `request ${id}`);
     this.#outcome("dropped_by_admin", owner, held.req.messages.at(-1)!, id);
     const told = await this.#notice(owner, held.req.messages.at(-1)!, relayLines.droppedByAdmin);
@@ -1997,7 +2047,7 @@ export class Relay {
     }
     // An admin paused new requests here (`relay pause`): held back, and the sender told why. A lone
     // `stop` still goes through, so work already running can be stopped during a pause.
-    const onlyStop = messages.length === 1 && STOP_WORD.test(stripMention(last.text ?? "", this.#o.botUserId).trim());
+    const onlyStop = this.#onlyStop(messages);
     if (await this.#heldByPause(owner, last, onlyStop)) return;
     // Personal details are masked before the messages leave the relay (see redact.ts).
     // Tagged or not, a channel with no other people gets DM-style replies (short answers inline).
@@ -2012,14 +2062,24 @@ export class Relay {
     await this.#noticeOnce(owner, "offline", last, relayLines.offline);
   }
 
+  /** Whether a request is a lone `stop` (one message, nothing but a stop word), which passes a pause. */
+  #onlyStop(messages: SlackMessage[]): boolean {
+    return messages.length === 1 && STOP_WORD.test(stripMention(messages[0]!.text ?? "", this.#o.botUserId).trim());
+  }
+
   /** True (and the sender told why) when a pause covers the request's channel and it isn't a lone `stop`. */
   async #heldByPause(owner: string, last: SlackMessage, onlyStop: boolean): Promise<boolean> {
     const paused = this.#o.db.pausedFor(last.channel);
     if (!paused || onlyStop) return false;
     this.#outcome("paused", owner, last);
-    // The admin typed the reason, but it's posted back to Slack: masked like anything else posted (AGENTS.md, principle 8).
-    await this.#notice(owner, last, relayLines.paused(paused.reason ? redactText(maskSecrets(paused.reason)) : undefined, paused.until ?? undefined));
+    await this.#notice(owner, last, this.#pausedLine(paused));
     return true;
+  }
+
+  /** What the sender of a request held back by a pause is told. */
+  #pausedLine(paused: { reason: string | null; until: number | null }): string {
+    // The admin typed the reason, but it's posted back to Slack: masked like anything else posted (AGENTS.md, principle 8).
+    return relayLines.paused(paused.reason ? redactText(maskSecrets(paused.reason)) : undefined, paused.until ?? undefined);
   }
 
   /** Sends a request to a worker; its first send is recorded as delivered. False when the socket isn't open. */
@@ -2049,9 +2109,16 @@ export class Relay {
       const where = held.req.messages.at(-1)!;
       // Waited too long, or sent too often without being acknowledged.
       const why = now - held.at > QUEUE_TTL_MS ? "expired" : (held.sends ?? 0) >= MAX_SENDS ? "dropped_unacked" : null;
+      // An admin paused new requests since it was queued: held back as at intake (see #heldByPause),
+      // and a lone `stop` still goes. Checked here and the notice not awaited, since this runs
+      // without waiting (on connect and on close) and the queue is already changed.
+      const paused = why ? undefined : this.#o.db.pausedFor(where.channel);
       if (why) {
         this.#outcome(why, owner, where, held.req.id);
         void this.#notice(owner, where, relayLines.dropped);
+      } else if (paused && !this.#onlyStop(held.req.messages)) {
+        this.#outcome("paused", owner, where, held.req.id);
+        void this.#notice(owner, where, this.#pausedLine(paused));
       } else if (!this.#sendRequest(conn, held)) this.#queue.set(owner, [...(this.#queue.get(owner) ?? []), held]);
     }
   }
