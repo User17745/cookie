@@ -896,6 +896,9 @@ export class GithubWatcher implements SupervisorHooks {
   ): Promise<"started" | "busy" | "failed"> {
     const { gstore, runs, store } = this.#d;
     const pr = parsePrUrl(snap.url)!;
+    // Another turn's origin may still be here (its end being handled: see the supervisor's #ending):
+    // put back if this turn is refused, so that turn's afterReply still finds its own.
+    const prev = gstore.origin(row.id);
     gstore.setOrigin({
       requestId: row.id,
       kind,
@@ -911,7 +914,8 @@ export class GithubWatcher implements SupervisorHooks {
       return false;
     });
     if (!ok) {
-      gstore.clearOrigin(row.id);
+      if (prev) gstore.setOrigin(prev);
+      else gstore.clearOrigin(row.id);
       return "busy";
     }
     gstore.updateWatch(row.id, { lastAuto: kind });

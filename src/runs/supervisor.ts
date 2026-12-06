@@ -737,11 +737,10 @@ export class Supervisor {
         if (current()) store.update(row.id, { t3ThreadId: threadId, baselineRunId: null });
       }
       if (!current()) return settle();
-      // Stopped while T3 was starting the turn: the stop already said so; nothing more to post.
-      if (!this.#stillRunning(row.id)) return settle();
       row = store.update(row.id, { pendingPrompt: null });
       settle();
-      if (waitedInQueue) await this.#setStatus(row, lines.dequeued);
+      // Not if it was stopped (or ended) while T3 started the turn: that end already said so.
+      if (waitedInQueue && this.#stillRunning(row.id)) await this.#setStatus(row, lines.dequeued);
       this.#d.log(`started turn for ${row.id}`, { thread: row.t3ThreadId });
     } catch (err) {
       // A stopped start failing after its retry began: the retry's turn isn't this one's to fail.

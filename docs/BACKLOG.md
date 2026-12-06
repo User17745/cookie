@@ -187,6 +187,9 @@ reproduced in a test, so left until one bites:
 - **Jira:** a restart between the verdict comment and saving it as signed can post a second verdict
   comment; the same between a send-back and saving `sentBack` sends the report twice. An answer from
   the ticket and one from the ✍️ form at the same moment can both reach the agent.
+- **Jira:** a job left waiting on its questions when the ticket was unfollowed is still waiting
+  when it's followed again, so the reporter's next ordinary comment is taken as the answer. A move
+  that times out but went through anyway is announced as the owner's.
 - **GitHub:** a `/cook` on an issue, while a review turn on the same conversation waits on the
   owner, replaces that turn's origin, so its findings' outcomes aren't posted. Whether the `/cook`
   should wait or count as the answer is a design call. `resume` from the card can be partly undone
