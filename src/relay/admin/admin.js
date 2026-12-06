@@ -1312,7 +1312,8 @@ function rowButton({ key, text, label, icon: name, iconOnly, danger, onclick }) 
       class: [danger ? "danger" : "", iconOnly ? "icon-only" : ""].join(" ").trim() || undefined,
       "data-key": key,
       "data-text": text,
-      "data-tip": iconOnly ? text : undefined,
+      // Its word as a tooltip whenever only its icon shows (always, or on a phone: see setupTips).
+      "data-tip": text,
       "aria-label": label,
       "aria-busy": busy ? "true" : undefined,
       disabled: busy || dataStale,
@@ -1775,6 +1776,14 @@ function queueItem(s, item, isOpen) {
     c ? el("p", { class: "clock" }, el("strong", {}, c.figure ?? time(/** @type {number} */ (c.at), c.fmt)), ` ${c.words}`) : null,
     el("div", { class: "action" }, itemActions(s, item, isOpen, evidenceId)),
     isOpen && item.evidence ? el("div", { class: "evidence", id: evidenceId }, evidenceFor(s, item.evidence)) : null,
+    // On a phone the restore-docs link goes under the clock, out of the narrow controls column.
+    item.docs
+      ? el(
+          "p",
+          { class: "aside-row" },
+          el("a", { class: "aside-link", href: s.restoreDocsUrl, target: "_blank", rel: "noopener noreferrer", text: "How to restore one" }),
+        )
+      : null,
   );
 }
 
@@ -3375,6 +3384,9 @@ function setupTips() {
   const show = (/** @type {HTMLElement} */ t, pin = false) => {
     const text = textOf(t);
     if (!text) return;
+    // A control whose word is on show needs no tooltip saying it again.
+    const label = t.querySelector(".label");
+    if (label && /** @type {HTMLElement} */ (label).offsetWidth > 1) return;
     owner = t;
     pinned = pin;
     // An open modal sits in the top layer, above anything in <body>: the tip goes inside it.

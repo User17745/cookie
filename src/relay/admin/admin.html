@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
   <title>Relay admin</title>
   <link rel="icon" type="image/png" href="/favicon.png">
@@ -58,7 +58,7 @@
           <div class="head">
             <div class="title"><h2 id="in-effect-title" tabindex="-1">Pauses and invites</h2><button type="button" class="help" aria-label="About pauses and invites" aria-describedby="in-effect-hint" data-tip-from="in-effect-hint">?</button></div>
             <p id="in-effect-hint" class="vh">What you switched on that's still on, each with its undo: pauses (new Slack requests held back in a channel, or everywhere) and invites nobody has used yet.</p>
-            <button type="button" id="pause-toggle" data-icon="pause" aria-haspopup="dialog" aria-controls="pause-dialog"><span class="label">Pause…</span></button>
+            <button type="button" id="pause-toggle" class="icon-only" data-icon="pause" aria-haspopup="dialog" aria-controls="pause-dialog" aria-label="Pause new requests" data-tip="Pause new requests"><span class="label">Pause…</span></button>
           </div>
           <ul id="in-effect-list" class="rows"></ul>
         </section>
