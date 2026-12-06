@@ -92,6 +92,8 @@ export interface RequestRow {
   error: string | null;
   createdAt: number;
   updatedAt: number;
+  /** When the status last changed (null on rows the migration couldn't date). */
+  statusAt: number | null;
 }
 
 const COLUMNS: Array<[keyof RequestRow, string]> = [
@@ -144,6 +146,7 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["sessionClosed", "INTEGER NOT NULL DEFAULT 0"],
   ["createdAt", "INTEGER NOT NULL"],
   ["updatedAt", "INTEGER NOT NULL"],
+  ["statusAt", "INTEGER"],
 ];
 
 export interface TurnMetrics {
@@ -201,6 +204,10 @@ export class Store {
     // Add columns introduced after a database was created.
     const existing = new Set((this.#db.prepare(`PRAGMA table_info(requests)`).all() as Array<{ name: string }>).map((c) => c.name));
     for (const [c, t] of COLUMNS) if (!existing.has(c)) this.#db.exec(`ALTER TABLE requests ADD COLUMN ${c} ${t};`);
+    // Rows from before statusAt: their last turn's end is the closest record of their last change of
+    // status (updatedAt isn't: a PR check bumps it every few minutes).
+    if (!existing.has("statusAt") && existing.size)
+      this.#db.exec(`UPDATE requests SET statusAt = COALESCE(lastHeartbeatAt, turnStartedAt, updatedAt) WHERE statusAt IS NULL;`);
     this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS requests_thread ON requests(channel, threadTs);`);
     // One row per agent turn: what ran, why, and what it cost. Everything else is derived later.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS turn_metrics (
@@ -404,6 +411,7 @@ export class Store {
       error: null,
       createdAt: now,
       updatedAt: now,
+      statusAt: now,
       ...input,
     };
     const cols = COLUMNS.map(([c]) => c);
@@ -437,8 +445,15 @@ export class Store {
       .get(requesterId, channel, sinceMs) as RequestRow | undefined;
   }
 
+  /**
+   * Changes a request. Every write bumps updatedAt (Jira polling, the Home tab and DM continuation
+   * rely on that, including the periodic PR check's writes); a change of status also sets statusAt,
+   * which is what the admin page's "waiting for" shows.
+   */
   update(id: string, patch: Partial<Omit<RequestRow, "id" | "createdAt">>): RequestRow {
-    const entries = Object.entries({ ...patch, updatedAt: this.#now() });
+    const now = this.#now();
+    const newStatus = patch.status !== undefined && patch.status !== this.get(id)?.status;
+    const entries = Object.entries({ ...patch, updatedAt: now, ...(newStatus ? { statusAt: now } : {}) });
     this.#db
       .prepare(`UPDATE requests SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE id = ?`)
       .run(...entries.map(([, v]) => (v ?? null) as string | number | null), id);
@@ -480,11 +495,25 @@ export class Store {
   runReports(sinceMs: number): RunReport[] {
     const rows = this.#db
       .prepare(
-        `SELECT id, status, channel, statusMsgTs, turnStartedAt, updatedAt, turns, permalink, jiraKey FROM requests
+        `SELECT id, status, channel, channelKind, channelName, statusMsgTs, turnStartedAt, updatedAt, statusAt, turns, permalink, jiraKey FROM requests
          WHERE status IN ('queued','running','needs_input') OR updatedAt >= ? ORDER BY updatedAt DESC LIMIT ${MAX_RUN_REPORTS}`,
       )
       .all(sinceMs) as unknown as Array<
-      Pick<RequestRow, "id" | "status" | "channel" | "statusMsgTs" | "turnStartedAt" | "updatedAt" | "turns" | "permalink" | "jiraKey">
+      Pick<
+        RequestRow,
+        | "id"
+        | "status"
+        | "channel"
+        | "channelKind"
+        | "channelName"
+        | "statusMsgTs"
+        | "turnStartedAt"
+        | "updatedAt"
+        | "statusAt"
+        | "turns"
+        | "permalink"
+        | "jiraKey"
+      >
     >;
     return rows.map((r) => ({
       id: r.id,
@@ -492,10 +521,13 @@ export class Store {
       source: r.jiraKey ? "jira" : "slack",
       channel: r.channel,
       updatedAt: r.updatedAt,
+      ...(r.statusAt ? { statusAt: r.statusAt } : {}),
       turns: r.turns,
       ...(r.statusMsgTs && (r.status === "running" || r.status === "queued") ? { statusTs: r.statusMsgTs } : {}),
       ...(r.turnStartedAt ? { startedAt: r.turnStartedAt } : {}),
       ...(r.permalink ? { link: r.permalink } : {}),
+      // A channel's name only: a DM's would be a person's.
+      ...(r.channelName && (r.channelKind === "channel" || r.channelKind === "private_channel") ? { channelName: r.channelName } : {}),
     }));
   }
 

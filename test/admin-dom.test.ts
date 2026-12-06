@@ -150,15 +150,16 @@ describe("the admin page in a browser", () => {
       "U0GONE001's worker is still connected",
       "Backups are failing",
       "Sam's worker is offline",
-      "Priya's request in C0123ABCD needs input",
+      "Priya's request in #launch-plan needs input",
       "Invites only work on this machine",
     ]);
     expect($("verdict").textContent).toBe("7 things need you");
     expect(document.title).toBe("(7) Relay admin");
     expect(items[0]!.className).toBe("item bad");
-    // Severity in words, the shape beside it hidden from screen readers.
-    expect(items[0]!.querySelector(".level")!.textContent).toBe("Urgent");
-    expect(items.at(-1)!.querySelector(".level")!.textContent).toBe("Warning");
+    // Severity as an icon, in words for screen readers only.
+    expect(items[0]!.querySelector(".level")!.textContent).toBe("Urgent: ");
+    expect(items[0]!.querySelector(".level svg")!.getAttribute("aria-hidden")).toBe("true");
+    expect(items.at(-1)!.querySelector(".level")!.textContent).toBe("Warning: ");
     // Each link lands on a row the page draws.
     for (const a of $("queue").querySelectorAll<HTMLAnchorElement>("a[href^='#']"))
       expect(document.getElementById(a.getAttribute("href")!.slice(1)), a.href).not.toBeNull();
@@ -756,13 +757,31 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe($("logout")));
   });
 
-  it("a request needing input links straight to its Slack thread", async () => {
+  it("a request needing input links straight to its Slack thread, opened as a thread", async () => {
     const link = "https://example.slack.com/archives/C0123ABCD/p1700000000000100";
+    const thread = `${link}?thread_ts=1700000000.000100&cid=C0123ABCD`;
     await open({ ...states.degraded, runs: states.degraded.runs.map((r) => (r.status === "needs_input" ? { ...r, link } : r)) });
-    const a = [...$("queue").querySelectorAll("a")].find((x) => x.getAttribute("href") === link)!;
+    const a = [...$("queue").querySelectorAll("a")].find((x) => x.getAttribute("href") === thread)!;
     expect(a.textContent).toBe("Open in Slack");
     expect(a.getAttribute("rel")).toBe("noopener noreferrer");
-    // Its lane's row links to the thread too.
-    expect($(`run-${PERSON}-r-input-1`).querySelector(`a[href="${link}"]`)).not.toBeNull();
+    expect(a.querySelector("svg.icon")).not.toBeNull();
+    // Its lane's row links to the thread too, named by its channel.
+    const row = [...$(`run-${PERSON}-r-input-1`).querySelectorAll("a")].find((x) => x.getAttribute("href") === thread);
+    expect(row?.textContent).toBe("#launch-plan");
+  });
+
+  it("buttons keep their icon when their word changes (Working…), and the bar's buttons keep a label", async () => {
+    await open(states.degraded);
+    const close = button("close:U0GONE001");
+    expect(close.querySelector("svg.icon")).not.toBeNull();
+    expect(close.querySelector(".label")!.textContent).toBe("Close it now");
+    for (const id of ["logout", "logout-others"]) {
+      expect($(id).querySelector("svg.icon"), id).not.toBeNull();
+      expect($(id).getAttribute("aria-label"), id).toBeTruthy();
+    }
+    // A form's submit keeps its icon too, and its word is what's restored after Working….
+    const submit = $("allow-form").querySelector<HTMLButtonElement>("button[type=submit]")!;
+    expect(submit.querySelector("svg.icon")).not.toBeNull();
+    expect(submit.dataset.text).toBe("Allow and invite");
   });
 });

@@ -93,11 +93,21 @@ export interface RunReport {
   source: "slack" | "jira";
   /** The Slack conversation its thread is in. */
   channel: string;
+  /**
+   * That conversation's name (no "#"), when it's a channel and the worker knows it, so the admin
+   * page can say #name instead of an ID. Optional, no revision: an older relay drops it.
+   */
+  channelName?: string;
   /** The live status line (⏳), while there is one. */
   statusTs?: string;
   /** When the current turn started. */
   startedAt?: number;
   updatedAt: number;
+  /**
+   * When its status last changed: how long it has been waiting, say. updatedAt moves on with any
+   * bookkeeping (a PR check every few minutes). Optional, no revision: an older relay drops it.
+   */
+  statusAt?: number;
   /** Finished turns so far. */
   turns: number;
   /** The Slack thread's permalink. */
@@ -119,6 +129,12 @@ export function isSlackLink(link: string): boolean {
   }
 }
 
+/**
+ * A Slack channel's name as Slack allows it: lower-case letters in any script (with their combining
+ * marks: Devanagari, Thai, accents), digits, - and _, up to 80.
+ */
+const CHANNEL_NAME = /^[\p{Ll}\p{Lo}\p{M}\p{N}_-]{1,80}$/u;
+
 /** Most reports kept per worker; a worker sends its live requests and the latest finished ones. */
 export const MAX_RUN_REPORTS = 100;
 
@@ -132,12 +148,13 @@ export function cleanRunReports(raw: unknown): RunReport[] {
   const out: RunReport[] = [];
   for (const r of raw.slice(0, MAX_RUN_REPORTS) as Array<Record<string, unknown>>) {
     if (!r || typeof r !== "object") continue;
-    const { id, status, source, channel, statusTs, link, turns } = r;
+    const { id, status, source, channel, channelName, statusTs, link, turns } = r;
     const updatedAt = time(r.updatedAt);
     if (typeof id !== "string" || !/^[\w.:-]{1,100}$/.test(id)) continue;
     if (!RUN_STATUSES.includes(status as RunReport["status"]) || (source !== "slack" && source !== "jira")) continue;
     if (typeof channel !== "string" || !/^[CGD][A-Z0-9]{6,}$/.test(channel) || !updatedAt) continue;
     const startedAt = time(r.startedAt);
+    const statusAt = time(r.statusAt);
     out.push({
       id,
       status: status as RunReport["status"],
@@ -147,7 +164,9 @@ export function cleanRunReports(raw: unknown): RunReport[] {
       turns: typeof turns === "number" && Number.isSafeInteger(turns) && turns >= 0 && turns < 100_000 ? turns : 0,
       ...(typeof statusTs === "string" && /^\d{10}\.\d{6}$/.test(statusTs) ? { statusTs } : {}),
       ...(startedAt ? { startedAt } : {}),
+      ...(statusAt ? { statusAt } : {}),
       ...(typeof link === "string" && isSlackLink(link) ? { link } : {}),
+      ...(typeof channelName === "string" && CHANNEL_NAME.test(channelName) ? { channelName } : {}),
     });
   }
   return out;

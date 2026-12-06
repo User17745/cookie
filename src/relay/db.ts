@@ -160,8 +160,13 @@ export class RelayDb {
     // no text. Replaced whole on each report; a worker reports a finished one for a day. `heldAt`:
     // when the relay marked its status line on hold because the worker had gone offline.
     this.#db.exec(
-      `CREATE TABLE IF NOT EXISTS runs (owner TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, channel TEXT NOT NULL, statusTs TEXT, startedAt INTEGER, updatedAt INTEGER NOT NULL, turns INTEGER NOT NULL, link TEXT, reportedAt INTEGER NOT NULL, heldAt INTEGER, PRIMARY KEY (owner, id));`,
+      `CREATE TABLE IF NOT EXISTS runs (owner TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, channel TEXT NOT NULL, statusTs TEXT, startedAt INTEGER, updatedAt INTEGER NOT NULL, turns INTEGER NOT NULL, link TEXT, reportedAt INTEGER NOT NULL, heldAt INTEGER, channelName TEXT, statusAt INTEGER, PRIMARY KEY (owner, id));`,
     );
+    // A channel's name and when the status last changed, as its worker reported them. Older
+    // databases get the columns added.
+    const runColumns = new Set((this.#db.prepare(`PRAGMA table_info(runs)`).all() as Array<{ name: string }>).map((c) => c.name));
+    if (!runColumns.has("channelName")) this.#db.exec(`ALTER TABLE runs ADD COLUMN channelName TEXT;`);
+    if (!runColumns.has("statusAt")) this.#db.exec(`ALTER TABLE runs ADD COLUMN statusAt INTEGER;`);
     // What happened to each request, security lines and Slack's 429s, so a restart doesn't erase
     // them (see recordEvent). IDs, outcomes and times only: never message text. Kept to EVENTS_KEPT rows.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS events (at INTEGER NOT NULL, kind TEXT NOT NULL, user TEXT, channel TEXT, requestId TEXT, detail TEXT);`);
@@ -222,10 +227,24 @@ export class RelayDb {
     try {
       this.#db.prepare(`DELETE FROM runs WHERE owner = ?`).run(owner);
       const add = this.#db.prepare(
-        `INSERT OR REPLACE INTO runs (owner, id, status, source, channel, statusTs, startedAt, updatedAt, turns, link, reportedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO runs (owner, id, status, source, channel, channelName, statusTs, startedAt, updatedAt, statusAt, turns, link, reportedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const r of runs)
-        add.run(owner, r.id, r.status, r.source, r.channel, r.statusTs ?? null, r.startedAt ?? null, r.updatedAt, r.turns, r.link ?? null, now);
+        add.run(
+          owner,
+          r.id,
+          r.status,
+          r.source,
+          r.channel,
+          r.channelName ?? null,
+          r.statusTs ?? null,
+          r.startedAt ?? null,
+          r.updatedAt,
+          r.statusAt ?? null,
+          r.turns,
+          r.link ?? null,
+          now,
+        );
       this.#db.exec("COMMIT");
     } catch (err) {
       this.#db.exec("ROLLBACK");
@@ -252,6 +271,8 @@ export class RelayDb {
       ...(r.statusTs ? { statusTs: String(r.statusTs) } : {}),
       ...(r.startedAt ? { startedAt: Number(r.startedAt) } : {}),
       ...(r.link ? { link: String(r.link) } : {}),
+      ...(r.channelName ? { channelName: String(r.channelName) } : {}),
+      ...(r.statusAt ? { statusAt: Number(r.statusAt) } : {}),
     }));
   }
 

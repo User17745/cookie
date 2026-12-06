@@ -64,7 +64,12 @@ describe("the preview's scenarios, through the admin server", () => {
     const notes = page.smallerNotes(s).map((n: any) => n.key.split(":")[0]);
     for (const k of ["quota", "quota-near", "unacked", "changed", "failed"]) expect(notes, k).toContain(k);
     // A link goes to a row the page draws (checked in the DOM tests); evidence names settings the relay has.
-    for (const i of items) if (i.show) expect(i.show.href).toMatch(/^#(person|run)-[\w-]+$/);
+    // (or, for a request that needs input, its Slack thread, opened as a thread).
+    for (const i of items)
+      if (i.show)
+        expect(i.show.href).toMatch(
+          i.show.external ? /^https:\/\/example\.slack\.com\/archives\/C\w+\/p\d{16}\?thread_ts=\d{10}\.\d{6}&cid=C\w+$/ : /^#(person|run)-[\w-]+$/,
+        );
     const settings = new Set(s.settings.map((x) => x.key));
     for (const i of items) if (i.evidence && i.evidence !== "log") for (const k of i.evidence.settings) expect(settings, k).toContain(k);
     expect(s.people.find((p) => p.revokedButConnected)).toBeTruthy();

@@ -53,6 +53,16 @@ The skills Cookie's prompts name live in the private
 - **Change a prompt and its skill together.** Agent threads that are already open keep their old copy
   of the skill.
 
+## Changes to a page someone looks at
+
+The admin page (and any other page) uses its stylesheet's tokens: spacing steps (`--sp-*`), corner
+radii (`--r-*`) and the one button, with its icon (see `ICONS` in `admin.js`). No one-off pixel
+values for padding, margins or gaps.
+
+Before opening a PR that changes how a page looks, look at it: screenshots of `pnpm admin:preview
+degraded` at 390px and 1280px wide, in light and dark, in the PR. Check alignment, spacing and how
+much it takes to read, not only that the tests pass.
+
 ## Test grounds
 
 Live tests use the owner's own sandboxes, never real team tickets, repos or channels. They're

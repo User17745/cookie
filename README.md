@@ -206,3 +206,5 @@ Node 24+ runs the TypeScript directly, so there's no build step. CI ([.github/wo
 
 Cookie's avatar (the cookie images in `assets/` and `site/`):
 [Cookie icons created by Rohim - Flaticon](https://www.flaticon.com/free-icons/cookie).
+
+The admin page's icons are from [Lucide](https://lucide.dev) (ISC licence).

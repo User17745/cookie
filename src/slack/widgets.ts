@@ -575,7 +575,12 @@ export function linkedTickets(text: string, site: string, projects: string[]): s
   return [...keys];
 }
 
-export const WIDGET_EXPIRED = "This button has expired. Reply in the thread instead (for example `approve` or `test`).";
+/**
+ * An old button's click. It's said for every kind of card, so it names no card's own words: buttons
+ * stop working when the relay restarts (tokens live in memory) or after TOKEN_TTL_MS.
+ */
+export const WIDGET_EXPIRED =
+  "This button no longer works: the relay restarted, or the button is over 14 days old. Reply in the thread instead and say what you wanted.";
 export const WIDGET_NOT_YOURS = "This button is for the person whose agent posted it.";
 export const WIDGET_OFFLINE = "Your agent's machine is offline, so nothing happened. Try again once it's back.";
 

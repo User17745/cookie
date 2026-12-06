@@ -8,6 +8,7 @@ import { buildInitialPrompt, type PromptContext } from "../src/agent/prompt.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
 import { logRateLimits, retryable, slackErrorCode, type SlackTransport } from "../src/slack/transport.ts";
 import { EventEmitter } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/store/db.ts";
 import { workspaceData } from "../src/brand.ts";
 import type { Supervisor } from "../src/runs/supervisor.ts";
@@ -2315,6 +2316,56 @@ describe("logRateLimits", () => {
 });
 
 describe("run reports from the store (protocol 4)", () => {
+  it("statusAt is when the status last changed: other writes leave it", () => {
+    let now = 1_000;
+    const store = new Store(":memory:", () => now);
+    store.create({
+      id: "r",
+      channel: "C0000001",
+      threadTs: "1.1",
+      requesterId: "U1",
+      requesterName: "Priya",
+      channelKind: "channel",
+      channelName: "general",
+      permalink: null,
+    });
+    expect(store.get("r")!.statusAt).toBe(1_000);
+    now = 2_000;
+    store.update("r", { status: "needs_input" });
+    now = 3_000;
+    store.update("r", { prCheckedAt: now });
+    store.update("r", { status: "needs_input" });
+    expect(store.get("r")).toMatchObject({ status: "needs_input", statusAt: 2_000, updatedAt: 3_000 });
+    expect(store.runReports(0)[0]).toMatchObject({ statusAt: 2_000, updatedAt: 3_000 });
+    // No channel name for a DM: it would be a person's.
+    store.create({
+      id: "dm",
+      channel: "D0000001",
+      threadTs: "2.2",
+      requesterId: "U1",
+      requesterName: "Priya",
+      channelKind: "dm",
+      channelName: "Priya",
+      permalink: null,
+    });
+    expect(store.runReports(0).find((r) => r.id === "dm")).not.toHaveProperty("channelName");
+  });
+
+  it("dates statusAt on rows from before it, from their last turn", () => {
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "store-status-")), "c.db");
+    const old = new DatabaseSync(file);
+    old.exec(
+      `CREATE TABLE requests (id TEXT PRIMARY KEY, channel TEXT NOT NULL, threadTs TEXT NOT NULL, requesterId TEXT NOT NULL, requesterName TEXT NOT NULL, channelKind TEXT NOT NULL, status TEXT NOT NULL, turnStartedAt INTEGER, lastHeartbeatAt INTEGER, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL)`,
+    );
+    old.exec(`INSERT INTO requests VALUES ('a', 'C1', '1.1', 'U1', 'P', 'channel', 'needs_input', 100, 150, 1, 9000)`);
+    old.exec(`INSERT INTO requests VALUES ('b', 'C1', '2.2', 'U1', 'P', 'channel', 'done', NULL, NULL, 1, 9000)`);
+    old.close();
+    const store = new Store(file, () => 10_000);
+    expect(store.get("a")!.statusAt).toBe(150);
+    expect(store.get("b")!.statusAt).toBe(9000);
+    store.close();
+  });
+
   it("reports live requests and recent ones, with pointers and state but no text", () => {
     let now = 1_000_000;
     const store = new Store(":memory:", () => now);
@@ -2348,6 +2399,8 @@ describe("run reports from the store (protocol 4)", () => {
       statusTs: "1700000000.000100",
       startedAt: now - 5000,
       link: "https://x.slack.com/archives/C0000001/p1",
+      channelName: "general",
+      statusAt: now,
     });
     expect(runs.find((r) => r.id === "jira")).toMatchObject({ source: "jira", statusTs: "1700000000.000200" });
     // A finished request's old status line isn't offered for the relay to edit.
