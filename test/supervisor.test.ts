@@ -1061,6 +1061,25 @@ describe("Supervisor", () => {
     expect(slack.last()).toMatch(/^<@U1> ⚠️ /);
   });
 
+  it("a folded run whose queued message was cancelled in T3 ends done, not with a false failure", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["and the header"]);
+    // T3 answered everything in run 1; the owner cancelled the extra queued message (an empty run 2).
+    t3.view = {
+      ...t3.view,
+      status: "cancelled",
+      latestRunId: "run:2",
+      messages: [{ role: "assistant", runId: "run:1", text: "Checked all three." + result({ status: "answered" }) }],
+    };
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text.startsWith("Checked all three."))).toBe(true);
+    now += 91_000;
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(slack.posts.some((p) => p.text.includes("⚠️"))).toBe(false);
+  });
+
   it("delivers every run that finished between checks, keeping the PR link and media", async () => {
     const row = await sup.submitNew(input());
     const r = (n: number) => `run:thread:t1:ordinal:${n}`;

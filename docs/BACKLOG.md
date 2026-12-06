@@ -196,7 +196,11 @@ reproduced in a test, so left until one bites:
   by a poll that read the watch before it. A progress edit in flight when the owner presses Stop can
   land after "stopped".
 - **Requests:** after a restart part-way through ending a turn (see "Turn state"), `turns` is counted
-  twice and a PR notice that failed isn't posted again. `retry` (a button) makes a turn without
+  twice and a PR notice that failed isn't posted again. The folded-run check (90 s with no new run) can't tell a
+  follow-up T3 folded in from a `retry` T3 is slow to start: after a failed run, a slow retry is
+  closed as failed (as it already was closed as done after a finished one). A Jira job unfollowed
+  while waiting on its questions gets no ✍️ Answer form when followed again; a Slack reply still
+  reaches the agent. `retry` (a button) makes a turn without
   `pump()`'s concurrency limit when it picks a run back up.
 
 **GitHub own-PR enrolment** (#46). If the worker stops during the hand-over of a `/cook` on your

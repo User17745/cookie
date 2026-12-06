@@ -891,10 +891,13 @@ export class Supervisor {
       const texts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
       const parsed = parseAgentReply(texts.at(-1) ?? "");
       if (!parsed.result && texts.length > 1) parsed.result = parseAgentReply(texts.join("\n\n")).result;
+      // An empty cancelled run last is a queued message cancelled in T3: the answer came in a run
+      // before it (already delivered), so that's no failure (as in #finishTurn).
+      const cancelledQueued = !texts.length && view.status === "cancelled";
       await this.#endTurn(
         store.get(row.id)!,
         view,
-        FAILED_STATUSES.has(view.status) && !parsed.result,
+        FAILED_STATUSES.has(view.status) && !parsed.result && !cancelledQueued,
         parsed.result,
         parsed.reply,
         this.#isQuiet(row.id) && parsed.result?.status !== "needs_input",
