@@ -1,6 +1,7 @@
 // The only module that talks to T3 Code. Everything goes through the public `t3` CLI with --json,
 // so a T3 update can break at most this file.
 import { spawn } from "node:child_process";
+import { basename } from "node:path";
 
 export interface ThreadMessage {
   role: string;
@@ -51,8 +52,34 @@ export class T3CliError extends Error {
   }
 }
 
+export interface RunOptions {
+  /** Kill the command and reject when it runs longer than this. No limit when left out. */
+  timeoutMs?: number;
+  /** How long a command gets to exit after SIGTERM before it's sent SIGKILL (default 5 s). */
+  killGraceMs?: number;
+}
+
 /** Runs a command. `env`, when given, replaces the child's environment. */
-export type Runner = (bin: string, args: string[], stdin?: string, env?: NodeJS.ProcessEnv) => Promise<{ stdout: string; stderr: string; code: number | null }>;
+export type Runner = (
+  bin: string,
+  args: string[],
+  stdin?: string,
+  env?: NodeJS.ProcessEnv,
+  opts?: RunOptions,
+) => Promise<{ stdout: string; stderr: string; code: number | null }>;
+
+// Time limits for each t3 command. Whether the CLI can hang at all is unproven, so they're
+// generous: they only exist so one stuck command can't hold a request's slot, or stop all
+// polling, forever.
+/** Reads (`thread show`, `thread list`) and `project add` answer quickly; a minute means something is stuck. */
+const READ_TIMEOUT_MS = 60_000;
+/**
+ * `thread start` and `thread send` hand a prompt over and return. Long, because killing one T3
+ * already accepted leaves a thread running that the request never learns about.
+ */
+const SUBMIT_TIMEOUT_MS = 5 * 60_000;
+/** A quick ask (`thread start --wait`) waits for the agent's whole reply. */
+const ASK_TIMEOUT_MS = 15 * 60_000;
 
 /**
  * Quotes one argument for cmd.exe. Windows can only start a .cmd file (T3's CLI there is t3.cmd)
@@ -64,7 +91,7 @@ export function winQuote(arg: string): string {
   return `"${arg.replace(/["%!\r\n]/g, "")}"`;
 }
 
-export const spawnRunner: Runner = (bin, args, stdin, env) =>
+export const spawnRunner: Runner = (bin, args, stdin, env, opts = {}) =>
   new Promise((resolve, reject) => {
     const viaShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
     const child = viaShell
@@ -72,10 +99,41 @@ export const spawnRunner: Runner = (bin, args, stdin, env) =>
       : spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"], env });
     let stdout = "";
     let stderr = "";
+    let timer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const clearTimers = () => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+    };
+    if (opts.timeoutMs !== undefined) {
+      const limitMs = opts.timeoutMs;
+      timer = setTimeout(() => {
+        child.kill("SIGTERM");
+        // SIGKILL if it shrugs off SIGTERM. unref, so this timer alone doesn't keep the process up.
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, opts.killGraceMs ?? 5_000);
+        killTimer.unref();
+        // Reject now rather than on "close": a grandchild still holding the pipes could delay that
+        // forever. Only the command's name goes in the message (no output, which could hold words
+        // like "network" or "401"), so classifyFailure reads it as a timeout.
+        const command = [basename(bin), ...args.slice(0, 2)].join(" ");
+        reject(new Error(`${command} timed out after ${Math.round(limitMs / 1000)}s`));
+      }, limitMs);
+    }
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ stdout, stderr, code }));
+    // Killing a command that hadn't read all its stdin can fail the write (EPIPE); the exit is
+    // what matters, so don't let that crash the process.
+    child.stdin.on("error", () => {});
+    child.on("error", (err) => {
+      clearTimers();
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimers();
+      resolve({ stdout, stderr, code });
+    });
     child.stdin.end(stdin ?? "");
   });
 
@@ -90,8 +148,8 @@ export class T3Cli implements T3Port {
     this.#run = run;
   }
 
-  async #exec(args: string[], stdin?: string): Promise<string> {
-    const { stdout, stderr, code } = await this.#run(this.#bin, args, stdin);
+  async #exec(args: string[], timeoutMs: number, stdin?: string): Promise<string> {
+    const { stdout, stderr, code } = await this.#run(this.#bin, args, stdin, undefined, { timeoutMs });
     if (code !== 0) {
       const detail = (stderr || stdout).trim().slice(0, 2000);
       throw new T3CliError(`t3 ${args.slice(0, 2).join(" ")} exited with ${code}: ${detail}`, code, stderr);
@@ -101,9 +159,9 @@ export class T3Cli implements T3Port {
 
   async ensureProject(dir: string): Promise<void> {
     try {
-      await this.#exec(["thread", "list", "--project", dir, "--json"]);
+      await this.#exec(["thread", "list", "--project", dir, "--json"], READ_TIMEOUT_MS);
     } catch {
-      await this.#exec(["project", "add", dir]);
+      await this.#exec(["project", "add", dir], READ_TIMEOUT_MS);
     }
   }
 
@@ -115,7 +173,7 @@ export class T3Cli implements T3Port {
     if (opts.provider) args.push("--provider", opts.provider);
     if (opts.model) args.push("--model", opts.model);
     args.push(projectDir, "-");
-    const out = await this.#exec(args, prompt);
+    const out = await this.#exec(args, SUBMIT_TIMEOUT_MS, prompt);
     const threadId = extractThreadId(out);
     if (!threadId) throw new T3CliError(`t3 thread start returned no thread id: ${out.slice(0, 500)}`, 0, "");
     return { threadId };
@@ -127,18 +185,18 @@ export class T3Cli implements T3Port {
     if (opts.provider) args.push("--provider", opts.provider);
     if (opts.model) args.push("--model", opts.model);
     args.push(projectDir, "-");
-    const out = await this.#exec(args, prompt);
+    const out = await this.#exec(args, ASK_TIMEOUT_MS, prompt);
     const j = JSON.parse(out) as { reply?: string; status?: string; error?: string | null };
     if (j.error || typeof j.reply !== "string") throw new T3CliError(`quick ask failed: ${j.error ?? j.status}`, 0, "");
     return j.reply;
   }
 
   async send(threadId: string, prompt: string): Promise<void> {
-    await this.#exec(["thread", "send", "--json", threadId, "-"], prompt);
+    await this.#exec(["thread", "send", "--json", threadId, "-"], SUBMIT_TIMEOUT_MS, prompt);
   }
 
   async show(threadId: string, messageCount = 20): Promise<ThreadView> {
-    const out = await this.#exec(["thread", "show", "--json", "--messages", String(messageCount), threadId]);
+    const out = await this.#exec(["thread", "show", "--json", "--messages", String(messageCount), threadId], READ_TIMEOUT_MS);
     return parseThreadView(JSON.parse(out));
   }
 }
