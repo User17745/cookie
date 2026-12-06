@@ -879,6 +879,8 @@ main {
 .ticks {
   position: fixed;
   z-index: 3;
+  /* Only the ticks take clicks: the strip's padding may sit over the rail's edge on a narrow window. */
+  pointer-events: none;
   top: 50%;
   right: 0;
   display: flex;
@@ -889,6 +891,7 @@ main {
   transform: translateY(-50%);
 }
 .ticks a {
+  pointer-events: auto;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -925,6 +928,21 @@ main {
 @media (max-width: 1000px) {
   .ticks {
     display: none;
+  }
+}
+/* Where the page reaches the window's right edge, it leaves the ticks room. */
+@media (min-width: 1001px) and (max-width: 1400px) {
+  main {
+    padding-right: calc(var(--sp-5) + 44px);
+  }
+}
+/* Windows high contrast repaints backgrounds: the ticks keep a visible colour there. */
+@media (forced-colors: active) {
+  .ticks a::before {
+    background: CanvasText;
+  }
+  .ticks a[aria-current]::before {
+    background: Highlight;
   }
 }
 /* The rail's fact for the section in view. */

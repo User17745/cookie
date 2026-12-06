@@ -1471,7 +1471,8 @@ function markNav(target) {
   // The rail marks its fact for the section in view too (Workers for People, Backups, …).
   const sub = target.closest(RAIL_SECTIONS.map((id) => `#${id}`).join(", "));
   // And the tick marks: the Relay part's own section when it's one, else the part.
-  const tick = `#${sub && sub.id !== "people" ? sub.id : part.id}`;
+  // The Relay heading itself has no tick of its own: its first section's (Slack quota) stands for it.
+  const tick = `#${sub && sub.id !== "people" ? sub.id : part.id === "relay" ? "quota" : part.id}`;
   for (const a of document.querySelectorAll("#ticks a")) {
     if (a.getAttribute("href") === tick) a.setAttribute("aria-current", "location");
     else a.removeAttribute("aria-current");
@@ -3404,6 +3405,12 @@ function setupTips() {
     const r = t.getBoundingClientRect();
     const w = tip.offsetWidth;
     const h = tip.offsetHeight;
+    // A tick mark's name goes to its left, so it doesn't cover the ticks above it.
+    if (t.closest("#ticks")) {
+      tip.style.setProperty("left", `${Math.round(r.left - w - 8)}px`);
+      tip.style.setProperty("top", `${Math.round(r.top + r.height / 2 - h / 2)}px`);
+      return;
+    }
     const above = r.top - h - 8 >= 8;
     tip.style.setProperty("left", `${Math.round(Math.min(Math.max(8, r.left + r.width / 2 - w / 2), window.innerWidth - w - 8))}px`);
     tip.style.setProperty("top", `${Math.round(above ? r.top - h - 8 : r.bottom + 8)}px`);
