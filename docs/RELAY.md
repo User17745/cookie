@@ -299,8 +299,8 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   relay checks it (`cleanWidget`: known actions, a plain `ref`, https links, text cut to Slack's
   limits and masked like messages) and renders the blocks itself. An edit without `widget` removes
   the buttons.
-- **Each control carries a random token**, and nothing else. The relay keeps, in memory, the token's
-  owner, action, `ref`, and any form or menu options. On a click it checks the token is live (14
+- **Each control carries a random token**, and nothing else. The relay keeps the token's owner,
+  action, `ref`, and any form or menu options, in memory and in relay.db (`widget_tokens`). On a click it checks the token is live (14
   days) and that the clicker is the owner. It opens the form if there is one, then sends the worker
   `{type: "action", event: {action, ref, value?, values?, channel?, ts?}}`. A menu accepts only the
   options it was shown with. Form values are masked like messages. A form can be sent again if the
@@ -308,7 +308,9 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
 - **Tokens of an older render** (a message edited with new buttons, or the Home tab published again)
   stay live, so a form opened from it can still be sent. The relay keeps up to 20,000 tokens; when
   it's full, those older renders' tokens go first, and only then the oldest tokens still on screen.
-- **After a relay restart** old buttons say they've expired, and typed replies still work.
+- **A relay restart** doesn't end them: the relay loads the live tokens from relay.db. Revoking or
+  unpairing someone deletes theirs at once; any are deleted after 14 days. An expired button says
+  so, and typed replies still work.
 - **Who uses them:** Jira (`jira_*` actions), GitHub's PR card and pings (`gh_pause`, `gh_resume`,
   `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), the ⏳ status line
   of a queued or running request (`run_stop`, ref `run:<request id>:<turn>`, which asks first and

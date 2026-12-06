@@ -5243,6 +5243,13 @@ describe("relay", () => {
       expect(w.got.actions[0]).toEqual({ action: "skills_install", ref: "skills:2.2.0", channel: DM_PRIYA, ts: "1.1" });
     });
 
+    it("an expired button's notice links to its thread, so the reply is a tap away", async () => {
+      await pairPriya();
+      await relay.onWidgetClick({ actionId: "w:button:0", value: "made-up", userId: PRIYA, channel: DM_PRIYA, ts: "1700000000.000100" });
+      const text = String(slack.of("chat.postEphemeral").at(-1)!.args.text);
+      expect(text).toMatch(/^This button no longer works: it's over 14 days old\. Reply in <https:\/\/[^|]+\|the thread> instead/);
+    });
+
     it("a menu only accepts the options it was shown with", async () => {
       const w = await pairPriya();
       await w.client.call("chat.postMessage", { channel: DM_PRIYA, text: "card", widget: WIDGET });

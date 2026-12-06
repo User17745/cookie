@@ -1,6 +1,10 @@
 // The widget kit (src/slack/widgets.ts) and Jira's widget builders (src/jira/widgets.ts): Slack's
 // limits, token checks, and the pure helpers. The relay end to end is in relay.test.ts.
+import { mkdtempSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { RelayDb } from "../src/relay/db.ts";
 import {
   LIMITS,
   TOKEN_TTL_MS,
@@ -281,5 +285,81 @@ describe("Jira widget helpers", () => {
     const text =
       "see https://acme.atlassian.net/browse/BUG-1 and <https://acme.atlassian.net/browse/BUG-2|BUG-2>, not https://evil.dev/browse/BUG-3 or https://acme.atlassian.net/browse/OPS-4 or BUG-5";
     expect(linkedTickets(text, "https://acme.atlassian.net", ["BUG"])).toEqual(["BUG-1", "BUG-2"]);
+  });
+});
+
+describe("buttons outlive a relay restart", () => {
+  const storeOf = (db: RelayDb) => ({
+    load: (since: number) => db.widgetTokens(since),
+    save: (id: string, t: Parameters<RelayDb["saveWidgetToken"]>[1]) => db.saveWidgetToken(id, t),
+    drop: (ids: string[]) => db.dropWidgetTokens(ids),
+  });
+  const tokenOf = (blocks: unknown[], i = 0) => (blocks[0] as { elements: Array<{ value: string }> }).elements[i]!.value;
+  const fresh = () => path.join(mkdtempSync(path.join(os.tmpdir(), "tokens-")), "relay.db");
+
+  it("a button made before a restart still works after it, form and menu values too", () => {
+    const file = fresh();
+    let now = 1_000_000;
+    const db1 = new RelayDb(file, () => now);
+    const kit1 = new WidgetKit(() => now, storeOf(db1));
+    const blocks = kit1.blocks("U1", {
+      buttons: [
+        { action: "gh_pause", label: "Pause", ref: "pr:1" },
+        { action: "gh_answer", label: "Answer", ref: "ask:1", form: { title: "Answer", submit: "Send", fields: [{ id: "a", label: "Which URL?" }] } },
+      ],
+      menu: { action: "jira_move", placeholder: "Move", ref: "BUG-1", options: [{ label: "Done", value: "31" }] },
+    });
+    db1.close();
+    // A new relay process over the same file.
+    now += 60_000;
+    const db2 = new RelayDb(file, () => now);
+    const kit2 = new WidgetKit(() => now, storeOf(db2));
+    expect(kit2.click({ actionId: "w:button:0", value: tokenOf(blocks), userId: "U1" })).toMatchObject({
+      kind: "deliver",
+      event: { action: "gh_pause", ref: "pr:1" },
+    });
+    expect(kit2.click({ actionId: "w:button:1", value: tokenOf(blocks, 1), userId: "U1" })).toMatchObject({ kind: "form" });
+    const menu = (blocks[0] as { elements: Array<{ options?: Array<{ value: string }> }> }).elements.find((e) => e.options)!;
+    expect(kit2.click({ actionId: "w:menu:0", value: menu.options![0]!.value, userId: "U1" })).toMatchObject({ kind: "deliver", event: { value: "31" } });
+    // Still only its owner's.
+    expect(kit2.click({ actionId: "w:button:0", value: tokenOf(blocks), userId: "U2" })).toEqual({ kind: "notice", text: WIDGET_NOT_YOURS });
+    db2.close();
+  });
+
+  it("past its 14 days a button is gone, from memory and the database", () => {
+    const file = fresh();
+    let now = 1_000_000;
+    const db = new RelayDb(file, () => now);
+    const kit = new WidgetKit(() => now, storeOf(db));
+    const blocks = kit.blocks("U1", { buttons: [{ action: "gh_pause", label: "Pause", ref: "pr:1" }] });
+    now += 15 * 24 * 3600_000;
+    kit.sweep();
+    expect(db.widgetTokens(0)).toEqual([]);
+    expect(kit.click({ actionId: "w:button:0", value: tokenOf(blocks), userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
+    // An old token another process left is never loaded.
+    db.saveWidgetToken("stale", { owner: "U1", action: "gh_pause", ref: "pr:1", at: 1 });
+    expect(new WidgetKit(() => now, storeOf(db)).click({ actionId: "w:button:0", value: "stale", userId: "U1" })).toEqual({
+      kind: "notice",
+      text: WIDGET_EXPIRED,
+    });
+    db.close();
+  });
+
+  it("revoking or unpairing someone ends their buttons at once, and the relay's own forgetOwner too", () => {
+    const file = fresh();
+    const now = 1_000_000;
+    const db = new RelayDb(file, () => now);
+    const kit = new WidgetKit(() => now, storeOf(db));
+    db.allow("U1", "UADMIN");
+    db.allow("U2", "UADMIN");
+    const mine = kit.blocks("U1", { buttons: [{ action: "gh_pause", label: "Pause", ref: "pr:1" }] });
+    const theirs = kit.blocks("U2", { buttons: [{ action: "gh_pause", label: "Pause", ref: "pr:2" }] });
+    db.revoke("U1", "UADMIN");
+    kit.forgetOwner("U1");
+    expect(kit.click({ actionId: "w:button:0", value: tokenOf(mine), userId: "U1" })).toEqual({ kind: "notice", text: WIDGET_EXPIRED });
+    expect(db.widgetTokens(0).map(([, t]) => t.owner)).toEqual(["U2"]);
+    // Another process's view after the revoke has only U2's.
+    expect(new WidgetKit(() => now, storeOf(db)).click({ actionId: "w:button:0", value: tokenOf(theirs), userId: "U2" })).toMatchObject({ kind: "deliver" });
+    db.close();
   });
 });
