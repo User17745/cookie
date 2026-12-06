@@ -678,7 +678,7 @@ export class GithubWatcher implements SupervisorHooks {
     if (w.state === "CLOSED" && snap.state === "OPEN") {
       // Reopened: watched again, and the conversation's own PR check reports its merge or close again.
       this.#reopenChecks.delete(row.id);
-      if (row.prUrl === w.prUrl && row.prState !== "OPEN") this.#d.store.update(row.id, { prState: "OPEN", prCheckedAt: now }, { touch: false });
+      if (row.prUrl === w.prUrl && row.prState !== "OPEN") this.#d.store.update(row.id, { prState: "OPEN", prCheckedAt: now });
       this.#d.log(`${w.prUrl} was reopened: watching it again`);
     }
 

@@ -5248,9 +5248,9 @@ describe("run reports' channel names in the relay's database", () => {
     expect(db.runs().map((r) => r.id)).toEqual(["r0"]);
     expect(db.runs()[0]).not.toHaveProperty("channelName");
     db.replaceRuns("U0PRIYA01", [
-      { id: "r1", status: "needs_input", source: "slack", channel: "C0123ABCD", channelName: "launch-plan", updatedAt: 5, turns: 1 },
+      { id: "r1", status: "needs_input", source: "slack", channel: "C0123ABCD", channelName: "launch-plan", updatedAt: 5, statusAt: 3, turns: 1 },
     ]);
-    expect(db.runs()[0]).toMatchObject({ id: "r1", channelName: "launch-plan" });
+    expect(db.runs()[0]).toMatchObject({ id: "r1", channelName: "launch-plan", statusAt: 3 });
     db.close();
   });
 });

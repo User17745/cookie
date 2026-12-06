@@ -621,7 +621,8 @@ export function needsYou(s) {
       key: `input:${x.owner}:${x.id}`,
       title: `${nameIn(s, x.owner)}'s request in ${channelText(s, x.channel)} needs input`,
       text: ["Waiting for a reply in its Slack thread."],
-      clock: { at: x.updatedAt, fmt: "for", words: "waiting" },
+      // Since it started waiting: updatedAt moves on with a worker's bookkeeping (its PR checks).
+      clock: { at: x.statusAt ?? x.updatedAt, fmt: "for", words: "waiting" },
       show: thread ? { href: threadLink(thread), text: "Open in Slack", external: true } : { href: `#${rowId("run", x.owner, x.id)}`, text: "Show" },
     });
   }
@@ -1038,11 +1039,13 @@ const ICONS = {
     ["path", { d: "m16 17 5-5-5-5" }],
     ["path", { d: "M21 12H9" }],
   ],
+  // Other sessions signed out: a screen with a cross ("monitor-x").
   sessions: [
-    ["path", { d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" }],
-    ["circle", { cx: "9", cy: "7", r: "4" }],
-    ["path", { d: "M22 21v-2a4 4 0 0 0-3-3.87" }],
-    ["path", { d: "M16 3.13a4 4 0 0 1 0 7.75" }],
+    ["path", { d: "m14.5 12.5-5-5" }],
+    ["path", { d: "m9.5 12.5 5-5" }],
+    ["rect", { x: "2", y: "3", width: "20", height: "14", rx: "2" }],
+    ["path", { d: "M12 17v4" }],
+    ["path", { d: "M8 21h8" }],
   ],
   pause: [
     ["rect", { x: "14", y: "4", width: "4", height: "16", rx: "1" }],
@@ -1639,15 +1642,12 @@ function queueItem(s, item, isOpen) {
     el(
       "div",
       { class: "what" },
-      el(
-        "div",
-        { class: "what-head" },
-        el("h3", { text: item.title }),
-        c ? el("span", { class: "clock" }, el("strong", {}, c.figure ?? time(/** @type {number} */ (c.at), c.fmt)), ` ${c.words}`) : null,
-      ),
+      el("h3", { text: item.title }),
       item.text.length ? el("p", {}, parts(item.text)) : null,
       item.next ? el("p", { class: "next", text: item.next }) : null,
     ),
+    // Its own column, so the clocks line up from item to item.
+    c ? el("p", { class: "clock" }, el("strong", {}, c.figure ?? time(/** @type {number} */ (c.at), c.fmt)), ` ${c.words}`) : null,
     el("div", { class: "action" }, itemActions(s, item, isOpen, evidenceId)),
     isOpen && item.evidence ? el("div", { class: "evidence", id: evidenceId }, evidenceFor(s, item.evidence)) : null,
   );
@@ -2053,7 +2053,7 @@ function requestRow(s, r) {
         : x.status === "running"
           ? ["for ", time(x.startedAt ?? x.updatedAt, "for")]
           : x.status === "needs_input"
-            ? ["for ", time(x.updatedAt, "for")]
+            ? ["for ", time(x.statusAt ?? x.updatedAt, "for")]
             : [time(x.updatedAt)],
       level: x.heldAt || x.status === "needs_input" ? "warn" : x.status === "failed" ? "bad" : "",
       action: null,

@@ -1298,18 +1298,20 @@ describe("Supervisor", () => {
     expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);
   });
 
-  it("checking an open PR leaves the conversation's last change where it was", async () => {
+  it("checking an open PR keeps the conversation fresh, but not its time in its status", async () => {
     const row = await sup.submitNew(input());
     t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/3" }));
     await sup.tick();
-    const changed = store.get(row.id)!.updatedAt;
+    const done = store.get(row.id)!;
+    expect(done.statusAt).toBe(done.updatedAt);
     prState = "OPEN";
     now += 30 * 60_000;
     await sup.tick();
     const after = store.get(row.id)!;
-    expect(after.prCheckedAt).toBe(now);
-    // updatedAt is what the admin page's "waiting" and the Home tab's "last change" show.
-    expect(after.updatedAt).toBe(changed);
+    // updatedAt moves on (Jira polling, the Home tab and DM continuation count an open PR as live);
+    // statusAt, what the admin page's "waiting" shows, stays at the status's change.
+    expect(after.updatedAt).toBe(now);
+    expect(after.statusAt).toBe(done.statusAt);
   });
 
   it("keeps a draft reminder whose post failed, and posts it once Slack is back", async () => {

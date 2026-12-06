@@ -670,6 +670,8 @@ describe("Slack links", () => {
     ["launch-plan", true],
     ["rtr_auth-p0-fix", true],
     ["開発", true],
+    ["हिंदी-team", true],
+    ["ไทย", true],
     ["Launch", false],
     ["has space", false],
     ["<b>x</b>", false],
@@ -910,6 +912,15 @@ describe("the revamp's helpers", () => {
     expect(page.channelText(s, "C0OTHER01")).toBe("C0OTHER01");
     s.runs = [{ owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, updatedAt: now }];
     expect(page.needsYou(s)[0].title).toBe("Priya's request in #launch-plan needs input");
+  });
+
+  it("a request needing input has waited since its status changed, not since the worker last touched it", () => {
+    const s = base();
+    s.runs = [{ owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, updatedAt: now - 60_000, statusAt: now - 3 * 86_400_000 }];
+    expect(page.needsYou(s)[0].clock).toEqual({ at: now - 3 * 86_400_000, fmt: "for", words: "waiting" });
+    // From an older worker, without statusAt: updatedAt.
+    s.runs = [{ owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, updatedAt: now - 60_000 }];
+    expect(page.needsYou(s)[0].clock).toEqual({ at: now - 60_000, fmt: "for", words: "waiting" });
   });
 
   it("a person's stages: allowed, invited, paired, online, with times only when their lane is open", () => {
