@@ -3229,12 +3229,30 @@ function setupPanel() {
     const key = panel?.key;
     panel = null;
     panelDrawn = "";
-    if (key) find(document, `[data-key="${CSS.escape(key)}"]`)?.focus();
+    $("history-filter").setAttribute("aria-expanded", "false");
+    // Closed by a link inside it: focus goes where the link went, not back to the opener.
+    if (linkTarget) {
+      const target = linkTarget;
+      linkTarget = null;
+      if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+      return target.focus({ preventScroll: true });
+    }
+    if (key) find(document, `[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
   });
+  /** @type {HTMLElement | null} */
+  let linkTarget = null;
   // A click on the backdrop lands on the dialog itself (its contents fill it, edge to edge).
   d.addEventListener("click", (e) => {
     const t = /** @type {HTMLElement} */ (e.target);
-    if (t === d || t.closest("[data-close]") || t.closest("a[href^='#']")) d.close();
+    const link = t.closest("a[href^='#']");
+    if (link) linkTarget = document.getElementById((link.getAttribute("href") ?? "").slice(1));
+    if (t === d || t.closest("[data-close]") || link) d.close();
+  });
+  // A menu belongs to its button: it closes when the page scrolls or focus leaves it.
+  window.addEventListener("scroll", () => d.open && d.classList.contains("menu") && d.close(), { passive: true });
+  d.addEventListener("focusout", (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (d.classList.contains("menu") && to && !d.contains(to)) d.close();
   });
   // A press outside a menu shuts it, except on the control that opened it, whose own click does.
   document.addEventListener("pointerdown", (e) => {
@@ -3302,11 +3320,19 @@ function setupTips() {
     if (t?.matches(":focus-visible")) show(t);
   });
   document.addEventListener("focusout", (e) => {
-    if (!pinned && target(e) === owner) hide();
+    if (target(e) === owner) hide();
   });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !tip.hidden) hide();
-  });
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key !== "Escape" || tip.hidden) return;
+      // The first Esc hides the tooltip; a dialog under it stays open for the next.
+      e.preventDefault();
+      e.stopPropagation();
+      hide();
+    },
+    true,
+  );
   window.addEventListener("scroll", () => tip.hidden || hide(), { passive: true });
   document.addEventListener("click", (e) => {
     const help = e.target instanceof Element ? /** @type {HTMLElement | null} */ (e.target.closest("button.help")) : null;
@@ -3425,6 +3451,7 @@ function start() {
     const d = /** @type {HTMLDialogElement} */ ($("panel"));
     if (d.open && panel?.key === "history-filter") return d.close();
     openPanel({ key: "history-filter", title: "Show in History", anchor: true, body: filterBody }, /** @type {HTMLElement} */ (e.currentTarget));
+    $("history-filter").setAttribute("aria-expanded", "true");
   });
   // A link into a folded section (a "Show" link, a nav link) opens the fold first.
   document.addEventListener("click", (e) => {

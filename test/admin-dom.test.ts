@@ -860,7 +860,7 @@ describe("the admin page in a browser", () => {
     backup.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }));
     expect(tip.hidden).toBe(true);
     // People's ? shows the explanation the Slack member ID field is described by.
-    const help = $("people-title").querySelector<HTMLButtonElement>("button.help")!;
+    const help = document.querySelector<HTMLButtonElement>("#people .title button.help")!;
     help.click();
     expect(tip.hidden).toBe(false);
     expect(tip.textContent).toBe($("allow-hint").textContent);
@@ -878,6 +878,36 @@ describe("the admin page in a browser", () => {
     finish(json({ ok: true, file: "x.db" }));
     await vi.waitFor(() => expect(button("backup:line").hasAttribute("aria-busy")).toBe(false));
     expect(button("backup:line").querySelector(".label")!.textContent).toBe("Back up now");
+  });
+
+  it("each ? has a name and is described by its explanation, beside its heading rather than in it", async () => {
+    await open(states.healthy);
+    for (const id of ["in-effect", "people", "history"]) {
+      const help = document.querySelector<HTMLButtonElement>(`#${id} .title button.help`)!;
+      expect(help.getAttribute("aria-label"), id).toBeTruthy();
+      const described = document.getElementById(help.getAttribute("aria-describedby")!)!;
+      expect(described.textContent!.length, id).toBeGreaterThan(40);
+      expect($(`${id}-title`).querySelector("button"), id).toBeNull();
+    }
+  });
+
+  it("the filter says when its menu is open, and Drop is busy everywhere it's drawn", async () => {
+    await open(states.degraded);
+    const filter = $("history-filter");
+    expect(filter.getAttribute("aria-expanded")).toBe("false");
+    filter.click();
+    expect(filter.getAttribute("aria-expanded")).toBe("true");
+    filter.click();
+    expect(($("panel") as HTMLDialogElement).open).toBe(false);
+    expect(filter.getAttribute("aria-expanded")).toBe("false");
+    let finish: (r: Response) => void = () => {};
+    serving.action = (() => new Promise<Response>((resolve) => (finish = resolve))) as unknown as typeof serving.action;
+    button(`route:held-${OTHER}-q-1`).click();
+    $("panel-body").querySelector<HTMLButtonElement>("button[data-key^='drop:']")!.click();
+    await vi.waitFor(() => {
+      for (const b of document.querySelectorAll<HTMLButtonElement>(`button[data-key="drop:${OTHER}:q-1"]`)) expect(b.disabled).toBe(true);
+    });
+    finish(json({ ok: true, told: true }));
   });
 
   it("shows the avatar beside the page's name, as decoration", async () => {

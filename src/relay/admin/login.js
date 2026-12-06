@@ -171,6 +171,9 @@ function watchingAvatar() {
   const svg = /** @type {SVGSVGElement | null} */ (document.getElementById("avatar"));
   const input = /** @type {HTMLInputElement} */ (document.getElementById("password"));
   if (!svg) return;
+  // Shown password: eyes shut (the toggle sets the field's type). Not motion, so always.
+  new MutationObserver(() => svg.classList.toggle("shut", input.type === "text")).observe(input, { attributes: true, attributeFilter: ["type"] });
+  // Following and blinking are motion: a reduced-motion setting keeps the eyes still.
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
   // Each eye of the picture (favicon.png, 128 wide): the middle of its white, and where its pupil
   // sits in the picture (a little off-middle: it glances), which the pupil moves from.
@@ -202,8 +205,6 @@ function watchingAvatar() {
   document.addEventListener("pointerdown", (e) => look(e.clientX, e.clientY), { passive: true });
   input.addEventListener("input", lookAtTyping);
   input.addEventListener("focus", lookAtTyping);
-  // Shown password: eyes shut (the toggle sets the field's type).
-  new MutationObserver(() => svg.classList.toggle("shut", input.type === "text")).observe(input, { attributes: true, attributeFilter: ["type"] });
   // A blink now and then.
   setInterval(() => {
     svg.classList.add("blink");

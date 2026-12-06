@@ -56,7 +56,8 @@
       <aside class="rail" aria-label="In effect, and the relay's state">
         <section id="in-effect" aria-labelledby="in-effect-title">
           <div class="head">
-            <h2 id="in-effect-title" tabindex="-1">Pauses and invites <button type="button" class="help" data-tip="What you switched on that's still on, each with its undo: pauses (new Slack requests held back in a channel, or everywhere) and invites nobody has used yet.">?</button></h2>
+            <div class="title"><h2 id="in-effect-title" tabindex="-1">Pauses and invites</h2><button type="button" class="help" aria-label="About pauses and invites" aria-describedby="in-effect-hint" data-tip-from="in-effect-hint">?</button></div>
+            <p id="in-effect-hint" class="vh">What you switched on that's still on, each with its undo: pauses (new Slack requests held back in a channel, or everywhere) and invites nobody has used yet.</p>
             <button type="button" id="pause-toggle" data-icon="pause" aria-haspopup="dialog" aria-controls="pause-dialog"><span class="label">Pause…</span></button>
           </div>
           <ul id="in-effect-list" class="rows"></ul>
@@ -71,7 +72,7 @@
       <section id="people" class="block" aria-labelledby="people-title">
         <div class="head">
           <div>
-            <h2 id="people-title" tabindex="-1">People <button type="button" class="help" data-tip-from="allow-hint" aria-label="What allowing, unpairing and revoking do">?</button></h2>
+            <div class="title"><h2 id="people-title" tabindex="-1">People</h2><button type="button" class="help" data-tip-from="allow-hint" aria-label="What allowing, unpairing and revoking do" aria-describedby="allow-hint">?</button></div>
             <p id="people-sub" class="muted"></p>
           </div>
           <form id="allow-form" class="inline" novalidate>
@@ -92,8 +93,9 @@
 
       <section id="history" class="block" aria-labelledby="history-title">
         <div class="head">
-          <h2 id="history-title" tabindex="-1">History <button type="button" class="help" data-tip="Request outcomes, admin changes, security events, Slack 429s and the relay's own starts, newest first, for everyone. A request's ID opens each step the relay took, and the worker's run when it named one.">?</button></h2>
-          <button type="button" id="history-filter" class="ghost icon-only" data-icon="filter" aria-haspopup="dialog" data-key="history-filter"><span class="label">Filter</span><span id="history-filter-count" class="badge" hidden></span></button>
+          <div class="title"><h2 id="history-title" tabindex="-1">History</h2><button type="button" class="help" aria-label="About History" aria-describedby="history-hint" data-tip-from="history-hint">?</button></div>
+          <p id="history-hint" class="vh">Request outcomes, admin changes, security events, Slack 429s and the relay's own starts, newest first, for everyone. A request's ID opens each step the relay took, and the worker's run when it named one.</p>
+          <button type="button" id="history-filter" class="ghost icon-only" data-icon="filter" aria-haspopup="dialog" aria-expanded="false" data-key="history-filter"><span class="label">Filter</span><span id="history-filter-count" class="badge" hidden></span></button>
         </div>
         <p id="history-since" class="hint"></p>
         <div class="panel scroll capped" data-region="History list"><table id="history-table" class="cards"></table></div>
