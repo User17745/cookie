@@ -1617,7 +1617,8 @@ describe("relay", () => {
         expect(slack.texts().at(-1)).toBe(relayLines.paired);
         expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: PRIYA, actor: PRIYA, detail: "by code; from 203.0.113.7" });
         expect(securityLog).toContain(`security pair_asked user=${PRIYA} ip=203.0.113.7`);
-        });
+        w.ws.close();
+      });
 
       it("only the person who sent the code can confirm it", async () => {
         db.allow(PRIYA);
