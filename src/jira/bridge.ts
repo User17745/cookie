@@ -559,9 +559,15 @@ export class JiraBridge {
     } catch (err) {
       extra.push(`couldn't comment on the ticket: ${errText(err)}`);
     }
-    await this.#d.slack.post(dm, headerTs, jiraLines.pickedUp(issue.key, url, extra));
-    if (opts.origin) await this.#d.slack.post(opts.origin.channel, opts.origin.threadTs, jiraLines.startedElsewhere(issue.key, permalink));
-    await this.#refresh(issue.key);
+    // The job exists now: a Slack hiccup past here mustn't fail the start, or the event that asked for
+    // it runs again and hands the agent the same note a second time.
+    try {
+      await this.#d.slack.post(dm, headerTs, jiraLines.pickedUp(issue.key, url, extra));
+      if (opts.origin) await this.#d.slack.post(opts.origin.channel, opts.origin.threadTs, jiraLines.startedElsewhere(issue.key, permalink));
+      await this.#refresh(issue.key);
+    } catch (err) {
+      this.#d.log(`started ${row.id} for ${issue.key}, but couldn't say so in Slack`, err);
+    }
     return row;
   }
 

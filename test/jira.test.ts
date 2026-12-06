@@ -1492,6 +1492,26 @@ describe("JiraBridge", () => {
     expect(slack.posts.some((p) => /moved to \*Development Done\* by/.test(p.text))).toBe(true);
   });
 
+  it("a 'Picked up' line Slack drops once doesn't hand the ticket over a second time", async () => {
+    const post = slack.post.bind(slack);
+    let failed = false;
+    slack.post = async (channel, threadTs, text, opts) => {
+      if (text.startsWith("📌 Picked up") && !failed) {
+        failed = true;
+        throw Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } });
+      }
+      return post(channel, threadTs, text, opts);
+    };
+    jira.say("BUG-1", OWNER, "@cookie please fix the login redirect");
+    await bridge.poll();
+    expect(store.jira("site-a").findByJira("BUG-1")).toBeTruthy();
+    now += 60_000;
+    await bridge.poll(); // the same event, if it wasn't counted as handled
+    // Before: the job existed, so the retry posted the note again and sent the agent a second turn.
+    expect(t3.started).toHaveLength(1);
+    expect(t3.sent).toHaveLength(0);
+  });
+
   it("putting the label back on a closed ticket asks first", async () => {
     await handOver();
     now += 60_000;
