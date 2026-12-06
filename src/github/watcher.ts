@@ -63,6 +63,8 @@ export interface GithubSlack {
 /** What the watcher needs from the supervisor. */
 export interface GithubRuns {
   submitAuto(row: RequestRow, prompt: string): Promise<boolean>;
+  /** A failed request holding the owner's prompt that never reached the agent: submitAuto refuses it. */
+  holdsPrompt(row: RequestRow): boolean;
   /** Runs a failed turn again (the `retry` reply). */
   retry(row: RequestRow): Promise<void>;
   submitNew(input: NewRequestInput): Promise<RequestRow>;
@@ -715,9 +717,9 @@ export class GithubWatcher implements SupervisorHooks {
     // replaces the turn `retry` would run. So does a failed /cook (its origin is kept for `retry`),
     // until it's retried, the owner writes, or `resume`.
     const heldCook = row.status === "failed" && gstore.origin(row.id)?.kind === "trigger";
-    // So does a prompt that never reached the agent (the owner's follow-up that couldn't be sent),
+    // So does the owner's prompt that never reached the agent (a follow-up that couldn't be sent),
     // until it's retried or the owner writes: the supervisor wouldn't replace it, so it isn't asked.
-    const heldPrompt = row.status === "failed" && !!row.pendingPrompt;
+    const heldPrompt = this.#d.runs.holdsPrompt(row);
     if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed" && !heldCook && !heldPrompt) {
       if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
