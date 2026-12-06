@@ -405,6 +405,23 @@ describe("Supervisor", () => {
     expect(store.get(b.id)!.status).toBe("running");
   });
 
+  it("sends a follow-up to the run when its request started while the caller held a queued copy", async () => {
+    // The worker reads the row, then downloads the thread's files; the request starts meanwhile.
+    make(1);
+    await sup.submitNew(input({ threadTs: "1.1" }));
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    const stale = store.get(b.id)!;
+    expect(stale.status).toBe("queued");
+    t3.finish("run:1", "ok" + result({ status: "answered" }));
+    await sup.tick();
+    expect(store.get(b.id)!.status).toBe("running");
+
+    await sup.submitFollowUp(stale, { id: "U1", name: "Priya" }, ["and make it bigger"]);
+    // Before: folded into a prompt that had already gone, "added to the queue", and never sent.
+    expect(t3.sent.some((s) => s.prompt.includes("and make it bigger"))).toBe(true);
+    expect(store.get(b.id)!.pendingPrompt).toBeNull();
+  });
+
   it("tells the owner when T3 can't start, and what to check", async () => {
     t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
     const row = await sup.submitNew(input());

@@ -402,6 +402,9 @@ export class Supervisor {
       await starting;
       return this.submitFollowUp(store.get(row.id)!, requester, messages, attachments, since, source, custom, missed, linked);
     }
+    // The caller's copy may be stale: it read the row, then awaited (e.g. downloading the thread's
+    // files) while the request started, stopped or ended. Branch on the row as it is now.
+    row = store.get(row.id) ?? row;
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
