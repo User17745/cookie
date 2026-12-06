@@ -33,6 +33,13 @@ export const WIDGET_ACTIONS = [
   // A new team skills release's Install update (src/worker/skills-update.ts; protocol revision 5,
   // see REVISION.skillsButton). Ref `skills:<version>`: only that version is installed.
   "skills_install",
+  // A request waiting for its owner (src/runs/supervisor.ts; protocol revision 7, see
+  // REVISION.waitButtons): ✍️ Answer opens a form whose values go to the agent, ✅ Done closes it.
+  "run_answer",
+  "run_done",
+  // A follow-up the agent named in its result block: ask the agent to file it (`fu:` ref's last part
+  // says where: issue or jira), or dismiss it.
+  "run_followup",
   "dismiss",
 ] as const;
 export type WidgetAction = (typeof WIDGET_ACTIONS)[number];
@@ -553,7 +560,13 @@ function confirmObject(c: { title: string; text: string; yes: string }) {
  * sent with this form is copied to the ticket, issue or PR; a plain Slack reply stays in Slack.
  * `action` says whose form it is, `ref` names the round, `intro` says where the answer goes.
  */
-export function answerWidget(action: "jira_answer" | "gh_answer", ref: string, intro: string, questions: string[], options: string[][] = []): Widget {
+export function answerWidget(
+  action: "jira_answer" | "gh_answer" | "run_answer",
+  ref: string,
+  intro: string,
+  questions: string[],
+  options: string[][] = [],
+): Widget {
   const qs = questions.length ? questions.slice(0, 9) : ["Your answer"];
   return {
     buttons: [

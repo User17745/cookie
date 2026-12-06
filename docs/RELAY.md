@@ -319,8 +319,17 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   conversation had finished when the button was made: a Stop or Retry left over from an earlier turn
   says so and does nothing, rather than stopping or replaying newer work. (A `run:<request id>` from
   before this counts as the current turn.) A new team skills release's DM has Install update
-  (`skills_install`, ref `skills:<version>`: only that version is installed). The worker routes an
-  action by its name.
+  (`skills_install`, ref `skills:<version>`: only that version is installed). A request whose turn
+  ended waiting for its owner gets a notice that tags them, with ✍️ Answer (`run_answer`, ref
+  `answer:<request id>:<turn>`, a form of the agent's questions whose values go to the agent as a
+  follow-up) and ✅ Done (`run_done`, ref `done:<request id>:<turn>`, asks first, closes the
+  request); not for Jira jobs, nor a GitHub `/cook` turn that posts its own Answer form. Each
+  follow-up the agent names in its result block (`followUps`) gets File an issue / File a Jira
+  ticket / Dismiss (`run_followup`, ref `fu:<request id>:<turn>:<n>:issue|jira|dismiss`): filing
+  asks the agent to file its own follow-up, named by its title (the agent's words; numbers repeat
+  between turns), outside the side-questions path, and never as the owner's answer to anything.
+  Jira jobs get follow-up buttons too (Jira keeps its own answer form). Each
+  rewrites its own message to say what happened. The worker routes an action by its name.
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
   publishes for that owner only. If the worker is offline, the relay publishes a line saying so.
@@ -1023,7 +1032,9 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   the label off that worker's own posts (its owner may have renamed themselves since), and puts
   "for <display name>" back on other workers' posts. Only posts the relay recorded as posted by a
   worker are changed; what Slack shows doesn't change. A worker on revision 6 with an
-  older relay gets no `botId` and learns the bot ID from its first post, as before. When a change
+  older relay gets no `botId` and learns the bot ID from its first post, as before. Revision 7
+  added `run_answer`, `run_done` and `run_followup` (see "Who uses them"); a worker on an older
+  relay leaves the waiting notice and follow-up buttons off. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
   teammates update their workers at different times, a relay sending something new checks the
   worker's revision first: it keeps each connection's `speaks` (the `x-relay-protocol` header).

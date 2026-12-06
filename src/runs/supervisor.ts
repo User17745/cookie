@@ -14,7 +14,7 @@ import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 import { chunkText, footerOf } from "../slack/blocks.ts";
 import { brand, workspaceData } from "../brand.ts";
-import type { Widget } from "../slack/widgets.ts";
+import { answerWidget, type Widget } from "../slack/widgets.ts";
 import { retryable, slackErrorCode } from "../slack/transport.ts";
 
 export interface SlackPort {
@@ -108,6 +108,11 @@ export interface SupervisorHooks {
    * `said` is their Slack message, when it may be copied elsewhere (not a private-form value).
    */
   ownerJoined?(requestId: string, said?: string[]): void;
+  /**
+   * True when the integration posted its own answer form for this turn's questions (GitHub's
+   * ✍️ Answer, which copies the answer to the PR), so the plain waiting notice isn't posted too.
+   */
+  asksOwn?(row: RequestRow): boolean;
   /** The agent opened a PR. True when the hook announced it (the PR card), so the plain message isn't needed. */
   announcePr?(row: RequestRow, prUrl: string): Promise<boolean>;
   /** True while a turn nobody typed runs (GitHub fixing review comments or CI): afterReply's `auto`. */
@@ -150,6 +155,7 @@ export function combineHooks(...all: SupervisorHooks[]): SupervisorHooks {
     },
     isQuiet: (id) => all.some((h) => h.isQuiet?.(id) ?? false),
     isAuto: (id) => all.some((h) => h.isAuto?.(id) ?? false),
+    asksOwn: (row) => all.some((h) => h.asksOwn?.(row) ?? false),
     slackReplacement: (id, failed) => {
       for (const h of all) {
         const r = h.slackReplacement?.(id, failed);
@@ -192,6 +198,8 @@ export interface SupervisorDeps {
   widgets?: () => boolean;
   /** True when the relay knows the Retry button (protocol 2+); an older one would refuse the post. */
   retryButton?: () => boolean;
+  /** True when the relay knows ✍️ Answer, ✅ Done and the follow-up buttons (protocol 7+). */
+  waitButtons?: () => boolean;
   /** The integrations' part in turns (GitHub, Jira; none when they're off). */
   hooks?: SupervisorHooks;
   now?: () => number;
@@ -251,6 +259,8 @@ interface TurnEnd {
 
 export class Supervisor {
   readonly #d: Required<Omit<SupervisorDeps, "config">> & { config: SupervisorDeps["config"] };
+  /** Follow-up titles by `<request>:<turn>:<n>` (see followUpTitle). */
+  readonly #followUps = new Map<string, string>();
   /** The poll in progress, if any. */
   #ticking: Promise<void> | null = null;
   /** Each running request's T3 thread link, for the status line's "Open in T3" (seen on each poll). */
@@ -284,6 +294,7 @@ export class Supervisor {
       secretForm: () => false,
       widgets: () => false,
       retryButton: () => true,
+      waitButtons: () => false,
       hooks: {},
       now: Date.now,
       usage: latestTurnUsage,
@@ -385,8 +396,9 @@ export class Supervisor {
     /**
      * "github": a /cook comment; "jira": a Jira message (the owner, so it still joins the turn);
      * "secret": a value from the private form (joins too, but is never copied anywhere).
+     * "button": a follow-up button's ask to file something: not the owner answering anything.
      */
-    source: "slack" | "github" | "jira" | "secret" = "slack",
+    source: "slack" | "github" | "jira" | "secret" | "button" = "slack",
     /** A ready-made prompt (Jira messages); also skips the status-question and btw shortcuts. */
     custom?: (ctx: PromptContext) => string,
     /** The owner's attachments that didn't come through, already listed. */
@@ -405,7 +417,7 @@ export class Supervisor {
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
-      if (source !== "github") this.#d.hooks.ownerJoined?.(row.id, source === "slack" ? messages : undefined);
+      if (source !== "github" && source !== "button") this.#d.hooks.ownerJoined?.(row.id, source === "slack" ? messages : undefined);
     };
     const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs, missed, linked });
     const prompt = custom ? custom(ctx) : buildFollowUpPrompt(ctx);
@@ -1160,6 +1172,48 @@ export class Supervisor {
         `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent")}`,
         this.#retryWidget(store.get(row.id)!),
       );
+    else await this.#afterTurn(store.get(row.id)!, result, quiet);
+  }
+
+  /**
+   * A follow-up's title, as posted, so its message can still say it once a button is pressed. Kept
+   * in memory (the newest 500): after a worker restart a pressed follow-up shows its number only.
+   */
+  followUpTitle(id: string, turn: number, n: number): string | undefined {
+    return this.#followUps.get(`${id}:${turn}:${n}`);
+  }
+
+  /**
+   * After a turn that didn't fail: when it ends waiting for the owner, a notice that tags them, with
+   * ✍️ Answer (the agent's questions as a form) and ✅ Done; and one message per follow-up the agent
+   * named, with File an issue / File a Jira ticket / Dismiss. Buttons only where the relay knows
+   * them (protocol 7). Jira posts its own answer form, and GitHub does for a /cook turn's questions.
+   * A post that fails is logged and left: the reply itself is already in the thread.
+   */
+  async #afterTurn(row: RequestRow, result: AgentResult | null, quiet: boolean): Promise<void> {
+    if (quiet || !this.#d.widgets() || !this.#d.waitButtons()) return;
+    const { slack, hooks } = this.#d;
+    const post = (text: string, widget: Widget) =>
+      slack.post(row.channel, anchorOf(row), text, { widget }).catch((err) => this.#d.log(`couldn't post buttons on ${row.id}`, err));
+    // Jira posts its own answer form; a /cook turn's questions get GitHub's.
+    if (row.status === "needs_input" && !row.jiraKey && !hooks.asksOwn?.(row)) {
+      const answer = answerWidget("run_answer", waitRef("answer", row), lines.answerIntro, result?.questions ?? [], result?.options ?? []);
+      answer.buttons![0]!.label = lines.answerButton;
+      answer.buttons!.push({ action: "run_done", label: lines.doneButton, ref: waitRef("done", row), confirm: lines.doneConfirm });
+      await post(lines.waitingForYou(`<@${row.requesterId}>`), answer);
+    }
+    for (const [i, f] of (result?.followUps ?? []).slice(0, 5).entries()) {
+      const ref = (where: string) => `fu:${row.id}:${row.turns}:${i + 1}:${where}`;
+      this.#followUps.set(`${row.id}:${row.turns}:${i + 1}`, f.title);
+      if (this.#followUps.size > 500) this.#followUps.delete(this.#followUps.keys().next().value!);
+      await post(lines.followUpItem(i + 1, f.title), {
+        buttons: [
+          { action: "run_followup", label: lines.fileIssueButton, ref: ref("issue") },
+          { action: "run_followup", label: lines.fileJiraButton, ref: ref("jira") },
+          { action: "run_followup", label: lines.dismissButton, ref: ref("dismiss") },
+        ],
+      });
+    }
   }
 
   /** Assistant replies of runs after the baseline other than the latest, oldest first. */
@@ -1457,6 +1511,28 @@ export class Supervisor {
 /** A button's ref, bound to a request's current turn: `run:<id>:<finished turns>`. */
 export function turnRef(kind: "run" | "retry", row: Pick<RequestRow, "id" | "turns">): string {
   return `${kind}:${row.id}:${row.turns}`;
+}
+
+/** A waiting request's Answer or Done button: `answer:<id>:<turn>` / `done:<id>:<turn>`. */
+export function waitRef(kind: "answer" | "done", row: Pick<RequestRow, "id" | "turns">): string {
+  return `${kind}:${row.id}:${row.turns}`;
+}
+
+/**
+ * Reads a waiting request's button ref (waitRef) or a follow-up's (`fu:<id>:<turn>:<n>:<where>`).
+ * Null for anything else.
+ */
+export function parseWaitRef(
+  ref: string,
+):
+  | { kind: "answer" | "done"; id: string; turn: number }
+  | { kind: "followup"; id: string; turn: number; n: number; where: "issue" | "jira" | "dismiss" }
+  | null {
+  const w = /^(answer|done):([\w-]{1,64}):(\d{1,6})$/.exec(ref);
+  if (w) return { kind: w[1] as "answer" | "done", id: w[2]!, turn: Number(w[3]) };
+  const f = /^fu:([\w-]{1,64}):(\d{1,6}):([1-5]):(issue|jira|dismiss)$/.exec(ref);
+  if (f) return { kind: "followup", id: f[1]!, turn: Number(f[2]), n: Number(f[3]), where: f[4] as "issue" | "jira" | "dismiss" };
+  return null;
 }
 
 /** Reads a ref made by turnRef. Older buttons (`run:<id>`, no turn) count as the current turn. */

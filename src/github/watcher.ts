@@ -232,6 +232,11 @@ export class GithubWatcher implements SupervisorHooks {
     return this.#d.store.get(requestId)?.channelKind !== "dm";
   }
 
+  /** True while a /cook turn's round of questions is open: its ✍️ Answer form is in the thread. */
+  asksOwn(row: { id: string }): boolean {
+    return !!this.#d.gstore.ask(row.id);
+  }
+
   /** A turn nobody typed (fixing review comments or CI). A /cook is the owner's own, even when quiet. */
   isAuto(requestId: string): boolean {
     const o = this.#handed(requestId)?.origin ?? this.#d.gstore.origin(requestId);

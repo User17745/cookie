@@ -119,6 +119,7 @@ function buildWorker(
   relayProtocol: number = PROTOCOL.speaks,
 ) {
   const retry = relayProtocol >= REVISION.retryButton;
+  const waitButtons = relayProtocol >= REVISION.waitButtons;
   const store = new Store(cfg.dbPath);
   const gh = new GhCli(ghBin, undefined, cfg.github.account, githubApp(cfg), (msg, err) => log(msg, err));
   const prState = prStateVia(gh);
@@ -138,6 +139,7 @@ function buildWorker(
     {
       isQuiet: (id) => github?.isQuiet(id) ?? false,
       isAuto: (id) => github?.isAuto(id) ?? false,
+      asksOwn: (row) => github?.asksOwn(row) ?? false,
       slackReplacement: (id, failed) => github?.slackReplacement(id, failed),
       ownerJoined: (id, said) => github?.ownerJoined(id, said),
       afterReply: async (row, info) => github?.afterReply(row, info),
@@ -162,6 +164,7 @@ function buildWorker(
     secretForm: () => secretForm,
     widgets: () => widgets,
     retryButton: () => retry,
+    waitButtons: () => waitButtons,
     hooks,
   });
   const gstore = cfg.github.enabled ? new GithubStore(cfg.dbPath) : null;
@@ -419,11 +422,13 @@ async function runRelayMode(cfg: Config): Promise<void> {
     onAction: (event) =>
       void (event.action === "run_stop" || event.action === "run_retry"
         ? parts?.worker.onTurnButton(event)
-        : event.action === "skills_install"
-          ? skills?.install(event.ref, event.channel && event.ts ? { channel: event.channel, ts: event.ts } : undefined)
-          : GithubWatcher.handles(event.action)
-            ? parts?.github?.onAction(event)
-            : parts?.jira?.onAction(event)),
+        : event.action === "run_answer" || event.action === "run_done" || event.action === "run_followup"
+          ? parts?.worker.onWaitButton(event)
+          : event.action === "skills_install"
+            ? skills?.install(event.ref, event.channel && event.ts ? { channel: event.channel, ts: event.ts } : undefined)
+            : GithubWatcher.handles(event.action)
+              ? parts?.github?.onAction(event)
+              : parts?.jira?.onAction(event)),
     onHomeOpened: () =>
       void (parts?.jira
         ? parts.jira.homeOpened()

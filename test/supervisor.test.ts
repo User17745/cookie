@@ -581,6 +581,51 @@ describe("Supervisor", () => {
     });
   });
 
+  describe("waiting for the owner, and follow-ups", () => {
+    it("a turn that ends with a question tags the owner, with ✍️ Answer (its questions) and ✅ Done", async () => {
+      make(5, true, {}, { waitButtons: () => true });
+      const row = await sup.submitNew(input());
+      t3.finish("run:1", `Which QA URL?${result({ status: "needs_input", questions: ["Which QA URL?"], options: [["staging", "uat"]] })}`);
+      await sup.tick();
+      const notice = slack.posts.at(-1)!;
+      expect(notice.text).toBe("<@U1> waiting for your answer. Press ✍️ Answer, or reply in this thread. ✅ Done if there's nothing more to do.");
+      const [answer, done] = notice.widget!.buttons!;
+      expect(answer).toMatchObject({ action: "run_answer", label: "✍️ Answer", ref: `answer:${row.id}:1` });
+      expect(answer!.form!.fields[0]).toMatchObject({ id: "q0", label: "Which QA URL?", choices: ["staging", "uat"] });
+      expect(done).toMatchObject({ action: "run_done", label: "✅ Done", ref: `done:${row.id}:1`, confirm: { yes: "Close it" } });
+    });
+
+    it("no waiting notice for a relay without the buttons, a Jira job, or a turn whose integration asked itself", async () => {
+      make(5, true, {}, { waitButtons: () => false });
+      await sup.submitNew(input());
+      t3.finish("run:1", `Which?${result({ status: "needs_input" })}`);
+      await sup.tick();
+      expect(slack.posts.some((p) => p.text.includes("waiting for your answer"))).toBe(false);
+      make(5, true, { asksOwn: () => true }, { waitButtons: () => true });
+      await sup.submitNew(input({ threadTs: "200.1" }));
+      t3.finish("run:2", `Which?${result({ status: "needs_input" })}`);
+      await sup.tick();
+      expect(slack.posts.some((p) => p.text.includes("waiting for your answer"))).toBe(false);
+    });
+
+    it("each follow-up gets File an issue / File a Jira ticket / Dismiss, and its title is kept for the press", async () => {
+      make(5, true, {}, { waitButtons: () => true });
+      const row = await sup.submitNew(input());
+      t3.finish("run:1", `Done.${result({ status: "done", followUps: [{ title: "The login page logs the OTP" }, "No test for refunds"] })}`);
+      await sup.tick();
+      const posts = slack.posts.filter((p) => p.text.startsWith("📌"));
+      expect(posts.map((p) => p.text)).toEqual(["📌 Follow-up 1: The login page logs the OTP", "📌 Follow-up 2: No test for refunds"]);
+      expect(posts[1]!.widget!.buttons!.map((b) => [b.action, b.ref])).toEqual([
+        ["run_followup", `fu:${row.id}:1:2:issue`],
+        ["run_followup", `fu:${row.id}:1:2:jira`],
+        ["run_followup", `fu:${row.id}:1:2:dismiss`],
+      ]);
+      expect(sup.followUpTitle(row.id, 1, 2)).toBe("No test for refunds");
+      // A done turn has no waiting notice.
+      expect(slack.posts.some((p) => p.text.includes("waiting for your answer"))).toBe(false);
+    });
+  });
+
   describe("status line buttons", () => {
     const stop = {
       action: "run_stop",
