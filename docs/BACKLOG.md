@@ -137,7 +137,7 @@ can't post in any more (left or archived). The card, pings and automatic fixes s
   and can run again.
 - When two `test` requests race on one Jira ticket, the second one's note is dropped.
 
-**Request state** (the state-machine review, 0.50.1):
+**Request state** (the state-machine review, 0.52.1):
 
 - The relay's queue is in memory. A graceful stop tells each waiting sender, but a relay that's
   killed (`SIGKILL`, a crash) loses them without a notice. Keeping the queue in `relay.db` would
@@ -150,7 +150,7 @@ can't post in any more (left or archived). The card, pings and automatic fixes s
 - A Jira comment that can't be posted at the end of a turn isn't retried. The owner gets a "couldn't
   post" note in Slack.
 - The reaction added when a request arrives stays after the request expires or is dropped.
-- `gh` CLI calls have no time limit (the `t3` ones have since 0.50.1).
+- `gh` CLI calls have no time limit (the `t3` ones have since 0.52.1).
 
 **GitHub own-PR enrolment** (#46). If the worker stops during the hand-over of a `/cook` on your
 own PR, the PR isn't enrolled for watching. The fix is to enrol before the origin is saved, but that

@@ -185,6 +185,13 @@ describe("admin server", () => {
       expect(r.text.length).toBeGreaterThan(1000);
     });
 
+    it("serves the theme script to anyone, as the sign-in page applies the theme too", async () => {
+      const r = await send("GET", "/theme.js");
+      expect(r.status).toBe(200);
+      expect(r.headers["content-type"]).toBe("text/javascript; charset=utf-8");
+      expect(r.text).toContain("relay-admin-theme");
+    });
+
     it("signed in, a page path that doesn't exist is a plain 404, and a POST to a page is a 405", async () => {
       const missing = await send("GET", "/nope", { cookie });
       expect(missing.status).toBe(404);
