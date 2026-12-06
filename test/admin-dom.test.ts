@@ -219,6 +219,53 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`));
   });
 
+  it("drops a request the worker hasn't acknowledged, saying it may already have reached the worker; one acknowledged meanwhile is a 404 and goes", async () => {
+    await open(states.degraded);
+    // Priya's worker has had s-1 for 7 min: both its unacknowledged requests are listed, each with Drop.
+    expect(laneIds(PERSON)).toEqual(expect.arrayContaining(["s-1", "s-2"]));
+    expect(button(`drop:${PERSON}:s-1`).getAttribute("aria-label")).toBe("Drop Priya's unacknowledged request");
+    const without = (ids: string[]) => ({
+      ...states.degraded,
+      people: states.degraded.people.map((p) => {
+        if (p.user !== PERSON) return p;
+        const unackedRequests = p.unackedRequests.filter((r) => !ids.includes(r.id));
+        return { ...p, unackedRequests, unacked: unackedRequests.length, oldestUnackedAt: unackedRequests[0]?.sentAt ?? null };
+      }),
+    });
+    serving.action = () => {
+      serving.state = without(["s-1"]);
+      return json({ ok: true, told: true });
+    };
+    button(`drop:${PERSON}:s-1`).click();
+    await vi.waitFor(() => expect($("status").textContent).toBe("Dropped."));
+    expect(confirm).toHaveBeenCalledWith(
+      "Drop this request to Priya's worker? It was sent and not acknowledged, so it may already have reached the worker. Its sender is told it may not have been delivered.",
+    );
+    expect(requests.find((r) => r.path === "/api/drop")!.body).toEqual({ owner: PERSON, id: "s-1" });
+    // s-2 was sent a minute ago, under the 5 min mark: with s-1 gone, nothing is stuck, so neither is listed.
+    await vi.waitFor(() => expect(button(`drop:${PERSON}:s-1`)).toBeNull());
+    expect(laneIds(PERSON)).not.toContain("s-2");
+  });
+
+  it("a Drop for a request acknowledged between the read and the click: the relay's 404 is shown, and the refresh takes the row away", async () => {
+    await open(states.degraded);
+    const without = (ids: string[]) => ({
+      ...states.degraded,
+      people: states.degraded.people.map((p) => {
+        if (p.user !== PERSON) return p;
+        const unackedRequests = p.unackedRequests.filter((r) => !ids.includes(r.id));
+        return { ...p, unackedRequests, unacked: unackedRequests.length, oldestUnackedAt: unackedRequests[0]?.sentAt ?? null };
+      }),
+    });
+    serving.action = () => {
+      serving.state = without(["s-1", "s-2"]);
+      return json({ error: "it isn't waiting any more" }, 404);
+    };
+    button(`drop:${PERSON}:s-2`).click();
+    await vi.waitFor(() => expect($("action-error").textContent).toBe("Couldn't drop Priya's request: it isn't waiting any more."));
+    await vi.waitFor(() => expect(button(`drop:${PERSON}:s-2`)).toBeNull());
+  });
+
   it("after Unpair, focus stays in that person's lane (its first button now: Send new invite)", async () => {
     await open(states.healthy);
     await openLane(PERSON);

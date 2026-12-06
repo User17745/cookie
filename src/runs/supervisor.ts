@@ -264,6 +264,18 @@ export class Supervisor {
    * uploaded or counted twice. In memory only: after a restart, the end of the turn runs again whole.
    */
   readonly #replied = new Map<string, TurnEnd>();
+  /**
+   * Requests whose turn is ending right now (#finishTurn), settled once it's done. A stop waits for
+   * it, so a turn that ends meanwhile isn't also stopped: the owner gets one or the other.
+   */
+  readonly #finishing = new Map<string, Promise<void>>();
+  /**
+   * The prompt an automatic turn (GitHub review or CI) left unsent when it failed, by request. Noted
+   * in #fail, the last moment it's known whose turn failed (GitHub forgets the origin of a failed CI
+   * turn). Compared by text, so an owner's message folded in since makes it theirs again. In memory
+   * only: after a restart such a prompt holds automatic turns until `retry` or the owner writes.
+   */
+  readonly #autoUnsent = new Map<string, string>();
 
   constructor(deps: SupervisorDeps) {
     this.#d = {
@@ -418,6 +430,8 @@ export class Supervisor {
         await t3.send(row.t3ThreadId, prompt);
       } catch (err) {
         // Kept as the prompt that never reached T3, so `retry` (or the owner's next message) sends it.
+        // Not if the owner stopped the request meanwhile: words from before their stop aren't kept for `retry`.
+        if (store.get(row.id)?.status !== "running") return;
         store.update(row.id, { pendingPrompt: prompt });
         await this.#fail(store.get(row.id)!, err);
         return;
@@ -489,6 +503,8 @@ export class Supervisor {
     const current = this.#d.store.get(row.id);
     // Not while the agent waits on the owner: an automatic turn would replace that question.
     if (!current || current.status === "running" || current.status === "queued" || current.status === "needs_input") return false;
+    // Nor over the owner's prompt that never reached T3: it would be lost.
+    if (this.holdsPrompt(current)) return false;
     this.#d.store.update(row.id, {
       status: "queued",
       pendingPrompt: prompt,
@@ -501,6 +517,17 @@ export class Supervisor {
     });
     await this.pump();
     return true;
+  }
+
+  /**
+   * True when a failed request holds a prompt of the owner's that never reached T3 (a follow-up that
+   * couldn't be sent, or a turn that never started): it waits for `retry` or their next message, so
+   * no automatic turn may replace it. One an automatic turn left behind doesn't hold: the next
+   * automatic turn replaces it. Not asked of isAuto now: GitHub marks its own turn as automatic
+   * before asking, so that would always say the prompt is automatic.
+   */
+  holdsPrompt(row: RequestRow): boolean {
+    return row.status === "failed" && !!row.pendingPrompt && row.pendingPrompt !== this.#autoUnsent.get(row.id);
   }
 
   /** `retry` in a failed thread. */
@@ -583,12 +610,27 @@ export class Supervisor {
   /**
    * The owner asked to stop. The bot stops following the request (frees its slot, posts nothing
    * more) and marks it failed so `retry` can pick it up again. It can't interrupt the T3 run
-   * itself, so the reply links to the thread where the owner can.
+   * itself, so the reply links to the thread where the owner can. `turn`: the turn a Stop button was
+   * made for (see onTurnButton); a typed `stop` stops whatever is running.
    */
-  async stop(row: RequestRow): Promise<void> {
+  async stop(row: RequestRow, turn?: number): Promise<void> {
     const { store, slack, t3 } = this.#d;
+    // The turn may be ending right now (its reply being posted): wait for that, then act on the row
+    // as it is. A turn that just ended has nothing to stop; stopping it too would post "Stopped"
+    // after the reply and end it a second time (GitHub would book its review twice).
+    // Only then: without one, nothing is awaited before the row is marked below, so a poll can't
+    // begin ending the turn in between.
+    const finishing = this.#finishing.get(row.id);
+    if (finishing) await finishing.catch(() => {});
+    row = store.get(row.id) ?? row;
     if (row.status !== "running" && row.status !== "queued") {
       await slack.post(row.channel, anchorOf(row), lines.nothingToStop);
+      return;
+    }
+    // The button's turn ended while this waited, and a follow-up queued behind it runs now: that
+    // newer work isn't what the button was for.
+    if (turn !== undefined && row.turns !== turn) {
+      await slack.post(row.channel, anchorOf(row), lines.staleStop);
       return;
     }
     store.update(row.id, { status: "failed", error: "Stopped by you.", pendingTurns: 0, pendingPrompt: null, pendingStatus: null, statusMsgTs: null });
@@ -738,6 +780,9 @@ export class Supervisor {
         if (status !== "running" && status !== "queued") map.delete(id);
       }
     }
+    // An automatic turn's unsent prompt matters while its failed request still holds that text (see
+    // holdsPrompt); once the request has moved on (sent, replaced, deleted), the mark goes.
+    for (const [id, prompt] of this.#autoUnsent) if (this.#d.store.get(id)?.pendingPrompt !== prompt) this.#autoUnsent.delete(id);
   }
 
   async #check(row: RequestRow): Promise<void> {
@@ -780,7 +825,16 @@ export class Supervisor {
     // itself is still going: that isn't the end of the turn.
     const otherRunGoing = !!view.activeRunId && view.activeRunId !== view.latestRunId;
     if (isNewRun && !otherRunGoing && (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status))) {
-      await this.#finishTurn(row, view);
+      const finishing = this.#finishTurn(row, view);
+      this.#finishing.set(row.id, finishing);
+      try {
+        await finishing;
+      } finally {
+        this.#finishing.delete(row.id);
+      }
+      // Freed slots are filled only now: a stop waiting on this turn's end mustn't also wait for
+      // other requests' starts (each can take minutes).
+      await this.pump();
       return;
     }
 
@@ -1066,12 +1120,18 @@ export class Supervisor {
       replied.done.add("pr");
     }
 
+    // The turn already ended another way while this reply was being posted: a follow-up that couldn't
+    // be sent failed the request (and ran the hooks). That end stands: no second one over it.
+    if (store.get(row.id)!.status !== "running") return;
     await this.#hook("afterReply", row, () =>
       hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn, runId: view.latestRunId }),
     );
 
-    // Re-read: a follow-up may have been sent to T3 while this reply was being posted.
-    remaining = Math.max(0, store.get(row.id)!.pendingTurns - finishedRuns);
+    // Re-read: a follow-up may have been sent to T3 while this reply was being posted, or failed to
+    // send during the hook above (as just before it).
+    const latest = store.get(row.id)!;
+    if (latest.status !== "running") return;
+    remaining = Math.max(0, latest.pendingTurns - finishedRuns);
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
       store.update(row.id, {
@@ -1100,7 +1160,6 @@ export class Supervisor {
         `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent")}`,
         this.#retryWidget(store.get(row.id)!),
       );
-    await this.pump();
   }
 
   /** Assistant replies of runs after the baseline other than the latest, oldest first. */
@@ -1344,7 +1403,7 @@ export class Supervisor {
       await this.#d.slack.post(current.channel, anchorOf(current), kind === "run" ? lines.staleStop : lines.staleRetry);
       return;
     }
-    if (kind === "run") return this.stop(current);
+    if (kind === "run") return this.stop(current, turn);
     return this.retry(current);
   }
 
@@ -1353,6 +1412,13 @@ export class Supervisor {
     const isKind = typeof errOrKind === "string" && kinds.includes(errOrKind);
     const raw = isKind ? (detail ?? String(errOrKind)) : errOrKind instanceof Error ? errOrKind.message : String(errOrKind);
     const kind: FailureKind = isKind ? (errOrKind as FailureKind) : classifyFailure(raw);
+    // The turn already ended another way while this failure was on its way (the owner stopped it
+    // during a poll or a start): that end stands, so no second one over it.
+    const current = this.#d.store.get(row.id);
+    if (current?.status !== "running") return;
+    // Whose prompt is left unsent, while that's still known: GitHub's hooks below forget a CI turn.
+    // Not forgotten when a `retry` of it fails again (no longer automatic by then): it's the same text.
+    if (current.pendingPrompt && this.#isAuto(row.id)) this.#autoUnsent.set(row.id, current.pendingPrompt);
     this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0, statusMsgTs: null });
     // A new message that tags the owner, not an edit of the status line: edits don't notify, and
     // a failure needs them to act. The status line has done its job, so it goes.

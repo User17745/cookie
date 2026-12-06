@@ -19,6 +19,8 @@
 /** @typedef {import("../admin.ts").AdminAnswers} AdminAnswers */
 /** @typedef {AdminState["people"][number]} Person */
 /** @typedef {AdminState["held"][number]} Held */
+/** A request sent to its connected worker and not acknowledged yet. @typedef {{ owner: string, id: string, sentAt: number }} Sent */
+/** One request on a lane. @typedef {{ kind: "held", held: Held } | { kind: "sent", sent: Sent } | { kind: "run", run: Run } | { kind: "stopped", event: RelayEvent }} LaneRequest */
 /** @typedef {AdminState["runs"][number]} Run */
 /** @typedef {AdminState["events"][number]} RelayEvent */
 /** @typedef {AdminState["audit"][number]} AuditRow */
@@ -65,6 +67,7 @@ const OUTCOMES = {
   dropped_unacked: ["Dropped: worker didn't acknowledge", "bad"],
   dropped_by_admin: ["Dropped by the admin", "bad"],
   dropped_revoked: ["Dropped: person revoked", "bad"],
+  dropped_shutdown: ["Dropped: relay restarted", "bad"],
 };
 
 /** The audit log's actions, as the page says them. */
@@ -111,6 +114,17 @@ export function unpairQuestion(name, p) {
   const drops =
     live || p.held ? ` This also stops ${plural(live, "live request")} and drops ${plural(p.held, "waiting request")} (their senders aren't told).` : "";
   return `Unpair ${name}'s machine? Their worker is disconnected now and its key removed.${drops} They stay on the list: a new invite pairs a machine again.`;
+}
+
+/**
+ * Drop's confirm. A request waiting here never reached the worker; one sent and not acknowledged
+ * may have (relay.ts dropHeld), so its sender is told it may not have been delivered.
+ * @param {string} name whose worker it's for
+ * @param {boolean} sent
+ */
+export function dropQuestion(name, sent) {
+  if (!sent) return `Drop this request from ${name}? They're told it wasn't delivered.`;
+  return `Drop this request to ${name}'s worker? It was sent and not acknowledged, so it may already have reached the worker. Its sender is told it may not have been delivered.`;
 }
 
 // ---- Pure helpers (exported for the tests) ------------------------------------------------------
@@ -493,7 +507,7 @@ export function partsText(parts, now) {
 }
 
 /** Request outcomes that mean the relay gave up on it: the request never reached a run. */
-const STOPPED = new Set(["expired", "dropped_unacked", "dropped_by_admin", "dropped_revoked"]);
+const STOPPED = new Set(["expired", "dropped_unacked", "dropped_by_admin", "dropped_revoked", "dropped_shutdown"]);
 
 /**
  * When Slack's socket dropped, if the latest socket event the relay kept says it's down; else null.
@@ -668,6 +682,16 @@ export function needsYou(s) {
 }
 
 /**
+ * A connected worker has had a request for stuckUnackedMs without acknowledging it. Then the lane
+ * marks it and lists every request it hasn't acknowledged, each with Drop.
+ * @param {Pick<AdminState, "now" | "limits">} s
+ * @param {Person} p
+ */
+function stuckUnacked(s, p) {
+  return Boolean(p.connected && p.oldestUnackedAt && s.now - p.oldestUnackedAt >= s.limits.stuckUnackedMs);
+}
+
+/**
  * Worth knowing, with nothing for the admin to decide: not counted in the heading or the tab's
  * title, each shown where it belongs, on its person's lane or in the rail's facts about the relay.
  * Each: `owner` (a member ID, or "relay"), `key` and `text` (Parts).
@@ -689,7 +713,7 @@ export function smallerNotes(s) {
       text: [`${m.method} made ${m.lastMinute} of about ${m.limit} calls Slack allows a minute: close to being throttled.`],
     });
   for (const p of s.people) {
-    if (p.connected && p.oldestUnackedAt && s.now - p.oldestUnackedAt >= s.limits.stuckUnackedMs)
+    if (stuckUnacked(s, p) && p.oldestUnackedAt)
       notes.push({
         owner: p.user,
         key: `unacked:${p.user}`,
@@ -892,18 +916,21 @@ export function laneOwners(s) {
 }
 
 /**
- * The requests on one person's lane, in order: those waiting for their worker, then the runs it
- * reported, then (`all`) requests the relay gave up on. Shut (`all` false), a lane keeps to what's
- * live or failed lately; open, it shows everything the state has for them.
+ * The requests on one person's lane, in order: those waiting for their worker, those sent to it
+ * and not acknowledged (once the oldest is stuck, see stuckUnacked), then the runs it reported, then
+ * (`all`) requests the relay gave up on. Shut (`all` false), a lane keeps to what's live or failed
+ * lately; open, it shows everything the state has for them.
  * @param {AdminState} s
  * @param {string} owner
  * @param {boolean} all
- * @returns {Array<{ kind: "held", held: Held } | { kind: "run", run: Run } | { kind: "stopped", event: RelayEvent }>}
+ * @returns {LaneRequest[]}
  */
 export function laneRequests(s, owner, all) {
   const recentFail = (/** @type {Run} */ x) => x.status === "failed" && s.now - x.updatedAt <= s.limits.failedRecentMs;
+  const p = s.people.find((x) => x.user === owner);
   return [
     ...s.held.filter((h) => h.owner === owner).map((h) => ({ kind: /** @type {const} */ ("held"), held: h })),
+    ...(p && stuckUnacked(s, p) ? p.unackedRequests.map((u) => ({ kind: /** @type {const} */ ("sent"), sent: { owner, ...u } })) : []),
     ...s.runs.filter((x) => x.owner === owner && (all || ACTIVE.has(x.status) || recentFail(x))).map((x) => ({ kind: /** @type {const} */ ("run"), run: x })),
     ...(all
       ? s.events
@@ -919,12 +946,12 @@ export function laneRequests(s, owner, all) {
  * worker and the run, since the relay's part can't be joined to it (never guessed from times).
  * Each stop: `label`, `value`, `note` (Parts) and `kind`: done, ok, warn, bad or todo (not reached).
  * @param {AdminState} s
- * @param {{ kind: "held", held: Held } | { kind: "run", run: Run } | { kind: "stopped", event: RelayEvent }} r
+ * @param {LaneRequest} r
  */
 export function requestRoute(s, r) {
   /** @type {Array<{ label: string, value: string, note?: Parts, kind: string }>} */
   const stops = [];
-  const owner = r.kind === "held" ? r.held.owner : r.kind === "run" ? r.run.owner : (r.event.user ?? "");
+  const owner = r.kind === "held" ? r.held.owner : r.kind === "sent" ? r.sent.owner : r.kind === "run" ? r.run.owner : (r.event.user ?? "");
   const p = s.people.find((x) => x.user === owner && !x.revokedButConnected);
   const worker = p?.connected
     ? { label: "Worker", value: "Online", note: [`${nameIn(s, owner)}'s`], kind: "done" }
@@ -940,6 +967,14 @@ export function requestRoute(s, r) {
     );
     return stops;
   }
+  // Sent and not acknowledged: the state has no channel for it, and nothing about whether it got there.
+  if (r.kind === "sent")
+    return [
+      { label: "Relay", value: "Sent, not acknowledged", note: ["sent ", { at: r.sent.sentAt }], kind: "warn" },
+      // Only a connected worker has unacknowledged requests (a revoked one too, until it's closed).
+      { label: "Worker", value: "Online", note: [`${nameIn(s, owner)}'s`], kind: "done" },
+      { label: "Run", value: "Not known", kind: "todo" },
+    ];
   if (r.kind === "stopped") {
     const e = r.event;
     stops.push(
@@ -2097,7 +2132,7 @@ const revokeButton = (p) =>
 
 /**
  * One request on a lane: its state, where it came from, its ID (which opens its route), when, and
- * Drop for one waiting for its worker.
+ * Drop for one waiting for its worker or sent to it and not acknowledged.
  * @param {AdminState} s
  * @param {ReturnType<typeof laneRequests>[number]} r
  */
@@ -2128,9 +2163,9 @@ function requestRow(s, r) {
   );
 }
 
-/** Whose request a lane row is: a held one's owner, a stopped one's sender, a run's owner. */
+/** Whose request a lane row is: a held or sent one's owner, a stopped one's sender, a run's owner. */
 const reqOwner = (/** @type {ReturnType<typeof laneRequests>[number]} */ r) =>
-  r.kind === "held" ? r.held.owner : r.kind === "stopped" ? (r.event.user ?? "") : r.run.owner;
+  r.kind === "held" ? r.held.owner : r.kind === "sent" ? r.sent.owner : r.kind === "stopped" ? (r.event.user ?? "") : r.run.owner;
 
 /**
  * The panel for a lane request (its ID opens it): where it is, its route and its steps, drawn
@@ -2181,6 +2216,30 @@ function requestFacts(s, r) {
         "Waiting ",
         time(h.at, "for"),
         ` of ${span(s.limits.queueTtlMs)}. If ${nameOf(h.owner)}'s worker connects first, it gets the request. Otherwise, or when you drop it, the sender is told it wasn't delivered.`,
+      ],
+    };
+  } else if (r.kind === "sent") {
+    const x = r.sent;
+    row = {
+      id: x.id,
+      rowKey: rowId("sent", x.owner, x.id),
+      state: stateWord("Not acknowledged", "warn"),
+      where: "",
+      when: ["sent ", time(x.sentAt)],
+      level: "warn",
+      action: rowButton({
+        key: `drop:${x.owner}:${x.id}`,
+        text: "Drop",
+        icon: "trash",
+        label: `Drop ${nameOf(x.owner)}'s unacknowledged request`,
+        danger: true,
+        onclick: (e) => drop({ ...x, sent: true }, /** @type {HTMLElement} */ (e.currentTarget)),
+      }),
+      hint: [
+        "Sent to ",
+        `${nameOf(x.owner)}'s worker `,
+        time(x.sentAt),
+        ", which hasn't acknowledged it. It may already have reached the worker: when you drop it, the sender is told it may not have been delivered.",
       ],
     };
   } else if (r.kind === "stopped") {
@@ -3033,12 +3092,14 @@ async function resume(scope, button) {
 }
 
 /**
- * @param {Held} h
+ * Drops a request waiting for its worker, or (`sent`) one sent to it and not acknowledged. A 404
+ * means it's neither any more (taken, or acknowledged meanwhile): the refresh then removes its row.
+ * @param {{ owner: string, id: string, sent?: boolean }} h
  * @param {HTMLElement} button
  */
 async function drop(h, button) {
   const name = nameOf(h.owner);
-  if (!window.confirm(`Drop this request from ${name}? They're told it wasn't delivered.`)) return;
+  if (!window.confirm(dropQuestion(name, Boolean(h.sent)))) return;
   const key = button.dataset.key ?? `drop:${h.owner}:${h.id}`;
   const where = sectionOf(button);
   const before = keysIn($(where));

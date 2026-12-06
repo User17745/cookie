@@ -278,6 +278,18 @@ export const relayLines = {
   get droppedByAdmin() {
     return `This request was removed before it reached your ${brand.name}. Send it again if you still need it.`;
   },
+  /** The admin removed this after it was sent, before the worker said it had it: it may have it, it may not. */
+  get maybeDroppedByAdmin() {
+    return `This request was removed while it was being passed to your ${brand.name}, so it may not have been delivered. If nothing happens with it, send it again.`;
+  },
+  /** The relay shut down while this was waiting for the person's worker to come back. */
+  get droppedShutdown() {
+    return `I had to restart before your ${brand.name} came back online, so this wasn't delivered. Send it again once it's running.`;
+  },
+  /** The relay shut down after sending this, before the worker said it had it: it may have it, it may not. */
+  get maybeDroppedShutdown() {
+    return `I had to restart while passing this to your ${brand.name}, so it may not have been delivered. If nothing happens with it, send it again.`;
+  },
   /** Replaces a run's ⏳ line once its worker has been offline a while; the worker rewrites it when back. */
   get onHold() {
     return `⏸ Your ${brand.name} went offline (your machine may be asleep), so this is on hold. It carries on once it's back.`;

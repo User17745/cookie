@@ -6,7 +6,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnRunner, type Runner } from "./t3.ts";
+import { READ_TIMEOUT_MS, spawnRunner, type Runner } from "./t3.ts";
 import { SLUG, brand } from "../brand.ts";
 
 const TOKEN_TTL = "30d";
@@ -147,30 +147,41 @@ export class T3Activity {
     return origin;
   }
 
-  /** The stored read-only token, issued (and the old one revoked) when missing or about to expire. */
+  /**
+   * The stored read-only token, issued (and the old one revoked) when missing or about to expire.
+   * Both commands get a time limit: the supervisor's poll waits on this, so a hung one would stop
+   * all polling.
+   */
   async #token(): Promise<string> {
     const stored = this.#readToken();
     if (stored?.token && Date.parse(stored.expiresAt) - this.#o.now() > RENEW_BEFORE_MS) return stored.token;
-    const { stdout, code, stderr } = await this.#o.run(this.#o.t3Bin, [
-      "auth",
-      "session",
-      "issue",
-      "--subject",
-      "mcp-client",
-      "--scope",
-      "orchestration:read",
-      "--ttl",
-      TOKEN_TTL,
-      "--label",
-      `${brand.name} (read-only)`,
-      "--json",
-    ]);
+    const limit = { timeoutMs: READ_TIMEOUT_MS };
+    const { stdout, code, stderr } = await this.#o.run(
+      this.#o.t3Bin,
+      [
+        "auth",
+        "session",
+        "issue",
+        "--subject",
+        "mcp-client",
+        "--scope",
+        "orchestration:read",
+        "--ttl",
+        TOKEN_TTL,
+        "--label",
+        `${brand.name} (read-only)`,
+        "--json",
+      ],
+      undefined,
+      undefined,
+      limit,
+    );
     if (code !== 0) throw new Error(`t3 auth session issue exited with ${code}: ${(stderr || stdout).trim().slice(0, 300)}`);
     const issued = JSON.parse(stdout) as StoredToken;
     if (!issued.token || !issued.sessionId) throw new Error("t3 auth session issue returned no token");
     this.#storeToken({ token: issued.token, sessionId: issued.sessionId, expiresAt: issued.expiresAt });
     this.#mcpSession = null;
-    if (stored?.sessionId) await this.#o.run(this.#o.t3Bin, ["auth", "session", "revoke", stored.sessionId]).catch(() => {});
+    if (stored?.sessionId) await this.#o.run(this.#o.t3Bin, ["auth", "session", "revoke", stored.sessionId], undefined, undefined, limit).catch(() => {});
     return issued.token;
   }
 

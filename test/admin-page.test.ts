@@ -591,6 +591,7 @@ describe("admin.js reads only what /api/state has", () => {
       "closeReason",
       "unacked",
       "oldestUnackedAt",
+      "unackedRequests",
       "addedAt",
       "pairedAt",
       "live",
@@ -1062,6 +1063,32 @@ describe("the revamp's helpers", () => {
     expect(page.laneOwners(s)).toEqual([PERSON, "U0SAM0001"]);
   });
 
+  it("a lane lists the requests its worker hasn't acknowledged, after the waiting ones, once the oldest is stuck as long as its mark says", () => {
+    const s = base();
+    s.held = [{ owner: PERSON, id: "q-1", at: now, channel: CHANNEL, trigger: "dm", messages: 1 }];
+    const unackedRequests = [
+      { id: "s-1", sentAt: now - 4 * MIN },
+      { id: "s-2", sentAt: now - MIN },
+    ];
+    s.people = [{ user: PERSON, paired: true, connected: true, unacked: 2, oldestUnackedAt: now - 4 * MIN, unackedRequests, revokedButConnected: false }];
+    const kinds = () => page.laneRequests(s, PERSON, false).map((r: any) => [r.kind, (r.held ?? r.sent).id]);
+    // Under stuckUnackedMs (5 min): not marked, so not listed either.
+    expect(kinds()).toEqual([["held", "q-1"]]);
+    expect(page.smallerNotes(s)).toEqual([]);
+    // Stuck: every one is listed (the newer too), with the mark on the lane.
+    s.now = now + 2 * MIN;
+    expect(kinds()).toEqual([
+      ["held", "q-1"],
+      ["sent", "s-1"],
+      ["sent", "s-2"],
+    ]);
+    expect(page.smallerNotes(s).map((n: any) => n.key)).toEqual([`unacked:${PERSON}`]);
+    expect(page.laneRequests(s, PERSON, false)[1]).toEqual({ kind: "sent", sent: { owner: PERSON, id: "s-1", sentAt: now - 4 * MIN } });
+    // A worker that's gone has nothing unacknowledged on this relay.
+    s.people = [{ ...s.people[0], connected: false }];
+    expect(kinds()).toEqual([["held", "q-1"]]);
+  });
+
   it("a request's route: message, relay, worker, run, drawing only what the state vouches for", () => {
     const s = base();
     s.people = [{ user: PERSON, connected: true, revokedButConnected: false }];
@@ -1086,6 +1113,14 @@ describe("the revamp's helpers", () => {
       ["Holding it", "warn"],
       ["Offline", "bad"],
       ["Not started", "todo"],
+    ]);
+    // Sent and not acknowledged: no channel in the state, and whether it got there isn't known.
+    s.people = [{ user: PERSON, connected: true, revokedButConnected: false }];
+    const sent = { owner: PERSON, id: "s-1", sentAt: now - 7 * MIN };
+    expect(page.requestRoute(s, { kind: "sent", sent }).map((x: any) => [x.label, x.value, x.kind])).toEqual([
+      ["Relay", "Sent, not acknowledged", "warn"],
+      ["Worker", "Online", "done"],
+      ["Run", "Not known", "todo"],
     ]);
   });
 
@@ -1199,6 +1234,13 @@ describe("the revamp's helpers", () => {
     // From the run's side: only its own owner's deliveries.
     expect(page.runRequests(s, { owner: PERSON, id: "r1" })).toEqual(["q1"]);
     expect(page.runRequests(s, { owner: PERSON, id: "r2" })).toEqual([]);
+  });
+
+  it("Drop's confirm says a request sent and not acknowledged may already have reached the worker", () => {
+    expect(page.dropQuestion("Priya", false)).toBe("Drop this request from Priya? They're told it wasn't delivered.");
+    expect(page.dropQuestion("Priya", true)).toBe(
+      "Drop this request to Priya's worker? It was sent and not acknowledged, so it may already have reached the worker. Its sender is told it may not have been delivered.",
+    );
   });
 
   it("the unpair confirm says the requests waiting for that worker are dropped, untold", () => {

@@ -139,20 +139,22 @@ export async function vetCall(method: string, raw: unknown, ctx: PolicyContext):
     return { channel, grants };
   };
   /**
-   * Charges a read to its grant: refused once the grant has read its most, else the read's limit is
-   * reserved now, in the same step as the check, so reads sent all at once can't overrun the grant.
-   * The relay corrects it to what Slack returned (`reserved`).
-   */
-  /**
    * A read's page size, at most `most`. 0 counts as not given (Slack may read it as its own default
    * page), so every read reserves the page it can really return.
    */
   const pageSize = (most: number): number => int("limit", most) || most;
+  /**
+   * Charges a read to its grant: refused once the grant has read its most, else the read's limit is
+   * reserved now, in the same step as the check, so reads sent all at once can't overrun the grant.
+   * The page is cut to the room left, and Slack is asked for only that, so the last read can't go
+   * past the cap either. The relay corrects it to what Slack returned (`reserved`).
+   */
   const spend = (grant: ReadGrant, call: { method: string; args: Record<string, unknown> }): VettedCall => {
-    if (grant.served >= grant.cap) throw new PolicyError("read_limit");
-    const reserved = Number(call.args.limit);
+    const room = grant.cap - grant.served;
+    if (room <= 0) throw new PolicyError("read_limit");
+    const reserved = Math.min(Number(call.args.limit), room);
     grant.served += reserved;
-    return { ...call, grant, reserved };
+    return { ...call, args: { ...call.args, limit: reserved }, grant, reserved };
   };
   const ownPost = (channel: string): string => {
     const ts = need("ts", TS);

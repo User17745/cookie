@@ -114,11 +114,19 @@ export function fakeRelay(db: RelayDb, adminId = ADMIN, names: Record<string, st
       },
       cachedName: (user: string) => fake.cached[user],
       dmUser: (channel: string) => fake.dms[channel],
+      // As the relay does: a request waiting here, or one sent to a connected worker and not acknowledged.
       dropHeld: async (owner: string, id: string, actor: string) => {
         fake.calls.push({ method: "dropHeld", user: owner, actor });
         const before = fake.view.held.length;
         fake.view.held = fake.view.held.filter((h) => !(h.owner === owner && h.id === id));
-        if (fake.view.held.length === before) return { dropped: false, told: false };
+        const conn = fake.view.connected.find((c) => c.owner === owner);
+        const sent = conn?.unackedRequests.some((r) => r.id === id);
+        if (conn && sent) {
+          conn.unackedRequests = conn.unackedRequests.filter((r) => r.id !== id);
+          conn.unacked = conn.unackedRequests.length;
+          conn.oldestUnackedAt = conn.unackedRequests[0]?.sentAt ?? null;
+        }
+        if (fake.view.held.length === before && !sent) return { dropped: false, told: false };
         db.audit("drop", owner, actor, `request ${id}`);
         return { dropped: true, told: true };
       },
@@ -190,7 +198,7 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     db.audit("invite", NEWCOMER, "admin page");
     at(now - 3 * HOUR);
     for (const user of [ADMIN, PERSON, OTHER]) db.workerConnected(user, { version: "0.47.0", protocol: 6 });
-    fake.view.connected = [ADMIN, PERSON, OTHER].map((owner) => ({ owner, unacked: 0, oldestUnackedAt: null }));
+    fake.view.connected = [ADMIN, PERSON, OTHER].map((owner) => ({ owner, unacked: 0, oldestUnackedAt: null, unackedRequests: [] }));
     // What their workers report.
     at(now - MIN);
     db.replaceRuns(PERSON, [
@@ -233,9 +241,17 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     ]);
     db.workerDisconnected(OTHER, "connection lost (code 1006)");
     fake.view.connected = [
-      { owner: ADMIN, unacked: 0, oldestUnackedAt: null },
-      { owner: PERSON, unacked: 2, oldestUnackedAt: now - 7 * MIN },
-      { owner: GONE, unacked: 0, oldestUnackedAt: null },
+      { owner: ADMIN, unacked: 0, oldestUnackedAt: null, unackedRequests: [] },
+      {
+        owner: PERSON,
+        unacked: 2,
+        oldestUnackedAt: now - 7 * MIN,
+        unackedRequests: [
+          { id: "s-1", sentAt: now - 7 * MIN },
+          { id: "s-2", sentAt: now - MIN },
+        ],
+      },
+      { owner: GONE, unacked: 0, oldestUnackedAt: null, unackedRequests: [] },
     ];
     fake.view.drops = { [OTHER]: { count24h: 4, recent: [{ at: now - 40 * MIN, reason: "connection lost (code 1006)" }] } };
     db.replaceRuns(PERSON, [

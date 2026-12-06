@@ -1775,6 +1775,307 @@ describe("Supervisor", () => {
     expect(store.get(b.id)!.status).toBe("running");
   });
 
+  /** Holds the post of `text` until released; `reached` resolves once that post has begun. */
+  function holdPost(text: string) {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let begun!: () => void;
+    const reached = new Promise<void>((r) => (begun = r));
+    const realPost = slack.post.bind(slack);
+    slack.post = async (...args: Parameters<SlackPort["post"]>) => {
+      if (args[2] === text) {
+        begun();
+        await gate;
+      }
+      return realPost(...args);
+    };
+    return { reached, release };
+  }
+
+  it("a stop while the turn's reply is being posted waits for that end: the turn ends once, and isn't also stopped", async () => {
+    const infos: AfterReplyInfo[] = [];
+    const ended: string[] = [];
+    make(5, false, { afterReply: async (_row, info) => void infos.push(info), ended: async (_row, how) => void ended.push(how) });
+    const row = await sup.submitNew(input());
+    const post = holdPost("All done.");
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    const ticking = sup.tick();
+    await post.reached;
+    const stopping = sup.stop(store.get(row.id)!);
+    post.release();
+    await Promise.all([ticking, stopping]);
+
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(infos).toHaveLength(1);
+    expect(infos[0]).toMatchObject({ reply: "All done.", runId: "run:1" });
+    expect(ended).toEqual([]);
+    expect(slack.said).toContain("All done.");
+    expect(slack.said.some((t) => t.startsWith("Stopped"))).toBe(false);
+    expect(slack.last()).toMatch(/^Nothing to stop here/);
+  });
+
+  it("a follow-up that fails to send while the turn's reply is being posted keeps the request failed, with its prompt for retry", async () => {
+    const infos: AfterReplyInfo[] = [];
+    make(5, false, { afterReply: async (_row, info) => void infos.push(info) });
+    const row = await sup.submitNew(input());
+    const post = holdPost("All done.");
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    const ticking = sup.tick();
+    await post.reached;
+    t3.send = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    };
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    post.release();
+    await ticking;
+
+    expect(store.get(row.id)!.status).toBe("failed");
+    expect(store.get(row.id)!.pendingPrompt).toContain("also fix the footer");
+    // Only the failure's end: the finished reply doesn't end the turn a second time.
+    expect(infos).toHaveLength(1);
+    expect(infos[0]!.result).toBeNull();
+  });
+
+  it("a follow-up that fails to send during the turn's afterReply keeps the request failed, not done", async () => {
+    const infos: AfterReplyInfo[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let begun!: () => void;
+    const reached = new Promise<void>((r) => (begun = r));
+    make(5, false, {
+      afterReply: async (_row, info) => {
+        infos.push(info);
+        // Only the finished reply's hook waits (GitHub posting on the PR).
+        if (info.result) {
+          begun();
+          await gate;
+        }
+      },
+    });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    const ticking = sup.tick();
+    await reached;
+    t3.send = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    };
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    release();
+    await ticking;
+
+    expect(store.get(row.id)!.status).toBe("failed");
+    expect(store.get(row.id)!.pendingPrompt).toContain("also fix the footer");
+    expect(infos.map((i) => i.result?.status ?? null)).toEqual(["done", null]);
+  });
+
+  it("an automatic turn doesn't replace the owner's prompt that never reached T3", async () => {
+    let auto = false;
+    make(5, false, { isAuto: () => auto });
+    const row = await sup.submitNew(input());
+    const realSend = t3.send.bind(t3);
+    t3.send = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    };
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    expect(store.get(row.id)!.status).toBe("failed");
+    t3.send = realSend;
+
+    // GitHub sets its origin before asking, so the turn already reads as automatic.
+    auto = true;
+    expect(await sup.submitAuto(store.get(row.id)!, "Please handle the review comments.")).toBe(false);
+    expect(store.get(row.id)!).toMatchObject({ status: "failed", pendingPrompt: expect.stringContaining("also fix the footer") });
+    auto = false;
+
+    await sup.retry(store.get(row.id)!);
+    expect(t3.sent.at(-1)).toEqual({ threadId: "t1", prompt: expect.stringContaining("also fix the footer") });
+  });
+
+  it("an automatic turn may follow a stopped one: nothing of the owner's is waiting", async () => {
+    const row = await sup.submitNew(input());
+    await sup.stop(store.get(row.id)!);
+    expect(await sup.submitAuto(store.get(row.id)!, "Please handle the review comments.")).toBe(true);
+    expect(t3.sent.at(-1)).toEqual({ threadId: "t1", prompt: "Please handle the review comments." });
+  });
+
+  it("an automatic turn that couldn't reach T3 doesn't block the next automatic turn", async () => {
+    make(5, false, { isAuto: () => true });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("done");
+    const realSend = t3.send.bind(t3);
+    t3.send = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    };
+    expect(await sup.submitAuto(store.get(row.id)!, "Please fix the failing CI.")).toBe(true);
+    expect(store.get(row.id)!.status).toBe("failed");
+    t3.send = realSend;
+    expect(sup.holdsPrompt(store.get(row.id)!)).toBe(false);
+    expect(await sup.submitAuto(store.get(row.id)!, "Please handle the review comments.")).toBe(true);
+    expect(t3.sent.at(-1)).toEqual({ threadId: "t1", prompt: "Please handle the review comments." });
+  });
+
+  it("an automatic turn that couldn't reach T3, retried and failed again, still doesn't block the next automatic turn", async () => {
+    // As GitHub: a failed CI turn's origin is gone once it has ended, so it no longer reads as automatic.
+    let auto = true;
+    make(5, false, { isAuto: () => auto, afterReply: async () => void (auto = false) });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    await sup.tick();
+    auto = true;
+    const realSend = t3.send.bind(t3);
+    t3.send = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    };
+    expect(await sup.submitAuto(store.get(row.id)!, "Please fix the failing CI.")).toBe(true);
+    await sup.retry(store.get(row.id)!);
+    expect(store.get(row.id)!).toMatchObject({ status: "failed", pendingPrompt: "Please fix the failing CI." });
+    t3.send = realSend;
+    auto = true;
+    expect(await sup.submitAuto(store.get(row.id)!, "Please handle the review comments.")).toBe(true);
+  });
+
+  it("an automatic turn the worker restarted before it reached T3 doesn't block the next automatic turn", async () => {
+    make(5, false, { isAuto: () => true });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    await sup.tick();
+    // The automatic turn was handed to T3 when the worker stopped: its prompt is still unsent.
+    store.update(row.id, { status: "running", pendingPrompt: "Please fix the failing CI." });
+    await sup.recover();
+    expect(store.get(row.id)!.status).toBe("failed");
+    expect(await sup.submitAuto(store.get(row.id)!, "Please handle the review comments.")).toBe(true);
+  });
+
+  it("an automatic turn the owner wrote into before it reached T3 keeps holding: that prompt has their words", async () => {
+    let auto = true;
+    make(5, false, { isAuto: () => auto, ownerJoined: () => void (auto = false) });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    await sup.tick();
+    store.update(row.id, { status: "queued", pendingPrompt: "Please fix the failing CI." });
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    store.update(row.id, { status: "running" });
+    await sup.recover();
+    auto = true;
+    expect(sup.holdsPrompt(store.get(row.id)!)).toBe(true);
+    expect(await sup.submitAuto(store.get(row.id)!, "Please handle the review comments.")).toBe(false);
+  });
+
+  it("a Stop button for a turn that ends while it waits doesn't stop the follow-up queued behind it", async () => {
+    make(5, true);
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    expect(store.get(row.id)!.pendingTurns).toBe(2);
+    const post = holdPost("First.");
+    t3.finish("run:1", "First." + result({ status: "done", summary: "first" }));
+    const ticking = sup.tick();
+    await post.reached;
+    const pressing = sup.onTurnButton(store.get(row.id)!, "run", 0);
+    post.release();
+    await Promise.all([ticking, pressing]);
+    expect(store.get(row.id)!.turns).toBe(1);
+    expect(store.get(row.id)!.status).toBe("running");
+    expect(slack.last()).toMatch(/earlier/i);
+  });
+
+  it("a stop during a poll whose T3 read then fails for the last time ends the turn once", async () => {
+    const infos: AfterReplyInfo[] = [];
+    const ended: string[] = [];
+    make(5, false, { afterReply: async (_row, info) => void infos.push(info), ended: async (_row, how) => void ended.push(how) });
+    const row = await sup.submitNew(input());
+    store.update(row.id, { pollFailures: 4 });
+    let fail!: (e: Error) => void;
+    let begun!: () => void;
+    const reached = new Promise<void>((r) => (begun = r));
+    const realShow = t3.show.bind(t3);
+    let held = false;
+    t3.show = (...a: Parameters<typeof realShow>) => {
+      if (held) return realShow(...a);
+      held = true;
+      begun();
+      return new Promise((_res, rej) => (fail = rej));
+    };
+    const ticking = sup.tick();
+    await reached;
+    await sup.stop(store.get(row.id)!);
+    fail(new Error("unexpected end of JSON input"));
+    await ticking;
+    expect(ended).toEqual(["stopped"]);
+    expect(infos).toHaveLength(1);
+    expect(store.get(row.id)!.error).toBe("Stopped by you.");
+    expect(slack.said.some((t) => t.includes("<@U1>"))).toBe(false);
+  });
+
+  it("a stop while the turn is starting, whose start then fails, ends the turn once", async () => {
+    const ended: string[] = [];
+    make(5, false, { ended: async (_row, how) => void ended.push(how) });
+    let fail!: (e: Error) => void;
+    let begun!: () => void;
+    const reached = new Promise<void>((r) => (begun = r));
+    t3.start = () => {
+      begun();
+      return new Promise((_res, rej) => (fail = rej));
+    };
+    const submitting = sup.submitNew(input());
+    await reached;
+    const id = store.listByStatus("running")[0]!.id;
+    await sup.stop(store.get(id)!);
+    fail(new Error("connect ECONNREFUSED 127.0.0.1:3773"));
+    await submitting;
+    expect(ended).toEqual(["stopped"]);
+    expect(store.get(id)!.error).toBe("Stopped by you.");
+  });
+
+  it("a stop while a follow-up is being sent, whose send then fails, keeps nothing from before the stop", async () => {
+    const ended: string[] = [];
+    make(5, false, { ended: async (_row, how) => void ended.push(how) });
+    const row = await sup.submitNew(input());
+    let fail!: (e: Error) => void;
+    let begun!: () => void;
+    const reached = new Promise<void>((r) => (begun = r));
+    t3.send = () => {
+      begun();
+      return new Promise((_res, rej) => (fail = rej));
+    };
+    const following = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    await reached;
+    await sup.stop(store.get(row.id)!);
+    fail(new Error("connect ECONNREFUSED 127.0.0.1:3773"));
+    await following;
+    expect(ended).toEqual(["stopped"]);
+    expect(store.get(row.id)!).toMatchObject({ status: "failed", error: "Stopped by you.", pendingPrompt: null });
+    // Nothing of the owner's waits, so automatic turns aren't held.
+    expect(sup.holdsPrompt(store.get(row.id)!)).toBe(false);
+  });
+
+  it("a stop waiting on a turn's end doesn't also wait for the next request's start", async () => {
+    make(1, false);
+    const first = await sup.submitNew(input());
+    await sup.submitNew(input({ threadTs: "2.0" }));
+    let startRelease!: () => void;
+    let startBegun!: () => void;
+    const startReached = new Promise<void>((r) => (startBegun = r));
+    const realStart = t3.start.bind(t3);
+    t3.start = async (...a: Parameters<typeof realStart>) => {
+      startBegun();
+      await new Promise<void>((r) => (startRelease = r));
+      return realStart(...a);
+    };
+    const post = holdPost("All done.");
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    const ticking = sup.tick();
+    await post.reached;
+    const stopping = sup.stop(store.get(first.id)!);
+    post.release();
+    await stopping;
+    expect(slack.said.some((t) => /^Nothing to stop here/.test(t))).toBe(true);
+    // The queued request's start was only begun after the stop answered (or is begun now): let it finish.
+    await startReached;
+    startRelease();
+    await ticking;
+  });
+
   it("keeps a mid-run instruction that couldn't be sent, so retry sends it", async () => {
     const row = await sup.submitNew(input());
     const realSend = t3.send.bind(t3);
