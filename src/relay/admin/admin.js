@@ -2732,13 +2732,14 @@ function fieldError(input, message, text) {
 function setBusy(key, busy) {
   if (busy) inFlight.add(key);
   else inFlight.delete(key);
-  const button = /** @type {HTMLButtonElement | null} */ (document.querySelector(`button[data-key="${CSS.escape(key)}"]`));
-  if (!button) return;
-  button.disabled = busy || dataStale;
-  setLabel(button, busy ? "Working…" : (button.dataset.text ?? ""));
-  // An icon-only button shows it with a spinner instead (admin.css).
-  if (busy) button.setAttribute("aria-busy", "true");
-  else button.removeAttribute("aria-busy");
+  // Every copy: a request's Drop is on its lane and in its panel.
+  for (const button of /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll(`button[data-key="${CSS.escape(key)}"]`))) {
+    button.disabled = busy || dataStale;
+    setLabel(button, busy ? "Working…" : (button.dataset.text ?? ""));
+    // An icon-only button shows it with a spinner instead (admin.css).
+    if (busy) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+  }
 }
 
 /** A form's controls off (and its button saying "Working…") while its action is in flight. Its button stays off while the data is stale. */
@@ -3235,8 +3236,12 @@ function setupPanel() {
     const t = /** @type {HTMLElement} */ (e.target);
     if (t === d || t.closest("[data-close]") || t.closest("a[href^='#']")) d.close();
   });
+  // A press outside a menu shuts it, except on the control that opened it, whose own click does.
   document.addEventListener("pointerdown", (e) => {
-    if (d.open && d.classList.contains("menu") && !d.contains(/** @type {Node} */ (e.target))) d.close();
+    const t = /** @type {Element} */ (e.target);
+    if (!d.open || !d.classList.contains("menu") || d.contains(t)) return;
+    if (panel && t.closest?.(`[data-key="${CSS.escape(panel.key)}"]`)) return;
+    d.close();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && d.open && d.classList.contains("menu")) d.close();
@@ -3264,6 +3269,9 @@ function setupTips() {
     if (!text) return;
     owner = t;
     pinned = pin;
+    // An open modal sits in the top layer, above anything in <body>: the tip goes inside it.
+    const layer = t.closest("dialog[open]") ?? document.body;
+    if (tip.parentElement !== layer) layer.append(tip);
     tip.textContent = text;
     tip.classList.toggle("long", text.length > 60);
     tip.hidden = false;
@@ -3413,9 +3421,11 @@ function start() {
     if (t === pauseDialog || t.closest("[data-close]")) pauseDialog.close();
   });
   pauseDialog.addEventListener("close", () => $("pause-toggle").focus());
-  $("history-filter").addEventListener("click", (e) =>
-    openPanel({ key: "history-filter", title: "Show in History", anchor: true, body: filterBody }, /** @type {HTMLElement} */ (e.currentTarget)),
-  );
+  $("history-filter").addEventListener("click", (e) => {
+    const d = /** @type {HTMLDialogElement} */ ($("panel"));
+    if (d.open && panel?.key === "history-filter") return d.close();
+    openPanel({ key: "history-filter", title: "Show in History", anchor: true, body: filterBody }, /** @type {HTMLElement} */ (e.currentTarget));
+  });
   // A link into a folded section (a "Show" link, a nav link) opens the fold first.
   document.addEventListener("click", (e) => {
     const a = /** @type {HTMLElement} */ (e.target).closest?.("a[href^='#']");

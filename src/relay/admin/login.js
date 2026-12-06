@@ -139,7 +139,7 @@ function start() {
   });
 }
 
-/** How far a pupil moves from the middle of its eye, in the drawing's units (the eye is r 13, the pupil r 6). */
+/** How far a pupil's middle may be from its eye's, in the picture's units (the eye's white is r 23.6, the pupil r 17.6). */
 const PUPIL_REACH = 5;
 
 /**
@@ -172,20 +172,24 @@ function watchingAvatar() {
   const input = /** @type {HTMLInputElement} */ (document.getElementById("password"));
   if (!svg) return;
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+  // Each eye of the picture (favicon.png, 128 wide): the middle of its white, and where its pupil
+  // sits in the picture (a little off-middle: it glances), which the pupil moves from.
   const pupils = [
-    { el: document.getElementById("pupil-l"), x: 44, y: 54 },
-    { el: document.getElementById("pupil-r"), x: 76, y: 54 },
+    { el: document.getElementById("pupil-l"), x: 33.2, y: 50, restX: 35.5, restY: 50.2 },
+    { el: document.getElementById("pupil-r"), x: 84.8, y: 50, restX: 82.3, restY: 50.2 },
   ];
   /** Looks at a point on the screen. */
   const look = (/** @type {number} */ clientX, /** @type {number} */ clientY) => {
     const r = svg.getBoundingClientRect();
     if (!r.width) return;
-    // The point in the drawing's units (its viewBox is 120 wide).
-    const x = ((clientX - r.left) / r.width) * 120;
-    const y = ((clientY - r.top) / r.height) * 120;
+    // The point in the picture's units (its viewBox is 128 wide).
+    const x = ((clientX - r.left) / r.width) * 128;
+    const y = ((clientY - r.top) / r.height) * 128;
     for (const p of pupils) {
       const o = pupilOffset(p.x, p.y, x, y);
-      p.el?.setAttribute("transform", `translate(${o.dx} ${o.dy})`);
+      const dx = Math.round((p.x + o.dx - p.restX) * 10) / 10;
+      const dy = Math.round((p.y + o.dy - p.restY) * 10) / 10;
+      p.el?.setAttribute("transform", `translate(${dx} ${dy})`);
     }
   };
   /** Looks at the end of what's typed in the password field (roughly: its text is hidden). */

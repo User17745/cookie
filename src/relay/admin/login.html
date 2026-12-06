@@ -15,25 +15,29 @@
     <form id="login-form" class="login-card" novalidate>
       <!-- The avatar watches: its eyes follow the pointer (on a phone, a touch, or the password as it's
            typed) and it shuts them while the password is shown. Drawn here, moved by login.js. -->
-      <svg id="avatar" class="avatar" viewBox="0 0 120 120" width="96" height="96" aria-hidden="true">
-        <circle cx="60" cy="60" r="54" class="avatar-dough"/>
-        <circle cx="60" cy="60" r="54" class="avatar-edge"/>
-        <ellipse cx="30" cy="38" rx="6" ry="5" class="avatar-chip"/>
-        <ellipse cx="88" cy="32" rx="5" ry="4" class="avatar-chip"/>
-        <ellipse cx="92" cy="78" rx="6" ry="5" class="avatar-chip"/>
-        <ellipse cx="36" cy="88" rx="5" ry="4" class="avatar-chip"/>
-        <ellipse cx="64" cy="98" rx="4" ry="3" class="avatar-chip"/>
+      <svg id="avatar" class="avatar" viewBox="0 0 128 128" width="96" height="96" aria-hidden="true">
+        <image href="/favicon.png" width="128" height="128"/>
+        <!-- Its eyes, drawn over the picture's own at the same size and place, so login.js can move
+             the pupils: white over each pupil, then a pupil (with its shine) that moves. -->
         <g class="avatar-eyes">
-          <circle cx="44" cy="54" r="13" class="avatar-eye"/>
-          <circle cx="76" cy="54" r="13" class="avatar-eye"/>
-          <circle id="pupil-l" cx="44" cy="54" r="6" class="avatar-pupil"/>
-          <circle id="pupil-r" cx="76" cy="54" r="6" class="avatar-pupil"/>
+          <circle cx="35.5" cy="50.2" r="18.8" class="avatar-white"/>
+          <circle cx="82.3" cy="50.2" r="18.8" class="avatar-white"/>
+          <g id="pupil-l">
+            <circle cx="35.5" cy="50.2" r="17.6" class="avatar-pupil"/>
+            <path d="M21.6 44.6 A15 15 0 0 1 31.5 36.1" class="avatar-shine"/>
+          </g>
+          <g id="pupil-r">
+            <circle cx="82.3" cy="50.2" r="17.6" class="avatar-pupil"/>
+            <path d="M68.4 44.6 A15 15 0 0 1 78.3 36.1" class="avatar-shine"/>
+          </g>
         </g>
+        <!-- Shut: the dough over each eye, and a curve. -->
         <g class="avatar-lids">
-          <path d="M31 55 Q44 63 57 55" class="avatar-lid"/>
-          <path d="M63 55 Q76 63 89 55" class="avatar-lid"/>
+          <circle cx="33.2" cy="50" r="24.6" class="avatar-dough"/>
+          <circle cx="84.8" cy="50" r="24.6" class="avatar-dough"/>
+          <path d="M18 50 Q33.2 60 48.4 50" class="avatar-lid"/>
+          <path d="M69.6 50 Q84.8 60 100 50" class="avatar-lid"/>
         </g>
-        <path d="M50 78 Q60 86 70 78" class="avatar-mouth"/>
       </svg>
       <h1 class="login-title">Relay admin</h1>
       <p class="muted">Enter the admin password to continue.</p>

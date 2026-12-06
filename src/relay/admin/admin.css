@@ -367,7 +367,7 @@ button.help:hover {
 }
 #tip {
   position: fixed;
-  z-index: 10;
+  z-index: 30;
   max-width: 220px;
   padding: var(--sp-1) var(--sp-2);
   border-radius: var(--r-sm);
@@ -390,7 +390,9 @@ button.help:hover {
    the dialog itself is a click on the backdrop. */
 dialog.sheet {
   width: min(560px, calc(100vw - 2 * var(--sp-4)));
-  max-height: min(80vh, 720px);
+  /* Not clipped: a tooltip inside (on Close, say) may stand out past its edge. Its body scrolls. */
+  overflow: visible;
+  --sheet-max: min(80vh, 720px);
   padding: 0;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
@@ -426,6 +428,11 @@ dialog.sheet.menu {
   display: grid;
   gap: var(--sp-3);
   padding: 0 var(--sp-4) var(--sp-4);
+}
+#panel-body,
+#pause-dialog form.stack {
+  max-height: calc(var(--sheet-max) - 64px);
+  overflow-y: auto;
 }
 #panel-body .hint {
   margin: 0;
@@ -1587,7 +1594,7 @@ details.fold[open] > summary {
     inset: auto 0 0 0;
     width: 100%;
     max-width: 100%;
-    max-height: 85vh;
+    --sheet-max: 85vh;
     margin: 0;
     border-radius: var(--r-md) var(--r-md) 0 0;
     border-bottom: 0;
@@ -1697,33 +1704,28 @@ details.fold[open] > summary {
   gap: var(--sp-3);
   margin-bottom: var(--sp-1);
 }
-/* The avatar on the sign-in page (login.html; its eyes move in login.js). */
+/* The avatar on the sign-in page: the picture, with eyes drawn over it that login.js moves. */
 .avatar {
   display: block;
   margin: 0 auto var(--sp-2);
-  overflow: visible;
 }
-.avatar-dough {
-  fill: #d9a066;
-}
-.avatar-edge {
-  fill: none;
-  stroke: #a8703a;
-  stroke-width: 3;
-}
-.avatar-chip {
-  fill: #5a3418;
-}
-.avatar-eye {
+.avatar-white,
+.avatar-shine {
   fill: #fff;
-  stroke: #3b2410;
-  stroke-width: 2.5;
 }
 .avatar-pupil {
-  fill: #1c1a36;
+  fill: #000;
 }
-.avatar-lid,
-.avatar-mouth {
+.avatar-shine {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 3.6;
+  stroke-linecap: round;
+}
+.avatar-dough {
+  fill: #d99b60;
+}
+.avatar-lid {
   fill: none;
   stroke: #3b2410;
   stroke-width: 3;
@@ -1733,16 +1735,13 @@ details.fold[open] > summary {
   display: none;
 }
 /* Eyes shut while the password is shown, and for a blink. */
-.avatar.shut .avatar-eyes,
-.avatar.blink .avatar-eyes {
-  display: none;
-}
 .avatar.shut .avatar-lids,
 .avatar.blink .avatar-lids {
   display: inline;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .avatar-pupil {
+  #pupil-l,
+  #pupil-r {
     transition: transform 90ms ease-out;
   }
 }
