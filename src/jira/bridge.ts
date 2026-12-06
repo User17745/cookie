@@ -828,6 +828,9 @@ export class JiraBridge {
   #testBlocked(key: string, testJob?: RequestRow): string | null {
     const busy = (r?: RequestRow) => !!r && (r.status === "running" || r.status === "queued");
     if (busy(testJob)) return jiraLines.testRunning;
+    // A sign-off on its way to the ticket: a re-test now would void the result it's about to move the ticket on.
+    const signing = testJob ?? this.#j.findByJira(key, "test");
+    if (signing && this.#signing.has(signing.id)) return jiraLines.signingOff;
     if (busy(this.#j.findByJira(key, "build"))) return jiraLines.buildRunning(key);
     return null;
   }

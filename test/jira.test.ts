@@ -1641,6 +1641,34 @@ describe("JiraBridge", () => {
     expect(slack.last()).toContain("A test is running");
   });
 
+  it("a re-test waits while a sign-off is being posted, so the ticket never moves on a voided result", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `pass${result({ status: "done", qa: "pass" })}`);
+    const comment = jira.comment.bind(jira);
+    let release!: () => void;
+    let posting!: () => void;
+    const started = new Promise<void>((r) => (posting = r));
+    jira.comment = async (...args) => {
+      posting();
+      await new Promise<void>((r) => (release = r));
+      return comment(...args);
+    };
+    const approving = bridge.slackCommand(store.get(test.id)!, "approve");
+    await started;
+    const sent = t3.sent.length;
+    // Before: the re-test voided the result, then the sign-off moved the ticket on it anyway.
+    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("refused");
+    expect(slack.last()).toContain("being signed off");
+    expect(t3.sent.length).toBe(sent);
+    jira.comment = comment;
+    release();
+    expect(await approving).toBe("done");
+    expect(store.get(test.id)!).toMatchObject({ jiraSigned: 1, jiraQa: "pass" });
+  });
+
   it("a form answer that can't be copied to the ticket isn't sent to the agent", async () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `Which version?${result({ status: "needs_input" })}`);
