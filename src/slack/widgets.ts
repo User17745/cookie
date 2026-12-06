@@ -155,7 +155,7 @@ export const WIDGET_VIEW = "widget_form";
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const plain = (text: string, n: number) => ({ type: "plain_text", text: cut(text.replace(/\s+/g, " ").trim() || " ", n), emoji: true });
 
-interface Token {
+export interface Token {
   owner: string;
   action: WidgetAction | RelayAction;
   ref: string;
@@ -288,23 +288,52 @@ export function cleanHome(raw: unknown, mask: (s: string) => string = (s) => s):
 }
 
 /**
- * Turns widgets into Slack blocks and clicks back into events. One per Slack connection (the relay). Tokens live in memory: after a restart, old buttons say they've expired,
- * and a typed reply (`approve`, `test`…) still works.
+ * Where a kit keeps its tokens so buttons outlive a restart (the relay's database: see RelayDb's
+ * widget_tokens). The kit still holds them in memory and writes through to the store.
+ */
+export interface TokenStore {
+  /** Every token minted at or after `since`. */
+  load(since: number): Iterable<[string, Token]>;
+  save(id: string, t: Token): void;
+  drop(ids: string[]): void;
+}
+
+/**
+ * Turns widgets into Slack blocks and clicks back into events. One per Slack connection (the relay).
+ * With a `store`, its tokens survive a restart, so a button keeps working until TOKEN_TTL_MS (or
+ * until its owner is revoked or unpaired, which empties the store of theirs). Without one, a
+ * restart forgets them, and a typed reply (`approve`, `pause`…) still works.
  */
 export class WidgetKit {
   readonly #tokens = new Map<string, Token>();
   /** The tokens of each message's (or Home tab's) current render, by where it is (see `shown`). */
   readonly #shown = new Map<string, string[]>();
   readonly #now: () => number;
+  readonly #store: TokenStore | undefined;
 
-  constructor(now: () => number = Date.now) {
+  constructor(now: () => number = Date.now, store?: TokenStore) {
     this.#now = now;
+    this.#store = store;
+    if (store) for (const [id, t] of store.load(now() - TOKEN_TTL_MS)) this.#tokens.set(id, t);
+  }
+
+  /** Forgets every token of this owner (they were revoked or unpaired): their buttons stop working. */
+  forgetOwner(owner: string): void {
+    this.#forget([...this.#tokens].filter(([, t]) => t.owner === owner).map(([id]) => id));
+  }
+
+  /** Forgets these tokens, here and in the store. */
+  #forget(ids: string[]): void {
+    for (const id of ids) this.#tokens.delete(id);
+    if (ids.length) this.#store?.drop(ids);
   }
 
   #token(t: Omit<Token, "at">): string {
     if (this.#tokens.size >= MAX_TOKENS) this.sweep(true);
     const id = randomUUID();
-    this.#tokens.set(id, { ...t, at: this.#now() });
+    const token = { ...t, at: this.#now() };
+    this.#tokens.set(id, token);
+    this.#store?.save(id, token);
     return id;
   }
 
@@ -330,17 +359,16 @@ export class WidgetKit {
    */
   sweep(force = false): void {
     const now = this.#now();
-    for (const [id, t] of this.#tokens) if (now - t.at > TOKEN_TTL_MS) this.#tokens.delete(id);
+    this.#forget([...this.#tokens].filter(([, t]) => now - t.at > TOKEN_TTL_MS).map(([id]) => id));
     for (const [where, ids] of this.#shown) {
       const kept = ids.filter((id) => this.#tokens.has(id));
       if (kept.length) this.#shown.set(where, kept);
       else this.#shown.delete(where);
     }
     if (!force || this.#tokens.size < MAX_TOKENS) return;
-    for (const [id, t] of this.#tokens) if (t.old) this.#tokens.delete(id);
+    this.#forget([...this.#tokens].filter(([, t]) => t.old).map(([id]) => id));
     // Freeing a quarter keeps sweeps rare; otherwise make room as before, oldest first.
-    if (this.#tokens.size > (MAX_TOKENS * 3) / 4)
-      [...this.#tokens.keys()].slice(0, this.#tokens.size - MAX_TOKENS / 2).forEach((id) => this.#tokens.delete(id));
+    if (this.#tokens.size > (MAX_TOKENS * 3) / 4) this.#forget([...this.#tokens.keys()].slice(0, this.#tokens.size - MAX_TOKENS / 2));
   }
 
   /** An actions block for this owner's widget (empty when there's nothing to show). */
@@ -576,11 +604,10 @@ export function linkedTickets(text: string, site: string, projects: string[]): s
 }
 
 /**
- * An old button's click. It's said for every kind of card, so it names no card's own words: buttons
- * stop working when the relay restarts (tokens live in memory) or after TOKEN_TTL_MS.
+ * An old button's click. It's said for every kind of card, so it names no card's own words: a
+ * button stops working after TOKEN_TTL_MS, or when its owner is unpaired or revoked.
  */
-export const WIDGET_EXPIRED =
-  "This button no longer works: the relay restarted, or the button is over 14 days old. Reply in the thread instead and say what you wanted.";
+export const WIDGET_EXPIRED = "This button no longer works: it's over 14 days old. Reply in the thread instead and say what you wanted.";
 export const WIDGET_NOT_YOURS = "This button is for the person whose agent posted it.";
 export const WIDGET_OFFLINE = "Your agent's machine is offline, so nothing happened. Try again once it's back.";
 

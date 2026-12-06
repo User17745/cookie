@@ -35,7 +35,8 @@ their messages go to someone's agent; tell your team before you add the bot to s
 
 ## On the relay host
 
-**`relay.db`** (SQLite, `~/.cookiebot-relay/relay.db`). No message text is stored.
+**`relay.db`** (SQLite, `~/.cookiebot-relay/relay.db`). No message text is stored. Button
+tokens keep the short text a button's form or menu shows (masked like anything the relay posts).
 
 | Table | Holds | Kept |
 | --- | --- | --- |
@@ -49,6 +50,7 @@ their messages go to someone's agent; tell your team before you add the bot to s
 | `audit` | Admin changes: allow, revoke, invite, invites cancelled (how many), pair, unpair, replaced connections, pause (the reason and, for a timed one, its end), resume, drop (a waiting request's ID), backup (the file's name), other admin page sessions signed out (how many; never where); who, when, a short note. A pair's or replacement's note holds the worker machine's IP address (the admin page shows it as `[address]`) | Not cleaned up |
 | `pauses` | Channels where new requests are held back, the admin's reason, and when a timed pause ends. The reason goes into the note a refused sender gets, masked like anything else the relay posts | Until `relay resume`, or a timed pause's end (the relay's sweep deletes it) |
 | `runs` | Each worker's requests as it reports them: request ID, state, Slack channel and permalink, status-line ts, times, turn count. No text | Replaced on each report; a finished request is reported for a day; deleted on revoke or `unpair`, and when not reported again for a day (unless its worker is connected) |
+| `widget_tokens` | Each live button's token: whose it is, its action and the worker's reference (a ticket key, a PR or request ID), a menu's option values, and the form it opens (its title, labels and choices, masked as posted), when it was made. So a button keeps working after a relay restart | 14 days; deleted at once on revoke or `unpair` |
 | `events` | Request outcomes (delivered, queued, paused, dropped …, and accepted with the worker's run ID), security lines, Slack 429s and the relay's own starts (version, git commit) and Slack socket drops: member ID, channel ID, request ID, outcome or a short key=value note, when. No message text, and no IP addresses: a security line's `ip=`, `previous_ip=` and `from=` stay in the log only. An admin page sign-in keeps the host name used (successful sign-ins only; wrong passwords are only logged) | The newest 1000 rows |
 
 **Backups of `relay.db`** (`~/.cookiebot-relay/backups`, `RELAY_BACKUP_DIR`): whole copies of the

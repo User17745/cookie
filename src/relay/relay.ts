@@ -18,6 +18,7 @@ import { BurstCollector, quietWindowFor } from "../slack/burst.ts";
 import {
   CLOSE,
   cleanRunReports,
+  isSlackLink,
   peerRevision,
   pickMessage,
   PROTOCOL,
@@ -32,7 +33,7 @@ import {
   type WorkerToRelay,
 } from "../shared/protocol.ts";
 import { defuseBroadcasts, footerOf, withFooter, withWidget } from "../slack/blocks.ts";
-import { WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, type Widget, type WidgetEvent } from "../slack/widgets.ts";
+import { TOKEN_TTL_MS, WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, type Widget, type WidgetEvent } from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { SCRIPT_BASE, brand } from "../brand.ts";
@@ -523,7 +524,14 @@ export class Relay {
       updatesLastMinute: () => quota.lastMinute("chat.update"),
       onError: (key, err) => this.#o.log(`a merged status edit to ${key} failed`, slackErrorCode(err) ?? err),
     });
-    this.#kit = new WidgetKit(this.#o.now);
+    // Buttons outlive a restart: their tokens are kept in relay.db.
+    const db = this.#o.db;
+    this.#kit = new WidgetKit(this.#o.now, {
+      load: (since) => db.widgetTokens(since),
+      save: (id, t) => db.saveWidgetToken(id, t),
+      drop: (ids) => db.dropWidgetTokens(ids),
+    });
+    db.pruneWidgetTokens(this.#o.now() - TOKEN_TTL_MS);
     this.#budget = new CallBudget(this.#o.now, opts.budgets);
     this.#events = new SeenEvents(this.#o.now);
     this.#persona = opts.displayName || opts.iconUrl ? { username: opts.displayName, icon_url: opts.iconUrl } : null;
@@ -850,6 +858,7 @@ export class Relay {
   async revoke(user: string, actor: string): Promise<{ removed: boolean; told: boolean | null }> {
     const paired = this.#o.db.hasKey(user);
     const removed = this.#o.db.revoke(user, actor);
+    this.#kit.forgetOwner(user);
     this.#edits.dropOwner(user);
     this.#dropQueued(user);
     const conn = this.#conns.get(user);
@@ -875,6 +884,7 @@ export class Relay {
     const conn = this.#conns.get(user);
     // Nothing paired and nothing connected: nothing changes (their invites and waiting requests stay).
     if (!had && !conn) return { unpaired: false, told: null };
+    this.#kit.forgetOwner(user);
     this.#edits.dropOwner(user);
     this.#dropQueued(user);
     if (had) this.#o.db.audit("unpair", user, actor);
@@ -1913,7 +1923,7 @@ export class Relay {
   // A worker describes a widget from a fixed set; the relay renders it (src/slack/widgets.ts) with a
   // random token per control. A click from anyone but the owner is refused; the owner's reaches their
   // worker as an `action`. Form values are masked like messages before they leave the relay. Tokens
-  // and form templates live in memory only, so after a relay restart old buttons say they've expired.
+  // and form templates are kept in relay.db too, so buttons outlive a restart (14 days).
 
   /**
    * A widget button or menu was used. `triggerId` (3 s) opens a form at once if the button has one.
@@ -1935,7 +1945,7 @@ export class Relay {
       return true;
     }
     if (out.kind === "notice") {
-      await this.#widgetNotice(c.userId, c.channel, c.triggerId, out.text);
+      await this.#widgetNotice(c.userId, c.channel, c.triggerId, out.text, c.ts);
       return true;
     }
     if (out.event.action === "dismiss") return true; // the prompt is removed by the caller
@@ -1964,9 +1974,12 @@ export class Relay {
     return this.#send(conn.ws, { type: "action", id: randomUUID(), event });
   }
 
-  async #widgetNotice(user: string, channel: string | undefined, triggerId: string | undefined, text: string): Promise<void> {
+  async #widgetNotice(user: string, channel: string | undefined, triggerId: string | undefined, text: string, ts?: string): Promise<void> {
     if (channel) {
-      await this.#o.slack.call("chat.postEphemeral", { channel, user, text }).catch(() => {});
+      // "Reply in the thread" links to it, so it's one tap away (the notice shows in the channel).
+      const link = ts ? await this.#permalink(channel, ts) : null;
+      const said = link ? text.replace("Reply in the thread", `Reply in <${link}|the thread>`) : text;
+      await this.#o.slack.call("chat.postEphemeral", { channel, user, text: said }).catch(() => {});
       return;
     }
     // On the Home tab there's no channel: a small window says it.
@@ -1982,6 +1995,16 @@ export class Relay {
           },
         })
         .catch(() => {});
+    }
+  }
+
+  /** A message's permalink (it opens its thread), or null when Slack won't give one. */
+  async #permalink(channel: string, ts: string): Promise<string | null> {
+    try {
+      const res = (await this.#o.slack.call("chat.getPermalink", { channel, message_ts: ts })) as { permalink?: unknown };
+      return typeof res.permalink === "string" && isSlackLink(res.permalink) ? res.permalink : null;
+    } catch {
+      return null;
     }
   }
 
