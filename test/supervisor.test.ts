@@ -1915,6 +1915,26 @@ describe("Supervisor", () => {
     expect(t3.sent.at(-1)).toEqual({ threadId: "t1", prompt: "Please handle the review comments." });
   });
 
+  it("an automatic turn that couldn't reach T3, retried and failed again, still doesn't block the next automatic turn", async () => {
+    // As GitHub: a failed CI turn's origin is gone once it has ended, so it no longer reads as automatic.
+    let auto = true;
+    make(5, false, { isAuto: () => auto, afterReply: async () => void (auto = false) });
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    await sup.tick();
+    auto = true;
+    const realSend = t3.send.bind(t3);
+    t3.send = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3773");
+    };
+    expect(await sup.submitAuto(store.get(row.id)!, "Please fix the failing CI.")).toBe(true);
+    await sup.retry(store.get(row.id)!);
+    expect(store.get(row.id)!).toMatchObject({ status: "failed", pendingPrompt: "Please fix the failing CI." });
+    t3.send = realSend;
+    auto = true;
+    expect(await sup.submitAuto(store.get(row.id)!, "Please handle the review comments.")).toBe(true);
+  });
+
   it("an automatic turn the worker restarted before it reached T3 doesn't block the next automatic turn", async () => {
     make(5, false, { isAuto: () => true });
     const row = await sup.submitNew(input());

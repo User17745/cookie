@@ -1410,8 +1410,8 @@ export class Supervisor {
     const current = this.#d.store.get(row.id);
     if (current?.status !== "running") return;
     // Whose prompt is left unsent, while that's still known: GitHub's hooks below forget a CI turn.
+    // Not forgotten when a `retry` of it fails again (no longer automatic by then): it's the same text.
     if (current.pendingPrompt && this.#isAuto(row.id)) this.#autoUnsent.set(row.id, current.pendingPrompt);
-    else this.#autoUnsent.delete(row.id);
     this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0, statusMsgTs: null });
     // A new message that tags the owner, not an edit of the status line: edits don't notify, and
     // a failure needs them to act. The status line has done its job, so it goes.
