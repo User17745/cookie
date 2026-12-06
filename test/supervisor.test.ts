@@ -1080,6 +1080,23 @@ describe("Supervisor", () => {
     expect(slack.posts.some((p) => p.text.includes("⚠️"))).toBe(false);
   });
 
+  it("a folded run whose queued message was cancelled keeps the delivered answer's question: it waits on the owner", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["and the header"]);
+    t3.view = {
+      ...t3.view,
+      status: "cancelled",
+      latestRunId: "run:2",
+      messages: [{ role: "assistant", runId: "run:1", text: "Which header?" + result({ status: "needs_input" }) }],
+    };
+    await sup.tick();
+    now += 91_000;
+    await sup.tick();
+    // Before: no text in the empty cancelled run, so no result, and the request ended done.
+    expect(store.get(row.id)!.status).toBe("needs_input");
+  });
+
   it("delivers every run that finished between checks, keeping the PR link and media", async () => {
     const row = await sup.submitNew(input());
     const r = (n: number) => `run:thread:t1:ordinal:${n}`;
