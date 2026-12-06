@@ -961,6 +961,30 @@ describe("Supervisor", () => {
     expect(store.get(row.id)).toMatchObject({ status: "done", pendingTurns: 0 });
   });
 
+  it("keeps a folded run's question: the request waits on the owner, not done", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    t3.finish("run:1", "Which footer, the site's or the email's?" + result({ status: "needs_input" }));
+    await sup.tick();
+    now += 91_000;
+    await sup.tick();
+    // Before: marked done, so nothing guarded the open question.
+    expect(store.get(row.id)).toMatchObject({ status: "needs_input", pendingTurns: 0 });
+  });
+
+  it("ends a folded run that T3 failed: the request fails with a Retry, not running forever", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    t3.finish("run:1", "I was looking at the footer when", "interrupted");
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("running"); // still expects one more run
+    now += 91_000;
+    await sup.tick();
+    // Before: the folded-run check only knew finished runs, so this stayed running for good.
+    expect(store.get(row.id)).toMatchObject({ status: "failed", pendingTurns: 0 });
+    expect(slack.last()).toMatch(/^<@U1> ⚠️ /);
+  });
+
   it("delivers every run that finished between checks, keeping the PR link and media", async () => {
     const row = await sup.submitNew(input());
     const r = (n: number) => `run:thread:t1:ordinal:${n}`;

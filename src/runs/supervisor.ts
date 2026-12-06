@@ -845,18 +845,24 @@ export class Supervisor {
 
     // Follow-ups sent while the agent was busy can be folded into one run by T3, so fewer runs
     // arrive than were counted. Agent idle, nothing new for a while: nothing more is coming.
+    // The run that took them may have ended with a question or a failure: the request ends that way.
     if (
       !row.interimAt &&
       !isNewRun &&
-      DONE_STATUSES.has(view.status) &&
+      !view.activeRunId &&
+      (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status)) &&
       row.turns > 0 &&
       row.baselineRunId === view.latestRunId &&
       row.turnStartedAt &&
       // Counted from the latest follow-up too: T3 may not have registered one sent moments ago.
       now - Math.max(row.turnStartedAt, row.followUpAt ?? 0) >= ABSORBED_AFTER_MS
     ) {
-      store.update(row.id, { status: "done", pendingTurns: 0, pendingStatus: null, statusMsgTs: null });
+      store.update(row.id, { pendingStatus: null, statusMsgTs: null });
       if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
+      const texts = view.messages.filter((m) => m.role === "assistant" && m.runId === view.latestRunId).map((m) => m.text);
+      const parsed = parseAgentReply(texts.at(-1) ?? "");
+      if (!parsed.result && texts.length > 1) parsed.result = parseAgentReply(texts.join("\n\n")).result;
+      await this.#endTurn(store.get(row.id)!, view, FAILED_STATUSES.has(view.status) && !parsed.result, parsed.result, parsed.reply);
       this.#d.log(`closed ${row.id}: queued follow-ups were answered in one run`);
       await this.pump();
       return;
@@ -1154,8 +1160,16 @@ export class Supervisor {
       return;
     }
 
+    await this.#endTurn(row, view, t3Failed, result, parsed.reply);
+  }
+
+  /**
+   * The turn is over: the request ends as its last run did (failed, waiting on the owner, or done).
+   * Also used when T3 folded queued follow-ups into that run, so fewer runs came than were counted.
+   */
+  async #endTurn(row: RequestRow, view: ThreadView, t3Failed: boolean, result: AgentResult | null, reply: string): Promise<void> {
     const failed = t3Failed || result?.status === "failed";
-    store.update(row.id, {
+    this.#d.store.update(row.id, {
       status: failed ? "failed" : result?.status === "needs_input" ? "needs_input" : "done",
       baselineRunId: view.latestRunId,
       pendingTurns: 0,
@@ -1163,11 +1177,11 @@ export class Supervisor {
     });
     // Tags the owner: a failure needs them to act, and Slack only notifies on a mention.
     if (failed)
-      await slack.post(
+      await this.#d.slack.post(
         row.channel,
         anchorOf(row),
-        `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent")}`,
-        this.#retryWidget(store.get(row.id)!),
+        `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(reply) : "agent")}`,
+        this.#retryWidget(this.#d.store.get(row.id)!),
       );
   }
 
