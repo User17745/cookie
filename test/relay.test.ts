@@ -1617,8 +1617,7 @@ describe("relay", () => {
         expect(slack.texts().at(-1)).toBe(relayLines.paired);
         expect(db.auditLog()[0]).toMatchObject({ action: "pair", target: PRIYA, actor: PRIYA, detail: "by code; from 203.0.113.7" });
         expect(securityLog).toContain(`security pair_asked user=${PRIYA} ip=203.0.113.7`);
-        w.ws.close();
-      });
+        });
 
       it("only the person who sent the code can confirm it", async () => {
         db.allow(PRIYA);
@@ -3257,6 +3256,18 @@ describe("relay", () => {
       expect(relay.quotaView().edits).toEqual({ waiting: 0, saved: 1, delayed: 1 });
       await relay.sweep();
       expect(slack.of("chat.update")).toHaveLength(2);
+    });
+
+    it("drops a kept edit when its owner was revoked from the command line meanwhile", async () => {
+      await pairPriya();
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      await update(line, "⏳ two");
+      db.revoke(PRIYA, "admin"); // `pnpm relay revoke`: the relay hears nothing
+      now += STATUS_EDIT_GAP_MS;
+      await relay.sweep();
+      // Before: the kept edit still went out up to 30 s after the revoke.
+      expect(slack.texts("chat.update").filter((t) => t.startsWith("⏳"))).toEqual(["⏳ one"]);
     });
 
     it("sends the final edit (no buttons) at once and never lets an older text land after it", async () => {
