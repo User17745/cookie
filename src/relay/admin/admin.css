@@ -46,8 +46,11 @@
   --control-h-sm: 28px;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Segoe UI Mono", "Roboto Mono", Menlo, Consolas, monospace;
 }
+/* Dark: with the OS's dark setting unless light was chosen with the page's theme button, or when
+   dark was chosen. The choice is data-theme on <html> (admin.js; login.js applies it too). The
+   same colours twice, as one rule can't sit both inside and outside the media query. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #14132a;
     --panel: #1d1c3a;
     --sunk: #272650;
@@ -66,6 +69,29 @@
     --idle-bg: #272650;
     --control-border: #6b6994;
   }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #14132a;
+  --panel: #1d1c3a;
+  --sunk: #272650;
+  --text: #ecebfa;
+  --muted: #aaa8c8;
+  --line: #37355f;
+  --accent: #aba2ff;
+  --on-accent: #14132a;
+  --ok: #63d6ad;
+  --ok-bg: #173a33;
+  --warn: #ffc65c;
+  --warn-mark: #ffc65c;
+  --warn-bg: #352d22;
+  --bad: #ff7b91;
+  --bad-bg: #3b1a31;
+  --idle-bg: #272650;
+  --control-border: #6b6994;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
 * {
@@ -469,6 +495,17 @@ form.stack .hint {
   align-items: center;
   gap: var(--sp-2);
   margin-left: auto;
+}
+/* The avatar beside the page's name (its credit is at the foot of the page). */
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.brand-mark {
+  flex: none;
+  width: 28px;
+  height: 28px;
 }
 .conn-chip {
   padding: 2px var(--sp-2);
@@ -1068,7 +1105,21 @@ li.req:target {
   overflow-y: auto;
 }
 #history .panel {
-  padding: var(--sp-1) var(--sp-4) var(--sp-2);
+  padding: 0 var(--sp-4) var(--sp-2);
+}
+/* A long list scrolls inside its box with its column names kept at the top. A shadow, not a
+   border, marks the edge: a sticky cell's border scrolls away with the table. */
+.scroll.capped thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-top: var(--sp-2);
+  background: var(--panel);
+  box-shadow: inset 0 -1px 0 var(--text);
+}
+/* A time ("1 min ago") on one line. */
+#history-table td:first-child {
+  white-space: nowrap;
 }
 table {
   width: 100%;

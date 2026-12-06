@@ -705,6 +705,20 @@ describe("Slack links", () => {
   });
 });
 
+describe("the theme", () => {
+  it("goes System, Light, Dark, then System again; anything unknown counts as System", () => {
+    expect(page.nextTheme("system")).toBe("light");
+    expect(page.nextTheme("light")).toBe("dark");
+    expect(page.nextTheme("dark")).toBe("system");
+    expect(page.nextTheme(undefined)).toBe("light");
+    expect(page.nextTheme("sepia")).toBe("light");
+  });
+
+  it("the sign-in page reads the key the admin page writes", () => {
+    expect(source("login.js")).toContain(`localStorage.getItem("${page.THEME_KEY}")`);
+  });
+});
+
 describe("paths on the page", () => {
   it.each([
     ["/home/someone/.relay/relay.db", "/home/someone", "~/.relay/relay.db"],

@@ -770,6 +770,39 @@ describe("the admin page in a browser", () => {
     expect(row?.textContent).toBe("#launch-plan");
   });
 
+  it("the theme button goes System, Light, Dark and back, and is remembered", async () => {
+    localStorage.removeItem("relay-admin-theme");
+    await open(states.healthy);
+    const theme = $("theme");
+    const html = document.documentElement;
+    expect(html.dataset.theme).toBeUndefined();
+    expect(theme.getAttribute("aria-label")).toBe("Theme: System. Switch to Light");
+    expect(theme.querySelector("svg.icon")).not.toBeNull();
+    theme.click();
+    expect(html.dataset.theme).toBe("light");
+    expect(localStorage.getItem("relay-admin-theme")).toBe("light");
+    expect(theme.querySelector(".label")!.textContent).toBe("Light");
+    theme.click();
+    expect(html.dataset.theme).toBe("dark");
+    expect(theme.title).toBe("Theme: Dark. Switch to System");
+    theme.click();
+    expect(html.dataset.theme).toBeUndefined();
+    expect(localStorage.getItem("relay-admin-theme")).toBeNull();
+    // A choice made earlier is shown as soon as the page opens.
+    localStorage.setItem("relay-admin-theme", "dark");
+    await open(states.healthy);
+    expect(html.dataset.theme).toBe("dark");
+    localStorage.removeItem("relay-admin-theme");
+    delete html.dataset.theme;
+  });
+
+  it("shows the avatar beside the page's name, as decoration", async () => {
+    await open(states.healthy);
+    const mark = document.querySelector<HTMLImageElement>(".brand .brand-mark")!;
+    expect(mark.getAttribute("src")).toBe("/favicon.png");
+    expect(mark.getAttribute("alt")).toBe("");
+  });
+
   it("buttons keep their icon when their word changes (Working…), and the bar's buttons keep a label", async () => {
     await open(states.degraded);
     const close = button("close:U0GONE001");

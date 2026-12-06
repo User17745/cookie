@@ -115,6 +115,23 @@ export function unpairQuestion(name, p) {
 
 // ---- Pure helpers (exported for the tests) ------------------------------------------------------
 
+/** The page's themes, in the order the theme button goes through them. "system" follows the OS. */
+export const THEMES = /** @type {const} */ (["system", "light", "dark"]);
+/** Where this browser keeps the chosen theme (login.js reads the same key). */
+export const THEME_KEY = "relay-admin-theme";
+/** @type {Record<(typeof THEMES)[number], string>} */
+const THEME_NAMES = { system: "System", light: "Light", dark: "Dark" };
+
+/**
+ * The theme after `theme` (System, then Light, then Dark, then System again); anything unknown counts as System.
+ * @param {string | null | undefined} theme
+ * @returns {(typeof THEMES)[number]}
+ */
+export function nextTheme(theme) {
+  const i = THEMES.indexOf(/** @type {any} */ (theme));
+  return THEMES[(Math.max(i, 0) + 1) % THEMES.length];
+}
+
 /**
  * The link when it's a Slack permalink (https on slack.com or a subdomain), else null: only these
  * become "Open in Slack" links. The relay checks the same when it stores them (protocol.ts isSlackLink).
@@ -1120,6 +1137,30 @@ const ICONS = {
     ["rect", { x: "8", y: "8", width: "14", height: "14", rx: "2" }],
     ["path", { d: "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" }],
   ],
+  // The theme button: the OS's setting (sun-moon), light, dark.
+  system: [
+    ["path", { d: "M12 8a2.83 2.83 0 0 0 4 4 4 4 0 1 1-4-4" }],
+    ["path", { d: "M12 2v2" }],
+    ["path", { d: "M12 20v2" }],
+    ["path", { d: "m4.9 4.9 1.4 1.4" }],
+    ["path", { d: "m17.7 17.7 1.4 1.4" }],
+    ["path", { d: "M2 12h2" }],
+    ["path", { d: "M20 12h2" }],
+    ["path", { d: "m6.3 17.7-1.4 1.4" }],
+    ["path", { d: "m19.1 4.9-1.4 1.4" }],
+  ],
+  light: [
+    ["circle", { cx: "12", cy: "12", r: "4" }],
+    ["path", { d: "M12 2v2" }],
+    ["path", { d: "M12 20v2" }],
+    ["path", { d: "m4.93 4.93 1.41 1.41" }],
+    ["path", { d: "m17.66 17.66 1.41 1.41" }],
+    ["path", { d: "M2 12h2" }],
+    ["path", { d: "M20 12h2" }],
+    ["path", { d: "m6.34 17.66-1.41 1.41" }],
+    ["path", { d: "m19.07 4.93-1.41 1.41" }],
+  ],
+  dark: [["path", { d: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" }]],
   urgent: [
     ["path", { d: "M12 16h.01" }],
     ["path", { d: "M12 8v4" }],
@@ -2952,7 +2993,43 @@ function makeScrollable() {
   }
 }
 
+/** The theme this browser chose, or "system" (also when storage can't be read). */
+function savedTheme() {
+  try {
+    const t = localStorage.getItem(THEME_KEY);
+    return THEMES.includes(/** @type {any} */ (t)) ? /** @type {(typeof THEMES)[number]} */ (t) : "system";
+  } catch {
+    return "system";
+  }
+}
+
+/**
+ * Shows `theme` (data-theme on <html>; none for System, which the CSS takes from the OS) and draws
+ * the theme button: the current theme's icon and name, and what a press switches to.
+ * @param {(typeof THEMES)[number]} theme
+ */
+function showTheme(theme) {
+  if (theme === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  const button = $("theme");
+  const says = `Theme: ${THEME_NAMES[theme]}. Switch to ${THEME_NAMES[nextTheme(theme)]}`;
+  button.replaceChildren(...iconAndLabel(theme, THEME_NAMES[theme]));
+  button.setAttribute("aria-label", says);
+  button.title = says;
+}
+
 function start() {
+  showTheme(savedTheme());
+  $("theme").addEventListener("click", () => {
+    const theme = nextTheme(document.documentElement.dataset.theme);
+    try {
+      if (theme === "system") localStorage.removeItem(THEME_KEY);
+      else localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // No storage (a private window): the choice lasts until the page is closed.
+    }
+    showTheme(theme);
+  });
   makeScrollable();
   for (const table of document.querySelectorAll("main table"))
     table.replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "Loading…" }))));
