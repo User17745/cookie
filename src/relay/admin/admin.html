@@ -26,8 +26,8 @@
         <div class="session">
           <span id="updated" class="muted">Loading…</span>
           <span id="sessions" class="muted" hidden></span>
-          <button type="button" id="logout-others" class="ghost" hidden>Sign out other sessions</button>
-          <button type="button" id="logout" class="ghost">Sign out</button>
+          <button type="button" id="logout-others" class="ghost" data-icon="sessions" aria-label="Sign out other sessions" title="Sign out other sessions" hidden><span class="label">Sign out other sessions</span></button>
+          <button type="button" id="logout" class="ghost" data-icon="logout" aria-label="Sign out" title="Sign out"><span class="label">Sign out</span></button>
         </div>
       </div>
     </header>
@@ -52,7 +52,7 @@
         <section id="in-effect" aria-labelledby="in-effect-title">
           <div class="head">
             <h2 id="in-effect-title" tabindex="-1">In effect</h2>
-            <button type="button" id="pause-toggle" class="show" aria-expanded="false" aria-controls="pause-form">Pause requests</button>
+            <button type="button" id="pause-toggle" class="show" data-icon="pause" aria-expanded="false" aria-controls="pause-form"><span class="label">Pause requests</span></button>
           </div>
           <form id="pause-form" class="stack" novalidate hidden>
             <div class="field">
@@ -74,7 +74,7 @@
                 <option value="1440">1 day</option>
               </select>
             </div>
-            <button type="submit" class="primary">Pause</button>
+            <button type="submit" class="primary" data-icon="pause"><span class="label">Pause</span></button>
             <p id="pause-hint" class="hint">Pausing stops new Slack requests only. In a paused channel the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do <code>stop</code>, buttons and Jira/GitHub jobs.</p>
           </form>
           <ul id="in-effect-list" class="rows"></ul>
@@ -97,7 +97,7 @@
               <label for="allow-user">Slack member ID</label>
               <input id="allow-user" name="user" placeholder="U0123ABCD" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="allow-error allow-hint">
             </div>
-            <button type="submit" class="primary">Allow and invite</button>
+            <button type="submit" class="primary" data-icon="invite"><span class="label">Allow and invite</span></button>
           </form>
         </div>
         <p id="allow-error" class="field-error" role="alert"></p>

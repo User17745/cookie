@@ -531,7 +531,9 @@ describe("admin.js reads only what /api/state has", () => {
     db.allow(PERSON, ADMIN);
     db.pause(CHANNEL, "maintenance", ADMIN);
     db.createInvite(PERSON, ADMIN);
-    db.replaceRuns(PERSON, [{ id: "r1", status: "needs_input", source: "slack", channel: CHANNEL, startedAt: now, updatedAt: now, turns: 1 }]);
+    db.replaceRuns(PERSON, [
+      { id: "r1", status: "needs_input", source: "slack", channel: CHANNEL, channelName: "launch-plan", startedAt: now, updatedAt: now, turns: 1 },
+    ]);
     db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "r1", detail: "delivered" });
     s = await state({
       relay,
@@ -557,6 +559,9 @@ describe("admin.js reads only what /api/state has", () => {
 
   it("the nested fields it depends on exist too", () => {
     expect(s.relay).toHaveProperty("adminId", ADMIN);
+    // A channel's name, as its worker reported it, stored by the relay and named on the page.
+    expect(s.channelNames).toEqual({ [CHANNEL]: "launch-plan" });
+    expect(s.runs[0]).toHaveProperty("channelName", "launch-plan");
     expect(["ok", "extra", "unknown"]).toContain(s.relay.slackConnectionsStatus);
     for (const k of ["checks", "version", "protocol", "startedAt", "delivering", "pairingWaiting"]) expect(s.relay).toHaveProperty(k);
     expect(Object.keys(s.limits).sort()).toEqual([
@@ -659,6 +664,42 @@ describe("Slack links", () => {
     const run = (link: string) => ({ id: "r1", status: "needs_input", source: "slack", channel: "C0123ABCD", updatedAt: 1, turns: 0, link });
     expect(cleanRunReports([run("https://x.slack.com/archives/C0123ABCD/p1")])[0]!.link).toBe("https://x.slack.com/archives/C0123ABCD/p1");
     expect(cleanRunReports([run("https://evil.example/login")])[0]).not.toHaveProperty("link");
+  });
+
+  it.each([
+    ["launch-plan", true],
+    ["rtr_auth-p0-fix", true],
+    ["開発", true],
+    ["Launch", false],
+    ["has space", false],
+    ["<b>x</b>", false],
+    ["", false],
+    ["a".repeat(81), false],
+  ])("a run report's channel name %j is kept: %s", (channelName, ok) => {
+    const run = { id: "r1", status: "needs_input", source: "slack", channel: "C0123ABCD", updatedAt: 1, turns: 0, channelName };
+    const [r] = cleanRunReports([run]);
+    if (ok) expect(r!.channelName).toBe(channelName);
+    else expect(r).not.toHaveProperty("channelName");
+  });
+
+  it.each([
+    [
+      "https://x.slack.com/archives/C0123ABCD/p1700000000000100",
+      "https://x.slack.com/archives/C0123ABCD/p1700000000000100?thread_ts=1700000000.000100&cid=C0123ABCD",
+    ],
+    [
+      "https://x.slack.com/archives/D0PRIYA01/p1700000000000100",
+      "https://x.slack.com/archives/D0PRIYA01/p1700000000000100?thread_ts=1700000000.000100&cid=D0PRIYA01",
+    ],
+    // Already a thread's link, or not a message link: left as it is.
+    [
+      "https://x.slack.com/archives/C0123ABCD/p1700000000000200?thread_ts=1700000000.000100&cid=C0123ABCD",
+      "https://x.slack.com/archives/C0123ABCD/p1700000000000200?thread_ts=1700000000.000100&cid=C0123ABCD",
+    ],
+    ["https://x.slack.com/archives/C0123ABCD/p1", "https://x.slack.com/archives/C0123ABCD/p1"],
+    ["https://x.slack.com/team/U0123ABCD", "https://x.slack.com/team/U0123ABCD"],
+  ])("threadLink(%s) opens the thread", (link, want) => {
+    expect(page.threadLink(link)).toBe(want);
   });
 });
 
@@ -806,6 +847,7 @@ describe("the revamp's helpers", () => {
       relay: { checks: { slack: true, db: true }, slackConnectionsStatus: "ok", adminId: ADMIN },
       names: { [PERSON]: "Priya" } as Record<string, string>,
       dmUsers: {} as Record<string, string>,
+      channelNames: {} as Record<string, string>,
       people: [] as any[],
       runs: [] as any[],
       held: [] as any[],
@@ -857,6 +899,17 @@ describe("the revamp's helpers", () => {
     expect(page.channelText(s, null)).toBe("–");
     s.runs = [{ owner: PERSON, id: "r1", status: "needs_input", channel: "D0PRIYA01", updatedAt: now }];
     expect(page.needsYou(s)[0].title).toBe("Priya's request in DM with Priya needs input");
+  });
+
+  it("names a channel #name when a worker reported it, a DM still by whose it is", () => {
+    const s = base();
+    s.dmUsers = { D0PRIYA01: PERSON };
+    s.channelNames = { [CHANNEL]: "launch-plan", D0PRIYA01: "ignored" };
+    expect(page.channelText(s, CHANNEL)).toBe("#launch-plan");
+    expect(page.channelText(s, "D0PRIYA01")).toBe("DM with Priya");
+    expect(page.channelText(s, "C0OTHER01")).toBe("C0OTHER01");
+    s.runs = [{ owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, updatedAt: now }];
+    expect(page.needsYou(s)[0].title).toBe("Priya's request in #launch-plan needs input");
   });
 
   it("a person's stages: allowed, invited, paired, online, with times only when their lane is open", () => {

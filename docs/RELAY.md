@@ -956,6 +956,10 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   none (a lone `stop` or `retry`, a command) and from older workers, which a relay before this
   ignores either way. The relay records it as an `accepted run=<id>` event, once, and only for a
   request it was holding. A missing `runId` doesn't mean an old worker.
+- **A run report's `channelName`** (optional, no protocol revision): a channel's name, without
+  "#", so the admin page says #name instead of the channel's ID. Sent for channels only, never for
+  a DM (whose name would be a person's). The relay keeps it only when it looks like a Slack channel
+  name; an older relay drops it.
 - **No `event` message.** Threads need an @mention for now, so a mid-run message arrives as a
   normal `request` and the worker sees its thread is running. If thread replies without an @ come
   back (back burner), the relay will need to learn which threads are running.

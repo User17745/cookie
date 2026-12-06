@@ -1298,6 +1298,20 @@ describe("Supervisor", () => {
     expect(slack.posts.filter((p) => p.text.includes("was merged"))).toHaveLength(1);
   });
 
+  it("checking an open PR leaves the conversation's last change where it was", async () => {
+    const row = await sup.submitNew(input());
+    t3.finish("run:1", "PR is up." + result({ status: "done", prUrl: "https://github.com/o/r/pull/3" }));
+    await sup.tick();
+    const changed = store.get(row.id)!.updatedAt;
+    prState = "OPEN";
+    now += 30 * 60_000;
+    await sup.tick();
+    const after = store.get(row.id)!;
+    expect(after.prCheckedAt).toBe(now);
+    // updatedAt is what the admin page's "waiting" and the Home tab's "last change" show.
+    expect(after.updatedAt).toBe(changed);
+  });
+
   it("keeps a draft reminder whose post failed, and posts it once Slack is back", async () => {
     const row = await sup.submitNew(input());
     t3.finish("run:1", "Draft ready." + result({ status: "done", draft: true }));

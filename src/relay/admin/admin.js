@@ -407,14 +407,28 @@ export function runRequests(s, run) {
 
 /**
  * A channel as the page shows it: "DM with <name>" for a DM channel whose owner the relay knows
- * (state.dmUsers), else its ID. Other channels' names are never looked up.
- * @param {Pick<AdminState, "dmUsers" | "names">} s
+ * (state.dmUsers), "#name" for a channel a worker named with its requests (state.channelNames),
+ * else its ID. The relay never looks channel names up itself.
+ * @param {Pick<AdminState, "dmUsers" | "names"> & { channelNames?: AdminState["channelNames"] }} s
  * @param {string | null | undefined} channel
  */
 export function channelText(s, channel) {
   if (!channel) return "–";
   const who = s.dmUsers?.[channel];
-  return who ? `DM with ${s.names[who] || who}` : channel;
+  if (who) return `DM with ${s.names[who] || who}`;
+  const name = s.channelNames?.[channel];
+  return name ? `#${name}` : channel;
+}
+
+/**
+ * A Slack message link that opens its thread, not just the channel: Slack's app (on a phone
+ * especially) shows a bare message link in the channel, scrolled to it. A link that already says
+ * which thread, or isn't a message link, is returned as it is.
+ * @param {string} link a Slack permalink (see slackLink)
+ */
+export function threadLink(link) {
+  const m = /^(https:\/\/[^/?#]+\/archives\/([CGD][A-Z0-9]{6,})\/p(\d{10})(\d{6}))$/.exec(link);
+  return m ? `${m[1]}?thread_ts=${m[3]}.${m[4]}&cid=${m[2]}` : link;
 }
 
 /** A row's id on the page: kind and parts, with anything but letters, digits, _ and - made _. */
@@ -606,9 +620,9 @@ export function needsYou(s) {
       kind: "warn",
       key: `input:${x.owner}:${x.id}`,
       title: `${nameIn(s, x.owner)}'s request in ${channelText(s, x.channel)} needs input`,
-      text: ["The next step is in its Slack thread, with whoever asked."],
+      text: ["Waiting for a reply in its Slack thread."],
       clock: { at: x.updatedAt, fmt: "for", words: "waiting" },
-      show: thread ? { href: thread, text: "Open in Slack", external: true } : { href: `#${rowId("run", x.owner, x.id)}`, text: "Show" },
+      show: thread ? { href: threadLink(thread), text: "Open in Slack", external: true } : { href: `#${rowId("run", x.owner, x.id)}`, text: "Show" },
     });
   }
   if (s.invitesLocalOnly)
@@ -1003,6 +1017,161 @@ function el(tag, props = {}, ...children) {
 const pill = (text, kind = "") => el("span", { class: `pill ${kind}`, text });
 
 /**
+ * The page's icons: 24×24 line drawings from Lucide (https://lucide.dev, ISC licence, © Lucide
+ * contributors), as [tag, attributes] lists so they're built with createElementNS, never parsed
+ * from markup. An icon always sits beside its word or, icon-only, in a button that has an
+ * aria-label and a title; it's hidden from screen readers.
+ * @type {Record<string, Array<[string, Record<string, string>]>>}
+ */
+const ICONS = {
+  external: [
+    ["path", { d: "M15 3h6v6" }],
+    ["path", { d: "M10 14 21 3" }],
+    ["path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" }],
+  ],
+  arrow: [
+    ["path", { d: "M5 12h14" }],
+    ["path", { d: "m12 5 7 7-7 7" }],
+  ],
+  logout: [
+    ["path", { d: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" }],
+    ["path", { d: "m16 17 5-5-5-5" }],
+    ["path", { d: "M21 12H9" }],
+  ],
+  sessions: [
+    ["path", { d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" }],
+    ["circle", { cx: "9", cy: "7", r: "4" }],
+    ["path", { d: "M22 21v-2a4 4 0 0 0-3-3.87" }],
+    ["path", { d: "M16 3.13a4 4 0 0 1 0 7.75" }],
+  ],
+  pause: [
+    ["rect", { x: "14", y: "4", width: "4", height: "16", rx: "1" }],
+    ["rect", { x: "6", y: "4", width: "4", height: "16", rx: "1" }],
+  ],
+  play: [["path", { d: "M6 3v18l14-9z" }]],
+  x: [
+    ["path", { d: "M18 6 6 18" }],
+    ["path", { d: "m6 6 12 12" }],
+  ],
+  trash: [
+    ["path", { d: "M3 6h18" }],
+    ["path", { d: "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" }],
+    ["path", { d: "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" }],
+  ],
+  invite: [
+    ["path", { d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" }],
+    ["circle", { cx: "9", cy: "7", r: "4" }],
+    ["path", { d: "M19 8v6" }],
+    ["path", { d: "M22 11h-6" }],
+  ],
+  revoke: [
+    ["path", { d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" }],
+    ["circle", { cx: "9", cy: "7", r: "4" }],
+    ["path", { d: "m17 8 5 5" }],
+    ["path", { d: "m22 8-5 5" }],
+  ],
+  send: [
+    ["path", { d: "M14.54 21.69a.5.5 0 0 0 .94-.03l6.5-19a.5.5 0 0 0-.64-.64l-19 6.5a.5.5 0 0 0-.02.94l7.93 3.18a2 2 0 0 1 1.11 1.11z" }],
+    ["path", { d: "m21.85 2.15-10.94 10.94" }],
+  ],
+  unlink: [
+    ["path", { d: "m18.84 12.25 1.72-1.71a5 5 0 0 0-.12-7.07 5 5 0 0 0-6.95 0l-1.72 1.71" }],
+    ["path", { d: "m5.17 11.75-1.71 1.71a5 5 0 0 0 .12 7.07 5 5 0 0 0 6.95 0l1.71-1.71" }],
+    ["path", { d: "M8 2v3" }],
+    ["path", { d: "M2 8h3" }],
+    ["path", { d: "M16 19v3" }],
+    ["path", { d: "M19 16h3" }],
+  ],
+  backup: [
+    ["path", { d: "M12 2v8" }],
+    ["path", { d: "m16 6-4 4-4-4" }],
+    ["rect", { x: "2", y: "14", width: "20", height: "8", rx: "2" }],
+    ["path", { d: "M6 18h.01" }],
+    ["path", { d: "M10 18h.01" }],
+  ],
+  log: [
+    ["path", { d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" }],
+    ["path", { d: "M14 2v4a2 2 0 0 0 2 2h4" }],
+    ["path", { d: "M16 13H8" }],
+    ["path", { d: "M16 17H8" }],
+    ["path", { d: "M10 9H8" }],
+  ],
+  settings: [
+    ["path", { d: "M21 4h-7" }],
+    ["path", { d: "M10 4H3" }],
+    ["path", { d: "M21 12h-9" }],
+    ["path", { d: "M8 12H3" }],
+    ["path", { d: "M21 20h-5" }],
+    ["path", { d: "M12 20H3" }],
+    ["path", { d: "M14 2v4" }],
+    ["path", { d: "M8 10v4" }],
+    ["path", { d: "M16 18v4" }],
+  ],
+  power: [
+    ["path", { d: "M18.36 6.64A9 9 0 0 1 20.77 15" }],
+    ["path", { d: "M6.16 6.16a9 9 0 1 0 12.68 12.68" }],
+    ["path", { d: "M12 2v4" }],
+    ["path", { d: "m2 2 20 20" }],
+  ],
+  copy: [
+    ["rect", { x: "8", y: "8", width: "14", height: "14", rx: "2" }],
+    ["path", { d: "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" }],
+  ],
+  urgent: [
+    ["path", { d: "M12 16h.01" }],
+    ["path", { d: "M12 8v4" }],
+    [
+      "path",
+      {
+        d: "M15.31 2a2 2 0 0 1 1.42.59l4.68 4.68A2 2 0 0 1 22 8.69v6.62a2 2 0 0 1-.59 1.42l-4.68 4.68a2 2 0 0 1-1.42.59H8.69a2 2 0 0 1-1.42-.59l-4.68-4.68A2 2 0 0 1 2 15.31V8.69a2 2 0 0 1 .59-1.42l4.68-4.68A2 2 0 0 1 8.69 2z",
+      },
+    ],
+  ],
+  warning: [
+    ["path", { d: "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" }],
+    ["path", { d: "M12 9v4" }],
+    ["path", { d: "M12 17h.01" }],
+  ],
+};
+
+const SVG = "http://www.w3.org/2000/svg";
+
+/**
+ * An icon by name (see ICONS), hidden from screen readers. Its size and colour come from the CSS
+ * (.icon: 1em, currentColor), so it matches the text beside it.
+ * @param {keyof typeof ICONS} name
+ */
+function icon(name) {
+  const svg = document.createElementNS(SVG, "svg");
+  for (const [k, v] of Object.entries({ class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false" })) svg.setAttribute(k, v);
+  for (const [tag, attrs] of ICONS[name] ?? []) {
+    const part = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attrs)) part.setAttribute(k, v);
+    svg.append(part);
+  }
+  return svg;
+}
+
+/**
+ * A control's contents: its icon, then its word in a .label (which a narrow screen may hide, the
+ * control keeping its aria-label). Without an icon, just the word.
+ * @param {keyof typeof ICONS | undefined} name
+ * @param {string} text
+ */
+const iconAndLabel = (name, text) => (name ? [icon(name), el("span", { class: "label", text })] : [text]);
+
+/**
+ * Sets a control's word, keeping its icon: the .label's text when it has one, else its own.
+ * @param {HTMLElement} control
+ * @param {string} text
+ */
+function setLabel(control, text) {
+  const label = control.querySelector(".label");
+  if (label) label.textContent = text;
+  else control.textContent = text;
+}
+
+/**
  * A <time> that keeps itself up to date (see tick): "ago" (3 min ago), "for" (how long since: 45 s)
  * or "left" (time until: 1 min 20 s). Its title is the exact local time.
  */
@@ -1026,7 +1195,7 @@ function person(id, extra) {
   return el("span", { class: "who" }, el("span", { text: name }), extra ?? null, name !== id ? el("span", { class: "id muted", text: id }) : null);
 }
 
-/** A channel cell: "DM with <name>" for a known DM channel (its ID under it), else the ID. */
+/** A channel cell: "DM with <name>" or "#name" when known (its ID under it), else the ID. */
 function channel(id) {
   if (!last || !id) return id ?? "–";
   const text = channelText(last, id);
@@ -1034,21 +1203,25 @@ function channel(id) {
 }
 
 /**
- * A row's button. `key` names it across redraws (focus and in-flight state follow the key).
- * @param {{ key: string, text: string, label: string, danger?: boolean, onclick: (e: MouseEvent) => void }} b
+ * A row's button. `key` names it across redraws (focus and in-flight state follow the key). `icon`
+ * goes before its word (see ICONS).
+ * @param {{ key: string, text: string, label: string, icon?: keyof typeof ICONS, danger?: boolean, onclick: (e: MouseEvent) => void }} b
  */
-function rowButton({ key, text, label, danger, onclick }) {
+function rowButton({ key, text, label, icon: name, danger, onclick }) {
   const busy = inFlight.has(key);
-  return el("button", {
-    type: "button",
-    class: danger ? "danger" : undefined,
-    "data-key": key,
-    "data-text": text,
-    "aria-label": label,
-    disabled: busy || dataStale,
-    text: busy ? "Working…" : text,
-    onclick,
-  });
+  return el(
+    "button",
+    {
+      type: "button",
+      class: danger ? "danger" : undefined,
+      "data-key": key,
+      "data-text": text,
+      "aria-label": label,
+      disabled: busy || dataStale,
+      onclick,
+    },
+    iconAndLabel(name, busy ? "Working…" : text),
+  );
 }
 
 /**
@@ -1056,7 +1229,13 @@ function rowButton({ key, text, label, danger, onclick }) {
  * @param {"line" | "attention"} where
  */
 const backupButton = (where) =>
-  rowButton({ key: `backup:${where}`, text: "Back up now", label: "Back up now", onclick: (e) => backUp(/** @type {HTMLElement} */ (e.currentTarget)) });
+  rowButton({
+    key: `backup:${where}`,
+    text: "Back up now",
+    label: "Back up now",
+    icon: "backup",
+    onclick: (e) => backUp(/** @type {HTMLElement} */ (e.currentTarget)),
+  });
 
 /**
  * Fills a table: a header row, then rows, or just one short "empty" line. A row is an array of
@@ -1293,19 +1472,22 @@ const sectionOf = (control) => control.closest("section[id]")?.id ?? "people";
  * A button that only opens or shuts something on the page (a lane, a request's route, a queue
  * item's evidence). Its data-key starts "toggle-" (see focusAfterAction) and it carries
  * data-show, so it stays usable while the data is stale (see syncDisabled).
- * @param {{ key: string, text: string, open: boolean, label?: string, cls?: string, onclick: () => void }} t
+ * @param {{ key: string, text: string, open: boolean, label?: string, cls?: string, icon?: keyof typeof ICONS, onclick: () => void }} t
  */
-function toggleButton({ key, text, open, label, cls, onclick }) {
-  return el("button", {
-    type: "button",
-    class: cls ?? "show",
-    "data-key": `toggle-${key}`,
-    "data-show": "",
-    "aria-expanded": String(open),
-    "aria-label": label,
-    text,
-    onclick,
-  });
+function toggleButton({ key, text, open, label, cls, icon: name, onclick }) {
+  return el(
+    "button",
+    {
+      type: "button",
+      class: cls ?? "show",
+      "data-key": `toggle-${key}`,
+      "data-show": "",
+      "aria-expanded": String(open),
+      "aria-label": label,
+      onclick,
+    },
+    iconAndLabel(name, text),
+  );
 }
 
 /**
@@ -1447,7 +1629,13 @@ function queueItem(s, item, isOpen) {
   return el(
     "li",
     { class: `item ${item.kind}`, id: rowId("item", item.key) },
-    el("div", { class: "level" }, stateWord(item.kind === "bad" ? "Urgent" : "Warning", item.kind)),
+    // The level as an icon beside the title; its word is for screen readers (the line over the queue counts them).
+    el(
+      "div",
+      { class: `level ${item.kind}` },
+      icon(item.kind === "bad" ? "urgent" : "warning"),
+      el("span", { class: "vh", text: item.kind === "bad" ? "Urgent: " : "Warning: " }),
+    ),
     el(
       "div",
       { class: "what" },
@@ -1481,6 +1669,7 @@ function itemActions(s, item, isOpen, evidenceId) {
       rowButton({
         key: `close:${p.user}`,
         text: "Close it now",
+        icon: "power",
         label: `Close ${nameOf(p.user)}'s worker now`,
         danger: true,
         onclick: (e) => revoke(p, /** @type {HTMLElement} */ (e.currentTarget)),
@@ -1489,7 +1678,13 @@ function itemActions(s, item, isOpen, evidenceId) {
   const ev = item.evidence;
   if (ev) {
     const text = ev === "log" ? "Show the log" : ev.settings.length === 1 ? "Show the setting" : "Show the settings";
-    const button = toggleButton({ key: `evidence:${item.key}`, text, open: isOpen, onclick: () => flip(openEvidence, item.key) });
+    const button = toggleButton({
+      key: `evidence:${item.key}`,
+      text,
+      open: isOpen,
+      icon: ev === "log" ? "log" : "settings",
+      onclick: () => flip(openEvidence, item.key),
+    });
     if (isOpen) button.setAttribute("aria-controls", evidenceId);
     out.push(button);
   }
@@ -1497,8 +1692,12 @@ function itemActions(s, item, isOpen, evidenceId) {
   if (show)
     out.push(
       show.external
-        ? el("a", { class: "button-link", href: show.href, target: "_blank", rel: "noopener noreferrer", "data-key": `show:${item.key}`, text: show.text })
-        : el("a", { class: "button-link", href: show.href, "data-key": `show:${item.key}`, text: show.text }),
+        ? el(
+            "a",
+            { class: "button-link", href: show.href, target: "_blank", rel: "noopener noreferrer", "data-key": `show:${item.key}` },
+            iconAndLabel("external", show.text),
+          )
+        : el("a", { class: "button-link", href: show.href, "data-key": `show:${item.key}` }, iconAndLabel("arrow", show.text)),
     );
   if (item.docs) out.push(el("a", { class: "aside-link", href: s.restoreDocsUrl, target: "_blank", rel: "noopener noreferrer", text: "How to restore one" }));
   return out;
@@ -1561,6 +1760,7 @@ function drawInEffect(s) {
         rowButton({
           key: `resume:${p.scope}`,
           text: "Resume",
+          icon: "play",
           label: `Resume ${all ? "everywhere" : p.scope}`,
           onclick: (e) => resume(all ? "all" : p.scope, /** @type {HTMLElement} */ (e.currentTarget)),
         }),
@@ -1582,6 +1782,7 @@ function drawInEffect(s) {
             ? rowButton({
                 key: `cancel-open:${i.user}`,
                 text: "Cancel invite",
+                icon: "x",
                 label: `Cancel ${nameOf(i.user)}'s open invites`,
                 danger: true,
                 onclick: (e) => cancelInvites(p, /** @type {HTMLElement} */ (e.currentTarget)),
@@ -1755,6 +1956,7 @@ const inviteButton = (p) =>
   rowButton({
     key: `invite:${p.user}`,
     text: "Send new invite",
+    icon: "send",
     label: `Send ${nameOf(p.user)} a new invite`,
     onclick: (e) => inviteAgain(p, /** @type {HTMLElement} */ (e.currentTarget)),
   });
@@ -1763,6 +1965,7 @@ const cancelButton = (p) =>
   rowButton({
     key: `cancel:${p.user}`,
     text: "Cancel invite",
+    icon: "x",
     label: `Cancel ${nameOf(p.user)}'s open invites`,
     danger: true,
     onclick: (e) => cancelInvites(p, /** @type {HTMLElement} */ (e.currentTarget)),
@@ -1772,6 +1975,7 @@ const unpairButton = (p) =>
   rowButton({
     key: `unpair:${p.user}`,
     text: "Unpair",
+    icon: "unlink",
     label: `Unpair ${nameOf(p.user)}'s machine`,
     danger: true,
     onclick: (e) => unpair(p, /** @type {HTMLElement} */ (e.currentTarget)),
@@ -1781,6 +1985,7 @@ const revokeButton = (p) =>
   rowButton({
     key: `revoke:${p.user}`,
     text: "Revoke",
+    icon: "revoke",
     label: `Revoke ${nameOf(p.user)}`,
     danger: true,
     onclick: (e) => revoke(p, /** @type {HTMLElement} */ (e.currentTarget)),
@@ -1807,6 +2012,7 @@ function requestRow(s, r) {
       action: rowButton({
         key: `drop:${h.owner}:${h.id}`,
         text: "Drop",
+        icon: "trash",
         label: `Drop ${nameOf(h.owner)}'s request`,
         danger: true,
         onclick: (e) => drop(h, /** @type {HTMLElement} */ (e.currentTarget)),
@@ -1840,7 +2046,7 @@ function requestRow(s, r) {
       rowKey: rowId("run", x.owner, x.id),
       state: x.heldAt ? stateWord(`On hold, was ${label.toLowerCase()}`, "warn") : stateWord(label, kind),
       where: link
-        ? el("a", { href: link, target: "_blank", rel: "noopener noreferrer", "data-key": `link:${x.id}`, text: channelText(s, x.channel) })
+        ? el("a", { href: threadLink(link), target: "_blank", rel: "noopener noreferrer", "data-key": `link:${x.id}`, text: channelText(s, x.channel) })
         : channelText(s, x.channel),
       when: x.heldAt
         ? ["since ", time(x.heldAt)]
@@ -2378,7 +2584,7 @@ function setBusy(key, busy) {
   const button = /** @type {HTMLButtonElement | null} */ (document.querySelector(`button[data-key="${CSS.escape(key)}"]`));
   if (!button) return;
   button.disabled = busy || dataStale;
-  button.textContent = busy ? "Working…" : (button.dataset.text ?? "");
+  setLabel(button, busy ? "Working…" : (button.dataset.text ?? ""));
 }
 
 /** A form's controls off (and its button saying "Working…") while its action is in flight. Its button stays off while the data is stale. */
@@ -2388,7 +2594,7 @@ function setFormBusy(form, busy) {
   for (const c of form.elements) c.disabled = busy;
   const button = form.querySelector("button[type=submit]");
   button.disabled = busy || dataStale;
-  button.textContent = busy ? "Working…" : button.dataset.text;
+  setLabel(button, busy ? "Working…" : (button.dataset.text ?? ""));
 }
 
 /**
@@ -2528,7 +2734,7 @@ function showInvite(id, d) {
     );
   }
   const buttons = el("div", { class: "row" });
-  if (d.text) buttons.append(el("button", { type: "button", text: "Copy", onclick: copyInvite }));
+  if (d.text) buttons.append(el("button", { type: "button", onclick: copyInvite }, iconAndLabel("copy", "Copy")));
   buttons.append(el("button", { type: "button", text: "Done", onclick: hideInvite }));
   box.replaceChildren(...parts, buttons);
   box.hidden = false;
@@ -2750,8 +2956,11 @@ function start() {
   makeScrollable();
   for (const table of document.querySelectorAll("main table"))
     table.replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "Loading…" }))));
+  // Controls written in admin.html name their icon (data-icon): it goes in before their word.
+  for (const control of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll("[data-icon]")))
+    control.prepend(icon(/** @type {keyof typeof ICONS} */ (control.dataset.icon)));
   for (const button of /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll("form button[type=submit]")))
-    button.dataset.text = button.textContent ?? "";
+    button.dataset.text = (button.querySelector(".label") ?? button).textContent ?? "";
   $("allow-form").addEventListener("submit", (e) => {
     e.preventDefault();
     allow(e.currentTarget);

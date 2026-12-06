@@ -437,8 +437,12 @@ export class Store {
       .get(requesterId, channel, sinceMs) as RequestRow | undefined;
   }
 
-  update(id: string, patch: Partial<Omit<RequestRow, "id" | "createdAt">>): RequestRow {
-    const entries = Object.entries({ ...patch, updatedAt: this.#now() });
+  /**
+   * Changes a request. `touch: false` leaves updatedAt alone, for bookkeeping that isn't a change to
+   * the conversation (a periodic PR check): updatedAt is what "waiting for" and "last change" show.
+   */
+  update(id: string, patch: Partial<Omit<RequestRow, "id" | "createdAt">>, { touch = true }: { touch?: boolean } = {}): RequestRow {
+    const entries = Object.entries(touch ? { ...patch, updatedAt: this.#now() } : patch);
     this.#db
       .prepare(`UPDATE requests SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE id = ?`)
       .run(...entries.map(([, v]) => (v ?? null) as string | number | null), id);
@@ -480,11 +484,14 @@ export class Store {
   runReports(sinceMs: number): RunReport[] {
     const rows = this.#db
       .prepare(
-        `SELECT id, status, channel, statusMsgTs, turnStartedAt, updatedAt, turns, permalink, jiraKey FROM requests
+        `SELECT id, status, channel, channelKind, channelName, statusMsgTs, turnStartedAt, updatedAt, turns, permalink, jiraKey FROM requests
          WHERE status IN ('queued','running','needs_input') OR updatedAt >= ? ORDER BY updatedAt DESC LIMIT ${MAX_RUN_REPORTS}`,
       )
       .all(sinceMs) as unknown as Array<
-      Pick<RequestRow, "id" | "status" | "channel" | "statusMsgTs" | "turnStartedAt" | "updatedAt" | "turns" | "permalink" | "jiraKey">
+      Pick<
+        RequestRow,
+        "id" | "status" | "channel" | "channelKind" | "channelName" | "statusMsgTs" | "turnStartedAt" | "updatedAt" | "turns" | "permalink" | "jiraKey"
+      >
     >;
     return rows.map((r) => ({
       id: r.id,
@@ -496,6 +503,8 @@ export class Store {
       ...(r.statusMsgTs && (r.status === "running" || r.status === "queued") ? { statusTs: r.statusMsgTs } : {}),
       ...(r.turnStartedAt ? { startedAt: r.turnStartedAt } : {}),
       ...(r.permalink ? { link: r.permalink } : {}),
+      // A channel's name only: a DM's would be a person's.
+      ...(r.channelName && (r.channelKind === "channel" || r.channelKind === "private_channel") ? { channelName: r.channelName } : {}),
     }));
   }
 

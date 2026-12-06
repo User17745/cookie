@@ -30,6 +30,7 @@ import {
 import { sharedOutside } from "../src/relay/policy.ts";
 import { DEFAULT_BUDGETS } from "../src/relay/budget.ts";
 import { STATUS_EDIT_GAP_MS, UPDATE_BUDGET_PER_MINUTE } from "../src/relay/quota.ts";
+import { DatabaseSync } from "node:sqlite";
 import { RelayDb, CODE_TTL_MS, EVENTS_KEPT, INVITE_TTL_MS, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
@@ -5229,5 +5230,27 @@ describe("relay", () => {
       expect(await relay.onWidgetClick({ actionId: build!.action_id, value: build!.value, userId: PRIYA, channel: CHAN })).toBe(true);
       await waitFor(() => again.got.actions.length === 1);
     });
+  });
+});
+
+describe("run reports' channel names in the relay's database", () => {
+  it("a database from before channel names gets the column, and keeps its reports", () => {
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "relay-runs-")), "relay.db");
+    const old = new DatabaseSync(file);
+    old.exec(
+      `CREATE TABLE runs (owner TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, channel TEXT NOT NULL, statusTs TEXT, startedAt INTEGER, updatedAt INTEGER NOT NULL, turns INTEGER NOT NULL, link TEXT, reportedAt INTEGER NOT NULL, heldAt INTEGER, PRIMARY KEY (owner, id));`,
+    );
+    old.exec(
+      `INSERT INTO runs (owner, id, status, source, channel, updatedAt, turns, reportedAt) VALUES ('U0PRIYA01', 'r0', 'done', 'slack', 'C0123ABCD', 1, 1, 1)`,
+    );
+    old.close();
+    const db = new RelayDb(file, () => 10);
+    expect(db.runs().map((r) => r.id)).toEqual(["r0"]);
+    expect(db.runs()[0]).not.toHaveProperty("channelName");
+    db.replaceRuns("U0PRIYA01", [
+      { id: "r1", status: "needs_input", source: "slack", channel: "C0123ABCD", channelName: "launch-plan", updatedAt: 5, turns: 1 },
+    ]);
+    expect(db.runs()[0]).toMatchObject({ id: "r1", channelName: "launch-plan" });
+    db.close();
   });
 });

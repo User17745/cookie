@@ -896,6 +896,8 @@ export interface AdminState {
   names: Record<string, string>;
   /** For each DM channel (D…) the page shows that the relay has seen: whose DM with the bot it is. Never other channels' names. */
   dmUsers: Record<string, string>;
+  /** Channel names (no "#") by ID, as workers reported them with their requests. */
+  channelNames: Record<string, string>;
   /** Everyone allowed, then anyone revoked whose worker is still connected. */
   people: AdminPerson[];
   /** Every request workers reported, live ones first (relay.db). */
@@ -977,6 +979,9 @@ export async function state(o: AdminOptions, extra: { sessions?: number } = {}):
     const who = o.relay.dmUser(ch);
     if (who) dmUsers[ch] = who;
   }
+  // Channels' names, as workers reported them with their requests (no Slack call).
+  const channelNames: Record<string, string> = {};
+  for (const r of runs) if (r.channelName && !channelNames[r.channel]) channelNames[r.channel] = r.channelName;
   const allowed = new Set(roster.map((r) => r.user));
   const users = new Set([
     ...allowed,
@@ -1034,6 +1039,7 @@ export async function state(o: AdminOptions, extra: { sessions?: number } = {}):
     },
     names,
     dmUsers,
+    channelNames,
     people,
     runs,
     held: view.held,

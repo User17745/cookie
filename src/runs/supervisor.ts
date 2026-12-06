@@ -1190,7 +1190,8 @@ export class Supervisor {
       // A merge or close is recorded once the owner has been told, so a post that fails for now (the
       // relay is offline) is tried again. One Slack refuses for good doesn't hold up the record (or
       // Jira's merge move, which hangs off it).
-      this.#d.store.update(row.id, { prCheckedAt: now, ...(state && !ended ? { prState: state } : {}) });
+      // Bookkeeping, not a change to the conversation: updatedAt (its "waiting for") stays put.
+      this.#d.store.update(row.id, { prCheckedAt: now, ...(state && !ended ? { prState: state } : {}) }, { touch: false });
       if (!ended) continue;
       try {
         const text = state === "MERGED" ? lines.prMerged(`<@${row.requesterId}>`, row.prUrl!) : lines.prClosed(`<@${row.requesterId}>`, row.prUrl!);

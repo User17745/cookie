@@ -2348,6 +2348,7 @@ describe("run reports from the store (protocol 4)", () => {
       statusTs: "1700000000.000100",
       startedAt: now - 5000,
       link: "https://x.slack.com/archives/C0000001/p1",
+      channelName: "general",
     });
     expect(runs.find((r) => r.id === "jira")).toMatchObject({ source: "jira", statusTs: "1700000000.000200" });
     // A finished request's old status line isn't offered for the relay to edit.

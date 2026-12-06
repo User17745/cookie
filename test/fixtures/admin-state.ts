@@ -239,7 +239,17 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     ];
     fake.view.drops = { [OTHER]: { count24h: 4, recent: [{ at: now - 40 * MIN, reason: "connection lost (code 1006)" }] } };
     db.replaceRuns(PERSON, [
-      { id: "r-input-1", status: "needs_input", source: "slack", channel: CHANNEL, startedAt: now - 30 * MIN, updatedAt: now - 10 * MIN, turns: 1 },
+      {
+        id: "r-input-1",
+        status: "needs_input",
+        source: "slack",
+        channel: CHANNEL,
+        channelName: "launch-plan",
+        link: `https://example.slack.com/archives/${CHANNEL}/p1700000000000100`,
+        startedAt: now - 30 * MIN,
+        updatedAt: now - 10 * MIN,
+        turns: 1,
+      },
       { id: "r-long-1", status: "running", source: "slack", channel: PRIYA_DM, startedAt: now - 2 * HOUR, updatedAt: now - 5 * MIN, turns: 3 },
     ]);
     // Two requests waiting for Sam's worker, one about to be dropped.
