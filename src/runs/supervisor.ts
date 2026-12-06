@@ -258,6 +258,11 @@ export class Supervisor {
   /** Requests whose turn is being handed to T3 right now (start or send), settled once it's done. */
   readonly #starting = new Map<string, Promise<void>>();
   /**
+   * Requests marked failed or stopped whose end is still being handled (the notice posted, then the
+   * hooks run). No automatic turn starts meanwhile: GitHub's afterReply would take it for this one.
+   */
+  readonly #ending = new Set<string>();
+  /**
    * How far a finished run's end of turn got, per request: reply messages posted, and the steps
    * after them (metrics, files, private-value ask, PR notice). A poll that fails part-way (Slack
    * unreachable) finishes the turn again next time and skips what's done, so nothing is posted,
@@ -506,6 +511,8 @@ export class Supervisor {
     const current = this.#d.store.get(row.id);
     // Not while the agent waits on the owner: an automatic turn would replace that question.
     if (!current || current.status === "running" || current.status === "queued" || current.status === "needs_input") return false;
+    // Nor while the last turn's end is still being handled (see #ending).
+    if (this.#ending.has(row.id)) return false;
     // Nor over the owner's prompt that never reached T3: it would be lost.
     if (this.holdsPrompt(current)) return false;
     this.#d.store.update(row.id, {
@@ -617,7 +624,7 @@ export class Supervisor {
    * made for (see onTurnButton); a typed `stop` stops whatever is running.
    */
   async stop(row: RequestRow, turn?: number): Promise<void> {
-    const { store, slack, t3 } = this.#d;
+    const { store, slack } = this.#d;
     // The turn may be ending right now (its reply being posted): wait for that, then act on the row
     // as it is. A turn that just ended has nothing to stop; stopping it too would post "Stopped"
     // after the reply and end it a second time (GitHub would book its review twice).
@@ -637,6 +644,18 @@ export class Supervisor {
       return;
     }
     store.update(row.id, { status: "failed", error: "Stopped by you.", pendingTurns: 0, pendingPrompt: null, pendingStatus: null, statusMsgTs: null });
+    this.#ending.add(row.id);
+    try {
+      await this.#stopped(row);
+    } finally {
+      this.#ending.delete(row.id);
+    }
+    await this.pump();
+  }
+
+  /** The rest of a stop, once the request is marked stopped (see stop). */
+  async #stopped(row: RequestRow): Promise<void> {
+    const { store, slack, t3 } = this.#d;
     if (row.statusMsgTs) await slack.remove(row.channel, row.statusMsgTs).catch(() => {});
     const link = row.t3ThreadId ? (await t3.show(row.t3ThreadId, 1).catch(() => null))?.link : undefined;
     // The stop is recorded either way: a notice that can't be posted mustn't skip the hooks below.
@@ -655,7 +674,6 @@ export class Supervisor {
         auto: this.#isAuto(row.id),
       }),
     );
-    await this.pump();
   }
 
   async #queueNotice(row: RequestRow): Promise<void> {
@@ -1448,27 +1466,32 @@ export class Supervisor {
     // Not forgotten when a `retry` of it fails again (no longer automatic by then): it's the same text.
     if (current.pendingPrompt && this.#isAuto(row.id)) this.#autoUnsent.set(row.id, current.pendingPrompt);
     this.#d.store.update(row.id, { status: "failed", error: raw.slice(0, 1000), pendingTurns: 0, statusMsgTs: null });
-    // A new message that tags the owner, not an edit of the status line: edits don't notify, and
-    // a failure needs them to act. The status line has done its job, so it goes.
-    if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
-    await this.#d.slack
-      .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`, this.#retryWidget(this.#d.store.get(row.id)!))
-      .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
-    this.#d.log(`request ${row.id} failed (${kind})`, raw);
-    await this.#hook("ended", row, () => this.#d.hooks.ended?.(this.#d.store.get(row.id)!, "failed"));
-    // A turn that failed before it produced a reply (it couldn't start, or the worker restarted):
-    // GitHub support still needs to hear it ended, to undo what an automatic turn booked, even one the
-    // owner joined (no longer quiet). Jira ignores a turn without a result.
-    await this.#hook("afterReply", row, () =>
-      this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, {
-        reply: raw,
-        result: null,
-        media: [],
-        prOpened: false,
-        quiet: false,
-        auto: this.#isAuto(row.id),
-      }),
-    );
+    this.#ending.add(row.id);
+    try {
+      // A new message that tags the owner, not an edit of the status line: edits don't notify, and
+      // a failure needs them to act. The status line has done its job, so it goes.
+      if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
+      await this.#d.slack
+        .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`, this.#retryWidget(this.#d.store.get(row.id)!))
+        .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
+      this.#d.log(`request ${row.id} failed (${kind})`, raw);
+      await this.#hook("ended", row, () => this.#d.hooks.ended?.(this.#d.store.get(row.id)!, "failed"));
+      // A turn that failed before it produced a reply (it couldn't start, or the worker restarted):
+      // GitHub support still needs to hear it ended, to undo what an automatic turn booked, even one the
+      // owner joined (no longer quiet). Jira ignores a turn without a result.
+      await this.#hook("afterReply", row, () =>
+        this.#d.hooks.afterReply?.(this.#d.store.get(row.id)!, {
+          reply: raw,
+          result: null,
+          media: [],
+          prOpened: false,
+          quiet: false,
+          auto: this.#isAuto(row.id),
+        }),
+      );
+    } finally {
+      this.#ending.delete(row.id);
+    }
     await this.pump();
   }
 

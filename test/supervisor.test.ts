@@ -473,6 +473,25 @@ describe("Supervisor", () => {
     expect(slack.last()).toBe("<@U1> ⚠️ I couldn't reach T3 Code. Check that it's running, then reply `@cookie retry`.");
   });
 
+  it("refuses an automatic turn while a failed turn's end is still being handled", async () => {
+    // GitHub's poll runs on its own timer: it can ask while the failure notice is being posted.
+    let asked: boolean | undefined;
+    make(5, false, {
+      ended: async (r) => {
+        asked = await sup.submitAuto(r, "Fix the CI failure.");
+      },
+    });
+    const row = await sup.submitNew(input());
+    t3.showError = new Error("unexpected end of JSON input");
+    for (let i = 0; i < 5; i++) await sup.tick();
+    // Before: accepted and started, so GitHub's afterReply for the failed turn took the new one for it.
+    expect(asked).toBe(false);
+    expect(store.get(row.id)!.status).toBe("failed");
+    // Once that end is handled, automatic turns are welcome again.
+    t3.showError = null;
+    expect(await sup.submitAuto(store.get(row.id)!, "Fix the CI failure.")).toBe(true);
+  });
+
   it("fails after repeated poll errors", async () => {
     const row = await sup.submitNew(input());
     t3.showError = new Error("unexpected end of JSON input");
