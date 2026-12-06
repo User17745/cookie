@@ -430,10 +430,12 @@ export class JiraBridge {
         return;
       }
       case "status": {
-        const row = this.#watched(ev.key);
-        if (!row) return;
         // Each move the worker made is remembered by ticket and status (it can make two in a row).
         const ours = `ourMove:${ev.key}:${ev.to.toLowerCase()}`;
+        const row = this.#watched(ev.key);
+        // Not followed now: nothing to announce, but the mark goes, or a later move by the owner to
+        // the same status (followed again by then) would be taken for the worker's own.
+        if (!row) return void this.#j.setJiraState(ours, "");
         const own = this.#j.jiraState(ours) === "1" && ev.by.accountId === (await this.#whoami()).accountId;
         if (own) this.#j.setJiraState(ours, "");
         this.#j.setJiraState(`status:${ev.key}`, ev.to);

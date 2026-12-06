@@ -1472,6 +1472,26 @@ describe("JiraBridge", () => {
     expect(jira.posted.length).toBe(before);
   });
 
+  it("a move the worker made while unfollowed isn't mistaken later for the owner's own move", async () => {
+    await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Development Done" });
+    // Unfollowed before the next poll sees that move.
+    await bridge.onAction({ action: "jira_unfollow", ref: "BUG-1" });
+    now += 60_000;
+    await bridge.poll();
+    await bridge.startFromSlack("take BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
+    // Later the owner moves it back and forth by hand.
+    now += 60_000;
+    jira.move("BUG-1", "In Progress", OWNER);
+    await bridge.poll();
+    now += 60_000;
+    jira.move("BUG-1", "Development Done", OWNER);
+    await bridge.poll();
+    // Before: the worker's old "it's my move" mark was never cleared, so this one went unannounced.
+    expect(slack.posts.some((p) => /moved to \*Development Done\* by/.test(p.text))).toBe(true);
+  });
+
   it("putting the label back on a closed ticket asks first", async () => {
     await handOver();
     now += 60_000;
