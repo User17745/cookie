@@ -30,9 +30,9 @@
         <div class="session">
           <span id="updated" class="muted">Loading…</span>
           <span id="sessions" class="muted" hidden></span>
-          <button type="button" id="theme" class="ghost"><span class="label">System</span></button>
-          <button type="button" id="logout-others" class="ghost" data-icon="sessions" aria-label="Sign out other sessions" title="Sign out other sessions" hidden><span class="label">Sign out other sessions</span></button>
-          <button type="button" id="logout" class="ghost" data-icon="logout" aria-label="Sign out" title="Sign out"><span class="label">Sign out</span></button>
+          <button type="button" id="theme" class="ghost icon-only"><span class="label">System</span></button>
+          <button type="button" id="logout-others" class="ghost icon-only" data-icon="sessions" aria-label="Sign out other sessions" data-tip="Sign out other sessions" hidden><span class="label">Sign out other sessions</span></button>
+          <button type="button" id="logout" class="ghost icon-only" data-icon="logout" aria-label="Sign out" data-tip="Sign out"><span class="label">Sign out</span></button>
         </div>
       </div>
     </header>
@@ -56,32 +56,10 @@
       <aside class="rail" aria-label="In effect, and the relay's state">
         <section id="in-effect" aria-labelledby="in-effect-title">
           <div class="head">
-            <h2 id="in-effect-title" tabindex="-1">In effect</h2>
-            <button type="button" id="pause-toggle" class="show" data-icon="pause" aria-expanded="false" aria-controls="pause-form"><span class="label">Pause requests</span></button>
+            <div class="title"><h2 id="in-effect-title" tabindex="-1">Pauses and invites</h2><button type="button" class="help" aria-label="About pauses and invites" aria-describedby="in-effect-hint" data-tip-from="in-effect-hint">?</button></div>
+            <p id="in-effect-hint" class="vh">What you switched on that's still on, each with its undo: pauses (new Slack requests held back in a channel, or everywhere) and invites nobody has used yet.</p>
+            <button type="button" id="pause-toggle" data-icon="pause" aria-haspopup="dialog" aria-controls="pause-dialog"><span class="label">Pause…</span></button>
           </div>
-          <form id="pause-form" class="stack" novalidate hidden>
-            <div class="field">
-              <label for="pause-scope">Channel ID, or all</label>
-              <input id="pause-scope" name="scope" placeholder="C0123ABCD" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pause-error pause-hint">
-            </div>
-            <p id="pause-error" class="field-error" role="alert"></p>
-            <div class="field">
-              <label for="pause-reason">Reason <span class="muted">(shown to people)</span></label>
-              <input id="pause-reason" name="reason" autocomplete="off" maxlength="200">
-            </div>
-            <div class="field">
-              <label for="pause-for">For</label>
-              <select id="pause-for" name="minutes">
-                <option value="">Until resumed</option>
-                <option value="30">30 min</option>
-                <option value="60">1 h</option>
-                <option value="240">4 h</option>
-                <option value="1440">1 day</option>
-              </select>
-            </div>
-            <button type="submit" class="primary" data-icon="pause"><span class="label">Pause</span></button>
-            <p id="pause-hint" class="hint">Pausing stops new Slack requests only. In a paused channel the sender is told it wasn't passed on and to try again later. Work already running carries on, and so do <code>stop</code>, buttons and Jira/GitHub jobs.</p>
-          </form>
           <ul id="in-effect-list" class="rows"></ul>
         </section>
 
@@ -94,7 +72,7 @@
       <section id="people" class="block" aria-labelledby="people-title">
         <div class="head">
           <div>
-            <h2 id="people-title" tabindex="-1">People</h2>
+            <div class="title"><h2 id="people-title" tabindex="-1">People</h2><button type="button" class="help" data-tip-from="allow-hint" aria-label="What allowing, unpairing and revoking do" aria-describedby="allow-hint">?</button></div>
             <p id="people-sub" class="muted"></p>
           </div>
           <form id="allow-form" class="inline" novalidate>
@@ -102,7 +80,7 @@
               <label for="allow-user">Slack member ID</label>
               <input id="allow-user" name="user" placeholder="U0123ABCD" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="allow-error allow-hint">
             </div>
-            <button type="submit" class="primary" data-icon="invite"><span class="label">Allow and invite</span></button>
+            <button type="submit" class="primary icon-only" data-icon="invite" aria-label="Allow and invite" data-tip="Allow and invite"><span class="label">Allow and invite</span></button>
           </form>
         </div>
         <p id="allow-error" class="field-error" role="alert"></p>
@@ -110,21 +88,15 @@
         <div id="invite-box" class="invite-box" hidden></div>
         <div id="lanes" class="lanes"></div>
         <p id="pairing-line" class="pairing" hidden></p>
-        <details class="help">
-          <summary>What allowing, unpairing and revoking do</summary>
-          <p id="allow-hint" class="hint">Allowing someone DMs them an invite: the one-line install, which pairs their machine as them. A mention or a profile link works too. A new invite leaves any earlier unused one working. Unpair removes their machine but keeps them on the list; Revoke removes them and disconnects their worker at once. Either drops the requests waiting for that worker, without telling their senders. A name opens that person: their machine, what was recorded about them, and these buttons.</p>
-        </details>
+        <p id="allow-hint" class="vh">Allowing someone DMs them an invite: the one-line install, which pairs their machine as them. A mention or a profile link works too. A new invite leaves any earlier unused one working. Unpair removes their machine but keeps them on the list; Revoke removes them and disconnects their worker at once. Either drops the requests waiting for that worker, without telling their senders. Show details, under a person, has their machine, what was recorded about them, and those buttons.</p>
       </section>
 
       <section id="history" class="block" aria-labelledby="history-title">
-        <h2 id="history-title" tabindex="-1">History</h2>
-        <p class="hint">Request outcomes, admin changes, security events, Slack 429s and the relay's own starts, newest first, for everyone. A request opens into each step the relay took, and the worker's run when it named one.</p>
-        <fieldset id="history-chips" class="chips">
-          <legend class="vh">Show in History</legend>
-          <button type="button" class="chip" aria-pressed="true" data-chip="requests">Requests</button>
-          <button type="button" class="chip" aria-pressed="true" data-chip="admin">Admin</button>
-          <button type="button" class="chip" aria-pressed="true" data-chip="security">Security and limits</button>
-        </fieldset>
+        <div class="head">
+          <div class="title"><h2 id="history-title" tabindex="-1">History</h2><button type="button" class="help" aria-label="About History" aria-describedby="history-hint" data-tip-from="history-hint">?</button></div>
+          <p id="history-hint" class="vh">Request outcomes, admin changes, security events, Slack 429s and the relay's own starts, newest first, for everyone. A request's ID opens each step the relay took, and the worker's run when it named one.</p>
+          <button type="button" id="history-filter" class="ghost icon-only" data-icon="filter" aria-haspopup="dialog" aria-expanded="false" data-key="history-filter"><span class="label">Filter</span><span id="history-filter-count" class="badge" hidden></span></button>
+        </div>
         <p id="history-since" class="hint"></p>
         <div class="panel scroll capped" data-region="History list"><table id="history-table" class="cards"></table></div>
       </section>
@@ -174,5 +146,46 @@
     </div>
     <p class="credit"><a href="https://www.flaticon.com/free-icons/cookie" target="_blank" rel="noopener noreferrer">Cookie icons created by Rohim - Flaticon</a></p>
   </main>
+
+  <!-- The pause form: a dialog in the middle of the page, a sheet from the bottom on a phone. -->
+  <dialog id="pause-dialog" class="sheet" aria-labelledby="pause-dialog-title">
+    <form id="pause-form" class="stack" novalidate>
+      <div class="sheet-head">
+        <h2 id="pause-dialog-title" tabindex="-1">Pause new requests</h2>
+        <button type="button" class="ghost icon-only" data-icon="x" data-close aria-label="Close" data-tip="Close"><span class="label">Close</span></button>
+      </div>
+      <p id="pause-hint" class="hint">New Slack requests in the channel (or everywhere) aren't passed on: the sender is told to try again later. Work already running carries on, and so do <code>stop</code>, buttons and Jira/GitHub jobs. Resume it from Pauses and invites.</p>
+      <div class="field">
+        <label for="pause-scope">Channel ID, or all</label>
+        <input id="pause-scope" name="scope" placeholder="C0123ABCD" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pause-error pause-hint">
+      </div>
+      <p id="pause-error" class="field-error" role="alert"></p>
+      <div class="field">
+        <label for="pause-reason">Reason <span class="muted">(shown to people)</span></label>
+        <input id="pause-reason" name="reason" autocomplete="off" maxlength="200">
+      </div>
+      <div class="field">
+        <label for="pause-for">For</label>
+        <select id="pause-for" name="minutes">
+          <option value="">Until resumed</option>
+          <option value="30">30 min</option>
+          <option value="60">1 h</option>
+          <option value="240">4 h</option>
+          <option value="1440">1 day</option>
+        </select>
+      </div>
+      <button type="submit" class="primary" data-icon="pause"><span class="label">Pause</span></button>
+    </form>
+  </dialog>
+
+  <!-- One panel for what opens from a control: a request's route, History's filter. admin.js draws
+       it (openPanel) and keeps it up to date; a modal or a menu on a computer, a sheet on a phone. -->
+  <dialog id="panel" class="sheet" aria-labelledby="panel-title">
+    <div class="sheet-head">
+      <h2 id="panel-title" tabindex="-1">Details</h2>
+      <button type="button" class="ghost icon-only" data-icon="x" data-close aria-label="Close" data-tip="Close"><span class="label">Close</span></button>
+    </div>
+    <div id="panel-body"></div>
+  </dialog>
 </body>
 </html>

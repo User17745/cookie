@@ -1002,8 +1002,6 @@ let lastHealth = null;
 const noticeTimers = {};
 /** Which History groups show (the chips' state). */
 const historyShown = { requests: true, admin: true, security: true };
-/** Request trails and routes the admin opened (by their key), kept open across redraws. */
-const openTrails = new Set();
 /** People whose lane is open (member IDs). */
 const openLanes = new Set();
 /** Queue items whose evidence (the log's tail, the settings they name) is open, by item key. */
@@ -1173,6 +1171,12 @@ const ICONS = {
     ["path", { d: "m19.07 4.93-1.41 1.41" }],
   ],
   dark: [["path", { d: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" }]],
+  // History's filter: three lines, shorter each ("list-filter").
+  filter: [
+    ["path", { d: "M3 6h18" }],
+    ["path", { d: "M7 12h10" }],
+    ["path", { d: "M10 18h4" }],
+  ],
   urgent: [
     ["path", { d: "M12 16h.01" }],
     ["path", { d: "M12 8v4" }],
@@ -1260,19 +1264,22 @@ function channel(id) {
 
 /**
  * A row's button. `key` names it across redraws (focus and in-flight state follow the key). `icon`
- * goes before its word (see ICONS).
- * @param {{ key: string, text: string, label: string, icon?: keyof typeof ICONS, danger?: boolean, onclick: (e: MouseEvent) => void }} b
+ * goes before its word (see ICONS). `iconOnly`: just the icon, its word shown on hover and focus
+ * (data-tip, see setupTips) and said by its aria-label.
+ * @param {{ key: string, text: string, label: string, icon?: keyof typeof ICONS, iconOnly?: boolean, danger?: boolean, onclick: (e: MouseEvent) => void }} b
  */
-function rowButton({ key, text, label, icon: name, danger, onclick }) {
+function rowButton({ key, text, label, icon: name, iconOnly, danger, onclick }) {
   const busy = inFlight.has(key);
   return el(
     "button",
     {
       type: "button",
-      class: danger ? "danger" : undefined,
+      class: [danger ? "danger" : "", iconOnly ? "icon-only" : ""].join(" ").trim() || undefined,
       "data-key": key,
       "data-text": text,
+      "data-tip": iconOnly ? text : undefined,
       "aria-label": label,
+      "aria-busy": busy ? "true" : undefined,
       disabled: busy || dataStale,
       onclick,
     },
@@ -1290,8 +1297,18 @@ const backupButton = (where) =>
     text: "Back up now",
     label: "Back up now",
     icon: "backup",
+    iconOnly: true,
     onclick: (e) => backUp(/** @type {HTMLElement} */ (e.currentTarget)),
   });
+
+/**
+ * A link that reads as an icon button: its word on hover and focus (data-tip) and as its name.
+ * @param {{ href: string, icon: keyof typeof ICONS, text: string, key: string, external?: boolean }} l
+ */
+function iconLink({ href, icon: name, text, key, external }) {
+  const out = external ? { target: "_blank", rel: "noopener noreferrer" } : {};
+  return el("a", { class: "button-link icon-only", href, "data-key": key, "aria-label": text, "data-tip": text, ...out }, iconAndLabel(name, text));
+}
 
 /**
  * Fills a table: a header row, then rows, or just one short "empty" line. A row is an array of
@@ -1415,7 +1432,18 @@ function markNav(target) {
     if (a.getAttribute("href") === `#${part.id}`) a.setAttribute("aria-current", "location");
     else a.removeAttribute("aria-current");
   }
+  // The rail marks its fact for the section in view too (Workers for People, Backups, …).
+  const sub = target.closest(RAIL_SECTIONS.map((id) => `#${id}`).join(", "));
+  for (const a of document.querySelectorAll(".facts a[data-nav]")) {
+    if (sub && a.getAttribute("href") === `#${sub.id}`) a.setAttribute("aria-current", "location");
+    else a.removeAttribute("aria-current");
+  }
 }
+
+/** The sections a rail fact stands for (its link has data-nav), in page order. */
+const RAIL_SECTIONS = ["people", "backup", "quota", "settings", "log-section"];
+/** Which fact is a section's own, when several link there (Slack and Database link to the log too). */
+const RAIL_NAV = { "#people": "Workers", "#backup": "Backups", "#quota": "Slack quota", "#settings": "Settings", "#log-section": "Relay log" };
 
 /**
  * Keeps the nav's aria-current on the part of the page in view while you scroll: the last part
@@ -1424,7 +1452,7 @@ function markNav(target) {
  * the mark stays on that part, whatever the jump leaves in view, until you scroll yourself.
  */
 function markNavOnScroll() {
-  const parts = ["now", "people", "history", "relay"].map((id) => $(id));
+  const parts = ["now", "people", "history", "relay", "backup", "quota", "settings", "log-section"].map((id) => $(id));
   let followLink = Boolean(location.hash);
   let queued = false;
   const update = () => {
@@ -1432,7 +1460,9 @@ function markNavOnScroll() {
     if (followLink) return;
     const page = document.documentElement;
     const atBottom = window.innerHeight + window.scrollY >= page.scrollHeight - 2;
-    const passed = parts.filter((p) => p.getBoundingClientRect().top <= 100);
+    // Under the sticky bar (its height is --bar-h, see trackBarHeight), with a little room.
+    const bar = Number.parseInt(getComputedStyle(page).getPropertyValue("--bar-h"), 10) || 100;
+    const passed = parts.filter((p) => p.getBoundingClientRect().top <= bar + 24);
     markNav(atBottom ? parts[parts.length - 1] : (passed[passed.length - 1] ?? parts[0]));
   };
   const follow = () => {
@@ -1528,18 +1558,19 @@ const sectionOf = (control) => control.closest("section[id]")?.id ?? "people";
  * A button that only opens or shuts something on the page (a lane, a request's route, a queue
  * item's evidence). Its data-key starts "toggle-" (see focusAfterAction) and it carries
  * data-show, so it stays usable while the data is stale (see syncDisabled).
- * @param {{ key: string, text: string, open: boolean, label?: string, cls?: string, icon?: keyof typeof ICONS, onclick: () => void }} t
+ * @param {{ key: string, text: string, open: boolean, label?: string, cls?: string, icon?: keyof typeof ICONS, iconOnly?: boolean, onclick: () => void }} t
  */
-function toggleButton({ key, text, open, label, cls, icon: name, onclick }) {
+function toggleButton({ key, text, open, label, cls, icon: name, iconOnly, onclick }) {
   return el(
     "button",
     {
       type: "button",
-      class: cls ?? "show",
+      class: `${cls ?? "show"}${iconOnly ? " icon-only" : ""}`,
       "data-key": `toggle-${key}`,
       "data-show": "",
+      "data-tip": iconOnly ? text : undefined,
       "aria-expanded": String(open),
-      "aria-label": label,
+      "aria-label": label ?? (iconOnly ? text : undefined),
       onclick,
     },
     iconAndLabel(name, text),
@@ -1742,6 +1773,7 @@ function itemActions(s, item, isOpen, evidenceId) {
       text,
       open: isOpen,
       icon: ev === "log" ? "log" : "settings",
+      iconOnly: true,
       onclick: () => flip(openEvidence, item.key),
     });
     if (isOpen) button.setAttribute("aria-controls", evidenceId);
@@ -1749,15 +1781,7 @@ function itemActions(s, item, isOpen, evidenceId) {
   }
   const show = item.show;
   if (show)
-    out.push(
-      show.external
-        ? el(
-            "a",
-            { class: "button-link", href: show.href, target: "_blank", rel: "noopener noreferrer", "data-key": `show:${item.key}` },
-            iconAndLabel("external", show.text),
-          )
-        : el("a", { class: "button-link", href: show.href, "data-key": `show:${item.key}` }, iconAndLabel("arrow", show.text)),
-    );
+    out.push(iconLink({ href: show.href, icon: show.external ? "external" : "arrow", text: show.text, key: `show:${item.key}`, external: show.external }));
   if (item.docs) out.push(el("a", { class: "aside-link", href: s.restoreDocsUrl, target: "_blank", rel: "noopener noreferrer", text: "How to restore one" }));
   return out;
 }
@@ -1867,7 +1891,7 @@ function drawRelayFacts(s, notes) {
         el(
           "li",
           {},
-          el("a", { href: f.href, text: f.label }),
+          el("a", { href: f.href, text: f.label, "data-nav": RAIL_NAV[/** @type {keyof typeof RAIL_NAV} */ (f.href)] === f.label ? "" : undefined }),
           el(
             "div",
             {},
@@ -1904,7 +1928,6 @@ function drawPeople(s, notes) {
     limits: [s.limits.queueTtlMs, s.limits.ownerWindowMs],
     notes: mine,
     open: [...openLanes],
-    trails: [...openTrails],
   };
   section("people", data, () => {
     const w = workerCounts(s.people);
@@ -1954,7 +1977,7 @@ function lane(s, owner, notes) {
       el(
         "h3",
         { id: rowId("name", owner) },
-        toggleButton({ key: `lane:${owner}`, text: name, open: isOpen, cls: "namelink", onclick: () => flip(openLanes, owner) }),
+        el("span", { class: "lane-name", text: name }),
         name !== owner ? el("code", { class: "id", text: owner }) : null,
         isAdmin ? el("span", { class: "tag", text: "Relay admin" }) : null,
         count ? el("span", { class: "count" }, String(count), el("span", { class: "vh", text: count === 1 ? " thing marked" : " things marked" })) : null,
@@ -1980,7 +2003,29 @@ function lane(s, owner, notes) {
       shutButtons.length ? el("div", { class: "row" }, shutButtons) : null,
     ),
     isOpen && p ? laneDetail(s, p, isAdmin) : null,
+    el("div", { class: "lane-foot" }, laneToggle(s, owner, reqs.length, isOpen)),
   );
+}
+
+/**
+ * The lane's own open/shut button, at its foot: what opening adds (the requests a shut lane leaves
+ * out, and the person's details and buttons), or "Show less".
+ * @param {AdminState} s
+ * @param {string} owner
+ * @param {number} shown requests the lane shows now
+ * @param {boolean} isOpen
+ */
+function laneToggle(s, owner, shown, isOpen) {
+  const more = isOpen ? 0 : laneRequests(s, owner, true).length - shown;
+  const text = isOpen ? "Show less" : more > 0 ? `Show ${more} more and details` : "Show details";
+  return toggleButton({
+    key: `lane:${owner}`,
+    text,
+    open: isOpen,
+    cls: "show lane-more",
+    label: `${text}: ${nameOf(owner)}`,
+    onclick: () => flip(openLanes, owner),
+  });
 }
 
 /**
@@ -2057,6 +2102,62 @@ const revokeButton = (p) =>
  * @param {ReturnType<typeof laneRequests>[number]} r
  */
 function requestRow(s, r) {
+  const row = requestFacts(s, r);
+  const key = `route:${row.rowKey}`;
+  return el(
+    "li",
+    { class: `req ${row.level}`.trim(), id: row.rowKey },
+    el(
+      "div",
+      { class: "req-row" },
+      row.state,
+      el("span", { class: "where" }, row.where),
+      el("button", {
+        type: "button",
+        class: "idlink",
+        "data-key": key,
+        "data-show": "",
+        "aria-haspopup": "dialog",
+        "aria-label": `Details of ${row.id}`,
+        text: row.id,
+        onclick: () => openPanel({ key, title: `Request ${row.id}`, body: (st) => routeBody(st, reqOwner(r), row.rowKey) }),
+      }),
+      el("span", { class: "when" }, row.when),
+      row.action,
+    ),
+  );
+}
+
+/** Whose request a lane row is: a held one's owner, a stopped one's sender, a run's owner. */
+const reqOwner = (/** @type {ReturnType<typeof laneRequests>[number]} */ r) =>
+  r.kind === "held" ? r.held.owner : r.kind === "stopped" ? (r.event.user ?? "") : r.run.owner;
+
+/**
+ * The panel for a lane request (its ID opens it): where it is, its route and its steps, drawn
+ * again from each state, so it keeps up while open; "no longer reported" once it's gone.
+ * @param {AdminState} s
+ * @param {string} owner
+ * @param {string} rowKey
+ */
+function routeBody(s, owner, rowKey) {
+  const r = laneRequests(s, owner, true).find((x) => requestFacts(s, x).rowKey === rowKey);
+  if (!r) return [el("p", { class: "muted", text: "This request is no longer reported." })];
+  const row = requestFacts(s, r);
+  return [
+    el("p", { class: "route-facts" }, row.state, " ", el("span", {}, row.where), " ", el("span", { class: "muted" }, row.when)),
+    track(requestRoute(s, r), `Route of ${row.id}`),
+    el("div", { class: "hint" }, row.hint),
+    row.action ? el("div", { class: "row" }, row.action) : null,
+  ];
+}
+
+/**
+ * What a lane row says about a request: its state, where, when, its action and the explanation its
+ * panel shows.
+ * @param {AdminState} s
+ * @param {ReturnType<typeof laneRequests>[number]} r
+ */
+function requestFacts(s, r) {
   /** @type {{ id: string, rowKey: string, state: HTMLElement, where: HTMLElement | string, when: Array<HTMLElement | string>, level: string, action: HTMLElement | null, hint: Array<HTMLElement | string> }} */
   let row;
   if (r.kind === "held") {
@@ -2126,22 +2227,7 @@ function requestRow(s, r) {
       ],
     };
   }
-  const key = `route:${row.rowKey}`;
-  const isOpen = openTrails.has(key);
-  return el(
-    "li",
-    { class: `req ${row.level}`.trim(), id: row.rowKey },
-    el(
-      "div",
-      { class: "req-row" },
-      row.state,
-      el("span", { class: "where" }, row.where),
-      toggleButton({ key, text: row.id, open: isOpen, cls: "idlink", label: `Route of ${row.id}`, onclick: () => flip(openTrails, key) }),
-      el("span", { class: "when" }, row.when),
-      row.action,
-    ),
-    isOpen ? el("div", { class: "trail" }, track(requestRoute(s, r), `Route of ${row.id}`), el("div", { class: "hint" }, row.hint)) : null,
-  );
+  return row;
 }
 
 /**
@@ -2240,28 +2326,6 @@ function stepList(steps) {
   );
 }
 
-/**
- * A folded trail: a <details> whose open state is kept across redraws (openTrails).
- * @param {string} key
- * @param {string} label
- * @param {Array<HTMLElement | string | null>} body
- */
-function trail(key, label, body) {
-  return el(
-    "details",
-    {
-      class: "trail",
-      open: openTrails.has(key),
-      ontoggle: (/** @type {Event} */ e) => {
-        if (/** @type {HTMLDetailsElement} */ (e.currentTarget).open) openTrails.add(key);
-        else openTrails.delete(key);
-      },
-    },
-    el("summary", { "data-key": key, text: label }),
-    ...body,
-  );
-}
-
 /** A setting as a table row: its name, value (with its problem) and where it comes from. */
 const settingRow = (/** @type {AdminState["settings"][number]} */ x) => [
   el("td", { class: "id", text: x.key }),
@@ -2280,19 +2344,43 @@ function auditWho(v) {
 /**
  * A History request row's Request ID: it opens into every step the relay took for that request,
  * and the worker's run when the worker named one.
- * @param {AdminState} s
  * @param {RelayEvent} e
  */
-function requestCell(s, e) {
-  if (!e.requestId) return "–";
-  const { steps, runIds } = requestTrail(s, e.requestId);
-  const runs = runIds.map((id) => {
-    const run = s.runs.find((x) => x.owner === e.user && x.id === id);
-    if (!run) return el("p", { class: "muted", text: `Worker run ${id} (no longer reported)` });
+function requestCell(e) {
+  const id = e.requestId;
+  if (!id) return "–";
+  const key = `trail:${id}:${e.at}:${e.detail ?? ""}`;
+  return el(
+    "td",
+    { class: "id" },
+    el("button", {
+      type: "button",
+      class: "idlink",
+      "data-key": key,
+      "data-show": "",
+      "aria-haspopup": "dialog",
+      "aria-label": `Steps of ${id}`,
+      text: id,
+      onclick: () => openPanel({ key, title: `Request ${id}`, body: (st) => trailBody(st, id, e.user) }),
+    }),
+  );
+}
+
+/**
+ * The panel for a History request: each step the relay took, and the worker's run when it named one.
+ * @param {AdminState} s
+ * @param {string} id
+ * @param {string | null | undefined} user
+ */
+function trailBody(s, id, user) {
+  const { steps, runIds } = requestTrail(s, id);
+  const runs = runIds.map((runId) => {
+    const run = s.runs.find((x) => x.owner === user && x.id === runId);
+    if (!run) return el("p", { class: "muted", text: `Worker run ${runId} (no longer reported)` });
     const [label, kind] = STATUS[run.status] || [run.status, ""];
     return el("p", {}, "Worker run ", el("a", { href: `#${rowId("run", run.owner, run.id)}`, text: run.id }), " ", pill(label, kind));
   });
-  return el("td", { class: "id" }, trail(`trail:${e.requestId}:${e.at}:${e.detail ?? ""}`, e.requestId, [stepList(steps), ...runs]));
+  return [steps.length ? stepList(steps) : el("p", { class: "muted", text: "No steps recorded." }), ...runs];
 }
 
 /** @param {AdminState} s */
@@ -2317,8 +2405,7 @@ function drawHistory(s) {
       .filter(([g]) => historyShown[g])
       .map(([g, label]) => (since[g] ? [label, " since ", time(/** @type {number} */ (since[g]))] : [label, ": none"]));
     $("history-since").replaceChildren(...parts.flatMap((p, i) => (i ? [" · ", ...p] : p)));
-    for (const chip of document.querySelectorAll("#history-chips [data-chip]"))
-      chip.setAttribute("aria-pressed", String(historyShown[chip.getAttribute("data-chip") ?? ""] ?? false));
+    drawFilterButton();
     fill(
       $("history-table"),
       ["When", "What", "Who", "Where", "Detail"],
@@ -2334,7 +2421,7 @@ function drawHistory(s) {
           pill(label, kind),
           e.user ? person(e.user) : "–",
           channel(e.channel),
-          e.kind === "request" ? requestCell(s, e) : el("td", { class: "id", text: note || "–" }),
+          e.kind === "request" ? requestCell(e) : el("td", { class: "id", text: note || "–" }),
         ];
       }),
       entries.length ? "Nothing in the groups shown." : "Nothing recorded yet.",
@@ -2423,12 +2510,16 @@ function drawBackup(s) {
     const step = backupNextStep(backup, s.now, s.canBackUp);
     line.replaceChildren(
       el(
-        "p",
-        {},
-        pill(b.text, b.kind),
-        backup.lastOkAt ? [" newest ", time(backup.lastOkAt)] : null,
-        backup.lastError ? [" · last error ", time(backup.lastErrorAt), `: ${backup.lastError}`] : null,
-        s.canBackUp ? [" ", backupButton("line")] : null,
+        "div",
+        { class: "backup-row" },
+        el(
+          "p",
+          {},
+          pill(b.text, b.kind),
+          backup.lastOkAt ? [" newest ", time(backup.lastOkAt)] : null,
+          backup.lastError ? [" · last error ", time(backup.lastErrorAt), `: ${backup.lastError}`] : null,
+        ),
+        s.canBackUp ? backupButton("line") : null,
       ),
       // replaceChildren, unlike el(), would write a null child as the text "null".
       ...(step ? [el("p", { class: "hint", text: step })] : []),
@@ -2489,6 +2580,7 @@ function draw(s) {
   drawQuota(s);
   drawSettings(s);
   drawLog(s);
+  drawPanel();
   $("updated").textContent = `Updated ${new Date(lastOkAt).toLocaleTimeString()}`;
 }
 
@@ -2640,10 +2732,14 @@ function fieldError(input, message, text) {
 function setBusy(key, busy) {
   if (busy) inFlight.add(key);
   else inFlight.delete(key);
-  const button = /** @type {HTMLButtonElement | null} */ (document.querySelector(`button[data-key="${CSS.escape(key)}"]`));
-  if (!button) return;
-  button.disabled = busy || dataStale;
-  setLabel(button, busy ? "Working…" : (button.dataset.text ?? ""));
+  // Every copy: a request's Drop is on its lane and in its panel.
+  for (const button of /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll(`button[data-key="${CSS.escape(key)}"]`))) {
+    button.disabled = busy || dataStale;
+    setLabel(button, busy ? "Working…" : (button.dataset.text ?? ""));
+    // An icon-only button shows it with a spinner instead (admin.css).
+    if (busy) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+  }
 }
 
 /** A form's controls off (and its button saying "Working…") while its action is in flight. Its button stays off while the data is stale. */
@@ -2654,6 +2750,9 @@ function setFormBusy(form, busy) {
   const button = form.querySelector("button[type=submit]");
   button.disabled = busy || dataStale;
   setLabel(button, busy ? "Working…" : (button.dataset.text ?? ""));
+  // An icon-only button shows it with a spinner instead (admin.css).
+  if (busy) button.setAttribute("aria-busy", "true");
+  else button.removeAttribute("aria-busy");
 }
 
 /**
@@ -2906,6 +3005,7 @@ async function pause(form) {
   f.scope.value = "";
   f.reason.value = "";
   f.minutes.value = "";
+  /** @type {HTMLDialogElement} */ ($("pause-dialog")).close();
   const what = answer.data.replaced ? `Updated the pause ${place}` : `Paused ${place}`;
   notice(length ? `${what} ${length}.` : `${what}.`);
   await refresh();
@@ -3011,6 +3111,286 @@ function makeScrollable() {
   }
 }
 
+// ---- The panel, tooltips, History's filter -------------------------------------------------------
+
+/** History's groups, as the filter lists them. */
+const HISTORY_GROUPS = /** @type {const} */ ([
+  ["requests", "Requests"],
+  ["admin", "Admin changes"],
+  ["security", "Security and limits"],
+]);
+
+/**
+ * The filter button's state: a count of the groups shown when not all are (so a filter left on is
+ * never hidden), and a name that says what's shown.
+ */
+function drawFilterButton() {
+  const on = HISTORY_GROUPS.filter(([g]) => historyShown[g]);
+  const all = on.length === HISTORY_GROUPS.length;
+  const button = $("history-filter");
+  const count = $("history-filter-count");
+  count.hidden = all;
+  count.textContent = all ? "" : String(on.length);
+  button.classList.toggle("active", !all);
+  const says = all ? "Filter History: showing everything" : `Filter History: showing ${on.map(([, l]) => l).join(", ") || "nothing"}`;
+  button.setAttribute("aria-label", says);
+  button.dataset.tip = all ? "Filter" : `Showing ${on.map(([, l]) => l.toLowerCase()).join(", ") || "nothing"}`;
+}
+
+/** The filter's body: one checkbox per group. */
+function filterBody() {
+  return [
+    el(
+      "fieldset",
+      { class: "checks" },
+      el("legend", { class: "vh", text: "Show in History" }),
+      HISTORY_GROUPS.map(([g, label]) =>
+        el(
+          "label",
+          { class: "check" },
+          el("input", {
+            type: "checkbox",
+            "data-key": `filter:${g}`,
+            checked: historyShown[g],
+            onchange: (/** @type {Event} */ e) => {
+              historyShown[g] = /** @type {HTMLInputElement} */ (e.currentTarget).checked;
+              if (last) drawHistory(last);
+            },
+          }),
+          label,
+        ),
+      ),
+    ),
+  ];
+}
+
+/**
+ * What the panel shows: the data-key of the control that opened it (focus goes back there), its
+ * title and its body, drawn from the state each time it changes, so the panel keeps up while
+ * open. `anchor`: a menu under that control (a computer), not a modal; on a phone it's always a
+ * sheet from the bottom.
+ * @type {{ key: string, title: string, body: (s: AdminState) => Array<Node | string | null>, anchor?: boolean } | null}
+ */
+let panel = null;
+/** The panel's content as last drawn (see drawPanel). */
+let panelDrawn = "";
+
+const onPhone = () => Boolean(window.matchMedia?.("(max-width: 640px)").matches);
+
+/**
+ * Opens the panel (admin.html #panel) with `spec`, beside `opener` when it's a menu.
+ * @param {NonNullable<typeof panel>} spec
+ * @param {HTMLElement} [opener]
+ */
+function openPanel(spec, opener) {
+  const d = /** @type {HTMLDialogElement} */ ($("panel"));
+  if (d.open) d.close();
+  panel = spec;
+  panelDrawn = "";
+  drawPanel();
+  const menu = Boolean(spec.anchor && opener) && !onPhone();
+  d.classList.toggle("menu", menu);
+  menuOpener = menu && opener ? opener : null;
+  menuSeen = false;
+  if (menu && opener) {
+    d.show();
+    placeMenu();
+    find(d, "#panel-body input, #panel-body button")?.focus();
+  } else {
+    d.style.removeProperty("top");
+    d.style.removeProperty("left");
+    d.showModal();
+  }
+}
+
+/** The control a menu hangs under, while one is open. @type {HTMLElement | null} */
+let menuOpener = null;
+/** Whether that control has been on the screen since the menu opened (a scroll may be bringing it in). */
+let menuSeen = false;
+
+/**
+ * Puts the menu under its control's right edge. False once the control has been on the screen and
+ * left it (scrolled away); while a scroll is still bringing it in, the menu waits for it.
+ */
+function placeMenu() {
+  const d = /** @type {HTMLDialogElement} */ ($("panel"));
+  if (!menuOpener) return false;
+  const r = menuOpener.getBoundingClientRect();
+  const onScreen = r.bottom > 0 && r.top < window.innerHeight;
+  if (!onScreen) return !menuSeen;
+  menuSeen = true;
+  d.style.setProperty("top", `${Math.round(r.bottom + 6)}px`);
+  d.style.setProperty("left", `${Math.round(Math.max(8, r.right - d.offsetWidth))}px`);
+  return true;
+}
+
+/** Draws the panel's body again when what it shows changed, keeping focus on the same control. */
+function drawPanel() {
+  if (!panel || !last) return;
+  const nodes = panel.body(last);
+  const holder = el("div", {}, nodes);
+  // What it says, times aside: the times in it keep themselves up to date (tick).
+  const copy = /** @type {HTMLElement} */ (holder.cloneNode(true));
+  for (const t of copy.querySelectorAll("time")) t.textContent = "";
+  const says = copy.textContent ?? "";
+  $("panel-title").textContent = panel.title;
+  if (says === panelDrawn) return;
+  panelDrawn = says;
+  const body = $("panel-body");
+  const active = document.activeElement;
+  const key = active instanceof HTMLElement && body.contains(active) ? active.dataset.key : undefined;
+  body.replaceChildren(...holder.childNodes);
+  if (key) find(body, `[data-key="${CSS.escape(key)}"]`)?.focus();
+}
+
+/** Wires up the panel: closes on its close button, a click beside it, Esc, a link inside it. */
+function setupPanel() {
+  const d = /** @type {HTMLDialogElement} */ ($("panel"));
+  d.addEventListener("close", () => {
+    const key = panel?.key;
+    panel = null;
+    panelDrawn = "";
+    menuOpener = null;
+    $("history-filter").setAttribute("aria-expanded", "false");
+    // Closed by a link inside it: focus goes where the link went, not back to the opener.
+    if (linkTarget) {
+      const target = linkTarget;
+      linkTarget = null;
+      if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+      return target.focus({ preventScroll: true });
+    }
+    if (key) find(document, `[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  });
+  /** @type {HTMLElement | null} */
+  let linkTarget = null;
+  // A click on the backdrop lands on the dialog itself (its contents fill it, edge to edge).
+  d.addEventListener("click", (e) => {
+    const t = /** @type {HTMLElement} */ (e.target);
+    const link = t.closest("a[href^='#']");
+    if (link) linkTarget = document.getElementById((link.getAttribute("href") ?? "").slice(1));
+    if (t === d || t.closest("[data-close]") || link) d.close();
+  });
+  // A menu belongs to its button: it follows it while the page scrolls (a smooth scroll may still
+  // be settling as it opens), and closes once the button is off the screen or focus leaves it.
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (d.open && d.classList.contains("menu") && !placeMenu()) d.close();
+    },
+    { passive: true },
+  );
+  d.addEventListener("focusout", (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (d.classList.contains("menu") && !(to && d.contains(to))) d.close();
+  });
+  // A press outside a menu shuts it, except on the control that opened it, whose own click does.
+  document.addEventListener("pointerdown", (e) => {
+    const t = /** @type {Element} */ (e.target);
+    if (!d.open || !d.classList.contains("menu") || d.contains(t)) return;
+    if (panel && t.closest?.(`[data-key="${CSS.escape(panel.key)}"]`)) return;
+    d.close();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && d.open && d.classList.contains("menu")) d.close();
+  });
+}
+
+/**
+ * The page's tooltip: one element at the end of <body> (nothing clips it), beside whatever has
+ * data-tip (or data-tip-from: the id of an element whose text it shows). It shows on hover and on
+ * keyboard focus; Esc or scrolling hides it. A "?" button (button.help) pins its explanation open
+ * on a press, since touch screens have no hover; on a touch screen, any other button with a tip
+ * shows it for a moment when pressed.
+ */
+function setupTips() {
+  const tip = el("div", { id: "tip", role: "tooltip", hidden: true });
+  document.body.append(tip);
+  /** @type {Element | null} */
+  let owner = null;
+  let pinned = false;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  const textOf = (/** @type {HTMLElement} */ t) => t.dataset.tip ?? (t.dataset.tipFrom ? (document.getElementById(t.dataset.tipFrom)?.textContent ?? "") : "");
+  const show = (/** @type {HTMLElement} */ t, pin = false) => {
+    const text = textOf(t);
+    if (!text) return;
+    owner = t;
+    pinned = pin;
+    // An open modal sits in the top layer, above anything in <body>: the tip goes inside it.
+    const layer = t.closest("dialog[open]") ?? document.body;
+    if (tip.parentElement !== layer) layer.append(tip);
+    tip.textContent = text;
+    tip.classList.toggle("long", text.length > 60);
+    tip.hidden = false;
+    const r = t.getBoundingClientRect();
+    const w = tip.offsetWidth;
+    const h = tip.offsetHeight;
+    const above = r.top - h - 8 >= 8;
+    tip.style.setProperty("left", `${Math.round(Math.min(Math.max(8, r.left + r.width / 2 - w / 2), window.innerWidth - w - 8))}px`);
+    tip.style.setProperty("top", `${Math.round(above ? r.top - h - 8 : r.bottom + 8)}px`);
+  };
+  const hide = () => {
+    tip.hidden = true;
+    owner = null;
+    pinned = false;
+  };
+  const target = (/** @type {Event} */ e) =>
+    e.target instanceof Element ? /** @type {HTMLElement | null} */ (e.target.closest("[data-tip], [data-tip-from]")) : null;
+  document.addEventListener("pointerover", (e) => {
+    const t = target(e);
+    if (e.pointerType !== "touch" && !pinned && t && t !== owner) show(t);
+  });
+  document.addEventListener("pointerout", (e) => {
+    const t = target(e);
+    if (!pinned && t && t === owner && !t.contains(/** @type {Node | null} */ (e.relatedTarget))) hide();
+  });
+  document.addEventListener("focusin", (e) => {
+    const t = target(e);
+    if (t?.matches(":focus-visible")) show(t);
+  });
+  document.addEventListener("focusout", (e) => {
+    if (target(e) === owner) hide();
+  });
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key !== "Escape" || tip.hidden) return;
+      // The first Esc hides the tooltip; a dialog under it stays open for the next.
+      e.preventDefault();
+      e.stopPropagation();
+      hide();
+    },
+    true,
+  );
+  window.addEventListener("scroll", () => tip.hidden || hide(), { passive: true });
+  document.addEventListener("click", (e) => {
+    const help = e.target instanceof Element ? /** @type {HTMLElement | null} */ (e.target.closest("button.help")) : null;
+    if (help) {
+      if (pinned && owner === help) hide();
+      else show(help, true);
+    } else if (pinned) hide();
+  });
+  document.addEventListener("pointerdown", (e) => {
+    const t = target(e);
+    if (e.pointerType !== "touch" || !t || t.matches("button.help")) return;
+    show(t);
+    clearTimeout(timer);
+    timer = setTimeout(() => owner === t && !pinned && hide(), 1500);
+  });
+}
+
+/**
+ * The height of what stays at the top (the bar and its banners), as --bar-h, so a link to a
+ * section scrolls its heading to just under it (scroll-margin-top in admin.css), whatever the
+ * bar's height on this screen.
+ */
+function trackBarHeight() {
+  const bar = /** @type {HTMLElement} */ (document.querySelector(".sticky"));
+  const set = () => document.documentElement.style.setProperty("--bar-h", `${Math.ceil(bar.getBoundingClientRect().height)}px`);
+  set();
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(set).observe(bar);
+}
+
 /** The theme this browser chose, or "system" (also when storage can't be read). */
 function savedTheme() {
   try {
@@ -3033,10 +3413,13 @@ function showTheme(theme) {
   const says = `Theme: ${THEME_NAMES[theme]}. Switch to ${THEME_NAMES[nextTheme(theme)]}`;
   button.replaceChildren(...iconAndLabel(theme, THEME_NAMES[theme]));
   button.setAttribute("aria-label", says);
-  button.title = says;
+  button.dataset.tip = says;
 }
 
 function start() {
+  setupTips();
+  setupPanel();
+  trackBarHeight();
   showTheme(savedTheme());
   // A theme picked in another tab of this page shows here too.
   window.addEventListener("storage", (e) => {
@@ -3082,18 +3465,22 @@ function start() {
     });
   $("logout").addEventListener("click", logout);
   $("logout-others").addEventListener("click", logoutOthers);
+  // Pause… opens the pause form in its dialog; it closes after a pause, or with Esc or Close.
+  const pauseDialog = /** @type {HTMLDialogElement} */ ($("pause-dialog"));
   $("pause-toggle").addEventListener("click", () => {
-    const form = $("pause-form");
-    form.hidden = !form.hidden;
-    $("pause-toggle").setAttribute("aria-expanded", String(!form.hidden));
-    if (!form.hidden) $("pause-scope").focus();
+    pauseDialog.showModal();
+    $("pause-scope").focus();
   });
-  $("history-chips").addEventListener("click", (e) => {
-    const chip = /** @type {HTMLElement} */ (e.target).closest("[data-chip]");
-    const group = chip?.getAttribute("data-chip");
-    if (!group || !(group in historyShown)) return;
-    historyShown[group] = !historyShown[group];
-    if (last) drawHistory(last);
+  pauseDialog.addEventListener("click", (e) => {
+    const t = /** @type {HTMLElement} */ (e.target);
+    if (t === pauseDialog || t.closest("[data-close]")) pauseDialog.close();
+  });
+  pauseDialog.addEventListener("close", () => $("pause-toggle").focus());
+  $("history-filter").addEventListener("click", (e) => {
+    const d = /** @type {HTMLDialogElement} */ ($("panel"));
+    if (d.open && panel?.key === "history-filter") return d.close();
+    openPanel({ key: "history-filter", title: "Show in History", anchor: true, body: filterBody }, /** @type {HTMLElement} */ (e.currentTarget));
+    $("history-filter").setAttribute("aria-expanded", "true");
   });
   // A link into a folded section (a "Show" link, a nav link) opens the fold first.
   document.addEventListener("click", (e) => {

@@ -107,7 +107,7 @@ describe("the admin page in a browser", () => {
   it("starts on its own and draws every section from the state", async () => {
     await open(states.healthy);
     expect(requests[0]).toMatchObject({ path: "/api/state", method: "GET" });
-    expect(lanes().map((l) => l.querySelector("h3 .namelink")!.textContent)).toEqual(["Robin", "Priya", "Sam", "Alex"]);
+    expect(lanes().map((l) => l.querySelector("h3 .lane-name")!.textContent)).toEqual(["Robin", "Priya", "Sam", "Alex"]);
     expect($("lanes").querySelector(`#person-U0ADMIN01 .tag`)!.textContent).toBe("Relay admin");
     // A shut lane shows what's live: Priya's running request, not the ones done.
     expect(laneIds(PERSON)).toEqual(["r-run-1"]);
@@ -624,7 +624,7 @@ describe("the admin page in a browser", () => {
 
   it("In effect: pauses (Slack only), when each ends, and a channel's row says the pause everywhere covers it too", async () => {
     await open(states.degraded);
-    expect($("pause-hint").textContent).toContain("Pausing stops new Slack requests only");
+    expect($("pause-hint").textContent).toContain("New Slack requests in the channel (or everywhere) aren't passed on");
     const rowsText = [...$("in-effect-list").querySelectorAll("li")].map((r) => r.textContent!);
     expect(rowsText[0]).toMatch(/^Paused everywhere/);
     expect(rowsText.find((t) => t.includes(DESIGN))).toContain("The pause everywhere covers it too");
@@ -633,15 +633,19 @@ describe("the admin page in a browser", () => {
     const row = $("in-effect-list").querySelector("li")!.textContent!;
     expect(row).toContain("ends in 42 min");
     expect(row).not.toContain("covers it too");
-    // The pause form opens from its button, and focus goes to its first field.
-    expect($("pause-form").hidden).toBe(true);
+    // The pause form opens in its dialog from its button, focus on its first field; Close shuts it
+    // and focus goes back to the button.
+    const dialog = $("pause-dialog") as HTMLDialogElement;
+    expect(dialog.open).toBe(false);
     $("pause-toggle").click();
-    expect($("pause-form").hidden).toBe(false);
-    expect($("pause-toggle").getAttribute("aria-expanded")).toBe("true");
+    expect(dialog.open).toBe(true);
     expect(document.activeElement).toBe($("pause-scope"));
+    dialog.querySelector<HTMLButtonElement>("[data-close]")!.click();
+    expect(dialog.open).toBe(false);
+    expect(document.activeElement).toBe($("pause-toggle"));
   });
 
-  it("History: one list with chips per kind, how far back each goes, and the relay's own events in words", async () => {
+  it("History: one list with a filter per kind, how far back each goes, and the relay's own events in words", async () => {
     await open(states.degraded);
     const text = () => rows("history-table").map((r) => r.textContent!);
     expect(text().some((t) => t.includes("Relay started") && t.includes("v0.47.0"))).toBe(true);
@@ -651,46 +655,61 @@ describe("the admin page in a browser", () => {
     expect($("history-since").textContent).toMatch(/^Requests since .+ · admin changes since .+ · security and limits since .+$/);
     // The quota no longer keeps its own list of 429s.
     expect(document.getElementById("quota-limits")).toBeNull();
-    const chip = document.querySelector<HTMLButtonElement>('[data-chip="admin"]')!;
-    chip.click();
-    expect(chip.getAttribute("aria-pressed")).toBe("false");
+    // The filter opens a menu of the groups; unticking one hides it, and the button says so.
+    const filter = $("history-filter");
+    expect($("history-filter-count").hidden).toBe(true);
+    filter.click();
+    const panel = $("panel") as HTMLDialogElement;
+    expect(panel.open).toBe(true);
+    expect($("panel-title").textContent).toBe("Show in History");
+    const admin = panel.querySelector<HTMLInputElement>('[data-key="filter:admin"]')!;
+    expect(admin.checked).toBe(true);
+    admin.click();
     expect(text().some((t) => t.includes("Invites cancelled"))).toBe(false);
     expect($("history-since").textContent).not.toContain("admin changes");
-    // The chips aren't row buttons: going stale doesn't turn them off.
-    expect(chip.hasAttribute("data-key")).toBe(false);
+    expect($("history-filter-count").textContent).toBe("2");
+    expect(filter.classList.contains("active")).toBe(true);
+    expect(filter.getAttribute("aria-label")).toBe("Filter History: showing Requests, Security and limits");
+    // It isn't a row button: going stale doesn't turn it off.
+    expect(filter.hasAttribute("data-show") || !filter.hasAttribute("disabled")).toBe(true);
+    panel.close();
+    expect(document.activeElement).toBe(filter);
   });
 
-  it("a request opens into its trail, and the run the worker named links to its row; it stays open across redraws", async () => {
+  it("a request's ID opens its steps in the panel, the run the worker named links to its row, and it keeps up while open", async () => {
     await open(states.degraded);
-    const summary = () => [...$("history-table").querySelectorAll<HTMLElement>("summary")].find((x) => x.textContent === "q-acc")!;
-    const details = () => summary().parentElement as HTMLDetailsElement;
-    expect(details().textContent).toContain("Delivered");
-    expect(details().textContent).toContain("Accepted by the worker");
-    const run = details().querySelector("a")!;
+    const panel = $("panel") as HTMLDialogElement;
+    const body = () => $("panel-body");
+    const idButton = (id: string) => [...$("history-table").querySelectorAll<HTMLButtonElement>("button.idlink")].find((x) => x.textContent === id)!;
+    idButton("q-acc").click();
+    expect(panel.open).toBe(true);
+    expect($("panel-title").textContent).toBe("Request q-acc");
+    expect(body().textContent).toContain("Delivered");
+    expect(body().textContent).toContain("Accepted by the worker");
+    const run = body().querySelector("a")!;
     expect(run.getAttribute("href")).toBe(`#run-${PERSON}-r-input-1`);
     expect(document.getElementById(`run-${PERSON}-r-input-1`)).not.toBeNull();
-    // The run's own row on its lane opens into its route: message, relay, worker, run, and the same steps.
-    button(`toggle-route:run-${PERSON}-r-input-1`).click();
-    const route = $(`run-${PERSON}-r-input-1`).querySelector(".trail")!;
-    expect([...route.querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Message", "Relay", "Worker", "Run"]);
-    expect(route.textContent).toContain("Accepted by the worker");
+    // A link out of the panel shuts it.
+    run.click();
+    expect(panel.open).toBe(false);
+    // The run's own row on its lane opens its route: message, relay, worker, run, and the same steps.
+    button(`route:run-${PERSON}-r-input-1`).click();
+    expect([...body().querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Message", "Relay", "Worker", "Run"]);
+    expect(body().textContent).toContain("Accepted by the worker");
     // A run its worker named no delivery for draws only the worker's part, and says why.
-    button(`toggle-route:run-${PERSON}-r-long-1`).click();
-    const long = $(`run-${PERSON}-r-long-1`).querySelector(".trail")!;
-    expect([...long.querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Worker", "Run"]);
-    expect(long.textContent).toContain("The worker named no delivery for this run");
-    // A request no worker named a run for opens into its steps only.
-    const expired = [...$("history-table").querySelectorAll<HTMLElement>("summary")].find((x) => x.textContent === "q-0")!.parentElement!;
-    expect(expired.textContent).toContain("Dropped: no worker in time");
-    expect(expired.textContent).not.toContain("Worker run");
-    details().open = true;
-    details().dispatchEvent(new Event("toggle"));
-    serving.state = { ...states.degraded, audit: [...states.degraded.audit, { at: 1, action: "allow", target: OTHER, actor: "admin page", detail: null }] };
+    button(`route:run-${PERSON}-r-long-1`).click();
+    expect([...body().querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Worker", "Run"]);
+    expect(body().textContent).toContain("The worker named no delivery for this run");
+    // A request no worker named a run for opens its steps only.
+    idButton("q-0").click();
+    expect(body().textContent).toContain("Dropped: no worker in time");
+    expect(body().textContent).not.toContain("Worker run");
+    // Open across a redraw, it stays open and is drawn again from the new state.
+    button(`route:run-${PERSON}-r-input-1`).click();
+    serving.state = { ...states.degraded, runs: states.degraded.runs.filter((r) => r.id !== "r-input-1") };
     await nextPoll();
-    await vi.waitFor(() => expect(rows("history-table").some((r) => r.textContent!.includes("Allowed"))).toBe(true));
-    expect(details().open).toBe(true);
-    // The route stays open too.
-    expect($(`run-${PERSON}-r-input-1`).querySelector(".trail")).not.toBeNull();
+    await vi.waitFor(() => expect(body().textContent).toContain("This request is no longer reported."));
+    expect(panel.open).toBe(true);
   });
 
   it("names a DM channel by whose DM it is", async () => {
@@ -784,7 +803,7 @@ describe("the admin page in a browser", () => {
     expect(theme.querySelector(".label")!.textContent).toBe("Light");
     theme.click();
     expect(html.dataset.theme).toBe("dark");
-    expect(theme.title).toBe("Theme: Dark. Switch to System");
+    expect(theme.dataset.tip).toBe("Theme: Dark. Switch to System");
     theme.click();
     expect(html.dataset.theme).toBeUndefined();
     expect(localStorage.getItem("relay-admin-theme")).toBeNull();
@@ -811,8 +830,84 @@ describe("the admin page in a browser", () => {
     // The rest are still there for screen readers, and as a tooltip.
     expect([...robin.querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Allowed", "Invited", "Paired", "Online"]);
     expect(robin.querySelector(".stop")!.getAttribute("title")).toBe("Allowed");
-    robin.querySelector<HTMLButtonElement>("h3 .namelink")!.click();
+    robin.querySelector<HTMLButtonElement>(".lane-more")!.click();
     expect(shown(lanes()[0]!)).toEqual(["Allowed", "Invited", "Paired", "Online"]);
+  });
+
+  it("a lane opens from its foot, which says what opening adds", async () => {
+    await open(states.degraded);
+    const foot = (id: string) => $(`person-${id}`).querySelector<HTMLButtonElement>(".lane-more")!;
+    // Sam's shut lane shows some requests and leaves the finished ones out.
+    expect(foot(PERSON).textContent).toMatch(/^Show (\d+ more and details|details)$/);
+    expect(foot(PERSON).getAttribute("aria-expanded")).toBe("false");
+    foot(PERSON).click();
+    expect(foot(PERSON).textContent).toBe("Show less");
+    expect($(`person-${PERSON}`).querySelector(".lane-detail")).not.toBeNull();
+    // The name is just a name now.
+    expect($(`person-${PERSON}`).querySelector("h3 button")).toBeNull();
+  });
+
+  it("an icon-only button's word is its name and its tooltip; a ? pins its explanation open", async () => {
+    await open(states.degraded);
+    const backup = button("backup:line");
+    expect(backup.classList.contains("icon-only")).toBe(true);
+    expect(backup.getAttribute("aria-label")).toBe("Back up now");
+    expect(backup.dataset.tip).toBe("Back up now");
+    const tip = document.getElementById("tip")!;
+    backup.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+    expect(tip.hidden).toBe(false);
+    expect(tip.textContent).toBe("Back up now");
+    backup.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }));
+    expect(tip.hidden).toBe(true);
+    // People's ? shows the explanation the Slack member ID field is described by.
+    const help = document.querySelector<HTMLButtonElement>("#people .title button.help")!;
+    help.click();
+    expect(tip.hidden).toBe(false);
+    expect(tip.textContent).toBe($("allow-hint").textContent);
+    expect($("allow-user").getAttribute("aria-describedby")).toContain("allow-hint");
+    help.click();
+    expect(tip.hidden).toBe(true);
+  });
+
+  it("an icon-only button shows it's working with aria-busy, and its word comes back after", async () => {
+    let finish: (r: Response) => void = () => {};
+    serving.action = (() => new Promise<Response>((resolve) => (finish = resolve))) as unknown as typeof serving.action;
+    await open(states.degraded);
+    button("backup:line").click();
+    await vi.waitFor(() => expect(button("backup:line").getAttribute("aria-busy")).toBe("true"));
+    finish(json({ ok: true, file: "x.db" }));
+    await vi.waitFor(() => expect(button("backup:line").hasAttribute("aria-busy")).toBe(false));
+    expect(button("backup:line").querySelector(".label")!.textContent).toBe("Back up now");
+  });
+
+  it("each ? has a name and is described by its explanation, beside its heading rather than in it", async () => {
+    await open(states.healthy);
+    for (const id of ["in-effect", "people", "history"]) {
+      const help = document.querySelector<HTMLButtonElement>(`#${id} .title button.help`)!;
+      expect(help.getAttribute("aria-label"), id).toBeTruthy();
+      const described = document.getElementById(help.getAttribute("aria-describedby")!)!;
+      expect(described.textContent!.length, id).toBeGreaterThan(40);
+      expect($(`${id}-title`).querySelector("button"), id).toBeNull();
+    }
+  });
+
+  it("the filter says when its menu is open, and Drop is busy everywhere it's drawn", async () => {
+    await open(states.degraded);
+    const filter = $("history-filter");
+    expect(filter.getAttribute("aria-expanded")).toBe("false");
+    filter.click();
+    expect(filter.getAttribute("aria-expanded")).toBe("true");
+    filter.click();
+    expect(($("panel") as HTMLDialogElement).open).toBe(false);
+    expect(filter.getAttribute("aria-expanded")).toBe("false");
+    let finish: (r: Response) => void = () => {};
+    serving.action = (() => new Promise<Response>((resolve) => (finish = resolve))) as unknown as typeof serving.action;
+    button(`route:held-${OTHER}-q-1`).click();
+    $("panel-body").querySelector<HTMLButtonElement>("button[data-key^='drop:']")!.click();
+    await vi.waitFor(() => {
+      for (const b of document.querySelectorAll<HTMLButtonElement>(`button[data-key="drop:${OTHER}:q-1"]`)) expect(b.disabled).toBe(true);
+    });
+    finish(json({ ok: true, told: true }));
   });
 
   it("shows the avatar beside the page's name, as decoration", async () => {

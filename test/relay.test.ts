@@ -571,7 +571,8 @@ describe("relay", () => {
       const js = await (await get("/admin.js")).text();
       expect(js).toContain("drawQuota");
       expect(js).toContain("Budget left");
-      expect(js).not.toMatch(/innerHTML|style\s*=|\.style\./);
+      // No HTML and no style attributes; positions go through style.setProperty (see admin-page.test.ts).
+      expect(js).not.toMatch(/innerHTML|style\s*=|\.style\.(?!setProperty|removeProperty)/);
       expect(await (await get("/")).text()).toContain('id="quota"');
     });
 
