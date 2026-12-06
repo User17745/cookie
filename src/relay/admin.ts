@@ -775,7 +775,11 @@ const ACTIONS: { [K in keyof AdminAnswers]: (a: ActionInput) => Promise<ActionRe
     if (key === "*") return [200, { ok: true }];
     return [200, { ok: true, stillPausedEverywhere: o.db.pauses().some((p) => p.scope === "*") }];
   },
-  /** Drops a request waiting for its worker. `told`: the notice to the sender was posted. */
+  /**
+   * Drops a request waiting for its worker, or sent to its connected worker and not acknowledged
+   * yet (that sender is told it may not have been delivered). `told`: the notice to the sender was
+   * posted. 404 when it's neither any more (taken, or acknowledged meanwhile).
+   */
   drop: async ({ o, body }) => {
     const owner = field(body, "owner");
     const id = field(body, "id");
@@ -840,6 +844,8 @@ export interface AdminPerson extends Omit<RosterRow, "online"> {
   held: number;
   /** When the oldest message sent to their connected worker and not acknowledged yet was sent; null with none. */
   oldestUnackedAt: number | null;
+  /** Each message sent to their connected worker and not acknowledged yet, oldest first: its request ID and when it was sent. No text. */
+  unackedRequests: Array<{ id: string; sentAt: number }>;
   /** Their worker's disconnections since the relay started: how many in the last day, and the latest few. */
   drops: DropHistory;
   /**
@@ -1018,6 +1024,7 @@ export async function state(o: AdminOptions, extra: { sessions?: number } = {}):
       connected,
       unacked: conns.get(r.user)?.unacked ?? 0,
       oldestUnackedAt: conns.get(r.user)?.oldestUnackedAt ?? null,
+      unackedRequests: conns.get(r.user)?.unackedRequests ?? [],
       live: connected ? active : 0,
       staleRuns: connected ? 0 : active,
       held: view.held.filter((h) => h.owner === r.user).length,

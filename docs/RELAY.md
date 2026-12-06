@@ -824,7 +824,8 @@ every 10 s); the page reads the latest 200.
 
 - **Request outcomes**, one per step: `delivered`, `queued` (the worker is offline), `not_set_up`,
   `paused`, `expired` (waited 2 minutes), `dropped_unacked` (sent 5 times without an
-  acknowledgement), `dropped_by_admin`, `dropped_revoked`. Each is logged too: `request
+  acknowledgement), `dropped_by_admin`, `dropped_revoked`, `dropped_shutdown` (the relay stopped
+  while it waited, or before the worker acknowledged it). Each is logged too: `request
   outcome=delivered user=U0123ABCD channel=C0123ABCD id=<request id>`.
 - **Security lines** the relay can be held to: refused pairings by people on the list, pairing
   steps, replaced connections, a revoked key used, admin page sign-ins and locks for everyone, and
@@ -1032,6 +1033,15 @@ after 30 s is given up and retried the same way. Pings run every 30 s. The relay
 keeps a 2-minute queue per worker, and requests sent but not acknowledged go back in it when a
 connection drops (their 2 minutes start then), so a reconnect doesn't lose messages. A request
 sent 5 times without being acknowledged is dropped, with the same "wasn't delivered" notice.
+A paused channel holds back queued requests too: one queued before the pause is refused when its
+worker comes back, with the pause notice (a lone `stop` still goes through).
+
+The queue is in memory. When the relay stops (a restart or deploy), each request still waiting gets
+`dropped_shutdown` and a notice: "wasn't delivered" if it was never sent, "may not have been
+delivered" if it was sent but not acknowledged (the worker may have saved it). A relay that's killed
+(`SIGKILL`, a crash) can't send them: those requests are lost without a notice. From the admin page
+you can also drop a request a connected worker hasn't acknowledged; its sender gets the "may not
+have been delivered" notice.
 
 - **When a worker acknowledges:** a new request once it's saved (before its agent turn starts),
   anything else once it's handled. So a worker that crashes while picking a request up gets it

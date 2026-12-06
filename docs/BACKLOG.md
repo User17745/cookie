@@ -137,6 +137,21 @@ can't post in any more (left or archived). The card, pings and automatic fixes s
   and can run again.
 - When two `test` requests race on one Jira ticket, the second one's note is dropped.
 
+**Request state** (the state-machine review, 0.50.1):
+
+- The relay's queue is in memory. A graceful stop tells each waiting sender, but a relay that's
+  killed (`SIGKILL`, a crash) loses them without a notice. Keeping the queue in `relay.db` would
+  put Slack message text at rest, so it's left out.
+- Which unsent prompt an automatic GitHub turn left behind is kept in memory. After a worker
+  restart, a failed review or CI turn's unsent prompt counts as the owner's and holds automatic
+  fixes on that PR until `retry` or the owner writes. It fails safe: nothing of the owner's is lost.
+- A follow-up whose send to T3 fails just after `stop` stays on the stopped request for `retry`,
+  with no failure notice.
+- A Jira comment that can't be posted at the end of a turn isn't retried. The owner gets a "couldn't
+  post" note in Slack.
+- The reaction added when a request arrives stays after the request expires or is dropped.
+- `gh` CLI calls have no time limit (the `t3` ones have since 0.50.1).
+
 **GitHub own-PR enrolment** (#46). If the worker stops during the hand-over of a `/cook` on your
 own PR, the PR isn't enrolled for watching. The fix is to enrol before the origin is saved, but that
 changes when every own-PR `/cook` enrols.

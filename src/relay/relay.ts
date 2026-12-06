@@ -646,8 +646,12 @@ export class Relay {
     readiness: Readiness;
     /** "unknown" when Slack's hello gave no count, "extra" when it gave more than this relay's own. */
     slackConnections: "ok" | "extra" | "unknown";
-    /** `oldestUnackedAt`: when the oldest request sent and not yet acknowledged was sent; null with none. */
-    connected: Array<{ owner: string; unacked: number; oldestUnackedAt: number | null }>;
+    /**
+     * `oldestUnackedAt`: when the oldest request sent and not yet acknowledged was sent; null with
+     * none. `unackedRequests`: each of those, oldest first (its ID and when it was sent; no text), so
+     * the page can drop one (dropHeld).
+     */
+    connected: Array<{ owner: string; unacked: number; oldestUnackedAt: number | null; unackedRequests: Array<{ id: string; sentAt: number }> }>;
     held: Array<{ owner: string; id: string; at: number; channel: string; trigger: Trigger; messages: number }>;
     drops: Record<string, DropHistory>;
     delivering: number;
@@ -663,8 +667,13 @@ export class Relay {
       slackConnections: warning ? "extra" : count === undefined ? "unknown" : "ok",
       drops,
       connected: [...this.#conns.values()].map((c) => {
-        const sent = [...c.unacked.values()].map((h) => h.sentAt ?? h.at);
-        return { owner: c.owner, unacked: c.unacked.size, oldestUnackedAt: sent.length ? Math.min(...sent) : null };
+        const unackedRequests = [...c.unacked.values()].map((h) => ({ id: h.req.id, sentAt: h.sentAt ?? h.at })).sort((a, b) => a.sentAt - b.sentAt);
+        return {
+          owner: c.owner,
+          unacked: c.unacked.size,
+          oldestUnackedAt: unackedRequests.length ? unackedRequests[0]!.sentAt : null,
+          unackedRequests,
+        };
       }),
       held: [...this.#queue].flatMap(([owner, items]) =>
         items.map((h) => ({
@@ -805,7 +814,7 @@ export class Relay {
 
   /**
    * Drops a request waiting for its worker, or sent to its live worker and not yet acknowledged
-   * (the admin page shows the oldest of those), telling the person. `dropped` is false when it's
+   * (the admin page lists those once the oldest is stuck), telling the person. `dropped` is false when it's
    * neither; `told` says whether the notice to them was posted.
    */
   async dropHeld(owner: string, id: string, actor: string): Promise<{ dropped: boolean; told: boolean }> {
@@ -2408,6 +2417,11 @@ export class Relay {
       return settle(relayLines.notAllowed(this.#o.adminId));
     }
     const r = this.#o.db.redeem(ask.code, user, ask.keyHash);
+    // Revoked from another process (`relay revoke`) just now: redeem checks again under its lock.
+    if (!r.ok && r.reason === "not allowed") {
+      this.#security("pair_refused", { user, reason: "not allowed" });
+      return settle(relayLines.notAllowed(this.#o.adminId));
+    }
     if (!r.ok) {
       this.#security("pair_refused", { user, reason: `${r.reason} code` });
       return settle(relayLines.badCode, others());

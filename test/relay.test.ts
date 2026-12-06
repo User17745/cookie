@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { request as httpRequest } from "node:http";
 import { adminServer, ADMIN_HEADER, GLOBAL_MAX_TRIES, LOCK_MS, LOCKS_FORGET_MS, MAX_LOCK_MS, MAX_TRIES, TRIES_FORGET_MS } from "../src/relay/admin.ts";
 import { relayLines } from "../src/copy/lines.ts";
@@ -1567,7 +1567,7 @@ describe("relay", () => {
       await waitFor(() => k1.got.closed);
       expect(k1.got.closed!.code).toBe(CLOSE.revoked);
       expect(k2.got.closed).toBeNull();
-      expect(relay.adminView().connected).toEqual([{ owner: PRIYA, unacked: 0, oldestUnackedAt: null }]);
+      expect(relay.adminView().connected).toEqual([{ owner: PRIYA, unacked: 0, oldestUnackedAt: null, unackedRequests: [] }]);
       // The new machine is theirs: no "unpaired" or "revoked" DM about the old key.
       const told = slack
         .of("chat.postMessage")
@@ -1719,6 +1719,19 @@ describe("relay", () => {
         await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
         db.revoke(PRIYA);
         await answerPair(DM_PRIYA, PRIYA);
+        expect(db.hasKey(PRIYA)).toBe(false);
+        expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.notAllowed(ADMIN));
+      });
+
+      it("refuses as not allowed, not as a bad code, when pairing itself finds them revoked (another process)", async () => {
+        db.allow(PRIYA);
+        const w = connect(KEY_A);
+        await waitFor(() => w.got.codes.length);
+        await dm(PRIYA, DM_PRIYA, `pair ${w.got.codes[0]}`);
+        // `relay revoke` in another process, landing after the relay's own check: redeem re-checks under its lock.
+        const redeem = vi.spyOn(db, "redeem").mockReturnValueOnce({ ok: false, reason: "not allowed" });
+        await answerPair(DM_PRIYA, PRIYA);
+        redeem.mockRestore();
         expect(db.hasKey(PRIYA)).toBe(false);
         expect(slack.of("chat.update").at(-1)!.args.text).toBe(relayLines.notAllowed(ADMIN));
       });
@@ -2519,6 +2532,12 @@ describe("relay", () => {
       await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> another.`, ts: ts() });
       await waitFor(() => w.got.length === 2);
       expect(relay.adminView().connected[0]).toMatchObject({ unacked: 2, oldestUnackedAt: first });
+      // Each one, oldest first, so the page can drop it: its ID and when it was sent, never its text.
+      expect(relay.adminView().connected[0]!.unackedRequests).toEqual([
+        { id: w.got[0]!.id, sentAt: first },
+        { id: w.got[1]!.id, sentAt: first + 60_000 },
+      ]);
+      expect(JSON.stringify(relay.adminView())).not.toContain("never saved");
     });
 
     it("a timed pause tells the sender when it ends, and the sweep ends it", async () => {
@@ -2619,7 +2638,7 @@ describe("relay", () => {
       expect(relay.adminView().connected[0]!.unacked).toBe(1);
       // Before: only the queue was searched, so the admin page's oldest unacknowledged request couldn't go.
       expect(await relay.dropHeld(PRIYA, w.got[0]!.id, ADMIN)).toEqual({ dropped: true, told: true });
-      expect(relay.adminView().connected[0]).toMatchObject({ unacked: 0, oldestUnackedAt: null });
+      expect(relay.adminView().connected[0]).toMatchObject({ unacked: 0, oldestUnackedAt: null, unackedRequests: [] });
       expect(outcomes().at(-1)).toBe("dropped_by_admin");
       expect(slack.texts("chat.postEphemeral")).toContain(relayLines.maybeDroppedByAdmin);
       expect(db.auditLog(1)[0]).toMatchObject({ action: "drop", target: PRIYA, actor: ADMIN });

@@ -589,9 +589,18 @@ describe("admin server", () => {
 
     it("passes on the oldest unacknowledged request, the setting warnings and the restart command", async () => {
       db.allow(PERSON);
-      fake.view.connected = [{ owner: PERSON, unacked: 2, oldestUnackedAt: now - 7 * 60_000 }];
+      const unackedRequests = [
+        { id: "s-1", sentAt: now - 7 * 60_000 },
+        { id: "s-2", sentAt: now - 60_000 },
+      ];
+      fake.view.connected = [{ owner: PERSON, unacked: 2, oldestUnackedAt: now - 7 * 60_000, unackedRequests }];
       let s = await read();
-      expect(s.people.find((p: { user: string }) => p.user === PERSON)).toMatchObject({ unacked: 2, oldestUnackedAt: now - 7 * 60_000, addedAt: now });
+      expect(s.people.find((p: { user: string }) => p.user === PERSON)).toMatchObject({
+        unacked: 2,
+        oldestUnackedAt: now - 7 * 60_000,
+        unackedRequests,
+        addedAt: now,
+      });
       expect(s.settingsWarnings).toEqual([]);
       expect(s.restartCommand).toBeNull();
       await new Promise((r) => server.close(r));
@@ -606,6 +615,19 @@ describe("admin server", () => {
       s = await read();
       expect(s.settingsWarnings).toEqual(["RELAY_ADMIN_HOSTS lists relay.example"]);
       expect(s.restartCommand).toBe("systemctl --user restart example-relay.service");
+    });
+
+    it("drops an unacknowledged request by its ID; once it's gone (dropped, or acknowledged meanwhile) a drop is a 404", async () => {
+      db.allow(PERSON);
+      fake.view.connected = [{ owner: PERSON, unacked: 1, oldestUnackedAt: now - 7 * 60_000, unackedRequests: [{ id: "s-1", sentAt: now - 7 * 60_000 }] }];
+      const r = await change("drop", JSON.stringify({ owner: PERSON, id: "s-1" }));
+      expect(r.status, r.text).toBe(200);
+      expect(JSON.parse(r.text)).toEqual({ ok: true, told: true });
+      expect(fake.calls).toEqual([{ method: "dropHeld", user: PERSON, actor: ADMIN_ACTOR }]);
+      expect((await read()).people.find((p: { user: string }) => p.user === PERSON)).toMatchObject({ unacked: 0, oldestUnackedAt: null, unackedRequests: [] });
+      const again = await change("drop", JSON.stringify({ owner: PERSON, id: "s-1" }));
+      expect(again.status).toBe(404);
+      expect(JSON.parse(again.text)).toEqual({ error: "it isn't waiting any more" });
     });
 
     it("an accepted event keeps its run ID through the masking", async () => {
