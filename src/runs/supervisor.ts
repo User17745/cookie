@@ -719,6 +719,8 @@ export class Supervisor {
         if (current()) store.update(row.id, { t3ThreadId: threadId, baselineRunId: null });
       }
       if (!current()) return settle();
+      // Stopped while T3 was starting the turn: the stop already said so; nothing more to post.
+      if (!this.#stillRunning(row.id)) return settle();
       row = store.update(row.id, { pendingPrompt: null });
       settle();
       if (waitedInQueue) await this.#setStatus(row, lines.dequeued);
@@ -880,6 +882,7 @@ export class Supervisor {
       // OrchestratorMcpService.ts). A private-detail card isn't counted as a pending request by T3,
       // so it's checked separately.
       const secret = view.pendingRequestCount > 0 ? null : await this.#d.waitingSecret(row.t3ThreadId!);
+      if (!this.#stillRunning(row.id)) return;
       if (view.pendingRequestCount > 0 || secret) {
         row = store.update(row.id, { waitingNotified: 1, pendingStatus: null });
         // A new message, not a status-line edit: edits don't notify, and the person has to act.
@@ -927,7 +930,10 @@ export class Supervisor {
     await this.#hook("progress", row, () => this.#d.hooks.progress?.(row, { steps: items, elapsedMs: elapsed }));
     if (this.#isQuiet(row.id)) return;
     // Compacting a long conversation can take a minute or two: say so straight away.
-    if (row.t3ThreadId && (await this.#d.compacting(row.t3ThreadId))) {
+    const compacting = !!row.t3ThreadId && (await this.#d.compacting(row.t3ThreadId));
+    // Stopped (or ended) during the awaits above: a status line posted now would never be removed.
+    if (!this.#stillRunning(row.id)) return;
+    if (compacting) {
       const text = items.length ? renderTimeline(items, undefined, lines.compacting) : lines.compacting;
       if (row.lastStatusText === text) return;
       store.update(row.id, { lastStatusText: text, lastHeartbeatAt: now });
@@ -1356,6 +1362,11 @@ export class Supervisor {
   }
 
   /** `ended`: the turn is over (the row may still say running), so the line loses its buttons. */
+  /** Still running now (re-read): checked after an await, before posting about the run. */
+  #stillRunning(id: string): boolean {
+    return this.#d.store.get(id)?.status === "running";
+  }
+
   async #setStatus(row: RequestRow, text: string, opts: { ended?: boolean } = {}): Promise<void> {
     const { slack } = this.#d;
     if (opts.ended) this.#links.delete(row.id);

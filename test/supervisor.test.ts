@@ -422,6 +422,50 @@ describe("Supervisor", () => {
     expect(store.get(b.id)!.pendingPrompt).toBeNull();
   });
 
+  it("posts no 'Starting now' on a request stopped while its thread was being created", async () => {
+    make(1);
+    await sup.submitNew(input({ threadTs: "1.1" }));
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    now += 10_000; // waited in the queue: its start would say so
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const start = t3.start.bind(t3);
+    t3.start = async (...args) => {
+      await gate;
+      return start(...args);
+    };
+    t3.finish("run:1", "ok" + result({ status: "answered" }));
+    const ticking = sup.tick();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.get(b.id)!.status).toBe("running");
+    await sup.stop(store.get(b.id)!);
+    const after = slack.said.length;
+    release();
+    await ticking;
+    expect(slack.said.slice(after)).toEqual([]);
+    expect(store.get(b.id)!).toMatchObject({ status: "failed", statusMsgTs: null });
+  });
+
+  it("leaves no status line behind when Stop lands while a progress update is on its way", async () => {
+    let release: (() => void) | null = null;
+    make(5, false, {
+      progress: async () => {
+        if (release) return;
+        await new Promise<void>((r) => (release = r));
+      },
+    });
+    const row = await sup.submitNew(input());
+    now += 200_000; // past the heartbeat: a "still working" line is due
+    const ticking = sup.tick();
+    while (!release) await new Promise((r) => setTimeout(r, 0));
+    await sup.stop(store.get(row.id)!);
+    const after = slack.said.length;
+    (release as () => void)();
+    await ticking;
+    expect(slack.said.slice(after)).toEqual([]);
+    expect(store.get(row.id)!.statusMsgTs).toBeNull();
+  });
+
   it("tells the owner when T3 can't start, and what to check", async () => {
     t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
     const row = await sup.submitNew(input());
