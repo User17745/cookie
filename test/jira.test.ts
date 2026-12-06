@@ -2552,6 +2552,24 @@ describe("JiraBridge", () => {
       expect(slack.last()).toContain("already answered");
     });
 
+    it("questions left waiting are closed on the ticket when it's closed, and their form with them", async () => {
+      const live = async () => otherLiveJob(await jira.comments("BUG-1"), OTHER.accountId, now);
+      await handOver();
+      await agentSays("t1", "run:1", `Which page?${result({ status: "needs_input", questions: ["Which page?"] })}`);
+      const oldRef = slack.withWidget()!.widget!.buttons![0]!.ref;
+      now += 60_000;
+      jira.move("BUG-1", "Tested and Closed", OTHER, "done");
+      await bridge.poll();
+      // Before: the closed path skipped this, so the questions read as a live job for 7 days.
+      expect(jira.text()).toContain(jiraLines.questionsClosed);
+      expect(await live()).toBeUndefined();
+      // …and the round itself is closed: off the Home tab, and its old form refused, not taken up again.
+      await bridge.homeOpened();
+      expect(slack.homes.at(-1)!.sections[0]!.items).toEqual([]);
+      await bridge.onAction({ action: "jira_answer", ref: oldRef, values: { q0: "The login page" } });
+      expect(slack.last()).toContain("already answered");
+    });
+
     it("the job's first message becomes a live card: status, steps, PR with CI, and controls", async () => {
       const build = await handOver();
       const header = () => slack.current(build.threadTs)!;

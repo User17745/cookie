@@ -440,6 +440,8 @@ export class JiraBridge {
         const who = ev.by.displayName || "someone";
         // Closed (by anyone, the worker's own sign-off move included): stop following it.
         if (issue.status === ev.to && issue.statusCategory === "done") {
+          // Before it's unwatched, as for the label coming off: nothing can go on the ticket after that.
+          await this.#closeQuestions(ev.key);
           this.#j.setJiraState(`unwatched:${ev.key}`, "1");
           await this.#stopAll(ev.key);
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.closedNow(ev.key, ev.to));
@@ -1191,7 +1193,8 @@ export class JiraBridge {
     await this.#retire(`testMsg:${key}`);
     for (const r of this.#j.jiraJobs(key)) {
       await this.#retire(`signoff:${r.id}`);
-      await this.#retire(`ask:${r.id}`);
+      // The round closes too, not just its form: a later follow mustn't bring back an old form.
+      await this.#closeAsk(r.id);
     }
     this.#cancelReminder(key);
   }
