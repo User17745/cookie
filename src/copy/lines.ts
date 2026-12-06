@@ -203,6 +203,8 @@ export const lines = {
     where === "issue"
       ? `Please file a GitHub issue for this follow-up from your earlier reply in this thread, in the repo it's about: "${title}". Reply with its link.`
       : `Please file a Jira ticket for this follow-up from your earlier reply in this thread, in the project it belongs to: "${title}". Reply with its key.`,
+  /** A follow-up pressed while the request waits on a question: the question goes first. */
+  answerFirst: "This request is waiting on a question first. Answer it (or press ✅ Done), then file this.",
   /** A follow-up button whose title the worker no longer has (it restarted since). */
   followUpGone: (n: number) => `📌 Follow-up ${n}\n→ I no longer have this one's text. Reply in the thread and say what to file.`,
   staleStop: "That Stop button was for an earlier turn, so I didn't stop anything. Use the Stop on the latest status line, or reply `stop`.",

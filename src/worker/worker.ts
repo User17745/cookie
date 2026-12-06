@@ -445,6 +445,12 @@ export class Worker {
       if (ref.where === "dismiss") return void (await say(lines.followUpDismissed(ref.n, title)));
       // The title names it: numbers repeat from turn to turn, so "follow-up 2" alone could be another.
       if (!title) return void (await say(lines.followUpGone(ref.n)));
+      // Filing now would start a turn over the open question (and, for a /cook, post its reply on
+      // GitHub as the answer): it waits. The buttons stay, so it can be pressed again later.
+      if (row.status === "needs_input") {
+        await this.#d.slack.post(row.channel, anchorOf(row), lines.answerFirst).catch(() => {});
+        return;
+      }
       await say(lines.followUpFiling(ref.n, title, ref.where));
       await tell(lines.fileAsk(title, ref.where), true).catch(async (err) => {
         this.#d.log(`asking the agent to file follow-up ${ref.n} on ${row.id} failed`, err);
@@ -458,8 +464,9 @@ export class Worker {
       return void (await say(lines.closedByOwner));
     }
     const values = Object.entries(ev.values ?? {}).filter(([, v]) => v.trim());
-    // Numbered when the form had questions (the agent knows them); a single free answer as it is.
-    const numbered = values.filter(([k]) => /^q\d+$/.test(k)).length > 1 || values.some(([k]) => k === "more");
+    // Numbered when the form had questions (the agent knows them); unlabelled only for the single
+    // free "Your answer" field, which the form has when the agent asked nothing (no "more" field).
+    const numbered = !(values.length === 1 && values[0]![0] === "q0" && !("more" in (ev.values ?? {})));
     const answer = values
       .map(([k, v]) => (k === "more" || !numbered ? v.trim() : `${k.replace(/^q(\d+)$/, (_, i) => `Answer ${Number(i) + 1}`)}: ${v.trim()}`))
       .join("\n");

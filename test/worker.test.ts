@@ -133,6 +133,10 @@ describe("Worker", () => {
       store.update("w1", { status: "needs_input" });
       await worker.onWaitButton({ action: "run_answer", ref: "answer:w1:1", values: { q0: "the uat one" }, channel: "C0000001", ts: "5.6" });
       expect(calls.filter((c) => c.kind === "followUp").at(-1)!.args[2]).toEqual(["the uat one"]);
+      // An answer to the second question alone keeps its label.
+      store.update("w1", { status: "needs_input" });
+      await worker.onWaitButton({ action: "run_answer", ref: "answer:w1:1", values: { q1: "uat" }, channel: "C0000001", ts: "5.7" });
+      expect(calls.filter((c) => c.kind === "followUp").at(-1)!.args[2]).toEqual(["Answer 2: uat"]);
     });
 
     it("Done closes a waiting request; a button from an earlier turn, or someone else's request, does nothing", async () => {
@@ -166,6 +170,12 @@ describe("Worker", () => {
       expect(updates(t).at(-1)).toBe("📌 Follow-up 2: No test for refunds\n→ Asked the agent to file a Jira ticket.");
       await worker.onWaitButton({ action: "run_followup", ref: "fu:w1:1:1:dismiss", channel: "C0000001", ts: "7.7" });
       expect(updates(t).at(-1)).toBe("📌 Follow-up 1\n→ Dismissed.");
+      // While a question is open, filing waits (its buttons stay): the question goes first.
+      store.update("w1", { status: "needs_input" });
+      await worker.onWaitButton({ action: "run_followup", ref: "fu:w1:1:2:issue", channel: "C0000001", ts: "6.7" });
+      expect(t.calls.filter((c) => c.method === "chat.postMessage").at(-1)!.args.text).toContain("waiting on a question first");
+      expect(calls.filter((c) => c.kind === "followUp")).toHaveLength(1);
+      store.update("w1", { status: "done" });
       // A follow-up whose text the worker no longer has (it restarted) isn't filed by number alone.
       await worker.onWaitButton({ action: "run_followup", ref: "fu:w1:1:3:issue", channel: "C0000001", ts: "8.8" });
       expect(updates(t).at(-1)).toContain("I no longer have this one's text");
