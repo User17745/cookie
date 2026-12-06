@@ -180,6 +180,29 @@ export const lines = {
   stopConfirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" },
   openInT3: "Open in T3 ↗",
   retryButton: "🔁 Retry",
+  /** A request ended its turn with a question for its owner. */
+  waitingForYou: (who: string) => `${who} waiting for your answer. Press ✍️ Answer, or reply in this thread. ✅ Done if there's nothing more to do.`,
+  answerButton: "✍️ Answer",
+  answerIntro: "Your answer goes to the agent, in this thread.",
+  doneButton: "✅ Done",
+  doneConfirm: { title: "Close this request?", text: "It stops waiting for you. Reply in the thread any time to pick it up again.", yes: "Close it" },
+  /** What a used Answer / Done button's message becomes. */
+  answered: "✍️ Answered. The agent is on it.",
+  closedByOwner: "✅ Closed. Reply in the thread any time to pick it up again.",
+  waitStale: "That button was for an earlier turn, so nothing happened. Use the latest one, or reply in the thread.",
+  /** A follow-up the agent named (its title is the agent's, masked when posted). */
+  followUpItem: (n: number, title: string) => `📌 Follow-up ${n}: ${title}`,
+  fileIssueButton: "📝 File an issue",
+  fileJiraButton: "🎫 File a Jira ticket",
+  dismissButton: "Dismiss",
+  followUpFiling: (n: number, title: string, where: "issue" | "jira") =>
+    `📌 Follow-up ${n}${title ? `: ${title}` : ""}\n→ Asked the agent to file ${where === "issue" ? "an issue" : "a Jira ticket"}.`,
+  followUpDismissed: (n: number, title: string) => `📌 Follow-up ${n}${title ? `: ${title}` : ""}\n→ Dismissed.`,
+  /** The message a follow-up button sends the agent: a pointer to its own earlier reply. */
+  fileAsk: (n: number, where: "issue" | "jira") =>
+    where === "issue"
+      ? `Please file a GitHub issue for follow-up ${n} from your earlier reply in this thread, in the repo it's about. Reply with its link.`
+      : `Please file a Jira ticket for follow-up ${n} from your earlier reply in this thread, in the project it belongs to. Reply with its key.`,
   staleStop: "That Stop button was for an earlier turn, so I didn't stop anything. Use the Stop on the latest status line, or reply `stop`.",
   staleRetry: "That Retry button was for an earlier turn, and there's been more since, so I didn't replay it. Reply `retry` if the latest one failed.",
   /** A DM fresh start: `new` on its own. */

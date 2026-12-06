@@ -186,7 +186,7 @@ export interface RelayFeatures {
  * peer may speak and still work with this code. Bump `speaks` when a message is added or changed;
  * raise `accepts` only when support for older peers is dropped.
  */
-export const PROTOCOL = { speaks: 6, accepts: 1 } as const;
+export const PROTOCOL = { speaks: 7, accepts: 1 } as const;
 
 /**
  * What each revision added, for a worker deciding what an older relay can take:
@@ -199,8 +199,11 @@ export const PROTOCOL = { speaks: 6, accepts: 1 } as const;
  * 6: the relay labels posts "for <real name> (<member ID>)" and says its bot ID (`botId`) in hello.
  *    A worker on 5 or older finds its own replies by "for <display name>", so in the conversations
  *    it reads, the relay puts that older label back on its posts. An older relay sends no `botId`.
+ * 7: the `run_answer`, `run_done` and `run_followup` widget actions: a request waiting for its
+ *    owner gets ✍️ Answer and ✅ Done, and a follow-up the agent names gets File an issue / File a
+ *    Jira ticket / Dismiss. An older relay would refuse the post, so a worker shows them only on 7+.
  */
-export const REVISION = { retryButton: 2, answerForm: 3, runReports: 4, skillsButton: 5, ownerIdLabel: 6 } as const;
+export const REVISION = { retryButton: 2, answerForm: 3, runReports: 4, skillsButton: 5, ownerIdLabel: 6, waitButtons: 7 } as const;
 
 /** A Slack bot ID ("B…"), as hello's `botId` carries it. */
 export const BOT_ID = /^B[A-Z0-9]{6,}$/;

@@ -84,6 +84,7 @@ function setup(
     retry: async (...args: unknown[]) => void calls.push({ kind: "retry", args }),
     stop: async (...args: unknown[]) => void calls.push({ kind: "stop", args }),
     onTurnButton: async (...args: unknown[]) => void calls.push({ kind: "turn", args }),
+    followUpTitle: (id: string, turn: number, n: number) => (id === "w1" && turn === 1 && n === 2 ? "No test for refunds" : undefined),
     progressFor: async () => "⏳ progress",
   } as unknown as Supervisor;
   const worker = new Worker({
@@ -100,6 +101,65 @@ function setup(
 }
 
 describe("Worker", () => {
+  describe("✍️ Answer, ✅ Done and follow-up buttons", () => {
+    const waiting = (store: Store, turns = 1) =>
+      store.create({
+        id: "w1",
+        channel: "C0000001",
+        threadTs: "1700000000.000001",
+        requesterId: OWNER,
+        requesterName: "Priya",
+        channelKind: "channel",
+        channelName: "general",
+        permalink: null,
+        status: "needs_input",
+        turns,
+      } as never);
+    const updates = (t: FakeTransport) => t.calls.filter((c) => c.method === "chat.update").map((c) => c.args.text);
+
+    it("an answer goes to the agent as a follow-up, and the notice says so (taking its buttons off)", async () => {
+      const { t, store, worker, calls } = setup();
+      waiting(store);
+      await worker.onWaitButton({
+        action: "run_answer",
+        ref: "answer:w1:1",
+        values: { q0: "staging", more: "use the new login" },
+        channel: "C0000001",
+        ts: "5.5",
+      });
+      expect(calls.filter((c) => c.kind === "followUp").map((c) => c.args[2])).toEqual([["Answer 1: staging\nuse the new login"]]);
+      expect(updates(t)).toEqual(["✍️ Answered. The agent is on it."]);
+    });
+
+    it("Done closes a waiting request; a button from an earlier turn, or someone else's request, does nothing", async () => {
+      const { t, store, worker, calls } = setup();
+      waiting(store, 2);
+      await worker.onWaitButton({ action: "run_done", ref: "done:w1:1", channel: "C0000001", ts: "5.5" });
+      expect(store.get("w1")!.status).toBe("needs_input");
+      expect(updates(t).at(-1)).toContain("earlier turn");
+      await worker.onWaitButton({ action: "run_done", ref: "done:w1:2", channel: "C0000002", ts: "5.5" });
+      expect(store.get("w1")!.status).toBe("needs_input");
+      await worker.onWaitButton({ action: "run_done", ref: "done:w1:2", channel: "C0000001", ts: "5.5" });
+      expect(store.get("w1")!.status).toBe("done");
+      expect(updates(t).at(-1)).toBe("✅ Closed. Reply in the thread any time to pick it up again.");
+      expect(calls.filter((c) => c.kind === "followUp")).toEqual([]);
+    });
+
+    it("a follow-up asks the agent to file it by number (a pointer to its own reply), or is dismissed", async () => {
+      const { t, store, worker, calls } = setup();
+      waiting(store);
+      store.update("w1", { status: "done" });
+      await worker.onWaitButton({ action: "run_followup", ref: "fu:w1:1:2:jira", channel: "C0000001", ts: "6.6" });
+      expect(calls.filter((c) => c.kind === "followUp").map((c) => c.args[2])).toEqual([
+        ["Please file a Jira ticket for follow-up 2 from your earlier reply in this thread, in the project it belongs to. Reply with its key."],
+      ]);
+      expect(updates(t).at(-1)).toBe("📌 Follow-up 2: No test for refunds\n→ Asked the agent to file a Jira ticket.");
+      await worker.onWaitButton({ action: "run_followup", ref: "fu:w1:1:1:dismiss", channel: "C0000001", ts: "7.7" });
+      expect(updates(t).at(-1)).toBe("📌 Follow-up 1\n→ Dismissed.");
+      expect(calls.filter((c) => c.kind === "followUp")).toHaveLength(1);
+    });
+  });
+
   it("a plain reply to a Jira job's questions reaches the agent but isn't copied to the ticket", async () => {
     // Only the ✍️ Answer form copies an answer (JiraBridge.fromSlack); a typed reply stays in Slack.
     const ticket: string[] = [];

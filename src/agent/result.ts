@@ -28,6 +28,11 @@ export interface AgentResult {
   job?: "build" | "test";
   /** Jira test jobs: the verdict ("blocked" when it couldn't be tested). */
   qa?: "pass" | "fail" | "blocked";
+  /**
+   * Things to do later that the agent noticed but didn't do (a bug elsewhere, a missing test): each
+   * gets File an issue / File a Jira ticket / Dismiss buttons in the thread.
+   */
+  followUps?: Array<{ title: string }>;
   /** Automatic GitHub review turns: what happened to each AI finding. */
   findings?: Array<{ url: string; outcome: "fixed" | "pushed_back"; reason?: string; reply?: string }>;
 }
@@ -77,6 +82,15 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
         ...(str(f.reason) ? { reason: str(f.reason)!.slice(0, 120) } : {}),
         ...(str(f.reply) ? { reply: str(f.reply)!.slice(0, 2000) } : {}),
       }));
+  }
+  if (Array.isArray(r.followUps)) {
+    const followUps = r.followUps
+      .map((f) => (typeof f === "string" ? f : f && typeof f === "object" ? (f as Record<string, unknown>).title : undefined))
+      .map((t) => str(t))
+      .filter((t): t is string => !!t)
+      .slice(0, 5)
+      .map((title) => ({ title: title.slice(0, 200) }));
+    if (followUps.length) result.followUps = followUps;
   }
   if (Array.isArray(r.questions)) result.questions = r.questions.filter((q): q is string => typeof q === "string");
   // Choices per question (Jira's answer form): one list per question, [] for an open question.
