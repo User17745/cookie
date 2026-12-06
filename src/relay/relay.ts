@@ -33,7 +33,17 @@ import {
   type WorkerToRelay,
 } from "../shared/protocol.ts";
 import { defuseBroadcasts, footerOf, withFooter, withWidget } from "../slack/blocks.ts";
-import { TOKEN_TTL_MS, WIDGET_OFFLINE, WidgetKit, cleanHome, linkedTickets, type RelayAction, type Widget, type WidgetEvent } from "../slack/widgets.ts";
+import {
+  TOKEN_TTL_MS,
+  WIDGET_EXPIRED,
+  WIDGET_OFFLINE,
+  WidgetKit,
+  cleanHome,
+  linkedTickets,
+  type RelayAction,
+  type Widget,
+  type WidgetEvent,
+} from "../slack/widgets.ts";
 import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { SCRIPT_BASE, brand } from "../brand.ts";
@@ -1931,8 +1941,13 @@ export class Relay {
    * prompt for another try; true when it was handled.
    */
   async onWidgetClick(c: { actionId: string; value?: string; userId: string; triggerId?: string; channel?: string; ts?: string }): Promise<boolean> {
-    const out = this.#kit.click(c);
+    let out = this.#kit.click(c);
     if (!out) return true; // a link button: Slack opened the page
+    // Revoked or unpaired from the command line (another process): its buttons are expired too.
+    if ((out.kind === "deliver" || out.kind === "form") && !this.#o.db.hasKey(c.userId)) {
+      this.#kit.forgetOwner(c.userId);
+      out = { kind: "notice", text: WIDGET_EXPIRED };
+    }
     // The relay's own buttons (pairing Confirm / Cancel) never go to a worker.
     if (out.kind === "relay") {
       await this.#onPairAnswer(out.action, out.ref, out.owner, c);
@@ -1977,7 +1992,7 @@ export class Relay {
   async #widgetNotice(user: string, channel: string | undefined, triggerId: string | undefined, text: string, ts?: string): Promise<void> {
     if (channel) {
       // "Reply in the thread" links to it, so it's one tap away (the notice shows in the channel).
-      const link = ts ? await this.#permalink(channel, ts) : null;
+      const link = ts && text.includes("Reply in the thread") ? await this.#permalink(channel, ts) : null;
       const said = link ? text.replace("Reply in the thread", `Reply in <${link}|the thread>`) : text;
       await this.#o.slack.call("chat.postEphemeral", { channel, user, text: said }).catch(() => {});
       return;
