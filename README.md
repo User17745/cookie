@@ -31,7 +31,7 @@ Stop ends the request in Slack; to stop the agent itself, open it in T3.
 [![Tag the bot in a channel: a status line shows, then the answer lands in the thread](site/media/slack-thread.gif)](https://getcookie.abhishekaggarwal.com/tour.html#slack)
 
 **Say "ship it".** Changes start as a draft. Reply `@<bot> ship it` and you get a tested pull request.
-Without the tag, as in the clip, it first asks whether that was for it.
+The clip leaves out the step where, without the tag, it first asks whether that was for it.
 
 [![It works in draft first, then opens a tested pull request when you say ship it](site/media/ship-it.gif)](https://getcookie.abhishekaggarwal.com/tour.html#daily)
 
