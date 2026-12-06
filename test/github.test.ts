@@ -748,11 +748,17 @@ class FakeRuns implements GithubRuns {
   constructor(store: Store) {
     this.store = store;
   }
+  /** Every submitAuto call, refused ones too. */
+  autoAsks = 0;
   async submitAuto(row: RequestRow, prompt: string) {
+    this.autoAsks++;
     const cur = this.store.get(row.id)!;
     if (cur.status === "running" || cur.status === "queued" || cur.status === "needs_input") return false;
+    // As the supervisor: a prompt that never reached the agent isn't replaced.
+    if (cur.status === "failed" && cur.pendingPrompt) return false;
     this.autos.push({ id: row.id, prompt });
-    this.store.update(row.id, { status: this.failStart ? "failed" : "running" });
+    // A turn that couldn't start keeps its prompt, for `retry` (as the supervisor's #fail does).
+    this.store.update(row.id, this.failStart ? { status: "failed", pendingPrompt: prompt } : { status: "running" });
     return true;
   }
   /** The prompts the agent would get, rendered with a sample context. */
@@ -1943,6 +1949,37 @@ describe("GithubWatcher", () => {
     expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
     await w.poll();
     expect(runs.autos).toHaveLength(2); // the same finding, handed out again
+  });
+
+  it("resume after a review turn that couldn't reach the agent drops its unsent prompt, so fixes really are back on", async () => {
+    await w.announcePr(row, PR);
+    runs.failStart = true;
+    gh.snap.findings = [finding()];
+    await w.poll();
+    await w.afterReply(store.get("r1")!, { reply: "T3 refused", result: null });
+    runs.failStart = false;
+    // Still failed (nobody retried), holding the review prompt for `retry`.
+    expect(store.get("r1")!.pendingPrompt).toBeTruthy();
+    expect(await w.command(store.get("r1")!, "resume")).toContain("Back on");
+    expect(store.get("r1")!.pendingPrompt).toBeNull();
+    await w.poll();
+    expect(runs.autos).toHaveLength(2);
+  });
+
+  it("leaves the owner's prompt that never reached the agent alone: no automatic turn tried until it's retried or the owner writes", async () => {
+    await w.announcePr(row, PR);
+    // The owner's follow-up couldn't be sent; the supervisor kept it for `retry`.
+    store.update("r1", { status: "failed", pendingPrompt: "Also fix the footer." });
+    gh.snap.findings = [finding()];
+    await w.poll();
+    await w.poll();
+    // Not even asked: no booking to roll back, every poll.
+    expect(runs.autoAsks).toBe(0);
+    expect(store.get("r1")!.pendingPrompt).toBe("Also fix the footer.");
+    // `retry` sent it and that turn ended: fixes carry on.
+    store.update("r1", { status: "done", pendingPrompt: null });
+    await w.poll();
+    expect(runs.autos).toHaveLength(1);
   });
 
   it("a review turn that asks the owner something stays attached: the answer's turn posts the outcomes", async () => {

@@ -476,6 +476,10 @@ export class GithubWatcher implements SupervisorHooks {
       if (o && row.status !== "running" && row.status !== "queued" && (o.kind !== "trigger" || row.status === "failed")) {
         gstore.clearOrigin(row.id);
         if (o.progressId) this.#stepsShown.delete(o.progressId);
+        // A review or CI turn that couldn't reach the agent kept its prompt for `retry`. Dropped with
+        // its origin, or it would hold every automatic fix (see heldPrompt). Not one the owner joined:
+        // that prompt may be theirs.
+        if (o.kind !== "trigger" && !o.joined && row.status === "failed" && row.pendingPrompt) this.#d.store.update(row.id, { pendingPrompt: null });
       }
       gstore.updateWatch(row.id, { paused: 0, rounds: 0, polish: 0, ciFixes: 0, ciSha: null, ciRerun: 0, stuck: null, ciStuck: null });
       return ghLines.resumed(settings.maxRounds);
@@ -711,7 +715,10 @@ export class GithubWatcher implements SupervisorHooks {
     // replaces the turn `retry` would run. So does a failed /cook (its origin is kept for `retry`),
     // until it's retried, the owner writes, or `resume`.
     const heldCook = row.status === "failed" && gstore.origin(row.id)?.kind === "trigger";
-    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed" && !heldCook) {
+    // So does a prompt that never reached the agent (the owner's follow-up that couldn't be sent),
+    // until it's retried or the owner writes: the supervisor wouldn't replace it, so it isn't asked.
+    const heldPrompt = row.status === "failed" && !!row.pendingPrompt;
+    if (mine && !w.paused && idle && !firstLook && w.stuck !== "failed" && !heldCook && !heldPrompt) {
       if (fresh.length || bodyReviews.length) {
         const major = bodyReviews.some((r) => bodyFindings(r.body) === "major") || fresh.some((f) => f.severity === "major");
         if (major && w.rounds >= settings.maxRounds) {

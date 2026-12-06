@@ -264,6 +264,11 @@ export class Supervisor {
    * uploaded or counted twice. In memory only: after a restart, the end of the turn runs again whole.
    */
   readonly #replied = new Map<string, TurnEnd>();
+  /**
+   * Requests whose turn is ending right now (#finishTurn), settled once it's done. A stop waits for
+   * it, so a turn that ends meanwhile isn't also stopped: the owner gets one or the other.
+   */
+  readonly #finishing = new Map<string, Promise<void>>();
 
   constructor(deps: SupervisorDeps) {
     this.#d = {
@@ -489,6 +494,10 @@ export class Supervisor {
     const current = this.#d.store.get(row.id);
     // Not while the agent waits on the owner: an automatic turn would replace that question.
     if (!current || current.status === "running" || current.status === "queued" || current.status === "needs_input") return false;
+    // Nor over a prompt that never reached T3 (a follow-up that couldn't be sent): it waits for
+    // `retry` or the owner's next message, and would be lost. Whose it is isn't checked: GitHub marks
+    // its own turn as automatic before asking, so that check would always pass here.
+    if (current.status === "failed" && current.pendingPrompt) return false;
     this.#d.store.update(row.id, {
       status: "queued",
       pendingPrompt: prompt,
@@ -587,6 +596,11 @@ export class Supervisor {
    */
   async stop(row: RequestRow): Promise<void> {
     const { store, slack, t3 } = this.#d;
+    // The turn may be ending right now (its reply being posted): wait for that, then act on the row
+    // as it is. A turn that just ended has nothing to stop; stopping it too would post "Stopped"
+    // after the reply and end it a second time (GitHub would book its review twice).
+    await this.#finishing.get(row.id)?.catch(() => {});
+    row = store.get(row.id) ?? row;
     if (row.status !== "running" && row.status !== "queued") {
       await slack.post(row.channel, anchorOf(row), lines.nothingToStop);
       return;
@@ -780,7 +794,13 @@ export class Supervisor {
     // itself is still going: that isn't the end of the turn.
     const otherRunGoing = !!view.activeRunId && view.activeRunId !== view.latestRunId;
     if (isNewRun && !otherRunGoing && (DONE_STATUSES.has(view.status) || FAILED_STATUSES.has(view.status))) {
-      await this.#finishTurn(row, view);
+      const finishing = this.#finishTurn(row, view);
+      this.#finishing.set(row.id, finishing);
+      try {
+        await finishing;
+      } finally {
+        this.#finishing.delete(row.id);
+      }
       return;
     }
 
@@ -1066,12 +1086,18 @@ export class Supervisor {
       replied.done.add("pr");
     }
 
+    // The turn already ended another way while this reply was being posted: a follow-up that couldn't
+    // be sent failed the request (and ran the hooks). That end stands: no second one over it.
+    if (store.get(row.id)!.status !== "running") return;
     await this.#hook("afterReply", row, () =>
       hooks.afterReply?.(store.get(row.id)!, { reply: parsed.reply, result, media, prOpened, quiet, auto: autoTurn, runId: view.latestRunId }),
     );
 
-    // Re-read: a follow-up may have been sent to T3 while this reply was being posted.
-    remaining = Math.max(0, store.get(row.id)!.pendingTurns - finishedRuns);
+    // Re-read: a follow-up may have been sent to T3 while this reply was being posted, or failed to
+    // send during the hook above (as just before it).
+    const latest = store.get(row.id)!;
+    if (latest.status !== "running") return;
+    remaining = Math.max(0, latest.pendingTurns - finishedRuns);
     if (remaining > 0) {
       // A follow-up was queued inside T3 while this turn ran; keep polling for it.
       store.update(row.id, {
