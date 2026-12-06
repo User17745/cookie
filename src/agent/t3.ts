@@ -71,8 +71,11 @@ export type Runner = (
 // Time limits for each t3 command. Whether the CLI can hang at all is unproven, so they're
 // generous: they only exist so one stuck command can't hold a request's slot, or stop all
 // polling, forever.
-/** Reads (`thread show`, `thread list`) and `project add` answer quickly; a minute means something is stuck. */
-const READ_TIMEOUT_MS = 60_000;
+/**
+ * Reads (`thread show`, `thread list`), `project add` and `auth session` answer quickly; a minute
+ * means something is stuck.
+ */
+export const READ_TIMEOUT_MS = 60_000;
 /**
  * `thread start` and `thread send` hand a prompt over and return. Long, because killing one T3
  * already accepted leaves a thread running that the request never learns about.

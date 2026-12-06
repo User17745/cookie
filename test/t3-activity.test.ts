@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { T3Activity } from "../src/agent/t3-activity.ts";
+import type { RunOptions } from "../src/agent/t3.ts";
 
 /** A fake local T3: its runtime file, `t3 auth session` commands, and the /mcp endpoint. */
 function fakeT3(activity: Array<{ type: string; status?: string }>) {
@@ -10,9 +11,11 @@ function fakeT3(activity: Array<{ type: string; status?: string }>) {
   mkdirSync(path.join(home, "userdata"));
   writeFileSync(path.join(home, "userdata", "server-runtime.json"), JSON.stringify({ origin: "http://127.0.0.1:3773" }));
   const commands: string[][] = [];
+  const runOptions: Array<RunOptions | undefined> = [];
   let issued = 0;
-  const run = async (_bin: string, args: string[]) => {
+  const run = async (_bin: string, args: string[], _stdin?: string, _env?: NodeJS.ProcessEnv, opts?: RunOptions) => {
     commands.push(args);
+    runOptions.push(opts);
     if (args[2] === "issue") {
       issued++;
       return {
@@ -42,7 +45,7 @@ function fakeT3(activity: Array<{ type: string; status?: string }>) {
   }) as unknown as typeof fetch;
   const tokenFile = path.join(home, "slacko", "t3-read.json");
   const activityReader = new T3Activity({ t3Bin: "t3", t3Home: home, tokenFile, run, fetch: fetchFn, log: () => {} });
-  return { activityReader, commands, seen, state, tokenFile };
+  return { activityReader, commands, runOptions, seen, state, tokenFile };
 }
 
 describe("T3Activity", () => {
@@ -85,6 +88,16 @@ describe("T3Activity", () => {
     expect(await t.activityReader.compacting("th1")).toBe(true);
     expect(t.commands.filter((c) => c[2] === "issue")).toHaveLength(2);
     expect(t.commands).toContainEqual(["auth", "session", "revoke", "s1"]);
+  });
+
+  it("gives every t3 auth command a time limit, so a hung one can't stop polling", async () => {
+    // The supervisor's poll awaits waitingSecret, which can issue (and revoke) a token on the way.
+    const t = fakeT3([]);
+    await t.activityReader.waitingSecret("th1");
+    t.state.rejectToken = "tok1";
+    await t.activityReader.waitingSecret("th1");
+    expect(t.commands.map((c) => c[2])).toEqual(expect.arrayContaining(["issue", "revoke"]));
+    for (const opts of t.runOptions) expect(opts?.timeoutMs).toBeGreaterThan(0);
   });
 
   it("never throws: without T3 it just says no", async () => {
