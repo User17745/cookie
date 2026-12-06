@@ -405,6 +405,10 @@ dialog.sheet {
 html:has(dialog:modal) {
   overflow: hidden;
 }
+/* The scrollbar's room stays when it's hidden, so the page doesn't shift sideways as a dialog opens. */
+html {
+  scrollbar-gutter: stable;
+}
 #panel-body,
 #pause-dialog form.stack {
   overscroll-behavior: contain;
@@ -829,7 +833,7 @@ li[id] {
 .head {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: var(--sp-3) var(--sp-4);
 }
@@ -931,6 +935,10 @@ li[id] {
 }
 .aside-link {
   font-size: var(--fs-sm);
+}
+/* The restore-docs link's copy for a phone (see the phone rules); beside its button otherwise. */
+.aside-row {
+  display: none;
 }
 .evidence {
   display: grid;
@@ -1616,6 +1624,28 @@ details.fold[open] > summary {
   .item > .evidence {
     grid-column: 2 / -1;
   }
+  /* A control with a word ("Close it now") is an icon here too, its word as a tooltip (admin.js
+     gives it data-tip), so the title keeps the width; a link beside it goes under the clock. */
+  .item > .action button:not(.icon-only):not(.show) {
+    width: var(--control-h);
+    padding: 0;
+  }
+  .item > .action button:not(.icon-only):not(.show) .label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .item > .action .aside-link {
+    display: none;
+  }
+  .item > .aside-row {
+    display: block;
+    grid-column: 2;
+    grid-row: 3;
+  }
   /* The dialogs are sheets from the bottom: full width, the thumb's end of the screen. */
   dialog.sheet,
   dialog.sheet.menu {
@@ -1708,8 +1738,7 @@ details.fold[open] > summary {
 
 /* Sign-in page */
 .login-page {
-  /* The visible height, which shrinks as a phone's toolbars and keyboard come and go. */
-  min-height: 100dvh;
+  min-height: 100vh;
   display: grid;
   place-items: center;
   padding: var(--sp-4);
@@ -1717,7 +1746,13 @@ details.fold[open] > summary {
 /* On a phone the card starts near the top, so the on-screen keyboard (which takes the bottom half)
    leaves the password and Sign in in view; the page shrinks with the keyboard (login.html's
    viewport: interactive-widget=resizes-content). */
-@media (max-width: 640px), (max-height: 700px) {
+/* The visible height, which shrinks as a phone's toolbars and keyboard come and go. */
+@supports (min-height: 100dvh) {
+  .login-page {
+    min-height: 100dvh;
+  }
+}
+@media (max-width: 640px) {
   .login-page {
     place-items: start center;
     padding-top: var(--sp-5);
