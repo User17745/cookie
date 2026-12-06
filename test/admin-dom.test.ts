@@ -957,6 +957,17 @@ describe("the admin page in a browser", () => {
     finish(json({ ok: true, told: true }));
   });
 
+  it("has a tick per section down the right edge, and the Relay part opens with the quota and ends with backups", async () => {
+    await open(states.healthy);
+    const ticks = [...document.querySelectorAll<HTMLAnchorElement>("#ticks a")];
+    expect(ticks.map((a) => a.getAttribute("href"))).toEqual(["#now", "#people", "#history", "#quota", "#settings", "#log-section", "#backup"]);
+    for (const a of ticks) {
+      expect(document.getElementById(a.getAttribute("href")!.slice(1)), a.href).not.toBeNull();
+      expect(a.dataset.tip).toBe(a.textContent);
+    }
+    expect([...document.querySelectorAll("#relay .part")].map((x) => x.id)).toEqual(["quota", "settings", "log-section", "backup"]);
+  });
+
   it("shows the avatar beside the page's name, as decoration", async () => {
     await open(states.healthy);
     const mark = document.querySelector<HTMLImageElement>(".brand .brand-mark")!;

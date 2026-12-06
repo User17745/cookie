@@ -816,13 +816,6 @@ export function relayFacts(s, notes) {
       ].filter((x) => x !== null),
     },
     {
-      label: "Backups",
-      href: "#backup",
-      value: !b ? "Not reported" : b.problem ? "Failing" : b.text,
-      kind: b?.kind ?? "",
-      more: s.backup?.lastOkAt ? [["Newest ", { at: s.backup.lastOkAt }]] : [],
-    },
-    {
       label: "Slack quota",
       href: "#quota",
       value: s.quota.paused.length ? "Throttled" : relayNotes.length ? "Close to its limit" : "Not throttled",
@@ -841,6 +834,13 @@ export function relayFacts(s, notes) {
       more: ignored ? [[`${plural(ignored, "value")} ignored`]] : [],
     },
     { label: "Relay log", href: "#log-section", value: plural(s.log.length, "line"), kind: "", more: [] },
+    {
+      label: "Backups",
+      href: "#backup",
+      value: !b ? "Not reported" : b.problem ? "Failing" : b.text,
+      kind: b?.kind ?? "",
+      more: s.backup?.lastOkAt ? [["Newest ", { at: s.backup.lastOkAt }]] : [],
+    },
   ];
 }
 
@@ -1470,6 +1470,12 @@ function markNav(target) {
   }
   // The rail marks its fact for the section in view too (Workers for People, Backups, …).
   const sub = target.closest(RAIL_SECTIONS.map((id) => `#${id}`).join(", "));
+  // And the tick marks: the Relay part's own section when it's one, else the part.
+  const tick = `#${sub && sub.id !== "people" ? sub.id : part.id}`;
+  for (const a of document.querySelectorAll("#ticks a")) {
+    if (a.getAttribute("href") === tick) a.setAttribute("aria-current", "location");
+    else a.removeAttribute("aria-current");
+  }
   for (const a of document.querySelectorAll(".facts a[data-nav]")) {
     if (sub && a.getAttribute("href") === `#${sub.id}`) a.setAttribute("aria-current", "location");
     else a.removeAttribute("aria-current");
@@ -1477,7 +1483,7 @@ function markNav(target) {
 }
 
 /** The sections a rail fact stands for (its link has data-nav), in page order. */
-const RAIL_SECTIONS = ["people", "backup", "quota", "settings", "log-section"];
+const RAIL_SECTIONS = ["people", "quota", "settings", "log-section", "backup"];
 /** Which fact is a section's own, when several link there (Slack and Database link to the log too). */
 const RAIL_NAV = { "#people": "Workers", "#backup": "Backups", "#quota": "Slack quota", "#settings": "Settings", "#log-section": "Relay log" };
 
@@ -1488,7 +1494,7 @@ const RAIL_NAV = { "#people": "Workers", "#backup": "Backups", "#quota": "Slack 
  * the mark stays on that part, whatever the jump leaves in view, until you scroll yourself.
  */
 function markNavOnScroll() {
-  const parts = ["now", "people", "history", "relay", "backup", "quota", "settings", "log-section"].map((id) => $(id));
+  const parts = ["now", "people", "history", "relay", "quota", "settings", "log-section", "backup"].map((id) => $(id));
   let followLink = Boolean(location.hash);
   let queued = false;
   const update = () => {
