@@ -2,7 +2,8 @@
 // refusals, the reconnect queue and notices, the file proxy, and one full request through a real
 // worker (RelayClient + Worker + Supervisor) with a stubbed T3. Slack itself is a fake.
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect as netConnect, type AddressInfo } from "node:net";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -31,7 +32,7 @@ import { sharedOutside } from "../src/relay/policy.ts";
 import { DEFAULT_BUDGETS } from "../src/relay/budget.ts";
 import { STATUS_EDIT_GAP_MS, UPDATE_BUDGET_PER_MINUTE } from "../src/relay/quota.ts";
 import { DatabaseSync } from "node:sqlite";
-import { RelayDb, CODE_TTL_MS, EVENTS_KEPT, INVITE_TTL_MS, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
+import { RelayDb, CODE_TTL_MS, EVENTS_KEPT, INVITE_TTL_MS, RUNS_PER_OWNER, hashKey as hashKeyOf, rosterLine } from "../src/relay/db.ts";
 import { RelayClient } from "../src/worker/relay-client.ts";
 import { Worker } from "../src/worker/worker.ts";
 import { Supervisor } from "../src/runs/supervisor.ts";
@@ -277,6 +278,95 @@ describe("relay", () => {
     } finally {
       saved === undefined ? delete process.env.BOT_HANDLE : (process.env.BOT_HANDLE = saved);
     }
+  });
+
+  describe("one bad socket can't stop the relay for everyone", () => {
+    /** A raw TCP upgrade to /worker, then one WebSocket frame written as-is (not masked). */
+    async function unmaskedFrame(key: string) {
+      const { port } = new URL(url);
+      const sock = netConnect(Number(port), "127.0.0.1");
+      const upgraded = new Promise<void>((resolve) => sock.once("data", () => resolve()));
+      sock.write(
+        `GET /worker HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}\r\nSec-WebSocket-Version: 13\r\n` +
+          `Authorization: Bearer ${key}\r\n${PROTOCOL_HEADER}: ${PROTOCOL.speaks}\r\n\r\n`,
+      );
+      await upgraded;
+      sock.write(Buffer.from([0x81, 0x01, 0x41])); // a one-byte text frame without a mask
+      await new Promise((r) => sock.once("close", r));
+    }
+
+    it("survives frames that are unmasked, too big or not UTF-8, from unpaired and paired keys", async () => {
+      // Unpaired key: the pairing socket gets the bad frames.
+      await unmaskedFrame(KEY_B);
+      const big = rawWorker(KEY_B);
+      await waitFor(() => big.got.messages.length);
+      big.ws.send("x".repeat(1024 * 1024 + 10));
+      await waitFor(() => big.got.closed);
+      expect(big.got.closed?.code).toBe(1009);
+      // Paired key: the live connection gets them too.
+      const w = await pairPriya();
+      w.client.stop();
+      const bad = rawWorker(KEY_A);
+      await waitFor(() => bad.got.messages.some((m) => m.type === "hello"));
+      bad.ws.send(Buffer.from([0xff, 0xfe, 0xfd]), { binary: false });
+      await waitFor(() => bad.got.closed);
+      expect(bad.got.closed?.code).toBe(1007);
+      expect(relayLog.some((l) => l.startsWith("worker socket error"))).toBe(true);
+      // Still serving: health answers and the same person connects again.
+      expect(await (await fetch(`${url}/health`)).text()).toBe("ok");
+      const again = rawWorker(KEY_A);
+      await waitFor(() => again.got.messages.some((m) => m.type === "hello"));
+      again.ws.close();
+    });
+
+    it("a worker on an older protocol is told to update once per protocol revision, across restarts", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      const told = () => slack.of("chat.postMessage").filter((c) => c.args.channel === PRIYA && String(c.args.text).includes("older than its relay"));
+      expect(told()).toHaveLength(0);
+      for (let i = 0; i < 2; i++) {
+        const old = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.speaks - 1) });
+        await waitFor(() => old.got.messages.some((m) => m.type === "hello"));
+        old.ws.close();
+        await waitFor(() => old.got.closed);
+      }
+      expect(told()).toHaveLength(1);
+      expect(told()[0]!.args.text).toContain("https://guide");
+      // A DM that didn't go is tried again on the next connect.
+      db.forgetUpdateNudge(PRIYA);
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "chat.postMessage" && String(args.text).includes("older than its relay"))
+          throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+        return realCall(method, args);
+      };
+      const throttled = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.speaks - 1) });
+      await waitFor(() => throttled.got.messages.some((m) => m.type === "hello"));
+      await waitFor(() => relayLog.some((l) => l.startsWith("DM failed")));
+      throttled.ws.close();
+      await waitFor(() => throttled.got.closed);
+      slack.call = realCall;
+      const retry = rawWorker(KEY_A, { [PROTOCOL_HEADER]: String(PROTOCOL.speaks - 1) });
+      await waitFor(() => told().length === 2);
+      retry.ws.close();
+      // Recorded in relay.db, so a restarted relay doesn't tell them again.
+      expect(db.firstUpdateNudge(PRIYA, PROTOCOL.speaks)).toBe(false);
+      expect(db.firstUpdateNudge(PRIYA, PROTOCOL.speaks + 1)).toBe(true);
+    });
+
+    it("ignores valid JSON that isn't a message, and keeps that worker connected", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      const raw = rawWorker(KEY_A);
+      await waitFor(() => raw.got.messages.some((m) => m.type === "hello"));
+      for (const junk of ["null", "[]", '"x"', "42", '{"type":"runs","runs":null}']) raw.ws.send(junk);
+      // A real call after the junk still gets its answer.
+      raw.ws.send(JSON.stringify({ type: "call", id: "c1", method: "auth.test", args: {} }));
+      await waitFor(() => raw.got.messages.some((m) => m.type === "result"));
+      expect(raw.got.closed).toBeNull();
+      raw.ws.close();
+    });
   });
 
   describe("health and readiness", () => {
@@ -2853,9 +2943,25 @@ describe("relay", () => {
       db.recordEvent({ kind: "rate_limit", detail: "keep-order" });
       for (let i = 0; i < EVENTS_KEPT + 5; i++) db.recordEvent({ kind: "rate_limit", detail: `n=${i}` });
       await relay.sweep();
-      const all = db.events(5000);
+      const all = db.events(EVENTS_KEPT + 100);
       expect(all).toHaveLength(EVENTS_KEPT);
       expect(all[0]!.detail).toBe(`n=${EVENTS_KEPT + 4}`);
+    });
+
+    it("one busy person's run reports don't push a quieter person's off the admin page", () => {
+      const run = (id: string, updatedAt: number, status = "done") =>
+        ({ id, status, source: "slack", channel: CHAN, updatedAt, turns: 1 }) as Parameters<RelayDb["replaceRuns"]>[1][number];
+      db.replaceRuns(
+        PRIYA,
+        Array.from({ length: 100 }, (_, i) => run(`p${i}`, now + i)),
+      );
+      db.replaceRuns(BHANU, [run("b-old", now - 86_400_000), run("b-live", now - 90_000_000, "running")]);
+      const runs = db.runs();
+      expect(runs.filter((r) => r.owner === PRIYA)).toHaveLength(RUNS_PER_OWNER);
+      expect(runs.filter((r) => r.owner === BHANU).map((r) => r.id)).toEqual(["b-live", "b-old"]);
+      // Live ones first, whoever's they are; then the newest.
+      expect(runs[0]!.id).toBe("b-live");
+      expect(runs[1]!.id).toBe("p99");
     });
 
     it("a relay.db that can't record an event doesn't stop a delivery", async () => {

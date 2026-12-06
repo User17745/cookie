@@ -254,7 +254,8 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
       { owner: GONE, unacked: 0, oldestUnackedAt: null, unackedRequests: [] },
     ];
     fake.view.drops = { [OTHER]: { count24h: 4, recent: [{ at: now - 40 * MIN, reason: "connection lost (code 1006)" }] } };
-    db.replaceRuns(PERSON, [
+    // The admin's own request waits for their reply (a teammate's would be a smaller thing on their lane).
+    db.replaceRuns(ADMIN, [
       {
         id: "r-input-1",
         status: "needs_input",
@@ -266,6 +267,8 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
         updatedAt: now - 10 * MIN,
         turns: 1,
       },
+    ]);
+    db.replaceRuns(PERSON, [
       { id: "r-long-1", status: "running", source: "slack", channel: PRIYA_DM, startedAt: now - 2 * HOUR, updatedAt: now - 5 * MIN, turns: 3 },
     ]);
     // Two requests waiting for Sam's worker, one about to be dropped.
@@ -279,8 +282,8 @@ export function adminFixture(scenario: Scenario, now = FIXTURE_NOW): AdminFixtur
     db.recordSecurityLine(`security revoked_key_used user=${GONE}`);
     // What the server side of the revamp adds: an accepted run, the relay's own events, and the
     // newer audit actions (invites cancelled, other sessions signed out, a timed pause that ran out).
-    db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "q-acc", detail: "delivered" });
-    db.recordEvent({ kind: "request", user: PERSON, channel: CHANNEL, requestId: "q-acc", detail: "accepted run=r-input-1" });
+    db.recordEvent({ kind: "request", user: ADMIN, channel: CHANNEL, requestId: "q-acc", detail: "delivered" });
+    db.recordEvent({ kind: "request", user: ADMIN, channel: CHANNEL, requestId: "q-acc", detail: "accepted run=r-input-1" });
     db.recordEvent({ kind: "relay", detail: "started version=0.47.0" });
     db.recordEvent({ kind: "relay", detail: "slack_disconnected" });
     db.cancelInvites(NEWCOMER, "admin page");

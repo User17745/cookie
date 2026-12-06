@@ -320,6 +320,9 @@ async function start(): Promise<void> {
     db.close();
     process.exit(0);
   };
+  // A promise nobody awaited failing (one worker's odd message, one Slack call) is logged, not
+  // allowed to stop the relay: Node would exit on it, taking every worker down at once.
+  process.on("unhandledRejection", (err) => console.log("[relay] unhandled rejection", err));
   process.on("SIGINT", () => void stop("SIGINT"));
   process.on("SIGTERM", () => void stop("SIGTERM"));
 }

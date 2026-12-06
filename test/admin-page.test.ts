@@ -335,6 +335,7 @@ describe("what the page derives from the state", () => {
 
   it("needs you: every kind of fault, most serious first, each with its fix, evidence or link", () => {
     const s = calm();
+    s.relay.adminId = PERSON; // their own request needing input is the admin's to answer
     s.relay = { ...s.relay, checks: { slack: false, db: false }, slackConnectionsStatus: "unknown" };
     s.events = [{ at: now - 15 * MIN, kind: "relay", detail: "slack_disconnected" }];
     s.people = [
@@ -401,6 +402,7 @@ describe("what the page derives from the state", () => {
 
   it("needs you: two requests with the same text still get different keys, so focus follows the right link", () => {
     const s = calm();
+    s.relay.adminId = PERSON; // their own request needing input is the admin's to answer
     s.runs = [
       { owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, updatedAt: now },
       { owner: PERSON, id: "r2", status: "needs_input", channel: CHANNEL, updatedAt: now },
@@ -454,6 +456,10 @@ describe("what the page derives from the state", () => {
     const one = [{ kind: "bad", key: "slack" }];
     expect(page.verdictLine(s, one, notes)).toBe("1 urgent. 4 smaller things aren't counted: marked on the relay and Priya.");
     expect(page.verdictLine(s, one, [])).toBe("1 urgent.");
+    // With many people the line counts the places instead of naming them all.
+    const many = ["U0A", "U0B", "U0C", "U0D"].map((owner) => ({ owner, key: `input:${owner}:r1`, text: ["x"] }));
+    expect(page.verdictLine(s, one, many)).toBe("1 urgent. 4 smaller things aren't counted: marked on 4 lanes.");
+    expect(page.verdictLine(s, one, many.slice(0, 3))).toBe("1 urgent. 3 smaller things aren't counted: marked on U0A, U0B and U0C.");
   });
 
   it("Nothing needs you says what it rests on, and turns to the past tense while the relay doesn't answer", () => {
@@ -949,6 +955,7 @@ describe("the revamp's helpers", () => {
 
   it("a request needing input links to its Slack thread when the worker gave an https link, else to its row", () => {
     const s = base();
+    s.relay.adminId = PERSON; // their own request needing input is the admin's to answer
     s.runs = [
       { owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, updatedAt: now, link: "https://example.slack.com/archives/C0123ABCD/p1" },
       { owner: PERSON, id: "r2", status: "needs_input", channel: CHANNEL, updatedAt: now, link: "javascript:alert(1)" },
@@ -958,8 +965,22 @@ describe("the revamp's helpers", () => {
     expect(b.show).toEqual({ href: `#run-${PERSON}-r2`, text: "Show" });
   });
 
+  it("someone else's request needing input isn't counted: it's a smaller thing on their lane", () => {
+    const s = base();
+    s.runs = [{ owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, updatedAt: now, statusAt: now - 3 * 86_400_000 }];
+    expect(page.needsYou(s)).toEqual([]);
+    const notes = page.smallerNotes(s);
+    expect(notes).toEqual([expect.objectContaining({ owner: PERSON, key: `input:${PERSON}:r1` })]);
+    expect(page.partsText(notes[0].text, now)).toMatch(/^r1 waiting for a reply since /);
+    // The admin's own is counted, and isn't also a smaller thing.
+    s.relay.adminId = PERSON;
+    expect(page.needsYou(s).map((i: any) => i.key)).toEqual([`input:${PERSON}:r1`]);
+    expect(page.smallerNotes(s)).toEqual([]);
+  });
+
   it("names a DM channel by whose DM it is, and leaves other channels as IDs", () => {
     const s = base();
+    s.relay.adminId = PERSON; // their own request needing input is the admin's to answer
     s.dmUsers = { D0PRIYA01: PERSON, D0STRANG1: "U0STRANGE" };
     expect(page.channelText(s, "D0PRIYA01")).toBe("DM with Priya");
     expect(page.channelText(s, "D0STRANG1")).toBe("DM with U0STRANGE");
@@ -971,6 +992,7 @@ describe("the revamp's helpers", () => {
 
   it("names a channel #name when a worker reported it, a DM still by whose it is", () => {
     const s = base();
+    s.relay.adminId = PERSON; // their own request needing input is the admin's to answer
     s.dmUsers = { D0PRIYA01: PERSON };
     s.channelNames = { [CHANNEL]: "launch-plan", D0PRIYA01: "ignored" };
     expect(page.channelText(s, CHANNEL)).toBe("#launch-plan");
@@ -982,6 +1004,7 @@ describe("the revamp's helpers", () => {
 
   it("a request needing input has waited since its status changed, not since the worker last touched it", () => {
     const s = base();
+    s.relay.adminId = PERSON; // their own request needing input is the admin's to answer
     s.runs = [{ owner: PERSON, id: "r1", status: "needs_input", channel: CHANNEL, updatedAt: now - 60_000, statusAt: now - 3 * 86_400_000 }];
     expect(page.needsYou(s)[0].clock).toEqual({ at: now - 3 * 86_400_000, fmt: "for", words: "waiting" });
     // From an older worker, without statusAt: updatedAt.

@@ -245,6 +245,32 @@ changes when every own-PR `/cook` enrols.
 - Settings shows the restart command, but the page doesn't notice when `.env` changed since the
   relay started.
 
+## From the 50-person scale review (v0.54.0)
+
+Ten reviewers looked at whether one relay carries 50 teammates. The verdict was yes, with fixes.
+Shipped in v0.54.0: a bad frame or message from any socket no longer stops the relay, events are
+kept to 50,000 rows instead of 1000 (days rather than hours at 50 people), each person keeps their own runs on the admin page,
+teammates' requests waiting for input no longer fill the admin's Now, and a worker on an older
+protocol is told once to update. These were checked and judged not to bite at 50. Watch them as
+the team grows:
+
+- **App-wide Slack read budget.** Budgets are per person (above). Reads normally run at a few
+  pickups a minute, but a busy minute could pause the shared reads client. The fix would be one
+  relay-wide bucket for `conversations.history` and `conversations.replies`.
+- **The file proxy buffers whole files** (up to 50 MB) and masks text on the relay's only thread,
+  so a large text file stalls everyone for about a second. Workers move files one at a time, so
+  it's rare. A lower cap on masked text, or a limit on transfers in flight, would cover it.
+  `maskSecrets` also overflows the stack on a text file of several MB holding an unterminated
+  private-key block: that upload gets a 500.
+- **The `posts` table is never pruned**, so it grows by a few thousand tiny rows a day at 50, and the
+  daily `VACUUM INTO` backup slowly gets longer (about 0.3 s after a year).
+- **Widget tokens share one pool** of 20,000. One worker posting buttons in a loop could expire
+  others' buttons. Normal re-renders don't fill it.
+- **Caches checked only when read** (`#lastLabel`, members of made-up channels) grow slowly until a
+  restart.
+- **Jira polling:** every worker searches its site each minute and re-reads shared tickets'
+  comments for about 11 minutes after each change, each on its owner's own login.
+
 ## Rejected
 
 - **Stop, then Retry while the thread is still being made, starts two T3 threads** (0.53.1 review).

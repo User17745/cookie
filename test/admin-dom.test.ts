@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AdminState, state } from "../src/relay/admin.ts";
-import { adminFixture, DESIGN, NEWCOMER, OTHER, PERSON, type Scenario } from "./fixtures/admin-state.ts";
+import { ADMIN, adminFixture, DESIGN, NEWCOMER, OTHER, PERSON, type Scenario } from "./fixtures/admin-state.ts";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "relay", "admin");
 const body = /<body>([\s\S]*)<\/body>/.exec(readFileSync(path.join(dir, "admin.html"), "utf8"))![1]!;
@@ -150,7 +150,7 @@ describe("the admin page in a browser", () => {
       "U0GONE001's worker is still connected",
       "Backups are failing",
       "Sam's worker is offline",
-      "Priya's request in #launch-plan needs input",
+      "Robin's request in #launch-plan needs input",
       "Invites only work on this machine",
     ]);
     expect($("verdict").textContent).toBe("7 things need you");
@@ -734,13 +734,13 @@ describe("the admin page in a browser", () => {
     expect(body().textContent).toContain("Delivered");
     expect(body().textContent).toContain("Accepted by the worker");
     const run = body().querySelector("a")!;
-    expect(run.getAttribute("href")).toBe(`#run-${PERSON}-r-input-1`);
-    expect(document.getElementById(`run-${PERSON}-r-input-1`)).not.toBeNull();
+    expect(run.getAttribute("href")).toBe(`#run-${ADMIN}-r-input-1`);
+    expect(document.getElementById(`run-${ADMIN}-r-input-1`)).not.toBeNull();
     // A link out of the panel shuts it.
     run.click();
     expect(panel.open).toBe(false);
     // The run's own row on its lane opens its route: message, relay, worker, run, and the same steps.
-    button(`route:run-${PERSON}-r-input-1`).click();
+    button(`route:run-${ADMIN}-r-input-1`).click();
     expect([...body().querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Message", "Relay", "Worker", "Run"]);
     expect(body().textContent).toContain("Accepted by the worker");
     // A run its worker named no delivery for draws only the worker's part, and says why.
@@ -752,7 +752,7 @@ describe("the admin page in a browser", () => {
     expect(body().textContent).toContain("Dropped: no worker in time");
     expect(body().textContent).not.toContain("Worker run");
     // Open across a redraw, it stays open and is drawn again from the new state.
-    button(`route:run-${PERSON}-r-input-1`).click();
+    button(`route:run-${ADMIN}-r-input-1`).click();
     serving.state = { ...states.degraded, runs: states.degraded.runs.filter((r) => r.id !== "r-input-1") };
     await nextPoll();
     await vi.waitFor(() => expect(body().textContent).toContain("This request is no longer reported."));
@@ -832,7 +832,7 @@ describe("the admin page in a browser", () => {
     expect(a.getAttribute("rel")).toBe("noopener noreferrer");
     expect(a.querySelector("svg.icon")).not.toBeNull();
     // Its lane's row links to the thread too, named by its channel.
-    const row = [...$(`run-${PERSON}-r-input-1`).querySelectorAll("a")].find((x) => x.getAttribute("href") === thread);
+    const row = [...$(`run-${ADMIN}-r-input-1`).querySelectorAll("a")].find((x) => x.getAttribute("href") === thread);
     expect(row?.textContent).toBe("#launch-plan");
   });
 

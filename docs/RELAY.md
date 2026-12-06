@@ -515,6 +515,10 @@ replaces the old key. Pairing by code, unpairing a paired machine and revoking a
   reconnects from a new address before the relay notices its old connection died, which is only
   audited. From the same address it's the same machine reconnecting (after sleep, say), which is
   only logged.
+- when their worker connects speaking an older protocol revision than the relay: it still works,
+  but misses newer features and will be refused once the relay stops accepting that revision. Once
+  per revision (recorded in `relay.db`'s `workers` row, so a restart doesn't repeat it), not per
+  release, which would be too often.
 - when the relay closes their worker for good: 4004 (too old: run the install command from the
   invite again to update), and 4003 from an admin revoke or a revoke from the command line
   (noticed at the relay's next ping, within 30 s, or the worker's next message, whichever comes
@@ -724,12 +728,16 @@ never where they were).
   - Backups failing or out of date: **Back up now**, and how to restore one.
   - A worker offline with requests waiting for it or on hold on its machine: one item for the lot,
     with the time to the first drop and **Go to <name>**.
-  - A request that needs input: **Open in Slack** when its worker gave the thread's link, else its row.
+  - The admin's own request that needs input: **Open in Slack** when its worker gave the thread's
+    link, else its row. A teammate's is theirs to answer: it's a smaller thing on their lane, so
+    with many people the queue isn't buried in requests waiting for someone else.
   Smaller things aren't counted (in the heading or the tab's title): they're marked where they
   belong, and the line under the heading says where. Slack throttling the relay, or a method at 80%
   or more of its tier's limit in the last minute, are in the rail's facts about the relay. A request
-  not acknowledged for 5 minutes, a new machine paired in place of the old one, and a run that failed
-  in the last hour are on that person's lane. A pause isn't counted either, but `Nothing needs you`
+  not acknowledged for 5 minutes, a new machine paired in place of the old one, a run that failed
+  in the last hour, and a request waiting for its owner's reply are on that person's lane. Each lane
+  shows up to 30 of the person's requests, live ones first, so one busy person can't push anyone
+  else's off the page. A pause isn't counted either, but `Nothing needs you`
   always says when one is on.
 - **The rail** beside Now (under it on a narrow screen):
   - **In effect:** what the admin switched on that's still on, each with its undo: pauses with
@@ -830,8 +838,10 @@ makes the relay look anyone up for them. Each top caller in the quota carries th
 
 **Request outcomes and events.** The relay keeps a short history in `relay.db`'s `events` table,
 so it survives a restart. Member IDs, channel IDs, request IDs, outcomes and times; never message
-text, and no network addresses (those stay in the log). The newest 1000 rows are kept (pruned
-every 10 s); the page reads the latest 200.
+text, and no network addresses (those stay in the log). The newest 50,000 rows are kept (pruned
+every 10 s), two or three per request, so about ten days at 50 people sending ~40 requests a day
+each, and longer with fewer; the page reads the latest 200, and `pnpm relay events
+--request <id>` finds an older request's steps.
 
 - **Request outcomes**, one per step: `delivered`, `queued` (the worker is offline), `not_set_up`,
   `paused`, `expired` (waited 2 minutes), `dropped_unacked` (sent 5 times without an
