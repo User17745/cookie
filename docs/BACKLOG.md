@@ -111,6 +111,21 @@ Each of these was turned down as not worth it for one admin and a few workers:
 - **Splitting `admin.js`** into modules. It's long but has clear sections, and the DOM tests run
   without a split.
 
+From the video tour (`site/tour.html`, v0.52.1):
+
+- **A clean Jira demo.** The Jira walkthrough was recorded on a real tracker before Jira was merged,
+  so it can't be published. Re-record it on the sandbox Jira project; the tour uses one Jira
+  scene from the feature showcase until then.
+- **A clean "Slack message to tested PR" story.** The first showcase was a real session on real
+  work. Its story (ask, draft, screenshots, a second option, a PR) is the best demo there is;
+  re-record it on the sandbox repo.
+- **Two scenes in the public feature showcase** show a real repo name (about 0:28–0:44 and
+  2:31–2:43). Re-render them with a made-up repo and replace the YouTube upload. The tour's clips
+  skip both scenes.
+- **The GitHub walkthrough is from v0.15**, and the feature showcase from v0.33. Re-record them
+  when the difference starts to mislead. The narrated admin page walkthrough (v0.47) already does,
+  so the tour uses new silent clips from `pnpm admin:preview` instead.
+
 ## Known gaps (low severity)
 
 These are left until one of them causes a real problem.

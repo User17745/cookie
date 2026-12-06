@@ -23,6 +23,27 @@ The full design (rules, trust model, protocol, allow-list, build order) is in
 [docs/RELAY.md](docs/RELAY.md). Teammates install with [docs/INSTALL.md](docs/INSTALL.md). What's
 not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 
+## See it
+
+**Ask in Slack.** A status line shows while your agent works, then the answer lands in the thread.
+Stop ends the request in Slack; to stop the agent itself, open it in T3.
+
+[![Tag the bot in a channel: a status line shows, then the answer lands in the thread](site/media/slack-thread.gif)](https://getcookie.abhishekaggarwal.com/tour.html#slack)
+
+**Say "ship it".** Changes start as a draft. Reply `@<bot> ship it` and you get a tested pull request.
+The clip leaves out the step where, without the tag, it first asks whether that was for it.
+
+[![It works in draft first, then opens a tested pull request when you say ship it](site/media/ship-it.gif)](https://getcookie.abhishekaggarwal.com/tour.html#daily)
+
+**AI reviews on GitHub.** Your agent checks each AI review comment, fixes the valid ones and replies on every thread.
+
+[![It checks each AI review comment, fixes the valid ones and replies on every thread](site/media/gh-ai-reviews.gif)](https://getcookie.abhishekaggarwal.com/tour.html#github)
+
+The people, repos and tickets in these clips are made up. More in the
+[tour](https://getcookie.abhishekaggarwal.com/tour.html) (Slack, GitHub, Jira, the admin page and
+how it works), or watch the [feature showcase](https://www.youtube.com/watch?v=5wOcrFB8Bf8) (3:54)
+and the [architecture walkthrough](https://www.youtube.com/watch?v=x_CUa4vRES0) (5:02).
+
 ## How it behaves
 
 - **When it acts:** every DM to `@<bot>`; messages that @mention `@<bot>` in channels, group
