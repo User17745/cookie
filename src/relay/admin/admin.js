@@ -3190,17 +3190,38 @@ function openPanel(spec, opener) {
   drawPanel();
   const menu = Boolean(spec.anchor && opener) && !onPhone();
   d.classList.toggle("menu", menu);
+  menuOpener = menu && opener ? opener : null;
+  menuSeen = false;
   if (menu && opener) {
     d.show();
-    const r = opener.getBoundingClientRect();
-    d.style.setProperty("top", `${Math.round(r.bottom + 6)}px`);
-    d.style.setProperty("left", `${Math.round(Math.max(8, r.right - d.offsetWidth))}px`);
+    placeMenu();
     find(d, "#panel-body input, #panel-body button")?.focus();
   } else {
     d.style.removeProperty("top");
     d.style.removeProperty("left");
     d.showModal();
   }
+}
+
+/** The control a menu hangs under, while one is open. @type {HTMLElement | null} */
+let menuOpener = null;
+/** Whether that control has been on the screen since the menu opened (a scroll may be bringing it in). */
+let menuSeen = false;
+
+/**
+ * Puts the menu under its control's right edge. False once the control has been on the screen and
+ * left it (scrolled away); while a scroll is still bringing it in, the menu waits for it.
+ */
+function placeMenu() {
+  const d = /** @type {HTMLDialogElement} */ ($("panel"));
+  if (!menuOpener) return false;
+  const r = menuOpener.getBoundingClientRect();
+  const onScreen = r.bottom > 0 && r.top < window.innerHeight;
+  if (!onScreen) return !menuSeen;
+  menuSeen = true;
+  d.style.setProperty("top", `${Math.round(r.bottom + 6)}px`);
+  d.style.setProperty("left", `${Math.round(Math.max(8, r.right - d.offsetWidth))}px`);
+  return true;
 }
 
 /** Draws the panel's body again when what it shows changed, keeping focus on the same control. */
@@ -3229,6 +3250,7 @@ function setupPanel() {
     const key = panel?.key;
     panel = null;
     panelDrawn = "";
+    menuOpener = null;
     $("history-filter").setAttribute("aria-expanded", "false");
     // Closed by a link inside it: focus goes where the link went, not back to the opener.
     if (linkTarget) {
@@ -3248,11 +3270,18 @@ function setupPanel() {
     if (link) linkTarget = document.getElementById((link.getAttribute("href") ?? "").slice(1));
     if (t === d || t.closest("[data-close]") || link) d.close();
   });
-  // A menu belongs to its button: it closes when the page scrolls or focus leaves it.
-  window.addEventListener("scroll", () => d.open && d.classList.contains("menu") && d.close(), { passive: true });
+  // A menu belongs to its button: it follows it while the page scrolls (a smooth scroll may still
+  // be settling as it opens), and closes once the button is off the screen or focus leaves it.
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (d.open && d.classList.contains("menu") && !placeMenu()) d.close();
+    },
+    { passive: true },
+  );
   d.addEventListener("focusout", (e) => {
     const to = /** @type {Node | null} */ (e.relatedTarget);
-    if (d.classList.contains("menu") && to && !d.contains(to)) d.close();
+    if (d.classList.contains("menu") && !(to && d.contains(to))) d.close();
   });
   // A press outside a menu shuts it, except on the control that opened it, whose own click does.
   document.addEventListener("pointerdown", (e) => {
