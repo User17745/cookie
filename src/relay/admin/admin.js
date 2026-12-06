@@ -65,6 +65,7 @@ const OUTCOMES = {
   dropped_unacked: ["Dropped: worker didn't acknowledge", "bad"],
   dropped_by_admin: ["Dropped by the admin", "bad"],
   dropped_revoked: ["Dropped: person revoked", "bad"],
+  dropped_shutdown: ["Dropped: relay restarted", "bad"],
 };
 
 /** The audit log's actions, as the page says them. */
@@ -464,7 +465,7 @@ export function partsText(parts, now) {
 }
 
 /** Request outcomes that mean the relay gave up on it: the request never reached a run. */
-const STOPPED = new Set(["expired", "dropped_unacked", "dropped_by_admin", "dropped_revoked"]);
+const STOPPED = new Set(["expired", "dropped_unacked", "dropped_by_admin", "dropped_revoked", "dropped_shutdown"]);
 
 /**
  * When Slack's socket dropped, if the latest socket event the relay kept says it's down; else null.

@@ -2566,6 +2566,166 @@ describe("relay", () => {
       expect(slack.texts("chat.postEphemeral").some((t) => t.includes("wasn't delivered"))).toBe(false);
     });
 
+    it("a relay shutting down tells the sender a queued request wasn't delivered (the queue lives only in memory)", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      await dm(PRIYA, DM_PRIYA, "deploy it.");
+      await waitFor(() => relay.adminView().held.length === 1);
+      await relay.stop();
+      // Before: it died with the process, after its sender was told it would be passed on.
+      expect(outcomes().at(-1)).toBe("dropped_shutdown");
+      expect(slack.texts("chat.postEphemeral")).toContain(relayLines.droppedShutdown);
+      expect(relay.adminView().held).toEqual([]);
+    });
+
+    it("a relay shutting down tells the sender an unacknowledged request may not have been delivered, once, and doesn't queue it again", async () => {
+      const w = await hangingWorker();
+      await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
+      await waitFor(() => w.got.length === 1);
+      await relay.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      // Before: the closing socket put it back in the queue, which died with the process, untold.
+      expect(relay.adminView().held).toEqual([]);
+      expect(outcomes().at(-1)).toBe("dropped_shutdown");
+      expect(slack.texts("chat.postEphemeral").filter((t) => t === relayLines.maybeDroppedShutdown)).toHaveLength(1);
+      expect(slack.texts("chat.postEphemeral")).not.toContain(relayLines.droppedShutdown);
+    });
+
+    it("a relay shutting down doesn't hang on Slack while it tells senders", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      await dm(PRIYA, DM_PRIYA, "deploy it.");
+      await waitFor(() => relay.adminView().held.length === 1);
+      const real = slack.call.bind(slack);
+      let tried = false;
+      slack.call = async (method, args) => {
+        if (method !== "chat.postEphemeral") return real(method, args);
+        tried = true;
+        return new Promise(() => {});
+      };
+      const started = Date.now();
+      await relay.stop(100);
+      expect(tried).toBe(true);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(outcomes().at(-1)).toBe("dropped_shutdown");
+    });
+
+    it("the admin can drop a request a live worker hasn't acknowledged, and it isn't queued again when that worker goes", async () => {
+      const w = await hangingWorker();
+      await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
+      await waitFor(() => w.got.length === 1);
+      expect(relay.adminView().connected[0]!.unacked).toBe(1);
+      // Before: only the queue was searched, so the admin page's oldest unacknowledged request couldn't go.
+      expect(await relay.dropHeld(PRIYA, w.got[0]!.id, ADMIN)).toEqual({ dropped: true, told: true });
+      expect(relay.adminView().connected[0]).toMatchObject({ unacked: 0, oldestUnackedAt: null });
+      expect(outcomes().at(-1)).toBe("dropped_by_admin");
+      expect(slack.texts("chat.postEphemeral")).toContain(relayLines.maybeDroppedByAdmin);
+      expect(db.auditLog(1)[0]).toMatchObject({ action: "drop", target: PRIYA, actor: ADMIN });
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      expect(relay.adminView().held).toEqual([]);
+      expect(await relay.dropHeld(PRIYA, w.got[0]!.id, ADMIN)).toEqual({ dropped: false, told: false });
+    });
+
+    it("a pause set while a request waits for its worker holds it back on reconnect; a lone stop still goes", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      await dm(PRIYA, DM_PRIYA, "deploy it.");
+      await waitFor(() => relay.adminView().held.length === 1);
+      await dm(PRIYA, DM_PRIYA, "stop");
+      await waitFor(() => relay.adminView().held.length === 2);
+      const [deploy] = relay.adminView().held;
+      db.pause("*", "release freeze", "admin");
+      const back = connect(KEY_A);
+      await waitFor(() => back.got.requests.length === 1);
+      await waitFor(() => outcomes().includes("paused"));
+      await new Promise((r) => setTimeout(r, 50));
+      // Before: both went to the worker once it was back, pause or not.
+      expect(back.got.requests.map((r) => r.messages.at(-1)!.text)).toEqual(["stop"]);
+      expect(db.events(50).find((e) => e.detail === "paused")).toMatchObject({ user: PRIYA, channel: DM_PRIYA, requestId: deploy!.id });
+      expect(slack.texts("chat.postEphemeral")).toContain(relayLines.paused("release freeze"));
+      expect(relay.adminView().held).toEqual([]);
+    });
+
+    it("the admin dropping a request its worker has but hasn't acknowledged says it may have arrived, and its later run is still recorded", async () => {
+      db.allow(PRIYA);
+      const got: WorkerRequest[] = [];
+      const acks: Array<(runId?: string) => void> = [];
+      const client = new RelayClient({
+        url,
+        key: KEY_A,
+        onPairCode: (code) => void pairWith(PRIYA, DM_PRIYA, code),
+        onHello: () => {},
+        onRequest: (r, saved) => {
+          got.push(r);
+          acks.push(saved);
+          return new Promise(() => {});
+        },
+        onFatal: () => {},
+        log: () => {},
+      });
+      clients.push(client);
+      client.start();
+      await waitFor(() => client.connected);
+      await dm(PRIYA, DM_PRIYA, "deploy it.");
+      await waitFor(() => got.length === 1);
+      expect(await relay.dropHeld(PRIYA, got[0]!.id, ADMIN)).toEqual({ dropped: true, told: true });
+      // Before: told it never reached their worker and to send it again, though the worker may run it.
+      expect(slack.texts("chat.postEphemeral")).not.toContain(relayLines.droppedByAdmin);
+      expect(slack.texts("chat.postEphemeral").filter((t) => t === relayLines.maybeDroppedByAdmin)).toHaveLength(1);
+      // Before: the late ack was ignored, so the run was never linked to the request.
+      acks[0]!("run-1");
+      await waitFor(() => outcomes().includes("accepted run=run-1"));
+      expect(db.events(50).find((e) => e.detail === "accepted run=run-1")).toMatchObject({ user: PRIYA, requestId: got[0]!.id });
+    });
+
+    it("a delivery still running when the stop wait runs out isn't queued after the queue was taken: its sender is told", async () => {
+      await pairPriya();
+      const real = slack.call.bind(slack);
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      slack.call = async (method, args) => {
+        if (method === "conversations.members") await gate;
+        return real(method, args);
+      };
+      await relay.onSlackMessage({ channel: CHAN, channel_type: "channel", user: PRIYA, text: `<@${BOT}> deploy it.`, ts: ts() });
+      await new Promise((r) => setTimeout(r, 60));
+      await relay.stop(50);
+      await waitFor(() => !relay.adminView().connected.length);
+      release();
+      // Before: it went into the queue ("queued") after stop had taken it, and died with the process.
+      await waitFor(() => outcomes().includes("dropped_shutdown"));
+      expect(relay.adminView().held).toEqual([]);
+      expect(outcomes()).not.toContain("queued");
+      expect(slack.texts("chat.postEphemeral")).toContain(relayLines.droppedShutdown);
+    });
+
+    it("a replaced connection still closing at stop has its unacknowledged request taken too, and its sender told", async () => {
+      const first = await hangingWorker();
+      first.client.stop();
+      await waitFor(() => !relay.adminView().connected.length);
+      const old = rawWorker(KEY_A, { [VERSION_HEADER]: VERSION });
+      await waitFor(() => old.got.messages.some((m) => m.type === "hello"));
+      await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
+      await waitFor(() => old.got.messages.some((m) => m.type === "request"));
+      // The old machine is slow to answer the close frame, so its connection is still closing at stop.
+      const socket = (old.ws as unknown as { _socket: { pause(): void; resume(): void } })._socket;
+      socket.pause();
+      const fresh = connect(KEY_A);
+      await waitFor(() => fresh.got.hello);
+      await relay.stop(200);
+      socket.resume();
+      await waitFor(() => old.got.closed);
+      await new Promise((r) => setTimeout(r, 100));
+      // Before: it closed after stop and went back in a queue that died with the process, untold.
+      expect(relay.adminView().held).toEqual([]);
+      expect(outcomes().at(-1)).toBe("dropped_shutdown");
+      expect(slack.texts("chat.postEphemeral").filter((t) => t === relayLines.maybeDroppedShutdown)).toHaveLength(1);
+    });
+
     it("an unpaired worker's unacknowledged requests are dropped, not queued", async () => {
       const w = await hangingWorker();
       await dm(PRIYA, DM_PRIYA, "picked up, never saved.");
