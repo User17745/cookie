@@ -405,11 +405,91 @@ describe("Supervisor", () => {
     expect(store.get(b.id)!.status).toBe("running");
   });
 
+  it("sends a follow-up to the run when its request started while the caller held a queued copy", async () => {
+    // The worker reads the row, then downloads the thread's files; the request starts meanwhile.
+    make(1);
+    await sup.submitNew(input({ threadTs: "1.1" }));
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    const stale = store.get(b.id)!;
+    expect(stale.status).toBe("queued");
+    t3.finish("run:1", "ok" + result({ status: "answered" }));
+    await sup.tick();
+    expect(store.get(b.id)!.status).toBe("running");
+
+    await sup.submitFollowUp(stale, { id: "U1", name: "Priya" }, ["and make it bigger"]);
+    // Before: folded into a prompt that had already gone, "added to the queue", and never sent.
+    expect(t3.sent.some((s) => s.prompt.includes("and make it bigger"))).toBe(true);
+    expect(store.get(b.id)!.pendingPrompt).toBeNull();
+  });
+
+  it("posts no 'Starting now' on a request stopped while its thread was being created", async () => {
+    make(1);
+    await sup.submitNew(input({ threadTs: "1.1" }));
+    const b = await sup.submitNew(input({ threadTs: "2.2" }));
+    now += 10_000; // waited in the queue: its start would say so
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const start = t3.start.bind(t3);
+    t3.start = async (...args) => {
+      await gate;
+      return start(...args);
+    };
+    t3.finish("run:1", "ok" + result({ status: "answered" }));
+    const ticking = sup.tick();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.get(b.id)!.status).toBe("running");
+    await sup.stop(store.get(b.id)!);
+    const after = slack.said.length;
+    release();
+    await ticking;
+    expect(slack.said.slice(after)).toEqual([]);
+    expect(store.get(b.id)!).toMatchObject({ status: "failed", statusMsgTs: null });
+  });
+
+  it("leaves no status line behind when Stop lands while a progress update is on its way", async () => {
+    let release: (() => void) | null = null;
+    make(5, false, {
+      progress: async () => {
+        if (release) return;
+        await new Promise<void>((r) => (release = r));
+      },
+    });
+    const row = await sup.submitNew(input());
+    now += 200_000; // past the heartbeat: a "still working" line is due
+    const ticking = sup.tick();
+    while (!release) await new Promise((r) => setTimeout(r, 0));
+    await sup.stop(store.get(row.id)!);
+    const after = slack.said.length;
+    (release as () => void)();
+    await ticking;
+    expect(slack.said.slice(after)).toEqual([]);
+    expect(store.get(row.id)!.statusMsgTs).toBeNull();
+  });
+
   it("tells the owner when T3 can't start, and what to check", async () => {
     t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
     const row = await sup.submitNew(input());
     expect(store.get(row.id)!).toMatchObject({ status: "failed", error: "connect ECONNREFUSED 127.0.0.1:3773" });
     expect(slack.last()).toBe("<@U1> ⚠️ I couldn't reach T3 Code. Check that it's running, then reply `@cookie retry`.");
+  });
+
+  it("refuses an automatic turn while a failed turn's end is still being handled", async () => {
+    // GitHub's poll runs on its own timer: it can ask while the failure notice is being posted.
+    let asked: boolean | undefined;
+    make(5, false, {
+      ended: async (r) => {
+        asked = await sup.submitAuto(r, "Fix the CI failure.");
+      },
+    });
+    const row = await sup.submitNew(input());
+    t3.showError = new Error("unexpected end of JSON input");
+    for (let i = 0; i < 5; i++) await sup.tick();
+    // Before: accepted and started, so GitHub's afterReply for the failed turn took the new one for it.
+    expect(asked).toBe(false);
+    expect(store.get(row.id)!.status).toBe("failed");
+    // Once that end is handled, automatic turns are welcome again.
+    t3.showError = null;
+    expect(await sup.submitAuto(store.get(row.id)!, "Fix the CI failure.")).toBe(true);
   });
 
   it("fails after repeated poll errors", async () => {
@@ -593,6 +673,18 @@ describe("Supervisor", () => {
       expect(answer).toMatchObject({ action: "run_answer", label: "✍️ Answer", ref: `answer:${row.id}:1` });
       expect(answer!.form!.fields[0]).toMatchObject({ id: "q0", label: "Which QA URL?", choices: ["staging", "uat"] });
       expect(done).toMatchObject({ action: "run_done", label: "✅ Done", ref: `done:${row.id}:1`, confirm: { yes: "Close it" } });
+    });
+
+    it("a question from a run T3 folded a follow-up into gets ✍️ Answer and ✅ Done too", async () => {
+      make(5, true, {}, { waitButtons: () => true });
+      const row = await sup.submitNew(input());
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+      t3.finish("run:1", `Which footer?${result({ status: "needs_input", questions: ["Which footer?"] })}`);
+      await sup.tick();
+      now += 91_000;
+      await sup.tick();
+      expect(store.get(row.id)!.status).toBe("needs_input");
+      expect(slack.posts.at(-1)!.widget!.buttons!.map((b) => b.action)).toEqual(["run_answer", "run_done"]);
     });
 
     it("no waiting notice for a relay without the buttons, a Jira job, or a turn whose integration asked itself", async () => {
@@ -943,6 +1035,66 @@ describe("Supervisor", () => {
     now += 91_000;
     await sup.tick();
     expect(store.get(row.id)).toMatchObject({ status: "done", pendingTurns: 0 });
+  });
+
+  it("keeps a folded run's question: the request waits on the owner, not done", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    t3.finish("run:1", "Which footer, the site's or the email's?" + result({ status: "needs_input" }));
+    await sup.tick();
+    now += 91_000;
+    await sup.tick();
+    // Before: marked done, so nothing guarded the open question.
+    expect(store.get(row.id)).toMatchObject({ status: "needs_input", pendingTurns: 0 });
+  });
+
+  it("ends a folded run that T3 failed: the request fails with a Retry, not running forever", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    t3.finish("run:1", "I was looking at the footer when", "interrupted");
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("running"); // still expects one more run
+    now += 91_000;
+    await sup.tick();
+    // Before: the folded-run check only knew finished runs, so this stayed running for good.
+    expect(store.get(row.id)).toMatchObject({ status: "failed", pendingTurns: 0 });
+    expect(slack.last()).toMatch(/^<@U1> ⚠️ /);
+  });
+
+  it("a folded run whose queued message was cancelled in T3 ends done, not with a false failure", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["and the header"]);
+    // T3 answered everything in run 1; the owner cancelled the extra queued message (an empty run 2).
+    t3.view = {
+      ...t3.view,
+      status: "cancelled",
+      latestRunId: "run:2",
+      messages: [{ role: "assistant", runId: "run:1", text: "Checked all three." + result({ status: "answered" }) }],
+    };
+    await sup.tick();
+    expect(slack.posts.some((p) => p.text.startsWith("Checked all three."))).toBe(true);
+    now += 91_000;
+    await sup.tick();
+    expect(store.get(row.id)!.status).toBe("done");
+    expect(slack.posts.some((p) => p.text.includes("⚠️"))).toBe(false);
+  });
+
+  it("a folded run whose queued message was cancelled keeps the delivered answer's question: it waits on the owner", async () => {
+    const row = await sup.submitNew(input());
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also check the footer"]);
+    await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["and the header"]);
+    t3.view = {
+      ...t3.view,
+      status: "cancelled",
+      latestRunId: "run:2",
+      messages: [{ role: "assistant", runId: "run:1", text: "Which header?" + result({ status: "needs_input" }) }],
+    };
+    await sup.tick();
+    now += 91_000;
+    await sup.tick();
+    // Before: no text in the empty cancelled run, so no result, and the request ended done.
+    expect(store.get(row.id)!.status).toBe("needs_input");
   });
 
   it("delivers every run that finished between checks, keeping the PR link and media", async () => {

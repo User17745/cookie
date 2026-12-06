@@ -1274,6 +1274,37 @@ describe("relay client connection handling", () => {
     }
   });
 
+  it("waits longer each time a relay accepts and then closes before its hello (e.g. pairing rate-limited)", async () => {
+    // Before: the wait went back to ~1 s on every socket open, so a refused worker retried once a second.
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => wss.once("listening", r));
+    wss.on("connection", (ws) => ws.close(1008, "too many pairing attempts"));
+    const port = (wss.address() as AddressInfo).port;
+    const waits: number[] = [];
+    const client = new RelayClient({
+      url: `ws://127.0.0.1:${port}`,
+      key: "k".repeat(43),
+      onHello: () => {},
+      onPairCode: () => {},
+      onRequest: () => {},
+      log: (line: string) => {
+        const m = /retrying in (\d+) s/.exec(line);
+        if (m) waits.push(Number(m[1]));
+      },
+    });
+    client.start();
+    try {
+      const end = Date.now() + 6000;
+      while (waits.length < 3 && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+      // 1 s, then 2 s, then 4 s (each 70–100 % of that, rounded).
+      expect(waits[0]).toBeLessThanOrEqual(1);
+      expect(waits[2]).toBeGreaterThanOrEqual(3);
+    } finally {
+      client.stop();
+      await new Promise((r) => wss.close(r));
+    }
+  }, 10_000);
+
   it("acknowledges a request once it's picked up, not when it arrives, and handles a resend only once", async () => {
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await new Promise((r) => wss.once("listening", r));

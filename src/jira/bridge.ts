@@ -430,16 +430,20 @@ export class JiraBridge {
         return;
       }
       case "status": {
-        const row = this.#watched(ev.key);
-        if (!row) return;
         // Each move the worker made is remembered by ticket and status (it can make two in a row).
         const ours = `ourMove:${ev.key}:${ev.to.toLowerCase()}`;
+        const row = this.#watched(ev.key);
+        // Not followed now: nothing to announce, but the mark goes, or a later move by the owner to
+        // the same status (followed again by then) would be taken for the worker's own.
+        if (!row) return void this.#j.setJiraState(ours, "");
         const own = this.#j.jiraState(ours) === "1" && ev.by.accountId === (await this.#whoami()).accountId;
         if (own) this.#j.setJiraState(ours, "");
         this.#j.setJiraState(`status:${ev.key}`, ev.to);
         const who = ev.by.displayName || "someone";
         // Closed (by anyone, the worker's own sign-off move included): stop following it.
         if (issue.status === ev.to && issue.statusCategory === "done") {
+          // Before it's unwatched, as for the label coming off: nothing can go on the ticket after that.
+          await this.#closeQuestions(ev.key);
           this.#j.setJiraState(`unwatched:${ev.key}`, "1");
           await this.#stopAll(ev.key);
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.closedNow(ev.key, ev.to));
@@ -555,9 +559,15 @@ export class JiraBridge {
     } catch (err) {
       extra.push(`couldn't comment on the ticket: ${errText(err)}`);
     }
-    await this.#d.slack.post(dm, headerTs, jiraLines.pickedUp(issue.key, url, extra));
-    if (opts.origin) await this.#d.slack.post(opts.origin.channel, opts.origin.threadTs, jiraLines.startedElsewhere(issue.key, permalink));
-    await this.#refresh(issue.key);
+    // The job exists now: a Slack hiccup past here mustn't fail the start, or the event that asked for
+    // it runs again and hands the agent the same note a second time.
+    try {
+      await this.#d.slack.post(dm, headerTs, jiraLines.pickedUp(issue.key, url, extra));
+      if (opts.origin) await this.#d.slack.post(opts.origin.channel, opts.origin.threadTs, jiraLines.startedElsewhere(issue.key, permalink));
+      await this.#refresh(issue.key);
+    } catch (err) {
+      this.#d.log(`started ${row.id} for ${issue.key}, but couldn't say so in Slack`, err);
+    }
     return row;
   }
 
@@ -828,6 +838,9 @@ export class JiraBridge {
   #testBlocked(key: string, testJob?: RequestRow): string | null {
     const busy = (r?: RequestRow) => !!r && (r.status === "running" || r.status === "queued");
     if (busy(testJob)) return jiraLines.testRunning;
+    // A sign-off on its way to the ticket: a re-test now would void the result it's about to move the ticket on.
+    const signing = testJob ?? this.#j.findByJira(key, "test");
+    if (signing && this.#signing.has(signing.id)) return jiraLines.signingOff;
     if (busy(this.#j.findByJira(key, "build"))) return jiraLines.buildRunning(key);
     return null;
   }
@@ -1188,7 +1201,8 @@ export class JiraBridge {
     await this.#retire(`testMsg:${key}`);
     for (const r of this.#j.jiraJobs(key)) {
       await this.#retire(`signoff:${r.id}`);
-      await this.#retire(`ask:${r.id}`);
+      // The round closes too, not just its form: a later follow mustn't bring back an old form.
+      await this.#closeAsk(r.id);
     }
     this.#cancelReminder(key);
   }

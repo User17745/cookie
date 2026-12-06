@@ -66,6 +66,7 @@ export const jiraLines = {
   answerHeld: (key: string, why: string) =>
     `⚠️ I couldn't copy your answer to ${key} (${why}), so I haven't sent it to the agent either. Send it again to retry.`,
   testRunning: "A test is running; wait for its result.",
+  signingOff: "This test result is being signed off. Reply `test` once that's done to test again.",
   testWaiting: "The test is waiting on an answer to its questions, so the earlier result can't be signed off now. Answer them first.",
   buildRunning: (key: string) => `The build job for ${key} is still working, so its fix isn't in yet. Reply \`test\` once it's done.`,
   signOffElsewhere: (key: string, permalink: string | undefined) =>

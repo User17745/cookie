@@ -167,6 +167,42 @@ can't post in any more (left or archived). The card, pings and automatic fixes s
 - The reaction added when a request arrives stays after the request expires or is dropped.
 - `gh` CLI calls have no time limit (the `t3` ones have since 0.52.1).
 
+**Implicit state machines** (the second state review, 0.53.1). Found by reading the code; none
+reproduced in a test, so left until one bites:
+
+- **Relay:** a request sent to a live worker that never acknowledges it (hung, but still answering
+  pings) never times out; only the admin page shows it. A worker's `secretAck` that comes after the
+  15 s wait is ignored, so Slack says "try again" though the value was saved. A replaced
+  connection's late `runs` report can overwrite the new one's. A revoke that lands while a request
+  checks the channel's members queues it with an "offline" notice before the sweep drops it.
+- **Relay:** `sweep()` and worker messages are started with `void`, and nothing catches a failing
+  `relay.db` write there (a busy lock, a full disk). Node would exit on that rejection.
+- **Relay:** an untagged message sent right after a tagged one can be ignored while the relay looks
+  up the channel (the batch only opens after that await). DMs and channels it already knows aren't
+  affected.
+- **Worker:** nothing times out between the socket opening and the relay's hello. The relay's
+  features and protocol are read at the first hello only, so a relay rolled back while the worker
+  runs still gets Retry buttons and Answer forms. A shutdown during `recover()` at startup, or a
+  button pressed while draining, can touch the store after it's closed.
+- **Jira:** a restart between the verdict comment and saving it as signed can post a second verdict
+  comment; the same between a send-back and saving `sentBack` sends the report twice. An answer from
+  the ticket and one from the ✍️ form at the same moment can both reach the agent.
+- **Jira:** a job left waiting on its questions when the ticket was unfollowed is still waiting
+  when it's followed again, so the reporter's next ordinary comment is taken as the answer. A move
+  that times out but went through anyway is announced as the owner's.
+- **GitHub:** a `/cook` on an issue, while a review turn on the same conversation waits on the
+  owner, replaces that turn's origin, so its findings' outcomes aren't posted. Whether the `/cook`
+  should wait or count as the answer is a design call. `resume` from the card can be partly undone
+  by a poll that read the watch before it. A progress edit in flight when the owner presses Stop can
+  land after "stopped".
+- **Requests:** after a restart part-way through ending a turn (see "Turn state"), `turns` is counted
+  twice and a PR notice that failed isn't posted again. The folded-run check (90 s with no new run) can't tell a
+  follow-up T3 folded in from a `retry` T3 is slow to start: after a failed run, a slow retry is
+  closed as failed (as it already was closed as done after a finished one). A Jira job unfollowed
+  while waiting on its questions gets no ✍️ Answer form when followed again; a Slack reply still
+  reaches the agent. `retry` (a button) makes a turn without
+  `pump()`'s concurrency limit when it picks a run back up.
+
 **GitHub own-PR enrolment** (#46). If the worker stops during the hand-over of a `/cook` on your
 own PR, the PR isn't enrolled for watching. The fix is to enrol before the origin is saved, but that
 changes when every own-PR `/cook` enrols.
@@ -210,6 +246,11 @@ changes when every own-PR `/cook` enrols.
   relay started.
 
 ## Rejected
+
+- **Stop, then Retry while the thread is still being made, starts two T3 threads** (0.53.1 review).
+  Intended: the retry's turn owns the request and the stopped start is let go
+  (`test/supervisor.test.ts`, "after a stop during thread creation"). Waiting would hold Retry for up
+  to the 5-minute `thread start` limit.
 
 - **SM-5b:** tagging the owner again for a second approval in the same turn. The tests say once per
   turn, on purpose.

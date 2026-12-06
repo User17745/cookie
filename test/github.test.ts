@@ -750,8 +750,11 @@ class FakeRuns implements GithubRuns {
   }
   /** Every submitAuto call, refused ones too. */
   autoAsks = 0;
+  /** As the supervisor while a turn's end is being handled (its #ending): every automatic turn refused. */
+  refuse = false;
   async submitAuto(row: RequestRow, prompt: string) {
     this.autoAsks++;
+    if (this.refuse) return false;
     const cur = this.store.get(row.id)!;
     if (cur.status === "running" || cur.status === "queued" || cur.status === "needs_input") return false;
     // As the supervisor: the owner's prompt that never reached the agent isn't replaced.
@@ -2023,6 +2026,84 @@ describe("GithubWatcher", () => {
       result: { status: "done", findings: [{ url: f.url, outcome: "fixed", reply: "Now 3 retries." }] },
     });
     expect(gh.replies).toEqual([{ commentId: f.commentId, body: expect.stringContaining("Now 3 retries.") }]);
+  });
+
+  it("a review turn that asked something, whose answer's turn fails, doesn't reply to the same findings again", async () => {
+    await w.announcePr(row, PR);
+    const f1 = finding();
+    const f2 = finding();
+    gh.snap.findings = [f1, f2];
+    await w.poll();
+    // f1 answered now; a question about f2.
+    await w.afterReply(store.get("r1")!, {
+      reply: "Fixed one. For the other: 3 retries or 5?",
+      result: { status: "needs_input", findings: [{ url: f1.url, outcome: "fixed", reply: "Fixed." }] },
+    });
+    expect(gh.replies.map((r) => r.commentId)).toEqual([f1.commentId]);
+    store.update("r1", { status: "needs_input" });
+    w.ownerJoined("r1");
+    store.update("r1", { status: "running" });
+    // The answer's turn fails.
+    await w.afterReply(store.get("r1")!, { reply: "T3 refused", result: null });
+    store.update("r1", { status: "failed" });
+    w.ownerJoined("r1"); // the owner moves on in Slack
+    store.update("r1", { status: "done" });
+    minutes(4);
+    await w.poll();
+    // Before: f1 was counted as not handled again, so the next turn got it and replied a second time.
+    expect(runs.autos).toHaveLength(2);
+    const next = runs.autos.at(-1)!.prompt;
+    expect(next).toContain(f2.url);
+    expect(next).not.toContain(f1.url);
+  });
+
+  it("the answer's turn replies to the findings still open, not again to one replied to before the question", async () => {
+    await w.announcePr(row, PR);
+    const f1 = finding();
+    const f2 = finding();
+    gh.snap.findings = [f1, f2];
+    await w.poll();
+    await w.afterReply(store.get("r1")!, {
+      reply: "Fixed one. For the other: 3 retries or 5?",
+      result: { status: "needs_input", findings: [{ url: f1.url, outcome: "fixed", reply: "Fixed." }] },
+    });
+    store.update("r1", { status: "needs_input" });
+    w.ownerJoined("r1");
+    store.update("r1", { status: "running" });
+    // The agent lists every finding again in its final result.
+    await w.afterReply(store.get("r1")!, {
+      reply: "Used 3.",
+      result: {
+        status: "done",
+        findings: [
+          { url: f1.url, outcome: "fixed", reply: "Fixed." },
+          { url: f2.url, outcome: "fixed", reply: "Now 3 retries." },
+        ],
+      },
+    });
+    expect(gh.replies.map((r) => r.commentId)).toEqual([f1.commentId, f2.commentId]);
+  });
+
+  it("a refused automatic turn leaves the origin of a turn whose end is still being handled", async () => {
+    await w.announcePr(row, PR);
+    const f1 = finding();
+    gh.snap.findings = [f1];
+    await w.poll();
+    expect(runs.autos).toHaveLength(1);
+    // The supervisor has marked the turn failed and refuses automatic turns until its afterReply ran.
+    store.update("r1", { status: "failed" });
+    runs.refuse = true;
+    gh.snap.findings = [f1, finding()];
+    minutes(4);
+    await w.poll();
+    runs.refuse = false;
+    expect(runs.autos).toHaveLength(1);
+    // Before: the refused turn's origin replaced it and was then cleared, so the late afterReply below
+    // found nothing: f1 stayed handled and its round was never given back.
+    expect(JSON.parse(gstore.origin("r1")!.items!)).toEqual([`finding:${f1.commentId}`]);
+    await w.afterReply(store.get("r1")!, { reply: "T3 refused", result: null });
+    expect(gstore.watch("r1")!.stuck).toBe("failed");
+    expect(gstore.seen(`finding:${f1.commentId}`)).toBe(false);
   });
 
   it("doesn't say ready while automatic fixes are paused", async () => {

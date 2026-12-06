@@ -350,11 +350,16 @@ export class GithubWatcher implements SupervisorHooks {
       // A turn that worked (a `retry` of a failed one, too): its findings are handled.
       gstore.markSeen(...items);
       // It asked the owner something: still attached, so the turn that answers it posts the outcomes.
-      if (info.result.status === "needs_input") gstore.setOrigin({ ...origin, joined: 1 });
+      const asked = info.result.status === "needs_input";
+      if (asked) gstore.setOrigin({ ...origin, joined: 1 });
       // A `retry` that worked: the budget given back when it failed is used again.
       if (watch?.stuck === "failed")
         gstore.updateWatch(row.id, { stuck: null, ...(origin.major ? { rounds: watch.rounds + 1 } : { polish: watch.polish + 1 }) });
-      await this.#postFindingReplies(row, origin, info.result);
+      const replied = await this.#postFindingReplies(row, origin, info.result);
+      // The findings replied to now are done with: if the answer's turn fails, only the rest count as
+      // not handled again (a fresh turn would otherwise reply to these a second time).
+      const kept = asked ? gstore.origin(row.id) : undefined;
+      if (kept && replied.size) gstore.setOrigin({ ...kept, items: JSON.stringify(items.filter((i) => !replied.has(i))) });
     }
     if (origin.kind === "ci" && watch) {
       // The commit the CI fix pushed (or the same one, if it pushed nothing).
@@ -896,6 +901,9 @@ export class GithubWatcher implements SupervisorHooks {
   ): Promise<"started" | "busy" | "failed"> {
     const { gstore, runs, store } = this.#d;
     const pr = parsePrUrl(snap.url)!;
+    // Another turn's origin may still be here (its end being handled: see the supervisor's #ending):
+    // put back if this turn is refused, so that turn's afterReply still finds its own.
+    const prev = gstore.origin(row.id);
     gstore.setOrigin({
       requestId: row.id,
       kind,
@@ -911,7 +919,8 @@ export class GithubWatcher implements SupervisorHooks {
       return false;
     });
     if (!ok) {
-      gstore.clearOrigin(row.id);
+      if (prev) gstore.setOrigin(prev);
+      else gstore.clearOrigin(row.id);
       return "busy";
     }
     gstore.updateWatch(row.id, { lastAuto: kind });
@@ -924,21 +933,28 @@ export class GithubWatcher implements SupervisorHooks {
   }
 
   /** The agent's reply on each finding, queued for GitHub (masked, marked); fixed threads get resolved. */
-  async #postFindingReplies(row: RequestRow, origin: Origin, result: AgentResult | null): Promise<void> {
+  /** Returns the turn's items (`finding:…`, `review:…`) that got a reply. */
+  async #postFindingReplies(row: RequestRow, origin: Origin, result: AgentResult | null): Promise<Set<string>> {
     const { gstore } = this.#d;
+    const replied = new Set<string>();
     const prUrl = gstore.watch(row.id)?.prUrl;
-    if (!prUrl || !result?.findings?.length) return;
+    if (!prUrl || !result?.findings?.length) return replied;
     const snap = this.#snaps.get(prUrl) ?? (await this.#d.gh.pr(prUrl, this.#d.settings.bots).catch(() => undefined));
     const byUrl = new Map((snap?.findings ?? []).map((f) => [f.url, f]));
     const bots = new Map([...byUrl].map(([url, f]) => [url, f.bot]));
     // Only findings this turn was given: the agent's list can't close any other thread.
     const given = origin.items ? new Set(JSON.parse(origin.items) as string[]) : null;
+    /** The item a finding's URL stands for, when known. */
+    const itemOf = (url: string) => {
+      const t = byUrl.get(url);
+      if (t) return `finding:${t.commentId}`;
+      const review = /pullrequestreview-(\d+)/.exec(url)?.[1];
+      return review ? `review:${review}` : null;
+    };
     const wasGiven = (url: string) => {
       if (!given) return true;
-      const t = byUrl.get(url);
-      if (t) return given.has(`finding:${t.commentId}`);
-      const review = /pullrequestreview-(\d+)/.exec(url)?.[1];
-      return !!review && given.has(`review:${review}`);
+      const item = itemOf(url);
+      return !!item && given.has(item);
     };
     const signer = await this.#sign();
     for (const f of result.findings) {
@@ -950,8 +966,11 @@ export class GithubWatcher implements SupervisorHooks {
       const body = githubBody(f.reply ?? (f.outcome === "fixed" ? "Fixed." : `Not changed: ${f.reason ?? "see the PR"}.`), signer);
       if (body)
         gstore.enqueue({ requestId: row.id, kind: "finding", repo: origin.repo, number: origin.number, commentId: null, url: f.url, outcome: f.outcome, body });
+      const item = itemOf(f.url);
+      if (item) replied.add(item);
     }
     await this.#flush();
+    return replied;
   }
 
   /** A /cook answer, queued for where it was asked. */

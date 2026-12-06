@@ -1472,6 +1472,46 @@ describe("JiraBridge", () => {
     expect(jira.posted.length).toBe(before);
   });
 
+  it("a move the worker made while unfollowed isn't mistaken later for the owner's own move", async () => {
+    await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    expect(jira.moves.at(-1)).toEqual({ key: "BUG-1", to: "Development Done" });
+    // Unfollowed before the next poll sees that move.
+    await bridge.onAction({ action: "jira_unfollow", ref: "BUG-1" });
+    now += 60_000;
+    await bridge.poll();
+    await bridge.startFromSlack("take BUG-1", { channel: "C0TEAM01", threadTs: "1700000000.000001" });
+    // Later the owner moves it back and forth by hand.
+    now += 60_000;
+    jira.move("BUG-1", "In Progress", OWNER);
+    await bridge.poll();
+    now += 60_000;
+    jira.move("BUG-1", "Development Done", OWNER);
+    await bridge.poll();
+    // Before: the worker's old "it's my move" mark was never cleared, so this one went unannounced.
+    expect(slack.posts.some((p) => /moved to \*Development Done\* by/.test(p.text))).toBe(true);
+  });
+
+  it("a 'Picked up' line Slack drops once doesn't hand the ticket over a second time", async () => {
+    const post = slack.post.bind(slack);
+    let failed = false;
+    slack.post = async (channel, threadTs, text, opts) => {
+      if (text.startsWith("📌 Picked up") && !failed) {
+        failed = true;
+        throw Object.assign(new Error("relay_disconnected"), { data: { error: "relay_disconnected" } });
+      }
+      return post(channel, threadTs, text, opts);
+    };
+    jira.say("BUG-1", OWNER, "@cookie please fix the login redirect");
+    await bridge.poll();
+    expect(store.jira("site-a").findByJira("BUG-1")).toBeTruthy();
+    now += 60_000;
+    await bridge.poll(); // the same event, if it wasn't counted as handled
+    // Before: the job existed, so the retry posted the note again and sent the agent a second turn.
+    expect(t3.started).toHaveLength(1);
+    expect(t3.sent).toHaveLength(0);
+  });
+
   it("putting the label back on a closed ticket asks first", async () => {
     await handOver();
     now += 60_000;
@@ -1639,6 +1679,34 @@ describe("JiraBridge", () => {
     await bridge.slackCommand(store.get(test.id)!, "approve");
     expect(jira.moves.length).toBe(moves);
     expect(slack.last()).toContain("A test is running");
+  });
+
+  it("a re-test waits while a sign-off is being posted, so the ticket never moves on a voided result", async () => {
+    const build = await handOver();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done", prUrl: "https://github.com/org/app/pull/7" })}`);
+    await bridge.slackCommand(store.get(build.id)!, "test");
+    const test = store.jira("site-a").findByJira("BUG-1", "test")!;
+    await agentSays("t2", "run:1", `pass${result({ status: "done", qa: "pass" })}`);
+    const comment = jira.comment.bind(jira);
+    let release!: () => void;
+    let posting!: () => void;
+    const started = new Promise<void>((r) => (posting = r));
+    jira.comment = async (...args) => {
+      posting();
+      await new Promise<void>((r) => (release = r));
+      return comment(...args);
+    };
+    const approving = bridge.slackCommand(store.get(test.id)!, "approve");
+    await started;
+    const sent = t3.sent.length;
+    // Before: the re-test voided the result, then the sign-off moved the ticket on it anyway.
+    expect(await bridge.slackCommand(store.get(build.id)!, "test")).toBe("refused");
+    expect(slack.last()).toContain("being signed off");
+    expect(t3.sent.length).toBe(sent);
+    jira.comment = comment;
+    release();
+    expect(await approving).toBe("done");
+    expect(store.get(test.id)!).toMatchObject({ jiraSigned: 1, jiraQa: "pass" });
   });
 
   it("a form answer that can't be copied to the ticket isn't sent to the agent", async () => {
@@ -2521,6 +2589,24 @@ describe("JiraBridge", () => {
       const sent = t3.sent.length;
       await bridge.onAction({ action: "jira_answer", ref: oldRef, values: { q0: "4.3" } });
       expect(t3.sent.length).toBe(sent);
+      expect(slack.last()).toContain("already answered");
+    });
+
+    it("questions left waiting are closed on the ticket when it's closed, and their form with them", async () => {
+      const live = async () => otherLiveJob(await jira.comments("BUG-1"), OTHER.accountId, now);
+      await handOver();
+      await agentSays("t1", "run:1", `Which page?${result({ status: "needs_input", questions: ["Which page?"] })}`);
+      const oldRef = slack.withWidget()!.widget!.buttons![0]!.ref;
+      now += 60_000;
+      jira.move("BUG-1", "Tested and Closed", OTHER, "done");
+      await bridge.poll();
+      // Before: the closed path skipped this, so the questions read as a live job for 7 days.
+      expect(jira.text()).toContain(jiraLines.questionsClosed);
+      expect(await live()).toBeUndefined();
+      // …and the round itself is closed: off the Home tab, and its old form refused, not taken up again.
+      await bridge.homeOpened();
+      expect(slack.homes.at(-1)!.sections[0]!.items).toEqual([]);
+      await bridge.onAction({ action: "jira_answer", ref: oldRef, values: { q0: "The login page" } });
       expect(slack.last()).toContain("already answered");
     });
 

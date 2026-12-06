@@ -3259,6 +3259,18 @@ describe("relay", () => {
       expect(slack.of("chat.update")).toHaveLength(2);
     });
 
+    it("drops a kept edit when its owner was revoked from the command line meanwhile", async () => {
+      await pairPriya();
+      const line = await statusLine();
+      await update(line, "⏳ one");
+      await update(line, "⏳ two");
+      db.revoke(PRIYA, "admin"); // `pnpm relay revoke`: the relay hears nothing
+      now += STATUS_EDIT_GAP_MS;
+      await relay.sweep();
+      // Before: the kept edit still went out up to 30 s after the revoke.
+      expect(slack.texts("chat.update").filter((t) => t.startsWith("⏳"))).toEqual(["⏳ one"]);
+    });
+
     it("sends the final edit (no buttons) at once and never lets an older text land after it", async () => {
       const line = await statusLine();
       await update(line, "⏳ one");

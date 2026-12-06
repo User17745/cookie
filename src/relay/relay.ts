@@ -1260,7 +1260,11 @@ export class Relay {
       // a card as current once the edit succeeds, so a failed send has to reach them.
       const { widget } = vetted.args;
       const key = `${vetted.args.channel}:${vetted.args.ts}`;
-      const res = await this.#edits.submit(key, owner, hasStopButton(widget) ? JSON.stringify(widget) : null, () => this.#postFor(owner, vetted));
+      // A kept edit is sent up to 30 s later: not if its owner was revoked or unpaired meanwhile,
+      // which `pnpm relay revoke` does without this relay hearing of it.
+      const could = this.#canReceive(owner);
+      const send = async () => (could && !this.#canReceive(owner) ? undefined : this.#postFor(owner, vetted));
+      const res = await this.#edits.submit(key, owner, hasStopButton(widget) ? JSON.stringify(widget) : null, send);
       return res ?? { ok: true, channel: vetted.args.channel, ts: vetted.args.ts };
     }
     if (vetted.method === "chat.postMessage") return this.#postFor(owner, vetted);

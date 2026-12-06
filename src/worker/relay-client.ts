@@ -249,7 +249,8 @@ export class RelayClient implements SlackTransport {
     this.#ws = ws;
     const heard = () => (this.#lastHeard = Date.now());
     ws.on("open", () => {
-      this.#attempt = 0;
+      // The wait resets on a hello or a pairing code, not here: a relay that accepts and then closes
+      // at once (pairing rate-limited, crash-looping) would otherwise be retried about once a second.
       heard();
       this.#o.log(`connected to the relay`);
     });
@@ -301,6 +302,7 @@ export class RelayClient implements SlackTransport {
     }
     switch (msg.type) {
       case "pairCode":
+        this.#attempt = 0;
         this.#o.onPairCode(msg.code, msg.expiresAt, msg.botHandle);
         return;
       case "hello": {
@@ -315,6 +317,7 @@ export class RelayClient implements SlackTransport {
         }
         if (!this.#ownerAllowed(msg.owner)) return;
         this.#ready = true;
+        this.#attempt = 0;
         this.#send({ type: "publicKey", key: this.#keys.publicKey });
         const botId = typeof msg.botId === "string" && BOT_ID.test(msg.botId) ? msg.botId : undefined;
         this.#o.onHello({
