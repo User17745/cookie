@@ -198,11 +198,13 @@ export const lines = {
   followUpFiling: (n: number, title: string, where: "issue" | "jira") =>
     `📌 Follow-up ${n}${title ? `: ${title}` : ""}\n→ Asked the agent to file ${where === "issue" ? "an issue" : "a Jira ticket"}.`,
   followUpDismissed: (n: number, title: string) => `📌 Follow-up ${n}${title ? `: ${title}` : ""}\n→ Dismissed.`,
-  /** The message a follow-up button sends the agent: a pointer to its own earlier reply. */
-  fileAsk: (n: number, where: "issue" | "jira") =>
+  /** The message a follow-up button sends the agent: its own follow-up, by its title (the agent's words). */
+  fileAsk: (title: string, where: "issue" | "jira") =>
     where === "issue"
-      ? `Please file a GitHub issue for follow-up ${n} from your earlier reply in this thread, in the repo it's about. Reply with its link.`
-      : `Please file a Jira ticket for follow-up ${n} from your earlier reply in this thread, in the project it belongs to. Reply with its key.`,
+      ? `Please file a GitHub issue for this follow-up from your earlier reply in this thread, in the repo it's about: "${title}". Reply with its link.`
+      : `Please file a Jira ticket for this follow-up from your earlier reply in this thread, in the project it belongs to: "${title}". Reply with its key.`,
+  /** A follow-up button whose title the worker no longer has (it restarted since). */
+  followUpGone: (n: number) => `📌 Follow-up ${n}\n→ I no longer have this one's text. Reply in the thread and say what to file.`,
   staleStop: "That Stop button was for an earlier turn, so I didn't stop anything. Use the Stop on the latest status line, or reply `stop`.",
   staleRetry: "That Retry button was for an earlier turn, and there's been more since, so I didn't replay it. Reply `retry` if the latest one failed.",
   /** A DM fresh start: `new` on its own. */

@@ -129,6 +129,10 @@ describe("Worker", () => {
       });
       expect(calls.filter((c) => c.kind === "followUp").map((c) => c.args[2])).toEqual([["Answer 1: staging\nuse the new login"]]);
       expect(updates(t)).toEqual(["✍️ Answered. The agent is on it."]);
+      // One free answer (no questions) goes as it is.
+      store.update("w1", { status: "needs_input" });
+      await worker.onWaitButton({ action: "run_answer", ref: "answer:w1:1", values: { q0: "the uat one" }, channel: "C0000001", ts: "5.6" });
+      expect(calls.filter((c) => c.kind === "followUp").at(-1)!.args[2]).toEqual(["the uat one"]);
     });
 
     it("Done closes a waiting request; a button from an earlier turn, or someone else's request, does nothing", async () => {
@@ -150,12 +154,21 @@ describe("Worker", () => {
       waiting(store);
       store.update("w1", { status: "done" });
       await worker.onWaitButton({ action: "run_followup", ref: "fu:w1:1:2:jira", channel: "C0000001", ts: "6.6" });
-      expect(calls.filter((c) => c.kind === "followUp").map((c) => c.args[2])).toEqual([
-        ["Please file a Jira ticket for follow-up 2 from your earlier reply in this thread, in the project it belongs to. Reply with its key."],
+      const asked = calls.filter((c) => c.kind === "followUp");
+      expect(asked.map((c) => c.args[2])).toEqual([
+        [
+          'Please file a Jira ticket for this follow-up from your earlier reply in this thread, in the project it belongs to: "No test for refunds". Reply with its key.',
+        ],
       ]);
+      // Not a typed reply: its own source, and a ready prompt (no side questions path).
+      expect(asked[0]!.args[5]).toBe("button");
+      expect(typeof asked[0]!.args[6]).toBe("function");
       expect(updates(t).at(-1)).toBe("📌 Follow-up 2: No test for refunds\n→ Asked the agent to file a Jira ticket.");
       await worker.onWaitButton({ action: "run_followup", ref: "fu:w1:1:1:dismiss", channel: "C0000001", ts: "7.7" });
       expect(updates(t).at(-1)).toBe("📌 Follow-up 1\n→ Dismissed.");
+      // A follow-up whose text the worker no longer has (it restarted) isn't filed by number alone.
+      await worker.onWaitButton({ action: "run_followup", ref: "fu:w1:1:3:issue", channel: "C0000001", ts: "8.8" });
+      expect(updates(t).at(-1)).toContain("I no longer have this one's text");
       expect(calls.filter((c) => c.kind === "followUp")).toHaveLength(1);
     });
   });

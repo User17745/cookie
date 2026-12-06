@@ -13,7 +13,7 @@ import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
-import { channelKindOf, oneLine, othersMissedLine } from "../agent/prompt.ts";
+import { buildFollowUpPrompt, channelKindOf, oneLine, othersMissedLine } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks, type FileFrom } from "../slack/forwarded.ts";
 import { lines, missedList, usageReport } from "../copy/lines.ts";
 import { brand, workspaceData } from "../brand.ts";
@@ -433,15 +433,20 @@ export class Worker {
       return;
     }
     const say = (text: string) => (ev.channel && ev.ts ? this.#d.slack.update(ev.channel, ev.ts, text).catch(() => {}) : Promise.resolve());
-    const tell = async (text: string) => {
+    const tell = async (text: string, button = false) => {
       const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
+      // A follow-up's ask isn't the owner answering anything: it skips the side questions path and
+      // doesn't close a /cook turn's round of questions.
+      if (button) return this.#d.supervisor.submitFollowUp(row, requester, [text], undefined, undefined, "button", (ctx) => buildFollowUpPrompt(ctx));
       await this.#d.supervisor.submitFollowUp(row, requester, [text]);
     };
     if (ref.kind === "followup") {
       const title = this.#d.supervisor.followUpTitle(row.id, ref.turn, ref.n) ?? "";
       if (ref.where === "dismiss") return void (await say(lines.followUpDismissed(ref.n, title)));
+      // The title names it: numbers repeat from turn to turn, so "follow-up 2" alone could be another.
+      if (!title) return void (await say(lines.followUpGone(ref.n)));
       await say(lines.followUpFiling(ref.n, title, ref.where));
-      await tell(lines.fileAsk(ref.n, ref.where)).catch(async (err) => {
+      await tell(lines.fileAsk(title, ref.where), true).catch(async (err) => {
         this.#d.log(`asking the agent to file follow-up ${ref.n} on ${row.id} failed`, err);
         await this.#d.slack.post(row.channel, anchorOf(row), lines.pickupFailed).catch(() => {});
       });
@@ -452,9 +457,11 @@ export class Worker {
       this.#d.store.update(row.id, { status: "done" });
       return void (await say(lines.closedByOwner));
     }
-    const answer = Object.entries(ev.values ?? {})
-      .filter(([, v]) => v.trim())
-      .map(([k, v]) => (k === "more" ? v.trim() : `${k.replace(/^q(\d+)$/, (_, i) => `Answer ${Number(i) + 1}`)}: ${v.trim()}`))
+    const values = Object.entries(ev.values ?? {}).filter(([, v]) => v.trim());
+    // Numbered when the form had questions (the agent knows them); a single free answer as it is.
+    const numbered = values.filter(([k]) => /^q\d+$/.test(k)).length > 1 || values.some(([k]) => k === "more");
+    const answer = values
+      .map(([k, v]) => (k === "more" || !numbered ? v.trim() : `${k.replace(/^q(\d+)$/, (_, i) => `Answer ${Number(i) + 1}`)}: ${v.trim()}`))
       .join("\n");
     if (!answer) return;
     await say(lines.answered);

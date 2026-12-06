@@ -326,7 +326,9 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   request); not for Jira jobs, nor a GitHub `/cook` turn that posts its own Answer form. Each
   follow-up the agent names in its result block (`followUps`) gets File an issue / File a Jira
   ticket / Dismiss (`run_followup`, ref `fu:<request id>:<turn>:<n>:issue|jira|dismiss`): filing
-  sends the agent a pointer ("file follow-up 2 from your earlier reply"), never the text. Each
+  asks the agent to file its own follow-up, named by its title (the agent's words; numbers repeat
+  between turns), outside the side-questions path, and never as the owner's answer to anything.
+  Jira jobs get follow-up buttons too (Jira keeps its own answer form). Each
   rewrites its own message to say what happened. The worker routes an action by its name.
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay

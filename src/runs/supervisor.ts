@@ -396,8 +396,9 @@ export class Supervisor {
     /**
      * "github": a /cook comment; "jira": a Jira message (the owner, so it still joins the turn);
      * "secret": a value from the private form (joins too, but is never copied anywhere).
+     * "button": a follow-up button's ask to file something: not the owner answering anything.
      */
-    source: "slack" | "github" | "jira" | "secret" = "slack",
+    source: "slack" | "github" | "jira" | "secret" | "button" = "slack",
     /** A ready-made prompt (Jira messages); also skips the status-question and btw shortcuts. */
     custom?: (ctx: PromptContext) => string,
     /** The owner's attachments that didn't come through, already listed. */
@@ -416,7 +417,7 @@ export class Supervisor {
     // Only a message that reaches the agent's turn counts as the owner joining it (not a check-in
     // or a side question answered on its own).
     const joined = () => {
-      if (source !== "github") this.#d.hooks.ownerJoined?.(row.id, source === "slack" ? messages : undefined);
+      if (source !== "github" && source !== "button") this.#d.hooks.ownerJoined?.(row.id, source === "slack" ? messages : undefined);
     };
     const ctx = this.#ctx(row, requester, messages, { attachments, transcript: since, dmChat: !!row.chatTs, missed, linked });
     const prompt = custom ? custom(ctx) : buildFollowUpPrompt(ctx);
@@ -1190,11 +1191,12 @@ export class Supervisor {
    * A post that fails is logged and left: the reply itself is already in the thread.
    */
   async #afterTurn(row: RequestRow, result: AgentResult | null, quiet: boolean): Promise<void> {
-    if (quiet || !this.#d.widgets() || !this.#d.waitButtons() || row.jiraKey) return;
+    if (quiet || !this.#d.widgets() || !this.#d.waitButtons()) return;
     const { slack, hooks } = this.#d;
     const post = (text: string, widget: Widget) =>
       slack.post(row.channel, anchorOf(row), text, { widget }).catch((err) => this.#d.log(`couldn't post buttons on ${row.id}`, err));
-    if (row.status === "needs_input" && !hooks.asksOwn?.(row)) {
+    // Jira posts its own answer form; a /cook turn's questions get GitHub's.
+    if (row.status === "needs_input" && !row.jiraKey && !hooks.asksOwn?.(row)) {
       const answer = answerWidget("run_answer", waitRef("answer", row), lines.answerIntro, result?.questions ?? [], result?.options ?? []);
       answer.buttons![0]!.label = lines.answerButton;
       answer.buttons!.push({ action: "run_done", label: lines.doneButton, ref: waitRef("done", row), confirm: lines.doneConfirm });
