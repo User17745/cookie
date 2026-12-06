@@ -2027,6 +2027,55 @@ describe("Supervisor", () => {
     expect(store.get(id)!.error).toBe("Stopped by you.");
   });
 
+  it("a stop while a follow-up is being sent, whose send then fails, keeps nothing from before the stop", async () => {
+    const ended: string[] = [];
+    make(5, false, { ended: async (_row, how) => void ended.push(how) });
+    const row = await sup.submitNew(input());
+    let fail!: (e: Error) => void;
+    let begun!: () => void;
+    const reached = new Promise<void>((r) => (begun = r));
+    t3.send = () => {
+      begun();
+      return new Promise((_res, rej) => (fail = rej));
+    };
+    const following = sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["also fix the footer"]);
+    await reached;
+    await sup.stop(store.get(row.id)!);
+    fail(new Error("connect ECONNREFUSED 127.0.0.1:3773"));
+    await following;
+    expect(ended).toEqual(["stopped"]);
+    expect(store.get(row.id)!).toMatchObject({ status: "failed", error: "Stopped by you.", pendingPrompt: null });
+    // Nothing of the owner's waits, so automatic turns aren't held.
+    expect(sup.holdsPrompt(store.get(row.id)!)).toBe(false);
+  });
+
+  it("a stop waiting on a turn's end doesn't also wait for the next request's start", async () => {
+    make(1, false);
+    const first = await sup.submitNew(input());
+    await sup.submitNew(input({ threadTs: "2.0" }));
+    let startRelease!: () => void;
+    let startBegun!: () => void;
+    const startReached = new Promise<void>((r) => (startBegun = r));
+    const realStart = t3.start.bind(t3);
+    t3.start = async (...a: Parameters<typeof realStart>) => {
+      startBegun();
+      await new Promise<void>((r) => (startRelease = r));
+      return realStart(...a);
+    };
+    const post = holdPost("All done.");
+    t3.finish("run:1", "All done." + result({ status: "done", summary: "done" }));
+    const ticking = sup.tick();
+    await post.reached;
+    const stopping = sup.stop(store.get(first.id)!);
+    post.release();
+    await stopping;
+    expect(slack.said.some((t) => /^Nothing to stop here/.test(t))).toBe(true);
+    // The queued request's start was only begun after the stop answered (or is begun now): let it finish.
+    await startReached;
+    startRelease();
+    await ticking;
+  });
+
   it("keeps a mid-run instruction that couldn't be sent, so retry sends it", async () => {
     const row = await sup.submitNew(input());
     const realSend = t3.send.bind(t3);

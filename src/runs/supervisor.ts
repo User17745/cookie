@@ -430,6 +430,8 @@ export class Supervisor {
         await t3.send(row.t3ThreadId, prompt);
       } catch (err) {
         // Kept as the prompt that never reached T3, so `retry` (or the owner's next message) sends it.
+        // Not if the owner stopped the request meanwhile: words from before their stop aren't kept for `retry`.
+        if (store.get(row.id)?.status !== "running") return;
         store.update(row.id, { pendingPrompt: prompt });
         await this.#fail(store.get(row.id)!, err);
         return;
@@ -778,6 +780,9 @@ export class Supervisor {
         if (status !== "running" && status !== "queued") map.delete(id);
       }
     }
+    // An automatic turn's unsent prompt matters while its failed request still holds that text (see
+    // holdsPrompt); once the request has moved on (sent, replaced, deleted), the mark goes.
+    for (const [id, prompt] of this.#autoUnsent) if (this.#d.store.get(id)?.pendingPrompt !== prompt) this.#autoUnsent.delete(id);
   }
 
   async #check(row: RequestRow): Promise<void> {
@@ -827,6 +832,9 @@ export class Supervisor {
       } finally {
         this.#finishing.delete(row.id);
       }
+      // Freed slots are filled only now: a stop waiting on this turn's end mustn't also wait for
+      // other requests' starts (each can take minutes).
+      await this.pump();
       return;
     }
 
@@ -1152,7 +1160,6 @@ export class Supervisor {
         `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(parsed.reply) : "agent")}`,
         this.#retryWidget(store.get(row.id)!),
       );
-    await this.pump();
   }
 
   /** Assistant replies of runs after the baseline other than the latest, oldest first. */
