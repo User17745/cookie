@@ -796,6 +796,18 @@ describe("the admin page in a browser", () => {
     delete html.dataset.theme;
   });
 
+  it("a shut lane labels only its stage that matters; opening it labels them all", async () => {
+    await open(states.healthy);
+    const shown = (lane: Element) => [...lane.querySelectorAll(".stop-label:not(.vh)")].map((x) => x.textContent);
+    const robin = lanes()[0]!;
+    expect(shown(robin)).toEqual(["Online"]);
+    // The rest are still there for screen readers, and as a tooltip.
+    expect([...robin.querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Allowed", "Invited", "Paired", "Online"]);
+    expect(robin.querySelector(".stop")!.getAttribute("title")).toBe("Allowed");
+    robin.querySelector<HTMLButtonElement>("h3 .namelink")!.click();
+    expect(shown(lanes()[0]!)).toEqual(["Allowed", "Invited", "Paired", "Online"]);
+  });
+
   it("shows the avatar beside the page's name, as decoration", async () => {
     await open(states.healthy);
     const mark = document.querySelector<HTMLImageElement>(".brand .brand-mark")!;

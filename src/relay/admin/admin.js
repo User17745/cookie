@@ -115,6 +115,18 @@ export function unpairQuestion(name, p) {
 
 // ---- Pure helpers (exported for the tests) ------------------------------------------------------
 
+/**
+ * The stop a brief track labels (see track): the first that's wrong or waiting (bad, warn, open),
+ * else the furthest one reached (not "todo"), else the first.
+ * @param {Array<{ kind: string }>} stops
+ */
+export function briefStop(stops) {
+  const trouble = stops.findIndex((x) => x.kind === "bad" || x.kind === "warn" || x.kind === "open");
+  if (trouble >= 0) return trouble;
+  const reached = stops.map((x) => x.kind !== "todo").lastIndexOf(true);
+  return Math.max(reached, 0);
+}
+
 /** The page's themes, in the order the theme button goes through them. "system" follows the OS. */
 export const THEMES = /** @type {const} */ (["system", "light", "dark"]);
 /** Where this browser keeps the chosen theme (login.js reads the same key). */
@@ -1566,19 +1578,25 @@ const stateWord = (text, kind = "") => el("span", { class: `state ${kind}`.trim(
  * Stops on a line, the one drawing a person's stages (allowed, invited, paired, online) and a
  * request's route (message, relay, worker, run) share. An ordered list, so a screen reader reads
  * the stops in order; "not yet" is said for a stop not reached.
+ *
+ * `brief` (a shut lane, one under another): only the stop that matters is labelled on screen (one
+ * that's wrong or waiting, else the furthest reached), so each lane doesn't repeat "Allowed,
+ * Invited, Paired, Online". The others keep their label for screen readers and as a tooltip.
  * @param {Array<{ label: string, value?: string, note?: Parts, kind: string }>} stops
  * @param {string} name what the line is, for screen readers
+ * @param {{ brief?: boolean }} [opts]
  */
-function track(stops, name) {
+function track(stops, name, { brief = false } = {}) {
+  const key = briefStop(stops);
   return el(
     "ol",
     { class: "track", "aria-label": name },
-    stops.map((stop) =>
+    stops.map((stop, i) =>
       el(
         "li",
-        { class: `stop ${stop.kind}` },
+        { class: `stop ${stop.kind}`, title: brief && i !== key ? stop.label : undefined },
         el("span", { class: "dot", "aria-hidden": "true" }),
-        el("span", { class: "stop-label", text: stop.label }),
+        el("span", { class: brief && i !== key ? "stop-label vh" : "stop-label", text: stop.label }),
         stop.value ? el("strong", { class: "stop-value", text: stop.value }) : null,
         stop.note?.length ? el("span", { class: "stop-note" }, parts(stop.note)) : null,
         stop.kind === "todo" && !stop.value ? el("span", { class: "vh", text: " (not yet)" }) : null,
@@ -1941,7 +1959,7 @@ function lane(s, owner, notes) {
         isAdmin ? el("span", { class: "tag", text: "Relay admin" }) : null,
         count ? el("span", { class: "count" }, String(count), el("span", { class: "vh", text: count === 1 ? " thing marked" : " things marked" })) : null,
       ),
-      p ? track(personStages(s, p, isOpen), `${name}'s stages`) : null,
+      p ? track(personStages(s, p, isOpen), `${name}'s stages`, { brief: !isOpen }) : null,
       el("p", { class: "sentence" }, parts(personSentence(s, p))),
       flags.map((f) => el("p", { class: "flag" }, el("span", { class: "vh", text: "Warning: " }), parts(f))),
     ),

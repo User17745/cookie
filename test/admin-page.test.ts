@@ -705,6 +705,17 @@ describe("Slack links", () => {
   });
 });
 
+describe("a brief track (a shut lane)", () => {
+  it("labels the stop that's wrong or waiting, else the furthest reached", () => {
+    expect(page.briefStop([{ kind: "done" }, { kind: "done" }, { kind: "done" }, { kind: "ok" }])).toBe(3);
+    expect(page.briefStop([{ kind: "done" }, { kind: "open" }, { kind: "todo" }, { kind: "todo" }])).toBe(1);
+    expect(page.briefStop([{ kind: "done" }, { kind: "done" }, { kind: "done" }, { kind: "bad" }])).toBe(3);
+    expect(page.briefStop([{ kind: "bad" }, { kind: "todo" }, { kind: "todo" }, { kind: "bad" }])).toBe(0);
+    expect(page.briefStop([{ kind: "done" }, { kind: "todo" }, { kind: "todo" }, { kind: "todo" }])).toBe(0);
+    expect(page.briefStop([{ kind: "todo" }, { kind: "todo" }])).toBe(0);
+  });
+});
+
 describe("the theme", () => {
   it("goes System, Light, Dark, then System again; anything unknown counts as System", () => {
     expect(page.nextTheme("system")).toBe("light");

@@ -475,19 +475,26 @@ form.stack .hint {
   gap: var(--sp-1);
   margin-left: var(--sp-2);
 }
+/* Tabs: the part you're in is tinted, the others muted. No underline: a bar inside a rounded
+   box curves at its ends. */
 .tabs a {
-  padding: var(--sp-1) var(--sp-2);
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-3);
   border-radius: var(--r-sm);
-  color: var(--text);
+  color: var(--muted);
   font-size: var(--fs-ui);
   font-weight: 600;
   text-decoration: none;
 }
 .tabs a:hover {
   background: var(--idle-bg);
+  color: var(--text);
 }
 .tabs a[aria-current] {
-  box-shadow: inset 0 -2px 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
 }
 .session {
   display: flex;
@@ -495,6 +502,19 @@ form.stack .hint {
   align-items: center;
   gap: var(--sp-2);
   margin-left: auto;
+}
+/* The theme button is an icon at every width (its aria-label and title say the theme). */
+#theme {
+  width: var(--control-h);
+  padding: 0;
+}
+#theme .label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 /* The avatar beside the page's name (its credit is at the foot of the page). */
 .brand {
@@ -827,7 +847,8 @@ li.req:target {
   font-weight: 600;
 }
 .count {
-  padding: 0 var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+  line-height: 1;
   border-radius: var(--r-md);
   background: var(--warn-bg);
   color: var(--warn);
@@ -1384,10 +1405,6 @@ details.fold[open] > summary {
   }
   .tabs a {
     min-height: 44px;
-  }
-  .tabs a {
-    display: inline-flex;
-    align-items: center;
   }
   /* On a phone only the bar stays at the top, and action results show at the bottom, where the thumb is. */
   .toasts {
