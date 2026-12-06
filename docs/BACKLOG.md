@@ -167,7 +167,7 @@ can't post in any more (left or archived). The card, pings and automatic fixes s
 - The reaction added when a request arrives stays after the request expires or is dropped.
 - `gh` CLI calls have no time limit (the `t3` ones have since 0.52.1).
 
-**Implicit state machines** (the second state review, 0.52.4). Found by reading the code; none
+**Implicit state machines** (the second state review, 0.53.1). Found by reading the code; none
 reproduced in a test, so left until one bites:
 
 - **Relay:** a request sent to a live worker that never acknowledges it (hung, but still answering
@@ -243,7 +243,7 @@ changes when every own-PR `/cook` enrols.
 
 ## Rejected
 
-- **Stop, then Retry while the thread is still being made, starts two T3 threads** (0.52.4 review).
+- **Stop, then Retry while the thread is still being made, starts two T3 threads** (0.53.1 review).
   Intended: the retry's turn owns the request and the stopped start is let go
   (`test/supervisor.test.ts`, "after a stop during thread creation"). Waiting would hold Retry for up
   to the 5-minute `thread start` limit.

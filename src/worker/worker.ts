@@ -7,13 +7,13 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeF
 import { open as openSealed, sealAad, type Sealed, type SealKeys } from "../shared/seal.ts";
 import type { MissedFile, SlackAdapter } from "../slack/adapter.ts";
 import type { Supervisor } from "../runs/supervisor.ts";
-import { anchorOf, isStatusQuestion, parseTurnRef } from "../runs/supervisor.ts";
+import { anchorOf, isStatusQuestion, parseTurnRef, parseWaitRef } from "../runs/supervisor.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
-import { channelKindOf, oneLine, othersMissedLine } from "../agent/prompt.ts";
+import { buildFollowUpPrompt, channelKindOf, oneLine, othersMissedLine } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks, type FileFrom } from "../slack/forwarded.ts";
 import { lines, missedList, usageReport } from "../copy/lines.ts";
 import { brand, workspaceData } from "../brand.ts";
@@ -415,6 +415,67 @@ export class Worker {
     }
     if (kind === "run" && (ref.turn === undefined || ref.turn === row.turns)) this.#d.onStop(row);
     await this.#d.supervisor.onTurnButton(row, kind, ref.turn ?? row.turns);
+  }
+
+  /**
+   * The owner pressed ✍️ Answer or ✅ Done on a waiting request, or a follow-up's File an issue /
+   * File a Jira ticket / Dismiss. The relay checked who pressed it; the request is checked again here
+   * (the owner's, in that channel). Answer and Done act only while the request still waits on the
+   * turn the button was made for. The button's message is rewritten to say what happened, which also
+   * takes its buttons off, so it can't be pressed twice.
+   */
+  async onWaitButton(ev: WidgetEvent): Promise<void> {
+    const ref = parseWaitRef(ev.ref);
+    const row = ref ? this.#d.store.get(ref.id) : undefined;
+    const { ownerId } = this.#d.identity();
+    if (!ref || !row || row.requesterId !== ownerId || (ev.channel && ev.channel !== row.channel)) {
+      this.#d.log(`ignored a ${ev.action} button (${ev.ref}): not one of this owner's requests`);
+      return;
+    }
+    const say = (text: string) => (ev.channel && ev.ts ? this.#d.slack.update(ev.channel, ev.ts, text).catch(() => {}) : Promise.resolve());
+    const tell = async (text: string, button = false) => {
+      const requester = { id: ownerId, name: await this.#d.slack.userName(ownerId) };
+      // A follow-up's ask isn't the owner answering anything: it skips the side questions path and
+      // doesn't close a /cook turn's round of questions.
+      if (button) return this.#d.supervisor.submitFollowUp(row, requester, [text], undefined, undefined, "button", (ctx) => buildFollowUpPrompt(ctx));
+      await this.#d.supervisor.submitFollowUp(row, requester, [text]);
+    };
+    if (ref.kind === "followup") {
+      const title = this.#d.supervisor.followUpTitle(row.id, ref.turn, ref.n) ?? "";
+      if (ref.where === "dismiss") return void (await say(lines.followUpDismissed(ref.n, title)));
+      // The title names it: numbers repeat from turn to turn, so "follow-up 2" alone could be another.
+      if (!title) return void (await say(lines.followUpGone(ref.n)));
+      // Filing now would start a turn over the open question (and, for a /cook, post its reply on
+      // GitHub as the answer): it waits. The buttons stay, so it can be pressed again later.
+      if (row.status === "needs_input") {
+        await this.#d.slack.post(row.channel, anchorOf(row), lines.answerFirst).catch(() => {});
+        return;
+      }
+      await say(lines.followUpFiling(ref.n, title, ref.where));
+      await tell(lines.fileAsk(title, ref.where), true).catch(async (err) => {
+        this.#d.log(`asking the agent to file follow-up ${ref.n} on ${row.id} failed`, err);
+        await this.#d.slack.post(row.channel, anchorOf(row), lines.pickupFailed).catch(() => {});
+      });
+      return;
+    }
+    if (row.status !== "needs_input" || row.turns !== ref.turn) return void (await say(lines.waitStale));
+    if (ref.kind === "done") {
+      this.#d.store.update(row.id, { status: "done" });
+      return void (await say(lines.closedByOwner));
+    }
+    const values = Object.entries(ev.values ?? {}).filter(([, v]) => v.trim());
+    // Numbered when the form had questions (the agent knows them); unlabelled only for the single
+    // free "Your answer" field, which the form has when the agent asked nothing (no "more" field).
+    const numbered = !(values.length === 1 && values[0]![0] === "q0" && !("more" in (ev.values ?? {})));
+    const answer = values
+      .map(([k, v]) => (k === "more" || !numbered ? v.trim() : `${k.replace(/^q(\d+)$/, (_, i) => `Answer ${Number(i) + 1}`)}: ${v.trim()}`))
+      .join("\n");
+    if (!answer) return;
+    await say(lines.answered);
+    await tell(answer).catch(async (err) => {
+      this.#d.log(`passing an answer for ${row.id} to the agent failed`, err);
+      await this.#d.slack.post(row.channel, anchorOf(row), lines.pickupFailed).catch(() => {});
+    });
   }
 
   /**

@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomInt } from "node:crypto";
 import { isIP } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import type { RunReport } from "../shared/protocol.ts";
+import type { Token } from "../slack/widgets.ts";
 
 /** Pairing codes work once and expire after this long. */
 export const CODE_TTL_MS = 10 * 60_000;
@@ -167,6 +168,11 @@ export class RelayDb {
     const runColumns = new Set((this.#db.prepare(`PRAGMA table_info(runs)`).all() as Array<{ name: string }>).map((c) => c.name));
     if (!runColumns.has("channelName")) this.#db.exec(`ALTER TABLE runs ADD COLUMN channelName TEXT;`);
     if (!runColumns.has("statusAt")) this.#db.exec(`ALTER TABLE runs ADD COLUMN statusAt INTEGER;`);
+    // Live button tokens (WidgetKit, src/slack/widgets.ts), so a button outlives a relay restart:
+    // whose it is, what it does (an action and the worker's reference), the menu values or form it
+    // carries (masked like anything the relay posts), when it was made. Pruned after 14 days and
+    // deleted on revoke or unpair.
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS widget_tokens (id TEXT PRIMARY KEY, owner TEXT NOT NULL, at INTEGER NOT NULL, token TEXT NOT NULL);`);
     // What happened to each request, security lines and Slack's 429s, so a restart doesn't erase
     // them (see recordEvent). IDs, outcomes and times only: never message text. Kept to EVENTS_KEPT rows.
     this.#db.exec(`CREATE TABLE IF NOT EXISTS events (at INTEGER NOT NULL, kind TEXT NOT NULL, user TEXT, channel TEXT, requestId TEXT, detail TEXT);`);
@@ -219,6 +225,44 @@ export class RelayDb {
   }
 
   // ---- Run reports -----------------------------------------------------------------------------
+
+  // ---- Button tokens -------------------------------------------------------------------------------
+
+  /** Every button token made at or after `since`, as the kit keeps them. */
+  widgetTokens(since: number): Array<[string, Token]> {
+    const rows = this.#db.prepare(`SELECT id, token FROM widget_tokens WHERE at >= ?`).all(since) as Array<{ id: string; token: string }>;
+    const out: Array<[string, Token]> = [];
+    for (const r of rows) {
+      try {
+        out.push([r.id, JSON.parse(r.token) as Token]);
+      } catch {
+        // A row that doesn't parse is dropped by the next prune.
+      }
+    }
+    return out;
+  }
+
+  saveWidgetToken(id: string, t: Token): void {
+    const { old: _old, ...kept } = t;
+    this.#db.prepare(`INSERT OR REPLACE INTO widget_tokens (id, owner, at, token) VALUES (?, ?, ?, ?)`).run(id, t.owner, t.at, JSON.stringify(kept));
+  }
+
+  dropWidgetTokens(ids: string[]): void {
+    const del = this.#db.prepare(`DELETE FROM widget_tokens WHERE id = ?`);
+    this.#db.exec("BEGIN");
+    try {
+      for (const id of ids) del.run(id);
+      this.#db.exec("COMMIT");
+    } catch (err) {
+      this.#db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Deletes button tokens older than `before`. */
+  pruneWidgetTokens(before: number): void {
+    this.#db.prepare(`DELETE FROM widget_tokens WHERE at < ?`).run(before);
+  }
 
   /** Replaces a worker's reported requests with its latest report (already checked by cleanRunReports). */
   replaceRuns(owner: string, runs: RunReport[]): void {
@@ -350,6 +394,8 @@ export class RelayDb {
    */
   revoke(user: string, actor?: string): boolean {
     const listed = Number(this.#db.prepare(`DELETE FROM allowed WHERE user = ?`).run(user).changes) > 0;
+    // Their buttons stop working at once.
+    this.#db.prepare(`DELETE FROM widget_tokens WHERE owner = ?`).run(user);
     const invited = Number(this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user).changes) > 0;
     const keyed = this.unpair(user);
     const removed = listed || invited || keyed;
@@ -527,6 +573,7 @@ export class RelayDb {
     if (Number(this.#db.prepare(`DELETE FROM keys WHERE user = ?`).run(user).changes) === 0) return false;
     // Their worker's reports go too: nothing of theirs is shown once they've no paired machine.
     this.#db.prepare(`DELETE FROM runs WHERE owner = ?`).run(user);
+    this.#db.prepare(`DELETE FROM widget_tokens WHERE owner = ?`).run(user);
     // An unused invite would pair a machine as them again, so it goes too.
     this.#db.prepare(`DELETE FROM invites WHERE user = ?`).run(user);
     return true;

@@ -299,8 +299,8 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   relay checks it (`cleanWidget`: known actions, a plain `ref`, https links, text cut to Slack's
   limits and masked like messages) and renders the blocks itself. An edit without `widget` removes
   the buttons.
-- **Each control carries a random token**, and nothing else. The relay keeps, in memory, the token's
-  owner, action, `ref`, and any form or menu options. On a click it checks the token is live (14
+- **Each control carries a random token**, and nothing else. The relay keeps the token's owner,
+  action, `ref`, and any form or menu options, in memory and in relay.db (`widget_tokens`). On a click it checks the token is live (14
   days) and that the clicker is the owner. It opens the form if there is one, then sends the worker
   `{type: "action", event: {action, ref, value?, values?, channel?, ts?}}`. A menu accepts only the
   options it was shown with. Form values are masked like messages. A form can be sent again if the
@@ -308,7 +308,9 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
 - **Tokens of an older render** (a message edited with new buttons, or the Home tab published again)
   stay live, so a form opened from it can still be sent. The relay keeps up to 20,000 tokens; when
   it's full, those older renders' tokens go first, and only then the oldest tokens still on screen.
-- **After a relay restart** old buttons say they've expired, and typed replies still work.
+- **A relay restart** doesn't end them: the relay loads the live tokens from relay.db. Revoking or
+  unpairing someone deletes theirs at once; any are deleted after 14 days. An expired button says
+  so, and typed replies still work.
 - **Who uses them:** Jira (`jira_*` actions), GitHub's PR card and pings (`gh_pause`, `gh_resume`,
   `gh_rerun`, `gh_ready`, `gh_retry`, with ref `gh:<request id>:<PR number>`), the ⏳ status line
   of a queued or running request (`run_stop`, ref `run:<request id>:<turn>`, which asks first and
@@ -317,8 +319,17 @@ Home tab needs `home_tab_enabled` and the `app_home_opened` event (both in `slac
   conversation had finished when the button was made: a Stop or Retry left over from an earlier turn
   says so and does nothing, rather than stopping or replaying newer work. (A `run:<request id>` from
   before this counts as the current turn.) A new team skills release's DM has Install update
-  (`skills_install`, ref `skills:<version>`: only that version is installed). The worker routes an
-  action by its name.
+  (`skills_install`, ref `skills:<version>`: only that version is installed). A request whose turn
+  ended waiting for its owner gets a notice that tags them, with ✍️ Answer (`run_answer`, ref
+  `answer:<request id>:<turn>`, a form of the agent's questions whose values go to the agent as a
+  follow-up) and ✅ Done (`run_done`, ref `done:<request id>:<turn>`, asks first, closes the
+  request); not for Jira jobs, nor a GitHub `/cook` turn that posts its own Answer form. Each
+  follow-up the agent names in its result block (`followUps`) gets File an issue / File a Jira
+  ticket / Dismiss (`run_followup`, ref `fu:<request id>:<turn>:<n>:issue|jira|dismiss`): filing
+  asks the agent to file its own follow-up, named by its title (the agent's words; numbers repeat
+  between turns), outside the side-questions path, and never as the owner's answer to anything.
+  Jira jobs get follow-up buttons too (Jira keeps its own answer form). Each
+  rewrites its own message to say what happened. The worker routes an action by its name.
 - **Home tab:** when the owner opens it, the relay sends the worker `{type: "homeOpened"}`. The worker
   answers with `relay.publishHome {home}` (sections of items with widgets), which the relay
   publishes for that owner only. If the worker is offline, the relay publishes a line saying so.
@@ -1021,7 +1032,9 @@ relay → worker  {type:"homeOpened"}                         // the owner opene
   the label off that worker's own posts (its owner may have renamed themselves since), and puts
   "for <display name>" back on other workers' posts. Only posts the relay recorded as posted by a
   worker are changed; what Slack shows doesn't change. A worker on revision 6 with an
-  older relay gets no `botId` and learns the bot ID from its first post, as before. When a change
+  older relay gets no `botId` and learns the bot ID from its first post, as before. Revision 7
+  added `run_answer`, `run_done` and `run_followup` (see "Who uses them"); a worker on an older
+  relay leaves the waiting notice and follow-up buttons off. When a change
   needs both sides, bump `speaks`; raise `accepts` only to drop support for older peers. Because
   teammates update their workers at different times, a relay sending something new checks the
   worker's revision first: it keeps each connection's `speaks` (the `x-relay-protocol` header).
