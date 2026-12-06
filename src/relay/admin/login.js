@@ -3,17 +3,6 @@
 // It's an ES module. The message helpers are exported so test/admin-page.test.ts can test them in
 // Node; the form is wired up only where there's a document (see the end of the file).
 
-// The theme chosen on the admin page (admin.js THEME_KEY): applied here too, so signing in doesn't
-// flash the other one. "system", or nothing stored, leaves it to the OS.
-if (typeof document !== "undefined") {
-  try {
-    const theme = localStorage.getItem("relay-admin-theme");
-    if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
-  } catch {
-    // No storage: the OS's setting.
-  }
-}
-
 /** Used when a 429 doesn't say how long the lock lasts. */
 const DEFAULT_LOCK_MS = 60_000;
 const CLI_STILL_WORKS = "The relay's command line still works on its machine.";

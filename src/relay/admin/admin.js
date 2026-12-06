@@ -3038,6 +3038,10 @@ function showTheme(theme) {
 
 function start() {
   showTheme(savedTheme());
+  // A theme picked in another tab of this page shows here too.
+  window.addEventListener("storage", (e) => {
+    if (e.key === THEME_KEY || e.key === null) showTheme(savedTheme());
+  });
   $("theme").addEventListener("click", () => {
     const theme = nextTheme(document.documentElement.dataset.theme);
     try {

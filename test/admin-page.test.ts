@@ -725,8 +725,22 @@ describe("the theme", () => {
     expect(page.nextTheme("sepia")).toBe("light");
   });
 
-  it("the sign-in page reads the key the admin page writes", () => {
-    expect(source("login.js")).toContain(`localStorage.getItem("${page.THEME_KEY}")`);
+  it("is applied before either page is drawn, from the key the admin page writes", () => {
+    expect(source("theme.js")).toContain(`localStorage.getItem("${page.THEME_KEY}")`);
+    for (const html of ["admin.html", "login.html"]) {
+      const head = /<head>([\s\S]*)<\/head>/.exec(source(html))![1]!;
+      // A plain script: a module or a deferred one would run after the first paint.
+      expect(head, html).toContain('<script src="/theme.js"></script>');
+    }
+  });
+
+  it("the dark colours are the same for the OS's dark setting and for a chosen Dark", () => {
+    const css = source("admin.css");
+    const tokens = (block: string) => [...block.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map((m) => `${m[1]}=${m[2]}`).sort();
+    const os = /:root:not\(\[data-theme="light"\]\)\s*\{([^}]*)\}/.exec(css)![1]!;
+    const chosen = /:root\[data-theme="dark"\]\s*\{([^}]*)\}/.exec(css)![1]!;
+    expect(tokens(os).length).toBeGreaterThan(10);
+    expect(tokens(chosen)).toEqual(tokens(os));
   });
 });
 

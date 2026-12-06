@@ -1,5 +1,5 @@
-/* The admin page and its sign-in page. System fonts only and no images (the page's CSP allows
-   neither). Colours are tokens, with a dark set for a dark OS setting. */
+/* The admin page and its sign-in page. System fonts only, and no images but the page's own (the
+   CSP allows only those). Colours are tokens, with a dark set (see "Dark" below). */
 :root {
   color-scheme: light dark;
   --bg: #f4f3f8;
@@ -47,7 +47,7 @@
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Segoe UI Mono", "Roboto Mono", Menlo, Consolas, monospace;
 }
 /* Dark: with the OS's dark setting unless light was chosen with the page's theme button, or when
-   dark was chosen. The choice is data-theme on <html> (admin.js; login.js applies it too). The
+   dark was chosen. The choice is data-theme on <html> (theme.js applies it, admin.js changes it). The
    same colours twice, as one rule can't sit both inside and outside the media query. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -244,8 +244,9 @@ button.danger:hover {
   border-color: var(--bad);
   background: var(--bad-bg);
 }
+/* A quieter button (the bar's): no fill, but an edge that still shows it's a control (3:1). */
 button.ghost {
-  border-color: var(--line);
+  background: transparent;
 }
 button:disabled {
   opacity: 0.5;
@@ -1131,6 +1132,7 @@ li.req:target {
 /* A long list scrolls inside its box with its column names kept at the top. A shadow, not a
    border, marks the edge: a sticky cell's border scrolls away with the table. */
 .scroll.capped thead th {
+  border-bottom: none;
   position: sticky;
   top: 0;
   z-index: 1;

@@ -113,13 +113,15 @@ const ASSETS: Record<string, Asset> = {
   "/admin.js": { file: "admin.js", type: "text/javascript; charset=utf-8" },
   "/admin.css": { file: "admin.css", type: "text/css; charset=utf-8" },
   "/login.js": { file: "login.js", type: "text/javascript; charset=utf-8" },
+  // The chosen theme, applied before either page is drawn (a plain script in their <head>).
+  "/theme.js": { file: "theme.js", type: "text/javascript; charset=utf-8" },
   // The tab's icon: the avatar (site/favicon.png), credited at the foot of both pages.
   "/favicon.png": { file: "favicon.png", type: "image/png" },
 };
 /** The sign-in page, served for any page path while signed out. */
 const LOGIN_PAGE: Asset = { file: "login.html", type: "text/html; charset=utf-8" };
 /** What a visitor without a session may load: the sign-in page and what it needs. */
-const PUBLIC = new Set(["/admin.css", "/login.js", "/favicon.png"]);
+const PUBLIC = new Set(["/admin.css", "/login.js", "/theme.js", "/favicon.png"]);
 
 export interface AdminOptions {
   relay: Relay;

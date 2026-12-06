@@ -788,6 +788,13 @@ describe("the admin page in a browser", () => {
     theme.click();
     expect(html.dataset.theme).toBeUndefined();
     expect(localStorage.getItem("relay-admin-theme")).toBeNull();
+    // A choice made in another tab shows here too.
+    localStorage.setItem("relay-admin-theme", "dark");
+    window.dispatchEvent(new StorageEvent("storage", { key: "relay-admin-theme" }));
+    expect(html.dataset.theme).toBe("dark");
+    localStorage.removeItem("relay-admin-theme");
+    window.dispatchEvent(new StorageEvent("storage", { key: "relay-admin-theme" }));
+    expect(html.dataset.theme).toBeUndefined();
     // A choice made earlier is shown as soon as the page opens.
     localStorage.setItem("relay-admin-theme", "dark");
     await open(states.healthy);
