@@ -111,7 +111,7 @@ Each of these was turned down as not worth it for one admin and a few workers:
 - **Splitting `admin.js`** into modules. It's long but has clear sections, and the DOM tests run
   without a split.
 
-From the video tour (`site/tour.html`, v0.50.1):
+From the video tour (`site/tour.html`, v0.52.1):
 
 - **A clean Jira demo.** The Jira walkthrough was recorded on a real tracker before Jira was merged,
   so it can't be published. Re-record it on the sandbox Jira project; the tour uses one Jira
