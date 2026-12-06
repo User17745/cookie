@@ -1134,12 +1134,12 @@ describe("the revamp's helpers", () => {
       ["Slack", "Connected", "ok", "#log-section"],
       ["Database", "Answering", "ok", "#log-section"],
       ["Workers", "1 of 1 online", "ok", "#people"],
-      ["Backups", "Not reported", "", "#backup"],
       ["Slack quota", "Not throttled", "ok", "#quota"],
       ["Settings", "Read-only", "", "#settings"],
       ["Relay log", "2 lines", "", "#log-section"],
+      ["Backups", "Not reported", "", "#backup"],
     ]);
-    expect(page.partsText(facts[4].more[0], now)).toBe("Busiest: chat.postMessage, 12 of about 100");
+    expect(page.partsText(facts[3].more[0], now)).toBe("Busiest: chat.postMessage, 12 of about 100");
     // A settings warning is urgent in the queue, and the rail says it needs fixing (not "1 warning" in red).
     const warned = page.relayFacts({ ...s, settingsWarnings: ["RELAY_ADMIN_HOSTS lists the public address"] }, []);
     expect(warned.find((f: any) => f.label === "Settings")).toMatchObject({ value: "1 needs fixing", kind: "bad" });
