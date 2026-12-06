@@ -2025,6 +2025,35 @@ describe("GithubWatcher", () => {
     expect(gh.replies).toEqual([{ commentId: f.commentId, body: expect.stringContaining("Now 3 retries.") }]);
   });
 
+  it("a review turn that asked something, whose answer's turn fails, doesn't reply to the same findings again", async () => {
+    await w.announcePr(row, PR);
+    const f1 = finding();
+    const f2 = finding();
+    gh.snap.findings = [f1, f2];
+    await w.poll();
+    // f1 answered now; a question about f2.
+    await w.afterReply(store.get("r1")!, {
+      reply: "Fixed one. For the other: 3 retries or 5?",
+      result: { status: "needs_input", findings: [{ url: f1.url, outcome: "fixed", reply: "Fixed." }] },
+    });
+    expect(gh.replies.map((r) => r.commentId)).toEqual([f1.commentId]);
+    store.update("r1", { status: "needs_input" });
+    w.ownerJoined("r1");
+    store.update("r1", { status: "running" });
+    // The answer's turn fails.
+    await w.afterReply(store.get("r1")!, { reply: "T3 refused", result: null });
+    store.update("r1", { status: "failed" });
+    w.ownerJoined("r1"); // the owner moves on in Slack
+    store.update("r1", { status: "done" });
+    minutes(4);
+    await w.poll();
+    // Before: f1 was counted as not handled again, so the next turn got it and replied a second time.
+    expect(runs.autos).toHaveLength(2);
+    const next = runs.autos.at(-1)!.prompt;
+    expect(next).toContain(f2.url);
+    expect(next).not.toContain(f1.url);
+  });
+
   it("doesn't say ready while automatic fixes are paused", async () => {
     await w.announcePr(row, PR);
     await w.command(row, "pause");
