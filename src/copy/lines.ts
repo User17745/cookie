@@ -356,6 +356,9 @@ export const relayLines = {
   /** The relay refused a worker whose protocol revision is too old (close code 4004). */
   closedOutdated: (guide: string) =>
     `Your ${brand.name} was disconnected: its version is too old for this relay. To update it, run the install command from your invite again (or see ${guide}).`,
+  /** The worker speaks an older protocol than the relay: it still works, for now (sent once per revision). */
+  updateWorker: (guide: string) =>
+    `Your ${brand.name} is older than its relay. It still works, but it's missing newer features and will stop connecting after a later relay update. To update it, run the install command from your invite again (or see ${guide}).`,
   /** The person was removed from the list while their worker was connected (4003). */
   closedRevoked: (admin: string) => `Your ${brand.name} was disconnected: you were removed from its list. Ask <@${admin}> if that's a mistake.`,
   /** The person was removed from the list while their worker was offline (a revoke from the admin page). */

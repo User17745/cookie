@@ -656,7 +656,10 @@ export function needsYou(s) {
       show: { href: `#${rowId("person", owner)}`, text: `Go to ${name}` },
     });
   }
-  for (const x of s.runs.filter((run) => run.status === "needs_input")) {
+  // Only the admin's own: a teammate's request waiting for their reply is theirs to answer, and
+  // with many people those would bury everything else (others' are a smaller thing on their lane).
+  const mine = (/** @type {{ owner: string }} */ run) => normalizeSlackId(run.owner) === normalizeSlackId(r.adminId);
+  for (const x of s.runs.filter((run) => run.status === "needs_input" && mine(run))) {
     // The next step is in the Slack thread: the link goes there when the worker gave it.
     const thread = slackLink(x.link);
     items.push({
@@ -725,6 +728,10 @@ export function smallerNotes(s) {
   for (const x of s.runs)
     if (x.status === "failed" && s.now - x.updatedAt <= s.limits.failedRecentMs)
       notes.push({ owner: x.owner, key: `failed:${x.owner}:${x.id}`, text: [`${x.id} failed `, { at: x.updatedAt }] });
+  // Someone else's request waiting for their reply (the admin's own are in needsYou).
+  for (const x of s.runs)
+    if (x.status === "needs_input" && normalizeSlackId(x.owner) !== normalizeSlackId(s.relay.adminId))
+      notes.push({ owner: x.owner, key: `input:${x.owner}:${x.id}`, text: [`${x.id} waiting for a reply since `, { at: x.statusAt ?? x.updatedAt }] });
   return notes;
 }
 
@@ -749,7 +756,8 @@ export function verdictText(n, staleAt) {
  */
 export function verdictLine(s, items, notes) {
   const where = [...new Set(notes.map((x) => (x.owner === "relay" ? "the relay" : nameIn(s, x.owner))))];
-  const list = where.length > 1 ? `${where.slice(0, -1).join(", ")} and ${where.at(-1)}` : where[0];
+  // Past three places a count, so the line stays short with many people.
+  const list = where.length > 3 ? `${where.length} lanes` : where.length > 1 ? `${where.slice(0, -1).join(", ")} and ${where.at(-1)}` : where[0];
   const smaller = notes.length ? ` ${plural(notes.length, "smaller thing")} ${notes.length === 1 ? "isn't" : "aren't"} counted: marked on ${list}.` : "";
   if (items.length) {
     const urgent = items.filter((i) => i.kind === "bad").length;

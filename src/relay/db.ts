@@ -24,8 +24,15 @@ export const INVITE_TTL_MS = 24 * 3600_000;
  */
 export const BUSY_TIMEOUT_MS = 5000;
 
-/** The newest events kept in relay.db (request outcomes, security lines, 429s); older ones are pruned. */
-export const EVENTS_KEPT = 1000;
+/**
+ * The newest events kept in relay.db (request outcomes, security lines, 429s); older ones are pruned.
+ * Each request writes two or three rows: with 50 people sending ~40 requests a day each, that's
+ * about ten days of history (longer with fewer requests).
+ */
+export const EVENTS_KEPT = 50_000;
+
+/** The most run reports read per person for the admin page, so one busy person can't push everyone else's off. */
+export const RUNS_PER_OWNER = 30;
 
 /** What an event is about: a request's outcome, a security line, a Slack 429, or the relay itself (started, Slack socket down or back). */
 export type EventKind = "request" | "security" | "rate_limit" | "relay";
@@ -148,6 +155,10 @@ export class RelayDb {
     this.#db.exec(
       `CREATE TABLE IF NOT EXISTS workers (user TEXT PRIMARY KEY, online INTEGER NOT NULL, since INTEGER NOT NULL, lastSeen INTEGER NOT NULL, version TEXT, protocol INTEGER, closeReason TEXT);`,
     );
+    // The relay protocol revision the person was last told to update their worker for (see
+    // Relay's update nudge), so they're told once per revision, across restarts. Older databases get it added.
+    const workerColumns = new Set((this.#db.prepare(`PRAGMA table_info(workers)`).all() as Array<{ name: string }>).map((c) => c.name));
+    if (!workerColumns.has("updateTold")) this.#db.exec(`ALTER TABLE workers ADD COLUMN updateTold INTEGER;`);
     // Admin changes: who was allowed, revoked, paired, unpaired or paused, when, and by whom.
     this.#db.exec(
       `CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT);`,
@@ -219,9 +230,12 @@ export class RelayDb {
       .all(f.kind ?? null, f.requestId ?? null, limit) as never;
   }
 
-  /** Keeps only the newest `keep` events. */
+  /**
+   * Keeps only the newest `keep` events. Rows are only ever appended, so rowids rise with time and a
+   * threshold finds the old ones without sorting the table (this runs every 10 seconds).
+   */
   pruneEvents(keep = EVENTS_KEPT): void {
-    this.#db.prepare(`DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY rowid DESC LIMIT ?)`).run(keep);
+    this.#db.prepare(`DELETE FROM events WHERE rowid <= (SELECT max(rowid) FROM events) - ?`).run(keep);
   }
 
   // ---- Run reports -----------------------------------------------------------------------------
@@ -296,12 +310,18 @@ export class RelayDb {
     }
   }
 
-  /** Every reported request, live ones first, then the most recently changed. */
+  /**
+   * Reported requests, live ones first, then the most recently changed: up to RUNS_PER_OWNER per
+   * person, so everyone's lane keeps its own recent requests however busy someone else is.
+   */
   runs(): Array<RunReport & { owner: string; reportedAt: number; heldAt: number | null }> {
+    const live = `status IN ('queued','running','needs_input')`;
     return (
-      this.#db.prepare(`SELECT * FROM runs ORDER BY status IN ('queued','running','needs_input') DESC, updatedAt DESC LIMIT 500`).all() as Array<
-        Record<string, unknown>
-      >
+      this.#db
+        .prepare(
+          `SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY ${live} DESC, updatedAt DESC) AS n FROM runs) WHERE n <= ? ORDER BY ${live} DESC, updatedAt DESC`,
+        )
+        .all(RUNS_PER_OWNER) as Array<Record<string, unknown>>
     ).map((r) => ({
       owner: String(r.owner),
       id: String(r.id),
@@ -443,6 +463,20 @@ export class RelayDb {
          ON CONFLICT(user) DO UPDATE SET online = 1, since = excluded.since, lastSeen = excluded.lastSeen, version = excluded.version, protocol = excluded.protocol, closeReason = NULL`,
       )
       .run(user, now, now, info.version ?? null, info.protocol ?? null);
+  }
+
+  /**
+   * True the first time it's asked about this person for relay protocol `revision`, false after
+   * that (it's recorded). For the "please update your worker" DM. Needs the person's workers row.
+   */
+  firstUpdateNudge(user: string, revision: number): boolean {
+    const r = this.#db.prepare(`UPDATE workers SET updateTold = ? WHERE user = ? AND (updateTold IS NULL OR updateTold < ?)`).run(revision, user, revision);
+    return Number(r.changes) > 0;
+  }
+
+  /** Undoes firstUpdateNudge when its DM didn't go, so the next connect tries again. */
+  forgetUpdateNudge(user: string): void {
+    this.#db.prepare(`UPDATE workers SET updateTold = NULL WHERE user = ?`).run(user);
   }
 
   workerSeen(user: string): void {

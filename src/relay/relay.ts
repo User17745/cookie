@@ -566,10 +566,10 @@ export class Relay {
   /** Serves /worker (WebSocket), /files/:id, /upload and /health on an http server. */
   attach(server: Server): void {
     server.on("upgrade", (req, socket, head) => this.#onUpgrade(req, socket, head));
-    server.on("request", (req, res) => void this.#onHttp(req, res));
+    server.on("request", (req, res) => this.#onHttp(req, res).catch((err) => this.#o.log("an HTTP request failed", err)));
     this.#timers.push(setInterval(() => this.ping(), PING_MS));
-    this.#timers.push(setInterval(() => void this.sweep(), 10_000));
-    this.#timers.push(setInterval(() => void this.#edits.flush(), 5_000));
+    this.#timers.push(setInterval(() => this.sweep().catch((err) => this.#o.log("the sweep failed", err)), 10_000));
+    this.#timers.push(setInterval(() => this.#edits.flush().catch((err) => this.#o.log("sending waiting edits failed", err)), 5_000));
   }
 
   /**
@@ -932,6 +932,9 @@ export class Relay {
     }
     const speaks = peerRevision(req.headers[PROTOCOL_HEADER]);
     this.#wss.handleUpgrade(req, socket, head, (ws) => {
+      // A bad frame (too big, not masked, not UTF-8) makes ws emit "error" and close the socket.
+      // With no listener, Node throws it and the whole relay stops, for every worker.
+      ws.on("error", (err) => this.#o.log(`worker socket error: ${err.message}`));
       // Too old to talk to: refused before pairing or delivery, with a close code the worker reports.
       if (speaks < PROTOCOL.accepts) {
         this.#security("worker_refused", { reason: `protocol ${speaks} is older than ${PROTOCOL.accepts}` }, false);
@@ -1066,10 +1069,18 @@ export class Relay {
       conn.alive = true;
       this.#o.db.workerSeen(owner);
     });
-    ws.on("message", (data) => void this.#onWorkerMessage(conn, String(data)));
+    // One worker's bad message must never stop the relay for everyone else.
+    ws.on("message", (data) => this.#onWorkerMessage(conn, String(data)).catch((err) => this.#o.log(`a message from ${conn.owner}'s worker failed`, err)));
     ws.on("close", (code) => this.#onWorkerClose(conn, code));
     this.#o.db.workerConnected(owner, { version: peer?.version, protocol: peer?.protocol });
     this.#o.log(`worker connected for ${owner}${peer?.version ? ` (v${peer.version})` : ""}`);
+    // A worker on an older protocol still works, but misses what's newer and will be refused once
+    // the relay stops accepting it. With many people the admin can't chase each one, so the owner
+    // is told once per protocol revision (not per release, which would be too often).
+    // Marked before sending, so two quick reconnects can't both send it; unmarked if it didn't go
+    // (Slack throttled, say), so they're told on a later connect.
+    if (conn.protocol < PROTOCOL.speaks && this.#o.db.firstUpdateNudge(owner, PROTOCOL.speaks))
+      void this.#dm(owner, relayLines.updateWorker(this.#o.guideUrl)).then((told) => told || this.#keep(() => this.#o.db.forgetUpdateNudge(owner)));
     this.#flushQueue(owner);
   }
 
@@ -1187,6 +1198,8 @@ export class Relay {
     } catch {
       return;
     }
+    // Valid JSON that isn't a message (`null`, `[]`, `"x"`) is ignored like invalid JSON.
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
     if (!this.#stillValid(conn)) return;
     if (msg.type === "ack") {
       // One the admin dropped meanwhile still counts: the worker has it, and says which run it's in.

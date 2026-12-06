@@ -326,7 +326,8 @@ machine (`~/.cookiebot/key`); nobody else sees it.
 The bot also DMs you when a different machine is paired as you, or another machine connects with
 your key, with its IP address and when. If that wasn't you, tell the admin and DM the bot
 `unpair`. When the relay disconnects your worker for good (it's too old for the relay, or your
-pairing was removed), the bot DMs you why and what to do, at most once a day.
+pairing was removed), the bot DMs you why and what to do, at most once a day. When your worker is
+older than the relay but still works, it DMs you once to update it (once per protocol revision).
 
 An invite that's expired, was already used or was cancelled by the admin falls back to a code. If pairing fails, check the
 admin has allowed you, then re-pair:
