@@ -76,6 +76,72 @@ describe("pairing is one transaction", () => {
     expect(db.redeemInvite(token, hashKey("new key"))).toMatchObject({ ok: true, user: PERSON, replaced: true });
     expect(keyOf(PERSON)).toBe(hashKey("new key"));
   });
+
+  it("an error that rolls SQLite back itself reaches the caller, not a ROLLBACK error", () => {
+    const { code } = db.createCode(hashKey("new key"));
+    raw.exec(`CREATE TRIGGER no_keys BEFORE INSERT ON keys BEGIN SELECT RAISE(ROLLBACK, 'boom'); END;`);
+    expect(() => db.redeem(code, PERSON)).toThrow("boom");
+    expect(keyOf(PERSON)).toBe(hashKey("old key"));
+  });
+
+  /**
+   * Stands in for `revoke` run from the command line (another process) at the worst moment: right
+   * after one of pairing's checks. Returns what that revoke ran into: undefined when it went
+   * through, else its error message.
+   */
+  const revokeFromElsewhere = (): string | undefined => {
+    try {
+      raw.exec(`BEGIN`);
+      raw.exec(`DELETE FROM allowed WHERE user = '${PERSON}'`);
+      raw.exec(`DELETE FROM invites WHERE user = '${PERSON}'`);
+      raw.exec(`DELETE FROM keys WHERE user = '${PERSON}'`);
+      raw.exec(`COMMIT`);
+      return undefined;
+    } catch (err) {
+      if (raw.isTransaction) raw.exec(`ROLLBACK`);
+      return (err as Error).message;
+    }
+  };
+  const allowed = () => !!raw.prepare(`SELECT 1 FROM allowed WHERE user = ?`).get(PERSON);
+
+  it("a revoke from another process can't land between an invite's checks and its pairing", () => {
+    const { token } = db.createInvite(PERSON, "admin");
+    let revoke: string | undefined = "not run";
+    const check = db.isAllowed.bind(db);
+    db.isAllowed = (user: string) => {
+      const ok = check(user);
+      revoke = revokeFromElsewhere();
+      return ok;
+    };
+    const r = db.redeemInvite(token, hashKey("new key"));
+    // Before: the revoke went through and the person was paired anyway: revoked, with a key.
+    // Now pairing holds the write lock through its checks, so the revoke is turned away (in real
+    // use it waits, then finds a paired person and revokes them, key and all).
+    expect({ ok: r.ok, key: keyOf(PERSON), allowed: allowed() }).toEqual({ ok: true, key: hashKey("new key"), allowed: true });
+    expect(revoke).toMatch(/locked/);
+  });
+
+  it("a revoke from another process can't land between a code's checks and its pairing", () => {
+    const { code } = db.createCode(hashKey("new key"));
+    let revoke: string | undefined = "not run";
+    const peek = db.peekCode.bind(db);
+    db.peekCode = (c: string) => {
+      const result = peek(c);
+      revoke = revokeFromElsewhere();
+      return result;
+    };
+    const r = db.redeem(code, PERSON);
+    expect({ ok: r.ok, key: keyOf(PERSON), allowed: allowed() }).toEqual({ ok: true, key: hashKey("new key"), allowed: true });
+    expect(revoke).toMatch(/locked/);
+  });
+
+  it("a code isn't paired for someone already revoked", () => {
+    const { code } = db.createCode(hashKey("new key"));
+    db.revoke(PERSON, "admin");
+    expect(db.redeem(code, PERSON)).toEqual({ ok: false, reason: "not allowed" });
+    expect(keyOf(PERSON)).toBeUndefined();
+    expect(db.peekCode(code).ok).toBe(true);
+  });
 });
 
 describe("a read grant can't exceed its cap", () => {
