@@ -68,8 +68,7 @@ From the rollout hardening (v0.45.0), left out on purpose or not checked live:
   files the agent attaches get no content check.
 - **GitHub automatic reviews:** no fork check, installation tokens aren't narrowed to the repo, and
   two workers can each review a PR when a team auto-assigns reviewers.
-- **Not checked against live Slack or GitHub:** `num_connections` in Socket Mode's hello (a dead
-  socket may raise a false "second relay" alert), `user_team` and the shared-channel flags, Slack's
+- **Not checked against live Slack or GitHub:** `user_team` and the shared-channel flags, Slack's
   method tiers on the quota page, whether this bot's posts carry its `user`, the GraphQL fields
   and `user-review-requested:@me` behind automatic reviews, how Windows' Task Scheduler treats
   exit code 3, and whether a worker's answer to the relay's close (which decides the "another machine

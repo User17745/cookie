@@ -141,6 +141,8 @@ async function start(): Promise<void> {
     tellAdmin: (n) => app.client.chat.postMessage({ channel: adminId, text: relayLines.extraConnectionsDm(n) }),
   });
   socket?.on?.("ws_message", (data) => connections.onFrame(data));
+  // A socket the client gave up on (a network drop) can stay in Slack's count for about 45 s.
+  socket?.on?.("close", () => connections.onSocketClosed());
   if (!socket?.on) log("can't watch Slack's connection count with this Bolt version: a second relay on the app won't be spotted");
   relay = new Relay({
     log,
