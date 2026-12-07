@@ -22,9 +22,9 @@ export function findTrigger(text: string, words: string | string[], sigils = "@/
     .map(escapeRe)
     .join("|");
   const sig = sigils.split("").map(escapeRe).join("");
-  // Before: the start, or a space or opening bracket or quote. After: not a word character, and not
+  // Before: the start, or a space, "(" or a quote mark (not "[": "[/cook docs](…)" is a link label). After: not a word character, and not
   // a dot, slash, hyphen or @ that carries on into one (".com", "/path", "-off", "@host").
-  const re = new RegExp(`(^|[\\s(\\[{"'])[${sig}](?:${alts})(?![\\w])(?![./@-]\\w)[:,.!]?[ \\t]*`, "i");
+  const re = new RegExp(`(^|[\\s("'])[${sig}](?:${alts})(?![\\w])(?![./@-]\\w)[:,.!]?[ \\t]*`, "i");
   const m = re.exec(text);
   if (!m) return null;
   return { start: m.index + m[1]!.length, end: m.index + m[0].length };

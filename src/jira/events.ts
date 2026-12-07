@@ -41,13 +41,16 @@ const UNKNOWN: JiraUser = { accountId: "", displayName: "someone" };
  * too"), as a word of its own; `cookie:` only at the start (mid-sentence it's ordinary text, as in
  * "the cookie: it's broken"). A bare "cookie banner is broken" never counts.
  */
-export function afterTrigger(text: string, word: string | string[]): string | null {
+export function afterTrigger(text: string, word: string | string[], blanked = text): string | null {
   const words = Array.isArray(word) ? word : [word];
+  // Looked for in `blanked` (quotes, code and mentions hidden, adfToText); cut from `text`. If the
+  // two don't line up, the blanked text is used for both: the note loses the quotes, never the guard.
+  const from = blanked.length === text.length ? text : blanked;
   const esc = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  const colon = new RegExp(`^\\s*(?:${esc})\\s*:\\s*([\\s\\S]*)$`, "i").exec(text);
-  if (colon) return colon[1]!.trim();
-  const span = findTrigger(text, words);
-  return span ? withoutTrigger(text, span) : null;
+  const colon = new RegExp(`^(\\s*(?:${esc})\\s*:\\s*)`, "i").exec(blanked);
+  if (colon) return from.slice(colon[1]!.length).trim();
+  const span = findTrigger(blanked, words);
+  return span ? withoutTrigger(from, span) : null;
 }
 
 /**
@@ -112,11 +115,13 @@ export function eventsFor(
     const by = c.author ?? UNKNOWN;
     const text = adfToText(c.body).trim();
     if (opts.isOwn?.(text)) continue;
-    const addressed = afterTrigger(text, opts.trigger) !== null;
+    // A trigger counts only where the writer typed it: not in a quote, code or a mention.
+    const blanked = adfToText(c.body, true).trim();
+    const addressed = afterTrigger(text, opts.trigger, blanked) !== null;
     const editedBy = editedByOther(c, opts.ownerId);
     // A restricted comment is never read as a command, whoever wrote it: only a link to it goes
     // anywhere. Nor is one someone else edited: the words may not be the owner's.
-    const rest = by.accountId === opts.ownerId && !c.restricted && !editedBy ? afterTrigger(text, opts.trigger) : null;
+    const rest = by.accountId === opts.ownerId && !c.restricted && !editedBy ? afterTrigger(text, opts.trigger, blanked) : null;
     if (rest === null) {
       out.push({
         kind: "comment",

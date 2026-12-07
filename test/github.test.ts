@@ -144,6 +144,7 @@ describe("the /cook trigger", () => {
     expect(parseTrigger("see https://example.com/cook for it")).toBeNull();
     expect(parseTrigger("the /cook/recipes folder")).toBeNull();
     expect(parseTrigger("ask @cook about it")).toBeNull();
+    expect(parseTrigger("see the [/cook docs](https://example.com) first")).toBeNull();
   });
 
   it("takes the first /cook outside code when a quote or code mentions one too", () => {

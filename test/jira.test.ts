@@ -132,7 +132,7 @@ describe("events", () => {
     expect(ev[0]).not.toHaveProperty("mode");
   });
 
-  it("flags a comment starting with the trigger word as addressed, whoever wrote it", () => {
+  it("flags a comment with the trigger in it as addressed, whoever wrote it", () => {
     const ev = eventsFor(issue(), [c("1", REPORTER, "@cookie also the signup page"), c("2", OTHER, "cookie banner is broken"), c("3", OTHER, "/cook hi")], {
       ...opts,
       trigger: ["cookie", "cook"],
@@ -142,6 +142,35 @@ describe("events", () => {
       ["comment", false],
       ["comment", true],
     ]);
+  });
+
+  it("counts a trigger only where the writer typed it: not in a quote, code or a mention", () => {
+    const t = (text: string) => ({ type: "text", text });
+    const para = (...content: unknown[]) => ({ type: "paragraph", content });
+    const doc = (...content: unknown[]) => ({ type: "doc", version: 1, content });
+    const withBody = (id: string, body: unknown): JiraComment => ({ ...c(id, OWNER, ""), body });
+    const comments = [
+      // Quoting a teammate's request, then saying no.
+      withBody("1", doc({ type: "blockquote", content: [para(t("@cook please also handle signup"))] }, para(t("Priya, let's not do this yet.")))),
+      // A code block with /cook in it.
+      withBody("2", doc(para(t("Ravi, this is the config:")), { type: "codeBlock", content: [t("curl -X POST /cook -d x")] })),
+      // Inline code.
+      withBody("3", doc(para(t("Type "), { type: "text", text: "@cook", marks: [{ type: "code" }] }, t(" to start it.")))),
+      // A person whose name starts with "Cook".
+      withBody("4", doc(para({ type: "mention", attrs: { id: "acc-9", text: "@Cook Ravi" } }, t(" can you check?")))),
+      // A quote, then the owner's own trigger: counts, and the note keeps the quote.
+      withBody("5", doc({ type: "blockquote", content: [para(t("@cook old ask"))] }, para(t("@cook do the new ask")))),
+    ];
+    const ev = eventsFor(issue(), comments, { ...opts, trigger: ["cookie", "cook"] });
+    expect(ev.map((e) => [e.id.replace("comment:", ""), e.kind, e.kind === "comment" && !!e.addressed])).toEqual([
+      ["1", "comment", false],
+      ["2", "comment", false],
+      ["3", "comment", false],
+      ["4", "comment", false],
+      ["5", "trigger", false],
+    ]);
+    const last = ev.at(-1)!;
+    expect(last.kind === "trigger" && last.text).toBe("@cook old ask\n\ndo the new ask");
   });
 
   it("a comment someone else edited is never a command; one its writer or the owner edited is", () => {

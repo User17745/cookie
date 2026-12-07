@@ -62,7 +62,7 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 | You do | It does |
 | --- | --- |
 | Add the `cookie` label (Jira) | Starts a job on the ticket |
-| Comment `@cook …`, `/cook …` (as on GitHub) or `cook: …`; `@cookie`, `/cookie` and `cookie:` work too. `@cook` and `/cook` count anywhere in the comment ("Priya, can you check? @cook you too"), as a word of its own (not in a link or an email address); `cook:` only at the start | Starts a job; the rest of the comment, without the trigger, is your note. On a ticket that already has a job, it's the next message to that job |
+| Comment `@cook …`, `/cook …` (as on GitHub) or `cook: …`; `@cookie`, `/cookie` and `cookie:` work too. `@cook` and `/cook` count anywhere in the comment ("Priya, can you check? @cook you too"), as a word of its own (not in a link or an email address) and only where you typed it (not in a quote, code or an @-mention); `cook:` only at the start | Starts a job; the rest of the comment, without the trigger, is your note. On a ticket that already has a job, it's the next message to that job |
 | `@cook take BUG-123 …` / `@cook test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked. Only for a key in a watched project, written in capitals; anything else ("test utf-8 handling") is an ordinary request. If the project is on more than one of your sites, it asks you to hand the ticket over on the ticket instead |
 | `test` in a job's thread (Slack) | In a build thread: starts the test job, or has it test again against the current PR. In an idle test thread: tests again |
 | Remove the `cookie` label | Stops every job on the ticket and stops following it. Putting the label back follows it again (no new turn unless you add a note) |
@@ -113,7 +113,8 @@ read, the job starts: the check is a courtesy, not a lock.
   change adds it gets a trigger. Once it's on a ticket, a teammate hands it over with an `@cook`
   comment instead.
 - **An `@cook` comment is never an answer.** A comment with the trigger in it, whoever
-  wrote it, is a request for its writer's own agent. It's copied to your job's thread, but never sent
+  wrote it, is a request for its writer's own agent. That includes an answer that mentions it in
+  passing ("yes, @cook can go ahead"): reply in Slack to pass that one on. It's copied to your job's thread, but never sent
   to your agent as the answer to its questions, even from the reporter.
 
 ## The agent's job
