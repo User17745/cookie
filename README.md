@@ -1,8 +1,19 @@
 # Cookie
 
-Website: https://getcookie.abhishekaggarwal.com
+**Your team's coding agents, in the threads your team already works in.** Tag `@cook` in a Slack
+thread, on a Jira ticket or on a GitHub PR. The conversation goes to the coding agent on your own
+machine (Claude Code, Codex or Antigravity, through T3 Code, on the subscription you already pay for), and its answer comes back
+to the thread where the whole team can see it. There's no shared API key, no extra AI bill and no
+copying back and forth.
 
-A drop-in replacement for copying a Slack conversation into T3 Code, running the agent, and pasting
+[![Tag the bot in a channel: a status line shows, then the answer lands in the thread](site/media/slack-thread.gif)](https://getcookie.abhishekaggarwal.com/tour.html#slack)
+
+[Website](https://getcookie.abhishekaggarwal.com) ·
+[Tour](https://getcookie.abhishekaggarwal.com/tour.html) ·
+[Feature showcase (3:54)](https://www.youtube.com/watch?v=5wOcrFB8Bf8) ·
+[Install](docs/INSTALL.md) · MIT licence
+
+In practice it replaces copying a Slack conversation into T3 Code, running the agent, and pasting
 its answer back, on a loop, with a few conveniences. Slack is the first source. GitHub is the second
 ([docs/GITHUB.md](docs/GITHUB.md)). Jira works too: label a ticket or comment `@cook` on it, and your
 agent builds or tests it and reports on the ticket and in Slack ([docs/JIRA.md](docs/JIRA.md)). The agent gets no identity or persona: it's your own coding agent, reached from
@@ -25,10 +36,8 @@ not built yet, and the known gaps, are in [docs/BACKLOG.md](docs/BACKLOG.md).
 
 ## See it
 
-**Ask in Slack.** A status line shows while your agent works, then the answer lands in the thread.
-Stop ends the request in Slack; to stop the agent itself, open it in T3.
-
-[![Tag the bot in a channel: a status line shows, then the answer lands in the thread](site/media/slack-thread.gif)](https://getcookie.abhishekaggarwal.com/tour.html#slack)
+**Ask in Slack** (the clip at the top). A status line shows while your agent works, then the answer
+lands in the thread. Stop ends the request in Slack; to stop the agent itself, open it in T3.
 
 **Say "ship it".** Changes start as a draft. Reply `@<bot> ship it` and you get a tested pull request.
 The clip leaves out the step where, without the tag, it first asks whether that was for it.
@@ -229,3 +238,7 @@ Cookie's avatar (the cookie images in `assets/` and `site/`):
 [Cookie icons created by Rohim - Flaticon](https://www.flaticon.com/free-icons/cookie).
 
 The admin page's icons are from [Lucide](https://lucide.dev) (ISC licence).
+
+## Licence
+
+[MIT](LICENSE).
