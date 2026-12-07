@@ -957,14 +957,23 @@ describe("the admin page in a browser", () => {
     finish(json({ ok: true, told: true }));
   });
 
-  it("has a tick per section down the right edge, and the Relay part opens with the quota and ends with backups", async () => {
+  it("has a tick per section beside the page, each with a preview card, and the Relay part opens with the quota and ends with backups", async () => {
     await open(states.healthy);
     const ticks = [...document.querySelectorAll<HTMLAnchorElement>("#ticks a")];
     expect(ticks.map((a) => a.getAttribute("href"))).toEqual(["#now", "#people", "#history", "#quota", "#settings", "#log-section", "#backup"]);
-    for (const a of ticks) {
-      expect(document.getElementById(a.getAttribute("href")!.slice(1)), a.href).not.toBeNull();
-      expect(a.dataset.tip).toBe(a.textContent);
-    }
+    for (const a of ticks) expect(document.getElementById(a.getAttribute("href")!.slice(1)), a.href).not.toBeNull();
+    // Hovering a tick shows its card: its name and what's in its section now (the relay's state too).
+    const card = document.getElementById("tick-card")!;
+    ticks[3]!.dispatchEvent(new PointerEvent("pointerenter"));
+    expect(card.hidden).toBe(false);
+    expect(document.getElementById("tick-card-title")!.textContent).toBe("Slack quota");
+    expect(document.getElementById("tick-card-lines")!.textContent).toContain("Not throttled");
+    ticks[0]!.dispatchEvent(new PointerEvent("pointerenter"));
+    expect(document.getElementById("tick-card-lines")!.textContent).toMatch(/Slack: connected/);
+    ticks[6]!.dispatchEvent(new PointerEvent("pointerenter"));
+    expect(document.getElementById("tick-card-title")!.textContent).toBe("Backups");
+    document.getElementById("ticks")!.dispatchEvent(new PointerEvent("pointerleave"));
+    expect(card.hidden).toBe(true);
     expect([...document.querySelectorAll("#relay .part")].map((x) => x.id)).toEqual(["quota", "settings", "log-section", "backup"]);
   });
 

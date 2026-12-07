@@ -147,17 +147,22 @@
     <p class="credit"><a href="https://www.flaticon.com/free-icons/cookie" target="_blank" rel="noopener noreferrer">Cookie icons created by Rohim - Flaticon</a></p>
   </main>
 
-  <!-- Tick marks down the right edge, one per section: hover for its name, click to go there; the
-       one in view is marked (admin.js markNav). On a phone the tabs at the top do this instead. -->
+  <!-- Tick marks beside the page, one per section: hover for a preview card (its name and what's in
+       it now, the relay's state included), click to go there; the one in view is marked (admin.js
+       markNav). On a narrow screen the tabs at the top do this instead, and The relay's list shows. -->
   <nav id="ticks" class="ticks" aria-label="Sections of the page">
-    <a href="#now" data-tip="Now">Now</a>
-    <a href="#people" data-tip="People">People</a>
-    <a href="#history" data-tip="History">History</a>
-    <a href="#quota" data-tip="Slack quota">Slack quota</a>
-    <a href="#settings" data-tip="Settings">Settings</a>
-    <a href="#log-section" data-tip="Relay log">Relay log</a>
-    <a href="#backup" data-tip="Backups">Backups</a>
+    <a href="#now">Now</a>
+    <a href="#people">People</a>
+    <a href="#history">History</a>
+    <a href="#quota">Slack quota</a>
+    <a href="#settings">Settings</a>
+    <a href="#log-section">Relay log</a>
+    <a href="#backup">Backups</a>
   </nav>
+  <div id="tick-card" class="tick-card" role="tooltip" hidden>
+    <p id="tick-card-title" class="tick-card-title"></p>
+    <ul id="tick-card-lines" class="tick-card-lines"></ul>
+  </div>
 
   <!-- The pause form: a dialog in the middle of the page, a sheet from the bottom on a phone. -->
   <dialog id="pause-dialog" class="sheet" aria-labelledby="pause-dialog-title">

@@ -873,60 +873,89 @@ main {
     overflow-y: auto;
   }
 }
-/* Tick marks down the right edge of the window, one per section (admin.html #ticks). A short line
-   each, longer and in the accent colour for the section in view; its name shows on hover and focus
-   (a tooltip), and the whole strip widens on hover so the ticks are easy to hit. */
+/* Tick marks beside the page, one per section (admin.html #ticks): just right of the content (the
+   page's right edge, or its padding on a narrower window). Each is a short line; ticks near the
+   pointer grow, like a dock (--near, set by admin.js), and the one in view is longer and in the
+   accent colour. Its card (#tick-card) shows its name and what's in it now. */
 .ticks {
   position: fixed;
   z-index: 3;
-  /* Only the ticks take clicks: the strip's padding may sit over the rail's edge on a narrow window. */
-  pointer-events: none;
   top: 50%;
-  right: 0;
+  left: calc(min(50% + 640px, 100%) - var(--sp-5) + var(--sp-3));
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
-  gap: var(--sp-1);
-  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
+  align-items: flex-start;
+  gap: 2px;
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) 0;
   transform: translateY(-50%);
 }
 .ticks a {
-  pointer-events: auto;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  width: 28px;
+  width: 32px;
   height: 14px;
-  /* Its name is for screen readers and the tooltip. */
+  /* Its name is for screen readers and the card. */
   font-size: 0;
   color: transparent;
   text-decoration: none;
 }
 .ticks a::before {
   content: "";
-  width: 10px;
+  width: calc(10px + var(--near, 0) * 14px);
   height: 2px;
   border-radius: 1px;
-  background: var(--control-border);
-}
-.ticks a:hover::before,
-.ticks a:focus-visible::before {
-  width: 16px;
-  background: var(--text);
+  background: color-mix(in srgb, var(--text) calc(35% + var(--near, 0) * 65%), transparent);
 }
 .ticks a[aria-current]::before {
-  width: 20px;
+  width: calc(18px + var(--near, 0) * 8px);
   background: var(--accent);
+}
+.ticks a:focus-visible::before {
+  width: 24px;
+  background: var(--text);
 }
 @media (prefers-reduced-motion: no-preference) {
   .ticks a::before {
     transition:
-      width 160ms cubic-bezier(0.2, 0, 0, 1),
-      background-color 160ms ease-out;
+      width 140ms cubic-bezier(0.2, 0, 0, 1),
+      background-color 140ms ease-out;
+  }
+}
+.tick-card {
+  position: fixed;
+  z-index: 30;
+  width: 280px;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.18);
+  pointer-events: none;
+}
+.tick-card-title {
+  font-weight: 600;
+}
+.tick-card-lines {
+  margin: var(--sp-1) 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: var(--fs-sm);
+}
+.tick-card-lines li {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tick-card:not([hidden]) {
+    animation: tip-in 120ms ease-out;
   }
 }
 @media (max-width: 1000px) {
-  .ticks {
+  .ticks,
+  .tick-card {
     display: none;
   }
 }
@@ -934,6 +963,16 @@ main {
 @media (min-width: 1001px) and (max-width: 1400px) {
   main {
     padding-right: calc(var(--sp-5) + 44px);
+  }
+  .ticks {
+    left: calc(100% - var(--sp-5) - 44px + var(--sp-2));
+  }
+}
+/* Beside the page, the ticks' cards carry the relay's state: The relay's list shows on a narrow
+   screen only, where there are no ticks. */
+@media (min-width: 1001px) {
+  #relay-state {
+    display: none;
   }
 }
 /* Windows high contrast repaints backgrounds: the ticks keep a visible colour there. */
