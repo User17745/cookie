@@ -978,6 +978,10 @@ describe("the admin page in a browser", () => {
     const desc = (href: string) => document.getElementById(document.querySelector(`#ticks a[href="${href}"]`)!.getAttribute("aria-describedby")!)!.textContent;
     expect(desc("#quota")).toContain("Not throttled");
     expect(desc("#backup")).toBeTruthy();
+    for (const href of ["#now", "#people", "#history"]) expect(desc(href), href).toBeTruthy();
+    expect(desc("#now")).toContain("Slack:");
+    // Only the ticks point at them: the header's tabs don't.
+    expect(document.querySelectorAll("nav.tabs a[aria-describedby]")).toHaveLength(0);
     // Keyboard: focus shows the card, blur hides it; Esc and scrolling hide it too.
     ticks[1]!.focus();
     expect(card.hidden).toBe(false);
