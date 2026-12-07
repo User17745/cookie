@@ -974,9 +974,35 @@ describe("the admin page in a browser", () => {
     expect(document.getElementById("tick-card-title")!.textContent).toBe("Backups");
     document.getElementById("ticks")!.dispatchEvent(new PointerEvent("pointerleave"));
     expect(card.hidden).toBe(true);
+    // Screen readers get what each card says, kept up to date, from each tick's description.
+    const desc = (href: string) => document.getElementById(document.querySelector(`#ticks a[href="${href}"]`)!.getAttribute("aria-describedby")!)!.textContent;
+    expect(desc("#quota")).toContain("Not throttled");
+    expect(desc("#backup")).toBeTruthy();
+    // Keyboard: focus shows the card, blur hides it; Esc and scrolling hide it too.
+    ticks[1]!.focus();
+    expect(card.hidden).toBe(false);
+    expect(document.getElementById("tick-card-title")!.textContent).toBe("People");
+    ticks[1]!.blur();
+    expect(card.hidden).toBe(true);
+    ticks[2]!.dispatchEvent(new PointerEvent("pointerenter"));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(card.hidden).toBe(true);
+    ticks[2]!.dispatchEvent(new PointerEvent("pointerenter"));
+    window.dispatchEvent(new Event("scroll"));
+    expect(card.hidden).toBe(true);
     expect([...document.querySelectorAll("#relay .part")].map((x) => x.id)).toEqual(["quota", "settings", "log-section", "backup"]);
   });
 
+  it("an open tick card keeps up with a new state", async () => {
+    await open(states.healthy);
+    const quota = document.querySelector<HTMLAnchorElement>('#ticks a[href="#quota"]')!;
+    quota.dispatchEvent(new PointerEvent("pointerenter"));
+    expect(document.getElementById("tick-card-lines")!.textContent).toContain("Not throttled");
+    serving.state = { ...states.healthy, quota: { ...states.healthy.quota, paused: [{ client: "posts", until: states.healthy.now + 30_000 }] } };
+    await nextPoll();
+    await vi.waitFor(() => expect(document.getElementById("tick-card-lines")!.textContent).toContain("Throttled"));
+    expect(document.getElementById("tick-card")!.hidden).toBe(false);
+  });
   it("shows the avatar beside the page's name, as decoration", async () => {
     await open(states.healthy);
     const mark = document.querySelector<HTMLImageElement>(".brand .brand-mark")!;

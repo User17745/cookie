@@ -885,7 +885,7 @@ main {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: var(--sp-1);
   padding: var(--sp-2) var(--sp-2) var(--sp-2) 0;
   transform: translateY(-50%);
 }
@@ -893,7 +893,7 @@ main {
   display: flex;
   align-items: center;
   width: 32px;
-  height: 14px;
+  height: 12px;
   /* Its name is for screen readers and the card. */
   font-size: 0;
   color: transparent;
@@ -913,6 +913,11 @@ main {
 .ticks a:focus-visible::before {
   width: 24px;
   background: var(--text);
+}
+/* The tick in view keeps its colour when focused, at its longest. */
+.ticks a[aria-current]:focus-visible::before {
+  width: 26px;
+  background: var(--accent);
 }
 @media (prefers-reduced-motion: no-preference) {
   .ticks a::before {
@@ -964,8 +969,9 @@ main {
   main {
     padding-right: calc(var(--sp-5) + 44px);
   }
+  /* Measured from the page's edge, which stops moving once the page is at its widest (1280 px). */
   .ticks {
-    left: calc(100% - var(--sp-5) - 44px + var(--sp-2));
+    left: calc(min(50% + 640px, 100%) - var(--sp-5) - 44px + var(--sp-2));
   }
 }
 /* Beside the page, the ticks' cards carry the relay's state: The relay's list shows on a narrow

@@ -2749,6 +2749,8 @@ function showConnection() {
   }
   // Never answered yet: there's nothing older to show, only why.
   if (stale && !last && $("verdict").textContent !== "Can't reach the relay yet") $("verdict").textContent = "Can't reach the relay yet";
+  // The Now tick's card says the verdict too.
+  drawTickCard();
   const alert = connectionAlert(connectionProblem);
   if ($("error").textContent !== alert) $("error").textContent = alert;
   const age = $("stale");
@@ -3264,8 +3266,18 @@ function showTickCard(/** @type {HTMLAnchorElement | null} */ a) {
   card.style.setProperty("top", `${Math.round(Math.min(Math.max(8, r.top + r.height / 2 - h / 2), window.innerHeight - h - 8))}px`);
 }
 
-/** Keeps an open card up to date as the state changes. */
+/**
+ * Keeps an open card up to date as the state changes, and each tick's description (what its card
+ * says, for screen readers: the card itself is only drawn on hover and focus).
+ */
 function drawTickCard() {
+  for (const a of /** @type {NodeListOf<HTMLAnchorElement>} */ (document.querySelectorAll("#ticks a"))) {
+    const desc = document.getElementById(a.getAttribute("aria-describedby") ?? "");
+    const text = tickLines(a.getAttribute("href") ?? "")
+      .filter(Boolean)
+      .join(". ");
+    if (desc && desc.textContent !== text) desc.textContent = text;
+  }
   if (tickShown) showTickCard(tickShown);
 }
 

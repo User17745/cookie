@@ -22,9 +22,9 @@
         <span id="version" class="muted"></span>
         <span id="conn-chip" class="conn-chip" hidden></span>
         <nav class="tabs" aria-label="Sections">
-          <a href="#now">Now</a>
-          <a href="#people">People</a>
-          <a href="#history">History</a>
+          <a href="#now" aria-describedby="tick-desc-now">Now</a>
+          <a href="#people" aria-describedby="tick-desc-people">People</a>
+          <a href="#history" aria-describedby="tick-desc-history">History</a>
           <a href="#relay">Relay</a>
         </nav>
         <div class="session">
@@ -154,12 +154,22 @@
     <a href="#now">Now</a>
     <a href="#people">People</a>
     <a href="#history">History</a>
-    <a href="#quota">Slack quota</a>
-    <a href="#settings">Settings</a>
-    <a href="#log-section">Relay log</a>
-    <a href="#backup">Backups</a>
+    <a href="#quota" aria-describedby="tick-desc-quota">Slack quota</a>
+    <a href="#settings" aria-describedby="tick-desc-settings">Settings</a>
+    <a href="#log-section" aria-describedby="tick-desc-log-section">Relay log</a>
+    <a href="#backup" aria-describedby="tick-desc-backup">Backups</a>
   </nav>
-  <div id="tick-card" class="tick-card" role="tooltip" hidden>
+  <!-- What each tick's card says, for screen readers (aria-describedby), kept up to date by admin.js. -->
+  <div class="vh">
+    <span id="tick-desc-now"></span>
+    <span id="tick-desc-people"></span>
+    <span id="tick-desc-history"></span>
+    <span id="tick-desc-quota"></span>
+    <span id="tick-desc-settings"></span>
+    <span id="tick-desc-log-section"></span>
+    <span id="tick-desc-backup"></span>
+  </div>
+  <div id="tick-card" class="tick-card" aria-hidden="true" hidden>
     <p id="tick-card-title" class="tick-card-title"></p>
     <ul id="tick-card-lines" class="tick-card-lines"></ul>
   </div>
