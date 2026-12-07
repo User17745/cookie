@@ -12,33 +12,34 @@
 </head>
 <body class="login-page">
   <main class="login">
+    <!-- The avatar peeks in: from the bottom-left corner on a wide screen, over the top of the card
+         on a phone (admin.css). It watches: its eyes follow the pointer (on a phone, a touch, or the
+         password as it's typed) and it shuts them while the password is shown. Moved by login.js. -->
+    <svg id="avatar" class="avatar" viewBox="0 0 128 128" aria-hidden="true">
+      <image href="/avatar.png" width="128" height="128"/>
+      <!-- Its eyes, drawn over the picture's own at the same size and place, so login.js can move
+           the pupils: white over each pupil, then a pupil (with its shine) that moves. -->
+      <g class="avatar-eyes">
+        <circle cx="32.8" cy="50.2" r="23.4" class="avatar-white"/>
+        <circle cx="86.2" cy="50.2" r="23.4" class="avatar-white"/>
+        <g id="pupil-l">
+          <circle cx="34.8" cy="50.6" r="17.9" class="avatar-pupil"/>
+          <path d="M20.9 45 A15 15 0 0 1 30.8 36.5" class="avatar-shine"/>
+        </g>
+        <g id="pupil-r">
+          <circle cx="83.5" cy="50.6" r="17.9" class="avatar-pupil"/>
+          <path d="M69.6 45 A15 15 0 0 1 79.5 36.5" class="avatar-shine"/>
+        </g>
+      </g>
+      <!-- Shut: the dough over each eye, and a curve. -->
+      <g class="avatar-lids">
+        <circle cx="32.8" cy="50.2" r="25.6" class="avatar-dough"/>
+        <circle cx="86.2" cy="50.2" r="25.6" class="avatar-dough"/>
+        <path d="M17.6 50 Q32.8 60 48 50" class="avatar-lid"/>
+        <path d="M71 50 Q86.2 60 101.4 50" class="avatar-lid"/>
+      </g>
+    </svg>
     <form id="login-form" class="login-card" novalidate>
-      <!-- The avatar watches: its eyes follow the pointer (on a phone, a touch, or the password as it's
-           typed) and it shuts them while the password is shown. Drawn here, moved by login.js. -->
-      <svg id="avatar" class="avatar" viewBox="0 0 128 128" width="96" height="96" aria-hidden="true">
-        <image href="/favicon.png" width="128" height="128"/>
-        <!-- Its eyes, drawn over the picture's own at the same size and place, so login.js can move
-             the pupils: white over each pupil, then a pupil (with its shine) that moves. -->
-        <g class="avatar-eyes">
-          <circle cx="35.5" cy="50.2" r="18.8" class="avatar-white"/>
-          <circle cx="82.3" cy="50.2" r="18.8" class="avatar-white"/>
-          <g id="pupil-l">
-            <circle cx="35.5" cy="50.2" r="17.6" class="avatar-pupil"/>
-            <path d="M21.6 44.6 A15 15 0 0 1 31.5 36.1" class="avatar-shine"/>
-          </g>
-          <g id="pupil-r">
-            <circle cx="82.3" cy="50.2" r="17.6" class="avatar-pupil"/>
-            <path d="M68.4 44.6 A15 15 0 0 1 78.3 36.1" class="avatar-shine"/>
-          </g>
-        </g>
-        <!-- Shut: the dough over each eye, and a curve. -->
-        <g class="avatar-lids">
-          <circle cx="33.2" cy="50" r="24.6" class="avatar-dough"/>
-          <circle cx="84.8" cy="50" r="24.6" class="avatar-dough"/>
-          <path d="M18 50 Q33.2 60 48.4 50" class="avatar-lid"/>
-          <path d="M69.6 50 Q84.8 60 100 50" class="avatar-lid"/>
-        </g>
-      </svg>
       <h1 class="login-title">Relay admin</h1>
       <p class="muted">Enter the admin password to continue.</p>
 
@@ -53,8 +54,8 @@
 
       <button type="submit" id="submit" class="primary">Sign in</button>
       <p class="login-foot muted">The password is <code>RELAY_ADMIN_PASSWORD</code> in the relay's <code>.env</code>. Sessions last 12 hours.</p>
+      <p class="credit"><a href="https://www.flaticon.com/free-icons/cookie" target="_blank" rel="noopener noreferrer">Cookie icons created by Rohim - Flaticon</a></p>
     </form>
-    <p class="credit"><a href="https://www.flaticon.com/free-icons/cookie" target="_blank" rel="noopener noreferrer">Cookie icons created by Rohim - Flaticon</a></p>
   </main>
 </body>
 </html>

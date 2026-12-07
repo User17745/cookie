@@ -47,14 +47,7 @@ export function expiredMessage(expired) {
 
 function start() {
   watchingAvatar();
-  // On a phone the keyboard opens over the bottom of the page when the field is tapped (autofocus
-  // opens none): keep the field and Sign in in view as the visible area shrinks.
-  const password = document.getElementById("password");
-  const keepInView = () => {
-    if (document.activeElement === password) document.getElementById("submit")?.scrollIntoView({ block: "nearest" });
-  };
-  password?.addEventListener("pointerup", () => setTimeout(keepInView, 300));
-  window.visualViewport?.addEventListener("resize", keepInView);
+  fitToVisibleArea();
   const form = document.getElementById("login-form");
   const input = document.getElementById("password");
   const toggle = document.getElementById("toggle");
@@ -147,7 +140,26 @@ function start() {
   });
 }
 
-/** How far a pupil's middle may be from its eye's, in the picture's units (the eye's white is r 23.6, the pupil r 17.6). */
+/**
+ * The page is exactly the visible area, so nothing scrolls: --vvh (its height) and --vvt (how far
+ * the visible area is from the top), which admin.css's .login-page uses. When a phone's keyboard
+ * opens, the visible area shrinks: the card stays on the keyboard's top edge with the password and
+ * Sign in in view. (iOS doesn't resize the page for its keyboard, so 100dvh alone isn't enough.)
+ */
+function fitToVisibleArea() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const root = document.documentElement;
+  const fitPage = () => {
+    root.style.setProperty("--vvh", `${Math.round(vv.height)}px`);
+    root.style.setProperty("--vvt", `${Math.round(vv.offsetTop)}px`);
+  };
+  vv.addEventListener("resize", fitPage);
+  vv.addEventListener("scroll", fitPage);
+  fitPage();
+}
+
+/** How far a pupil's middle may be from its eye's, in the picture's units (the eye's white is drawn at r 23.4, the pupil r 17.9: 5.5 apart). */
 const PUPIL_REACH = 5;
 
 /**
@@ -183,11 +195,11 @@ function watchingAvatar() {
   new MutationObserver(() => svg.classList.toggle("shut", input.type === "text")).observe(input, { attributes: true, attributeFilter: ["type"] });
   // Following and blinking are motion: a reduced-motion setting keeps the eyes still.
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-  // Each eye of the picture (favicon.png, 128 wide): the middle of its white, and where its pupil
-  // sits in the picture (a little off-middle: it glances), which the pupil moves from.
+  // Each eye of the picture (avatar.png, in a 128-unit box): the middle of its white, and where its
+  // pupil sits in the picture (a little off-middle: it glances), which the pupil moves from.
   const pupils = [
-    { el: document.getElementById("pupil-l"), x: 33.2, y: 50, restX: 35.5, restY: 50.2 },
-    { el: document.getElementById("pupil-r"), x: 84.8, y: 50, restX: 82.3, restY: 50.2 },
+    { el: document.getElementById("pupil-l"), x: 32.8, y: 50.2, restX: 34.8, restY: 50.6 },
+    { el: document.getElementById("pupil-r"), x: 86.2, y: 50.2, restX: 83.5, restY: 50.6 },
   ];
   /** Looks at a point on the screen. */
   const look = (/** @type {number} */ clientX, /** @type {number} */ clientY) => {

@@ -735,6 +735,17 @@ describe("the sign-in page's avatar", () => {
     expect(html).toContain('<svg id="avatar" class="avatar"');
     expect(html).toMatch(/id="avatar"[^>]*aria-hidden="true"/);
     for (const id of ["pupil-l", "pupil-r"]) expect(html).toContain(`id="${id}"`);
+    // The big picture (512 px), outside the card, so it can peek in from the edge.
+    expect(html).toContain('<image href="/avatar.png"');
+    expect(html.indexOf('id="avatar"')).toBeLessThan(html.indexOf('id="login-form"'));
+  });
+
+  it("fits the page to the visible area, so nothing scrolls and the card rides the keyboard", () => {
+    const js = source("login.js");
+    expect(js).toContain('root.style.setProperty("--vvh"');
+    const css = source("admin.css");
+    expect(css).toMatch(/\.login-page \{[^}]*height: var\(--vvh/);
+    expect(css).toMatch(/\.login-page \{[^}]*overflow: hidden/);
   });
 });
 
