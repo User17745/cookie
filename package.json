@@ -14,6 +14,7 @@
     "cleanup": "node src/index.ts --cleanup",
     "relay": "node src/relay/main.ts",
     "admin:preview": "node scripts/admin-preview.ts",
+    "load": "node scripts/load/run.ts",
     "dev": "node --watch src/index.ts",
     "test": "vitest run",
     "test:watch": "vitest",

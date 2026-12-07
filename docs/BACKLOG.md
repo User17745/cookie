@@ -271,6 +271,30 @@ the team grows:
 - **Jira polling:** every worker searches its site each minute and re-reads shared tickets'
   comments for about 11 minutes after each change, each on its owner's own login.
 
+## From the load test (scripts/load, docs/LOAD-TEST.md)
+
+The load test ran the real relay and 50 real workers against a fake Slack enforcing Slack's
+documented limits. The relay process held up at 200 workers. Slack's per-app limits did not:
+
+- **Name lookups multiply when caches are cold.** Workers' `users.info` calls pass straight through
+  the relay, and each worker caches names only for itself. A worker counting who's in a channel
+  (`SlackAdapter`, the member loop) looks up every member it hasn't seen. After every worker starts,
+  or in a team-wide burst, demand reached 106 a minute at 50 people (limit 100), 166 at 100, 362 at
+  200, and 422 in a 50-person burst. Each 429 pauses all the relay's reads; one burst pickup waited
+  15 minutes. Fix: the relay answers workers' `users.info` from one shared cache (it already cuts the
+  answer to name and bot flag), and the member loop reuses it or the relay's solo check. This is
+  the one to fix before inviting everyone.
+- **Status-line edits use most of `chat.update`'s Tier 3.** 41–49 a minute at 50 people (limit 50),
+  out at 200 (322 429s). One runaway, within its budget, pushed it to 49. Fix: tie the status-edit
+  budget (`UPDATE_BUDGET_PER_MINUTE`) and the per-person edit budget to what's left of the app's
+  limit, so card edits and a runaway can't take what status lines need.
+- **A runaway's own 429s.** Posting into its DM at its budget (1 a second) trips Slack's per-channel
+  limit, about 40 times a minute, and each 429 pauses the shared posts client for a second. Nobody
+  else's replies slowed in the test, but Slack sees the app drawing 429s all day. Fix: hold posts to
+  one channel under Slack's per-channel rate in the relay.
+- **Restart reconnect takes 56 s** for 50 workers (backoff up to 30 s). Within the 60 s check, but
+  close.
+
 ## Rejected
 
 - **Stop, then Retry while the thread is still being made, starts two T3 threads** (0.53.1 review).
