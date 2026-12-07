@@ -1084,7 +1084,8 @@ have been delivered" notice.
 
 Every worker's calls share one app's Slack quota. Slack limits each method on its own, by tier:
 `conversations.history`, `conversations.replies` and `chat.update` are Tier 3 (about 50 a minute).
-These figures are from Slack's docs, not measured here. Forwarding only the sender's own triggered
+These figures are from Slack's docs, not measured here; [LOAD-TEST.md](LOAD-TEST.md) measures how
+close 50 to 200 workers come to them against a fake Slack that enforces them. Forwarding only the sender's own triggered
 messages keeps traffic low. The relay does three things so one person's burst doesn't stop Slack
 for everyone (`src/relay/quota.ts`):
 

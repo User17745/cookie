@@ -270,6 +270,33 @@ the team grows:
 - **Jira polling:** every worker searches its site each minute and re-reads shared tickets'
   comments for about 11 minutes after each change, each on its owner's own login.
 
+## From the load test (scripts/load, docs/LOAD-TEST.md)
+
+The load test ran the real relay and 50 real workers (up to 200 in a ramp) against a fake Slack enforcing Slack's
+documented limits. Nothing was lost or answered twice in any run, and the relay process answered
+its health and admin pages in milliseconds up to 200 workers. Slack's per-app limits are the limit:
+
+- **Name lookups (`users.info`) when everyone starts or asks at once.** Workers' `users.info` calls
+  pass straight through the relay, and each worker caches names (transcript authors) only for
+  itself; the relay's own solo-channel check caches relay-wide but starts empty after a restart. At
+  50 people 15 minutes of busy-hour traffic peaked at 84 of 100 a minute, other runs at 70–97, and a
+  team-wide burst reached the limit: 160 429s, and each 429 pauses all the relay's reads (pickup p95
+  48 s, worst 93 s). With the limit lifted, demand was 280 a minute in that burst, and 153 and 327
+  at 100 and 200 people. Fix: the relay answers workers' `users.info` from one shared cache (it
+  already cuts the answer to name and bot flag). The one to fix before inviting everyone.
+- **Status-line edits use most of `chat.update`'s Tier 3.** 41–48 a minute at 50 people (limit 50), 50 under a runaway without budgets;
+  50 of 50 with a 429 at 100, and 224 429s at 200, where card and status edits timed out. Fix: tie
+  the status-edit budget (`UPDATE_BUDGET_PER_MINUTE`) and the per-person edit budget to what's left
+  of the app's limit, so card edits and a runaway can't take what status lines need.
+- **A runaway's own 429s.** Posting into its DM at its budget (1 a second) trips Slack's
+  per-channel limit, 260 and 284 times in two 6-minute runs, and each 429 pauses the shared posts client
+  for a second. Nobody else's replies slowed in the test, but Slack sees the app drawing 429s. Fix:
+  hold posts to one channel under Slack's per-channel rate in the relay.
+- **One unexplained 313 ms event-loop stall** in 1 of 2 clean churn runs (the generator's worst was
+  127 ms at the time, so not the machine). No effect anyone would see (pickup p95 187 ms, nothing
+  lost), and the re-run, which records when the worst stall happens, didn't reproduce it (worst
+  106 ms). Worth a look if it shows up again.
+
 ## Rejected
 
 - **Stop, then Retry while the thread is still being made, starts two T3 threads** (0.53.1 review).
