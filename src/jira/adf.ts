@@ -165,12 +165,20 @@ export function mentionParagraph(accountId: string, name: string, text: string):
   };
 }
 
-/** ADF (or a plain string, as older tickets may have) as readable plain text. */
-export function adfToText(node: unknown): string {
+/**
+ * ADF (or a plain string, as older tickets may have) as readable plain text. With `blank`, quotes,
+ * code (blocks and inline) and @-mentions come out blanked: every character but whitespace becomes
+ * "x", so the text has the same length and shape and a place in one is the same place in the other.
+ * For finding a trigger only where the writer typed it themselves (events.ts afterTrigger).
+ */
+export function adfToText(node: unknown, blank = false): string {
   if (node == null) return "";
   if (typeof node === "string") return node;
   const n = node as AdfNode;
-  const kids = (sep = "") => (n.content ?? []).map((c) => adfToText(c)).join(sep);
+  const hide = (s: string) => s.replace(/\S/g, "x");
+  if (blank && (n.type === "blockquote" || n.type === "codeBlock" || n.type === "mention" || n.marks?.some((m) => m.type === "code")))
+    return hide(adfToText(n));
+  const kids = (sep = "") => (n.content ?? []).map((c) => adfToText(c, blank)).join(sep);
   switch (n.type) {
     case "text": {
       const href = n.marks?.find((m) => m.type === "link")?.attrs?.href as string | undefined;
@@ -193,9 +201,9 @@ export function adfToText(node: unknown): string {
     case "heading":
       return kids();
     case "bulletList":
-      return (n.content ?? []).map((c) => `- ${adfToText(c)}`).join("\n");
+      return (n.content ?? []).map((c) => `- ${adfToText(c, blank)}`).join("\n");
     case "orderedList":
-      return (n.content ?? []).map((c, i) => `${i + 1}. ${adfToText(c)}`).join("\n");
+      return (n.content ?? []).map((c, i) => `${i + 1}. ${adfToText(c, blank)}`).join("\n");
     case "listItem":
       return kids("\n").replace(/\n/g, "\n  ");
     case "codeBlock":
@@ -203,9 +211,9 @@ export function adfToText(node: unknown): string {
     case "rule":
       return "---";
     case "table":
-      return (n.content ?? []).map((r) => adfToText(r)).join("\n");
+      return (n.content ?? []).map((r) => adfToText(r, blank)).join("\n");
     case "tableRow":
-      return `| ${(n.content ?? []).map((c) => adfToText(c).replace(/\n/g, " ")).join(" | ")} |`;
+      return `| ${(n.content ?? []).map((c) => adfToText(c, blank).replace(/\n/g, " ")).join(" | ")} |`;
     case "mediaSingle":
     case "mediaGroup":
     case "media":

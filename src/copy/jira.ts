@@ -31,9 +31,9 @@ export const jiraLines = {
   restrictedComment: (who: string, url: string) => `💬 *Jira* · ${who} left a restricted comment. <${url}|Open it in Jira>.`,
   sentAsAnswer: "↪️ Sent to the agent as an answer.",
   notAnAnswer: (who: string) => `Not sent to the agent: from Jira, only the reporter or you can answer its questions. Reply here to pass on what ${who} said.`,
-  /** A comment that starts with the trigger word is a request for its writer's own agent, never an answer. */
+  /** A comment with the trigger in it is a request for its writer's own agent, never an answer. */
   handedOverNotAnswer: (who: string) =>
-    `Not sent to the agent: ${who} started it with \`@${brand.handle}\`, so it's a request for their own agent, not an answer. Reply here to pass it on.`,
+    `Not sent to the agent: ${who} wrote \`@${brand.handle}\` in it, so it's a request for their own agent, not an answer. Reply here to pass it on.`,
   /** Someone other than its writer (and you) edited the comment: its words may not be theirs. */
   editedNotUsed: (who: string, editor: string) =>
     `Not sent to the agent: ${editor} edited ${who}'s comment, so it isn't taken as a request or an answer. Reply here to pass it on.`,

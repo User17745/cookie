@@ -1,5 +1,6 @@
 // Turns what changed on a ticket (its changelog and comments) into events the worker acts on. Pure:
 // no Jira calls, no state, so the rules are easy to test. See docs/JIRA.md, "Starting a job".
+import { findTrigger, withoutTrigger } from "../shared/trigger.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
 import { adfToText } from "./adf.ts";
 import type { JiraComment, JiraIssue, JiraUser } from "./cli.ts";
@@ -7,14 +8,14 @@ import type { JiraComment, JiraIssue, JiraUser } from "./cli.ts";
 export type JobMode = "build" | "test";
 
 export type JiraEvent =
-  /** The owner handed the ticket over: the label, or a comment starting with the trigger word. */
+  /** The owner handed the ticket over: the label, or a comment with the trigger in it. */
   | { kind: "trigger"; key: string; id: string; at: number; by: JiraUser; via: "label" | "comment"; text: string; raw?: string }
   /** The owner took the label off: stop following the ticket. */
   | { kind: "untrigger"; key: string; id: string; at: number; by: JiraUser }
   /** The owner's verdict on a test job, from a comment ("cookie: approve" / "cookie: send back"). */
   | { kind: "verdict"; key: string; id: string; at: number; by: JiraUser; pass: boolean; reason?: string }
   /**
-   * Any other comment (by anyone, the owner included). `addressed`: it starts with the trigger word,
+   * Any other comment (by anyone, the owner included). `addressed`: it calls the bot (the trigger in it),
    * so it's a request for someone's own agent, never an answer. `editedBy`: someone other than its
    * author and the owner edited it (or Jira won't say who), so it's never a command or an answer.
    */
@@ -35,13 +36,21 @@ export type JiraEvent =
 const UNKNOWN: JiraUser = { accountId: "", displayName: "someone" };
 
 /**
- * What follows the trigger at the start of a comment, or null when it doesn't start with one. Only
- * `@cookie`, `/cookie` or `cookie:` count (a bare "cookie banner is broken" doesn't).
+ * The owner's words in a comment that calls the bot, without the trigger, or null when it doesn't
+ * call it. `@cookie` or `/cookie` counts anywhere in the comment ("Priya, can you check? @cook you
+ * too"), as a word of its own; `cookie:` only at the start (mid-sentence it's ordinary text, as in
+ * "the cookie: it's broken"). A bare "cookie banner is broken" never counts.
  */
-export function afterTrigger(text: string, word: string | string[]): string | null {
-  const esc = (Array.isArray(word) ? word : [word]).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  const m = new RegExp(`^\\s*(?:[@/](?:${esc})\\b[\\s:,.!-]*|(?:${esc})\\s*:\\s*)([\\s\\S]*)$`, "i").exec(text);
-  return m ? m[1]!.trim() : null;
+export function afterTrigger(text: string, word: string | string[], blanked = text): string | null {
+  const words = Array.isArray(word) ? word : [word];
+  // Looked for in `blanked` (quotes, code and mentions hidden, adfToText); cut from `text`. If the
+  // two don't line up, the blanked text is used for both: the note loses the quotes, never the guard.
+  const from = blanked.length === text.length ? text : blanked;
+  const esc = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const colon = new RegExp(`^(\\s*(?:${esc})\\s*:\\s*)`, "i").exec(blanked);
+  if (colon) return from.slice(colon[1]!.length).trim();
+  const span = findTrigger(blanked, words);
+  return span ? withoutTrigger(from, span) : null;
 }
 
 /**
@@ -106,11 +115,13 @@ export function eventsFor(
     const by = c.author ?? UNKNOWN;
     const text = adfToText(c.body).trim();
     if (opts.isOwn?.(text)) continue;
-    const addressed = afterTrigger(text, opts.trigger) !== null;
+    // A trigger counts only where the writer typed it: not in a quote, code or a mention.
+    const blanked = adfToText(c.body, true).trim();
+    const addressed = afterTrigger(text, opts.trigger, blanked) !== null;
     const editedBy = editedByOther(c, opts.ownerId);
     // A restricted comment is never read as a command, whoever wrote it: only a link to it goes
     // anywhere. Nor is one someone else edited: the words may not be the owner's.
-    const rest = by.accountId === opts.ownerId && !c.restricted && !editedBy ? afterTrigger(text, opts.trigger) : null;
+    const rest = by.accountId === opts.ownerId && !c.restricted && !editedBy ? afterTrigger(text, opts.trigger, blanked) : null;
     if (rest === null) {
       out.push({
         kind: "comment",

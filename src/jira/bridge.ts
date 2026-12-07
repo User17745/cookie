@@ -403,7 +403,7 @@ export class JiraBridge {
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.editedNotUsed(who, ev.editedBy.displayName || "someone"));
           return;
         }
-        // Starts with the trigger word, whoever wrote it: a request for the writer's own agent (a
+        // Calls the bot (the trigger anywhere in it), whoever wrote it: a request for the writer's own agent (a
         // teammate's worker reads the same comment), never an answer to this job's questions.
         if (ev.addressed) {
           await this.#d.slack.post(row.channel, row.threadTs, jiraLines.handedOverNotAnswer(who));
