@@ -147,6 +147,19 @@ describe("the /cook trigger", () => {
     expect(parseTrigger("see the [/cook docs](https://example.com) first")).toBeNull();
   });
 
+  it("ignores it in double-backtick code, inside an unclosed longer fence, and in paths", () => {
+    expect(parseTrigger("reply with ``/cook`` to start one")).toBeNull();
+    expect(parseTrigger("use `a\n/cook b` here")).toBeNull();
+    expect(parseTrigger("````\n```\nexample /cook command\n````")).toBeNull();
+    expect(parseTrigger("```\n``` js\n/cook inside\n```")).toBeNull();
+    expect(parseTrigger("See /cook/.config for settings")).toBeNull();
+  });
+
+  it("keeps inline code that follows the trigger in the note", () => {
+    expect(parseTrigger("/cook `npm test` fails")).toBe("`npm test` fails");
+    expect(parseTrigger("/cook, please")).toBe("please");
+  });
+
   it("takes the first /cook outside code when a quote or code mentions one too", () => {
     expect(parseTrigger("> /cook old ask\n\n`/cook` again: /cook new ask")).toBe("> /cook old ask\n\n`/cook` again: new ask");
   });

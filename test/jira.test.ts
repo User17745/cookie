@@ -144,7 +144,7 @@ describe("events", () => {
     ]);
   });
 
-  it("counts a trigger only where the writer typed it: not in a quote, code or a mention", () => {
+  it("counts a trigger only where the writer typed it: not in a quote, code, a link or a mention", () => {
     const t = (text: string) => ({ type: "text", text });
     const para = (...content: unknown[]) => ({ type: "paragraph", content });
     const doc = (...content: unknown[]) => ({ type: "doc", version: 1, content });
@@ -158,6 +158,8 @@ describe("events", () => {
       withBody("3", doc(para(t("Type "), { type: "text", text: "@cook", marks: [{ type: "code" }] }, t(" to start it.")))),
       // A person whose name starts with "Cook".
       withBody("4", doc(para({ type: "mention", attrs: { id: "acc-9", text: "@Cook Ravi" } }, t(" can you check?")))),
+      // A link whose label is the trigger.
+      withBody("6", doc(para(t("See "), { type: "text", text: "@cook", marks: [{ type: "link", attrs: { href: "https://example.org/help" } }] }))),
       // A quote, then the owner's own trigger: counts, and the note keeps the quote.
       withBody("5", doc({ type: "blockquote", content: [para(t("@cook old ask"))] }, para(t("@cook do the new ask")))),
     ];
@@ -167,6 +169,7 @@ describe("events", () => {
       ["2", "comment", false],
       ["3", "comment", false],
       ["4", "comment", false],
+      ["6", "comment", false],
       ["5", "trigger", false],
     ]);
     const last = ev.at(-1)!;

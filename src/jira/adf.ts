@@ -167,7 +167,7 @@ export function mentionParagraph(accountId: string, name: string, text: string):
 
 /**
  * ADF (or a plain string, as older tickets may have) as readable plain text. With `blank`, quotes,
- * code (blocks and inline) and @-mentions come out blanked: every character but whitespace becomes
+ * code (blocks and inline), links and @-mentions come out blanked: every character but whitespace becomes
  * "x", so the text has the same length and shape and a place in one is the same place in the other.
  * For finding a trigger only where the writer typed it themselves (events.ts afterTrigger).
  */
@@ -176,7 +176,7 @@ export function adfToText(node: unknown, blank = false): string {
   if (typeof node === "string") return node;
   const n = node as AdfNode;
   const hide = (s: string) => s.replace(/\S/g, "x");
-  if (blank && (n.type === "blockquote" || n.type === "codeBlock" || n.type === "mention" || n.marks?.some((m) => m.type === "code")))
+  if (blank && (n.type === "blockquote" || n.type === "codeBlock" || n.type === "mention" || n.marks?.some((m) => m.type === "code" || m.type === "link")))
     return hide(adfToText(n));
   const kids = (sep = "") => (n.content ?? []).map((c) => adfToText(c, blank)).join(sep);
   switch (n.type) {

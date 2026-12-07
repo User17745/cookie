@@ -34,16 +34,22 @@ export function parseTrigger(body: string): string | null {
   if (body.includes(MARKER)) return null;
   const text = body.replace(/\r\n/g, "\n");
   // The same text with quotes and code blanked out (same length), so a match's place is the same in both.
-  let inFence = false;
+  // A fence closes only on the same character, at least as long, with nothing after it (as on GitHub).
+  let open: string | null = null;
   const masked = text
     .split("\n")
     .map((line) => {
-      const fence = /^\s*(```|~~~)/.test(line);
-      if (fence) inFence = !inFence;
-      if (fence || inFence || /^\s*>/.test(line)) return " ".repeat(line.length);
-      return line.replace(/`[^`]*`/g, (c) => " ".repeat(c.length));
+      const f = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open) {
+        if (f && f[1]![0] === open[0] && f[1]!.length >= open.length && !f[2]!.trim()) open = null;
+        return " ".repeat(line.length);
+      }
+      if (f) open = f[1]!;
+      return f || /^\s*>/.test(line) ? " ".repeat(line.length) : line;
     })
-    .join("\n");
+    .join("\n")
+    // Inline code: a run of backticks up to the next run of the same length, across lines but not paragraphs.
+    .replace(/(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n)[\s\S])*?(?<!`)\1(?!`)/g, (c) => c.replace(/[^\n]/g, " "));
   const span = findTrigger(masked, [DEFAULT_TRIGGER, SHORT_TRIGGER], "/");
   return span ? withoutTrigger(text, span) : null;
 }

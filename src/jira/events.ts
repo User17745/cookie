@@ -43,7 +43,7 @@ const UNKNOWN: JiraUser = { accountId: "", displayName: "someone" };
  */
 export function afterTrigger(text: string, word: string | string[], blanked = text): string | null {
   const words = Array.isArray(word) ? word : [word];
-  // Looked for in `blanked` (quotes, code and mentions hidden, adfToText); cut from `text`. If the
+  // Looked for in `blanked` (quotes, code, links and mentions hidden, adfToText); cut from `text`. If the
   // two don't line up, the blanked text is used for both: the note loses the quotes, never the guard.
   const from = blanked.length === text.length ? text : blanked;
   const esc = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
@@ -115,7 +115,7 @@ export function eventsFor(
     const by = c.author ?? UNKNOWN;
     const text = adfToText(c.body).trim();
     if (opts.isOwn?.(text)) continue;
-    // A trigger counts only where the writer typed it: not in a quote, code or a mention.
+    // A trigger counts only where the writer typed it: not in a quote, code, a link or a mention.
     const blanked = adfToText(c.body, true).trim();
     const addressed = afterTrigger(text, opts.trigger, blanked) !== null;
     const editedBy = editedByOther(c, opts.ownerId);
