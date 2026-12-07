@@ -957,17 +957,56 @@ describe("the admin page in a browser", () => {
     finish(json({ ok: true, told: true }));
   });
 
-  it("has a tick per section down the right edge, and the Relay part opens with the quota and ends with backups", async () => {
+  it("has a tick per section beside the page, each with a preview card, and the Relay part opens with the quota and ends with backups", async () => {
     await open(states.healthy);
     const ticks = [...document.querySelectorAll<HTMLAnchorElement>("#ticks a")];
     expect(ticks.map((a) => a.getAttribute("href"))).toEqual(["#now", "#people", "#history", "#quota", "#settings", "#log-section", "#backup"]);
-    for (const a of ticks) {
-      expect(document.getElementById(a.getAttribute("href")!.slice(1)), a.href).not.toBeNull();
-      expect(a.dataset.tip).toBe(a.textContent);
-    }
+    for (const a of ticks) expect(document.getElementById(a.getAttribute("href")!.slice(1)), a.href).not.toBeNull();
+    // Hovering a tick shows its card: its name and what's in its section now (the relay's state too).
+    const card = document.getElementById("tick-card")!;
+    ticks[3]!.dispatchEvent(new PointerEvent("pointerenter"));
+    expect(card.hidden).toBe(false);
+    expect(document.getElementById("tick-card-title")!.textContent).toBe("Slack quota");
+    expect(document.getElementById("tick-card-lines")!.textContent).toContain("Not throttled");
+    ticks[0]!.dispatchEvent(new PointerEvent("pointerenter"));
+    expect(document.getElementById("tick-card-lines")!.textContent).toMatch(/Slack: connected/);
+    ticks[6]!.dispatchEvent(new PointerEvent("pointerenter"));
+    expect(document.getElementById("tick-card-title")!.textContent).toBe("Backups");
+    document.getElementById("ticks")!.dispatchEvent(new PointerEvent("pointerleave"));
+    expect(card.hidden).toBe(true);
+    // Screen readers get what each card says, kept up to date, from each tick's description.
+    const desc = (href: string) => document.getElementById(document.querySelector(`#ticks a[href="${href}"]`)!.getAttribute("aria-describedby")!)!.textContent;
+    expect(desc("#quota")).toContain("Not throttled");
+    expect(desc("#backup")).toBeTruthy();
+    for (const href of ["#now", "#people", "#history"]) expect(desc(href), href).toBeTruthy();
+    expect(desc("#now")).toContain("Slack:");
+    // Only the ticks point at them: the header's tabs don't.
+    expect(document.querySelectorAll("nav.tabs a[aria-describedby]")).toHaveLength(0);
+    // Keyboard: focus shows the card, blur hides it; Esc and scrolling hide it too.
+    ticks[1]!.focus();
+    expect(card.hidden).toBe(false);
+    expect(document.getElementById("tick-card-title")!.textContent).toBe("People");
+    ticks[1]!.blur();
+    expect(card.hidden).toBe(true);
+    ticks[2]!.dispatchEvent(new PointerEvent("pointerenter"));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(card.hidden).toBe(true);
+    ticks[2]!.dispatchEvent(new PointerEvent("pointerenter"));
+    window.dispatchEvent(new Event("scroll"));
+    expect(card.hidden).toBe(true);
     expect([...document.querySelectorAll("#relay .part")].map((x) => x.id)).toEqual(["quota", "settings", "log-section", "backup"]);
   });
 
+  it("an open tick card keeps up with a new state", async () => {
+    await open(states.healthy);
+    const quota = document.querySelector<HTMLAnchorElement>('#ticks a[href="#quota"]')!;
+    quota.dispatchEvent(new PointerEvent("pointerenter"));
+    expect(document.getElementById("tick-card-lines")!.textContent).toContain("Not throttled");
+    serving.state = { ...states.healthy, quota: { ...states.healthy.quota, paused: [{ client: "posts", until: states.healthy.now + 30_000 }] } };
+    await nextPoll();
+    await vi.waitFor(() => expect(document.getElementById("tick-card-lines")!.textContent).toContain("Throttled"));
+    expect(document.getElementById("tick-card")!.hidden).toBe(false);
+  });
   it("shows the avatar beside the page's name, as decoration", async () => {
     await open(states.healthy);
     const mark = document.querySelector<HTMLImageElement>(".brand .brand-mark")!;

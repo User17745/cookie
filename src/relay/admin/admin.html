@@ -147,17 +147,32 @@
     <p class="credit"><a href="https://www.flaticon.com/free-icons/cookie" target="_blank" rel="noopener noreferrer">Cookie icons created by Rohim - Flaticon</a></p>
   </main>
 
-  <!-- Tick marks down the right edge, one per section: hover for its name, click to go there; the
-       one in view is marked (admin.js markNav). On a phone the tabs at the top do this instead. -->
+  <!-- Tick marks beside the page, one per section: hover for a preview card (its name and what's in
+       it now, the relay's state included), click to go there; the one in view is marked (admin.js
+       markNav). On a narrow screen the tabs at the top do this instead, and The relay's list shows. -->
   <nav id="ticks" class="ticks" aria-label="Sections of the page">
-    <a href="#now" data-tip="Now">Now</a>
-    <a href="#people" data-tip="People">People</a>
-    <a href="#history" data-tip="History">History</a>
-    <a href="#quota" data-tip="Slack quota">Slack quota</a>
-    <a href="#settings" data-tip="Settings">Settings</a>
-    <a href="#log-section" data-tip="Relay log">Relay log</a>
-    <a href="#backup" data-tip="Backups">Backups</a>
+    <a href="#now" aria-describedby="tick-desc-now">Now</a>
+    <a href="#people" aria-describedby="tick-desc-people">People</a>
+    <a href="#history" aria-describedby="tick-desc-history">History</a>
+    <a href="#quota" aria-describedby="tick-desc-quota">Slack quota</a>
+    <a href="#settings" aria-describedby="tick-desc-settings">Settings</a>
+    <a href="#log-section" aria-describedby="tick-desc-log-section">Relay log</a>
+    <a href="#backup" aria-describedby="tick-desc-backup">Backups</a>
   </nav>
+  <!-- What each tick's card says, for screen readers (aria-describedby), kept up to date by admin.js. -->
+  <div class="vh">
+    <span id="tick-desc-now"></span>
+    <span id="tick-desc-people"></span>
+    <span id="tick-desc-history"></span>
+    <span id="tick-desc-quota"></span>
+    <span id="tick-desc-settings"></span>
+    <span id="tick-desc-log-section"></span>
+    <span id="tick-desc-backup"></span>
+  </div>
+  <div id="tick-card" class="tick-card" aria-hidden="true" hidden>
+    <p id="tick-card-title" class="tick-card-title"></p>
+    <ul id="tick-card-lines" class="tick-card-lines"></ul>
+  </div>
 
   <!-- The pause form: a dialog in the middle of the page, a sheet from the bottom on a phone. -->
   <dialog id="pause-dialog" class="sheet" aria-labelledby="pause-dialog-title">

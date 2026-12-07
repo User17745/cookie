@@ -1944,6 +1944,7 @@ function drawInEffect(s) {
  */
 function drawRelayFacts(s, notes) {
   const facts = relayFacts(s, notes);
+  tickFacts = facts;
   section("relay-state", { facts }, () =>
     $("relay-list").replaceChildren(
       ...facts.map((f) =>
@@ -2664,6 +2665,7 @@ function draw(s) {
   drawSettings(s);
   drawLog(s);
   drawPanel();
+  drawTickCard();
   $("updated").textContent = `Updated ${new Date(lastOkAt).toLocaleTimeString()}`;
 }
 
@@ -2747,6 +2749,8 @@ function showConnection() {
   }
   // Never answered yet: there's nothing older to show, only why.
   if (stale && !last && $("verdict").textContent !== "Can't reach the relay yet") $("verdict").textContent = "Can't reach the relay yet";
+  // The Now tick's card says the verdict too.
+  drawTickCard();
   const alert = connectionAlert(connectionProblem);
   if ($("error").textContent !== alert) $("error").textContent = alert;
   const age = $("stale");
@@ -3196,6 +3200,115 @@ function makeScrollable() {
   }
 }
 
+// ---- The tick marks: a preview card, and ticks that grow under the pointer ----------------------------
+
+/** The relay's facts as last drawn (relayFacts), for the tick marks' preview cards. @type {ReturnType<typeof relayFacts>} */
+let tickFacts = [];
+/** The tick whose card is showing. @type {HTMLAnchorElement | null} */
+let tickShown = null;
+
+/**
+ * What a tick's card says about its section, now: a line or a few, plain text (times as "3 h ago").
+ * The relay's own facts (Slack, the database, workers, quota, settings, log, backups) live here on a
+ * wide screen, where The relay's list isn't shown.
+ * @param {string} href the tick's link, e.g. "#quota"
+ */
+function tickLines(href) {
+  const now = relayNow();
+  const fact = (label) => tickFacts.find((f) => f.label === label);
+  const said = (/** @type {ReturnType<typeof relayFacts>[number] | undefined} */ f) => (f ? [f.value, ...f.more.map((m) => partsText(m, now))] : []);
+  switch (href) {
+    case "#now": {
+      const slack = fact("Slack");
+      const db = fact("Database");
+      return [
+        $("verdict").textContent ?? "",
+        ...(slack ? [`Slack: ${slack.value.toLowerCase()}${slack.more.length ? ` (${partsText(slack.more[0], now)})` : ""}`] : []),
+        ...(db ? [`Database: ${db.value.toLowerCase()}`] : []),
+      ];
+    }
+    case "#people":
+      return [$("people-sub").textContent ?? "", ...said(fact("Workers")).slice(1)];
+    case "#history":
+      return [$("history-since").textContent ?? ""];
+    case "#quota":
+      return said(fact("Slack quota"));
+    case "#settings":
+      return said(fact("Settings"));
+    case "#log-section":
+      return said(fact("Relay log"));
+    case "#backup":
+      return said(fact("Backups"));
+    default:
+      return [];
+  }
+}
+
+/** Shows `a`'s card beside it, or redraws the one showing (a new state arrived); hides it with null. */
+function showTickCard(/** @type {HTMLAnchorElement | null} */ a) {
+  const card = $("tick-card");
+  tickShown = a;
+  if (!a) {
+    card.hidden = true;
+    return;
+  }
+  $("tick-card-title").textContent = a.textContent ?? "";
+  $("tick-card-lines").replaceChildren(
+    ...tickLines(a.getAttribute("href") ?? "")
+      .filter(Boolean)
+      .map((t) => el("li", { text: t })),
+  );
+  card.hidden = false;
+  // To the tick's left, level with it, kept inside the window.
+  const r = a.getBoundingClientRect();
+  const h = card.offsetHeight;
+  card.style.setProperty("left", `${Math.round(Math.max(8, r.left - card.offsetWidth - 12))}px`);
+  card.style.setProperty("top", `${Math.round(Math.min(Math.max(8, r.top + r.height / 2 - h / 2), window.innerHeight - h - 8))}px`);
+}
+
+/**
+ * Keeps an open card up to date as the state changes, and each tick's description (what its card
+ * says, for screen readers: the card itself is only drawn on hover and focus).
+ */
+function drawTickCard() {
+  for (const a of /** @type {NodeListOf<HTMLAnchorElement>} */ (document.querySelectorAll("#ticks a"))) {
+    const desc = document.getElementById(a.getAttribute("aria-describedby") ?? "");
+    const text = tickLines(a.getAttribute("href") ?? "")
+      .filter(Boolean)
+      .join(". ");
+    if (desc && desc.textContent !== text) desc.textContent = text;
+  }
+  if (tickShown) showTickCard(tickShown);
+}
+
+/**
+ * The tick marks: a card on hover or keyboard focus; and, like a dock, ticks near the pointer grow
+ * (--near, 0 to 1, by distance), so the strip reads as one control. Esc or scrolling hides the card.
+ */
+function setupTicks() {
+  const strip = $("ticks");
+  const ticks = /** @type {HTMLAnchorElement[]} */ ([...strip.querySelectorAll("a")]);
+  strip.addEventListener("pointermove", (e) => {
+    for (const a of ticks) {
+      const r = a.getBoundingClientRect();
+      const d = Math.abs(e.clientY - (r.top + r.height / 2));
+      a.style.setProperty("--near", String(Math.max(0, 1 - d / 56).toFixed(2)));
+    }
+  });
+  strip.addEventListener("pointerleave", () => {
+    for (const a of ticks) a.style.removeProperty("--near");
+    showTickCard(null);
+  });
+  for (const a of ticks) {
+    a.addEventListener("pointerenter", () => showTickCard(a));
+    a.addEventListener("focus", () => showTickCard(a));
+    a.addEventListener("blur", () => tickShown === a && showTickCard(null));
+    a.addEventListener("click", () => showTickCard(null));
+  }
+  document.addEventListener("keydown", (e) => e.key === "Escape" && showTickCard(null));
+  window.addEventListener("scroll", () => tickShown && showTickCard(null), { passive: true });
+}
+
 // ---- The panel, tooltips, History's filter -------------------------------------------------------
 
 /** History's groups, as the filter lists them. */
@@ -3413,12 +3526,6 @@ function setupTips() {
     const r = t.getBoundingClientRect();
     const w = tip.offsetWidth;
     const h = tip.offsetHeight;
-    // A tick mark's name goes to its left, so it doesn't cover the ticks above it.
-    if (t.closest("#ticks")) {
-      tip.style.setProperty("left", `${Math.round(r.left - w - 8)}px`);
-      tip.style.setProperty("top", `${Math.round(r.top + r.height / 2 - h / 2)}px`);
-      return;
-    }
     const above = r.top - h - 8 >= 8;
     tip.style.setProperty("left", `${Math.round(Math.min(Math.max(8, r.left + r.width / 2 - w / 2), window.innerWidth - w - 8))}px`);
     tip.style.setProperty("top", `${Math.round(above ? r.top - h - 8 : r.bottom + 8)}px`);
@@ -3512,6 +3619,7 @@ function showTheme(theme) {
 
 function start() {
   setupTips();
+  setupTicks();
   setupPanel();
   trackBarHeight();
   showTheme(savedTheme());
