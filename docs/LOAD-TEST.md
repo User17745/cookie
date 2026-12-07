@@ -120,66 +120,82 @@ against the relay's or worker's documented behaviour:
   - button clicks, private-value forms and the follow-up "Yes/No" asks;
   - Jira and GitHub themselves (only their Slack side is simulated);
   - the daily backup.
-- **One machine.** The relay, fake Slack and every worker share its CPUs.
+- **One machine.** The relay, fake Slack and every worker share its CPUs. The INVALID guard only
+  catches a machine that stops (a sleep): when other work slowed the generator's event loop to a
+  p99 of 50–75 ms, the relay's slowed as much, and the run failed on the relay's loop instead. Each
+  result records the generator's loop next to the relay's (`generatorEldP99Ms`, `generatorEldMaxMs`)
+  so the two can be compared, and `worstLoopWindows` says when the relay's worst stalls happened
+  (added for the last churn run, so earlier results don't have it).
 
-## Results (2026-12-07, v0.54.0, 10-CPU Mac, Node 26)
+## Results (2026-12-07, relay at v0.54.0, 10-CPU Mac, Node 26)
 
-Busy-hour traffic, 50 workers unless the table says otherwise. Runs marked "users.info lifted" had
-no limit on that method, to measure what's behind it.
+50 workers unless the run says otherwise, busy-hour traffic. Scenarios scale their own length:
+`steady` ran 15 minutes, the others 2–8. "Lifted" runs had no limit on `users.info`, to measure what
+sits behind it. "Generator loop" is the load generator's own event loop on the same machine: when
+it is as slow as the relay's, the machine was busy, not the relay.
 
-| Run | Requests | Lost | Loop p99 / max (ms) | Pickup overhead p95 / max | Reply p95 | Slack 429s | Peak `users.info` / `chat.update` a minute | Verdict |
-|---|---|---|---|---|---|---|---|---|
-| steady, 15 min | 137 | 0 | 18 / 66 | 5 ms / 0.7 s | 9.5 s | 0 | 99 of 100 / 45 of 50 | PASS |
-| burst | 104 | 0 | 22 / 57 | 5.5 s / 15 min | 9.7 s | 7,222 (`users.info`) | 100 of 100 / 44 of 50 | FAIL |
-| burst, users.info lifted | 102 | 0 | 19 / 57 | 0.3 s / 14 s | 9.8 s | 10 (reactions, edits) | 422 / 50 of 50 | FAIL |
-| restart | 62 | 0 | 13 / 64 | 0.1 s / 13 s | 9.9 s | 65 (`users.info`) | 100 of 100 / 47 of 50 | FAIL |
-| churn | 66 | 0 | 13 / 21 | 0.4 s / 13 s | 9.1 s | 1 | 100 of 100 / 44 of 50 | FAIL |
-| reads-paused | 56 | 0 | 13 / 20 | 5 ms / 7 s | 9.7 s | 1 | 100 of 100 / 46 of 50 | FAIL |
-| runaway, users.info lifted | 53 | 0 | 13 / 58 | 5 ms / 64 ms | 10.0 s | 207 (runaway's own DM) | 99 / 49 of 50 | FAIL |
-| ramp-50, users.info lifted | 52 | 0 | 13 / 68 | 6 ms / 0.5 s | 9.6 s | 0 | 106 / 41 of 50 | PASS |
-| ramp-100, users.info lifted | 106 | 0 | 14 / 73 | 5 ms / 0.6 s | 9.2 s | 0 | 166 / 48 of 50 | PASS |
-| ramp-200, users.info lifted | 218 | 0 | 14 / 71 | 5 ms / 10 s | 11.0 s | 322 (`chat.update`) | 362 / 50 of 50 | FAIL |
+| Run | Requests | Lost | Relay loop p99 / max (ms) | Generator loop p99 / max (ms) | Pickup overhead p95 / max | Reply p95 | Slack 429s | Peak `users.info` / `chat.update` a minute | Verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| steady (15 min) | 134 | 0 | 18 / 63 | 22 / 95 | 5 ms / 11 s | 9.7 s | 0 | 84 of 100 / 46 of 50 | PASS |
+| burst | 93 | 0 | 16 / 101 | 15 / 32 | 48 s / 93 s | 9.8 s | 168 (160 `users.info`) | 100 of 100 / 44 of 50 | FAIL |
+| restart | 71 | 0 | 13 / 66 | 13 / 36 | 6 ms / 0.4 s | 9.9 s | 0 | 88 of 100 / 46 of 50 | PASS |
+| churn | 69 | 0 | 35 / **313** | 24 / 127 | 0.2 s / 1.8 s | 9.7 s | 0 | 97 of 100 / 44 of 50 | FAIL |
+| churn, again | 64 | 0 | 36 / 106 | 41 / 106 | 0.2 s / 0.5 s | 9.8 s | 0 | 92 of 100 / 41 of 50 | PASS |
+| reads-paused | 45 | 0 | 17 / 89 | 17 / 87 | 4 ms / 0.6 s | 9.3 s | 0 | 70 of 100 / 44 of 50 | PASS |
+| runaway | 64 | 0 | 13 / 62 | 13 / 31 | 6 ms / 0.4 s | 9.5 s | 284 (all in the runaway's own DM) | 86 of 100 / 48 of 50 | FAIL |
+| ramp-50, lifted | 51 | 0 | **81** / 201 | 64 / 393 | 7 ms / 0.5 s | 9.2 s | 0 | 83 / 44 of 50 | FAIL |
+| ramp-100, lifted | 104 | 0 | 24 / 116 | 22 / 93 | 4 ms / 12 s | 9.6 s | 1 (`chat.update`) | 153 / 50 of 50 | FAIL |
+| ramp-200, lifted | 199 | 0 | **57** / 213 | 71 / 170 | 12 ms / 21 s | 9.9 s | 224 (`chat.update`) | 327 / 50 of 50 | FAIL |
+| burst, lifted | 109 | 0 | 18 / 79 | 18 / 48 | 0.5 s / 8.5 s | 9.6 s | 9 (reactions, channel info) | 280 / 47 of 50 | FAIL |
 
-The controls:
-- **`control-stall` failed as it should**, on the event loop (worst stall 313 ms).
-- **`control-nobudget` didn't fail on its check.** Slack's own 429s, and the pauses they cause,
-  slowed the runaway enough to stay under 130 calls a minute even without budgets. It did hurt
-  everyone else, which the budgeted runaway didn't:
-  - pickup overhead p95 went from 5 ms to 8.8 s;
-  - reply p95 went from 10.0 s to 14.7 s;
-  - 46 `chat.update` 429s landed on other people's status lines.
+Not counted: a first churn run that a 115 s stall made INVALID (macOS logged a 117 s lid-closed sleep then), and a churn
+and reads-paused pair run while the machine's 5- and 15-minute load averages were 18–33 (both relay and generator loop
+p99 52–75 ms). A restarted relay had every worker back in 1.7 s. In the counted runs but the stall control,
+`/ready` and `/api/state` p95 stayed at 3–5 ms and 9–20 ms.
 
-  So the budgets do work, but this check doesn't show it yet.
+The controls both failed, as they must:
+- **`control-stall`** on the event loop (worst stall 311 ms).
+- **`control-nobudget`** on its own check, by a thin margin: with budgets lifted the runaway got 135
+  calls a minute through (limit 130; 104 with budgets). It also hurt everyone else, which the
+  budgeted runaway didn't: other people's status edits and reactions drew 90 429s and reply p95 rose
+  from 9.5 s to 15.1 s.
 
 ### What it says
 
-**The relay process is not the limit.** At 200 workers:
-- event-loop p99 stays at 13–22 ms and the worst stall under 75 ms;
-- memory is 220–280 MB and flat;
-- `/ready` and the admin page answer in milliseconds;
-- no request was lost or answered twice in any run.
+**The relay process is not the limit.**
+- In no run was a request lost or answered twice, up to 200 workers.
+- Its health and admin pages answered in milliseconds throughout.
+- Memory didn't grow: at most 45 MB over a run's second half (the limit is 60), the stall control
+  aside.
+- Its event loop stayed within limits up to 100 workers on a quiet machine. Where it didn't
+  (ramp-50, ramp-200), the generator's loop was as slow, so the machine was busy. At 200 workers the
+  generator itself is a busy process, so the relay's loop can't be judged there on one machine.
+- One churn run had a single 313 ms stall the machine doesn't explain. Nobody waited for it, and it
+  didn't come back in the re-run. It's noted in the backlog.
 
 **Slack's per-app limits are the limit, in two places:**
 
-1. **`users.info`: name lookups multiply with team size when caches are cold.**
-   - **Why.** Workers' `users.info` calls go straight through the relay to Slack. Each worker
-     caches names only for itself. And when it counts who is in a channel, it looks up every member
-     it hasn't seen (up to 50 in all-hands).
-   - **Demand.** With caches warm (15-minute steady), demand peaked at 90 and 99 of 100 a minute in two runs, with
-     no 429s, which is no headroom. Right
-     after everyone's worker starts, or when everyone asks at once, it reached 106 a minute at
-     50 people, 166 at 100, 362 at 200, and 422 in a 50-person burst.
-   - **Effect.** Each 429 pauses all of the relay's reads, and in the 50-person burst the backlog
-     took 18 minutes to drain: one pickup waited 15 minutes. After a relay restart, the relay's own
-     name cache is empty too (65 429s).
+1. **`users.info`: name lookups when everyone starts or asks at once.**
+   - **Why.** Workers' `users.info` calls go straight through the relay to Slack, and each worker
+     caches names only for itself.
+   - **Demand.** The 15-minute steady run peaked at 84 of 100 a minute; other 50-person runs at 70–97.
+     A 50-person burst hit the limit; with it lifted, burst demand was 280 a minute, and 153 and 327
+     at 100 and 200 people.
+   - **Effect.** Each 429 pauses all of the relay's reads. In the burst: 160 429s, pickup p95 48 s,
+     worst 93 s. With the limit lifted, the same burst's worst pickup was 8.5 s.
 2. **`chat.update`: status lines use most of Slack's Tier 3 (50 a minute for the app).**
-   - **At 50 people** the peak was 41–49 a minute.
-   - **At 200** the app ran out: 322 429s on edits, and some status updates timed out.
-   - **A runaway** within its budget took the app to 49 of 50 on its own.
+   - **At 50 people** the peak was 41–48 a minute (the controls aside; without budgets a runaway
+     took it to 50 of 50).
+   - **At 100** it reached 50 of 50 (one 429); **at 200** it ran out: 224 429s, and some card and
+     status edits timed out.
 
-**Verdict for 50 people.** On an ordinary busy hour, with workers that have been up a while, yes:
-nothing lost, replies about 9.5 s after the agent finishes, no 429s. That's
-with almost no headroom on `users.info` (99 of 100) or `chat.update` (45 of 50). But not yet when everyone
-starts at once: a release that restarts every worker, Monday morning, a team-wide burst, or a relay
-restart. Then name lookups trip Slack's limit and pickups can stall for minutes. See
-[BACKLOG.md](BACKLOG.md), "From the load test", for the fixes.
+**Verdict for 50 people.**
+- **An ordinary busy hour: yes.** Steady, restart, churn and reads-paused passed (one churn run
+  aside, above). Nothing was lost, replies came about 10 s after the agent finished, and there were
+  no 429s.
+- **It runs close to Slack's limits.** `users.info` peaked at 70–97 of 100 and `chat.update` at
+  41–48 of 50, so there's little headroom.
+- **Everyone asking at once: not yet.** A team-wide burst trips `users.info`, and pickups wait up to
+  about a minute and a half.
+
+See [BACKLOG.md](BACKLOG.md), "From the load test", for the fixes.

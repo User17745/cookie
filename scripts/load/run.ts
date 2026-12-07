@@ -1126,6 +1126,11 @@ async function runPlan(plan: Plan): Promise<{ plan: Plan; verdict: Verdict; ok: 
       relayRssMb: { start: Math.round((metrics[0]?.rss ?? 0) / 1e6), end: Math.round((metrics.at(-1)?.rss ?? 0) / 1e6) },
       relayDbMb: Math.round((metrics.at(-1)?.dbBytes ?? 0) / 1e5) / 10,
       relayProcesses: finals.length,
+      // The relay's worst 5-second windows: when (s into the scenario), and whether it was the one that stopped the relay.
+      worstLoopWindows: [...eldWindows]
+        .sort((a, b) => b.eld.max - a.eld.max)
+        .slice(0, 3)
+        .map((m) => ({ atS: Math.round((m.at - startedAt) / 1000), maxMs: m.eld.max, p99Ms: m.eld.p99, ...(m.final ? { final: true } : {}) })),
       statusEdits: edits,
       slackCallsPerMinute: Object.fromEntries(Object.entries(slackCounts.calls).map(([m, n]) => [m, Math.round((n / minutesRun) * 10) / 10])),
       slackPeakPerMinute: Object.fromEntries(
