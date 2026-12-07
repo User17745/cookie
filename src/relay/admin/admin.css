@@ -1986,6 +1986,7 @@ details.fold[open] > summary {
   top: var(--sp-3);
   bottom: var(--sp-3);
   height: fit-content;
+  max-height: calc(100% - 2 * var(--sp-3));
   margin-block: auto;
   right: clamp(var(--sp-5), 8vw, 160px);
   width: min(400px, calc(100% - 2 * var(--sp-5)));
