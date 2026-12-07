@@ -2,9 +2,9 @@
 
 **Your team's coding agents, in the threads your team already works in.** Tag `@cook` in a Slack
 thread, on a Jira ticket or on a GitHub PR. The conversation goes to the coding agent on your own
-machine (Claude Code, Codex or Antigravity, through T3 Code, on the subscription you already pay for), and its answer comes back
-to the thread where the whole team can see it. There's no shared API key, no extra AI bill and no
-copying back and forth.
+machine (Claude Code, Codex or Antigravity, through T3 Code, on the subscription you already pay
+for), and its answer comes back to the thread where the whole team can see it. There's no shared
+API key, no extra AI bill and no copying back and forth.
 
 [![Tag the bot in a channel: a status line shows, then the answer lands in the thread](site/media/slack-thread.gif)](https://getcookie.abhishekaggarwal.com/tour.html#slack)
 
@@ -16,8 +16,8 @@ copying back and forth.
 In practice it replaces copying a Slack conversation into T3 Code, running the agent, and pasting
 its answer back, on a loop, with a few conveniences. Slack is the first source. GitHub is the second
 ([docs/GITHUB.md](docs/GITHUB.md)). Jira works too: label a ticket or comment `@cook` on it, and your
-agent builds or tests it and reports on the ticket and in Slack ([docs/JIRA.md](docs/JIRA.md)). The agent gets no identity or persona: it's your own coding agent, reached from
-Slack.
+agent builds or tests it and reports on the ticket and in Slack ([docs/JIRA.md](docs/JIRA.md)).
+The agent gets no identity or persona: it's your own coding agent, reached from Slack.
 
 One Slack app for the whole team. People tag it by the app's bot name (`@<bot>` below). Each
 person's requests run on **their own machine, their own Claude seat and their own logins** (GitHub,
@@ -241,4 +241,5 @@ The admin page's icons are from [Lucide](https://lucide.dev) (ISC licence).
 
 ## Licence
 
-[MIT](LICENSE).
+The code is under the [MIT licence](LICENSE). Third-party assets keep their own licences: the
+cookie images (Flaticon) and the admin page's icons (Lucide) are credited above.
