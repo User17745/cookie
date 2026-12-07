@@ -7,8 +7,9 @@
 //   {"type":"hello","num_connections":2,"debug_info":{…},"connection_info":{"app_id":"A…"}}
 // Checked against the live app on 2026-12-07: the count includes the socket that's opening.
 // @slack/socket-mode (3.2) never reads that field. It reads `hello` and drops the rest, so the
-// relay reads the raw frame (main.ts passes each one in through the client's `ws_message` event). A hello with no usable count is logged once, so a
-// change on Slack's side shows up as "unknown" rather than as one connection.
+// relay reads the raw frame (main.ts passes each one in through the client's `ws_message`
+// event). A hello with no usable count is logged once, so a change on Slack's side shows up as
+// "unknown" rather than as one connection.
 //
 // While Slack refreshes a connection (a `disconnect` frame with reason `warning` or
 // `refresh_requested`), the client opens the new one before the old one closes, so a count of 2
