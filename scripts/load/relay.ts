@@ -16,7 +16,6 @@ import { splitCalls } from "../../src/relay/quota.ts";
 import { DEFAULT_BUDGETS } from "../../src/relay/budget.ts";
 import { adminServer } from "../../src/relay/admin.ts";
 import { logRateLimits } from "../../src/slack/transport.ts";
-import type { RunReport } from "../../src/shared/protocol.ts";
 
 /** What the parent passes as the one argument (JSON). */
 export interface RelayChildConfig {
@@ -30,8 +29,11 @@ export interface RelayChildConfig {
   adminId: string;
   /** Every person: their Slack ID and worker key. Allowed and paired before the relay starts. */
   people: Array<{ id: string; key: string }>;
-  /** Fill relay.db to where a busy relay sits: the events table at its cap, and runs for each person. */
-  prefill: { events: number; runsPerPerson: number };
+  /**
+   * Fill relay.db's events table to its cap, as a busy relay's is. Runs aren't seeded: each worker
+   * replaces its owner's runs with its own report as soon as it connects (as in production).
+   */
+  prefill: { events: number };
   /** Deliberate faults, to show the harness can fail: "block" stalls the event loop; "nobudget" lifts the per-person budgets. */
   sabotage?: "block" | "nobudget";
 }
@@ -58,6 +60,8 @@ export type ChildMessage =
       rateLimitLines: number;
       /** Status-line edits merging (StatusEdits): waiting now, Slack calls saved, edits sent late. */
       edits: { waiting: number; saved: number; delayed: number };
+      /** Calls the relay sent to Slack, by conversation (each counted once, before Slack's client retries it). */
+      callsByChannel: Record<string, number>;
       /** This is the process's last report, sent as it stops. */
       final?: boolean;
     };
@@ -98,24 +102,14 @@ if (cfg.prefill.events > 0 && db.events(1).length === 0) {
       db.recordEvent({ kind: "request", user: p.id, channel: "C_OLD", requestId: `old-${i}`, detail: "delivered" });
     }
   });
-  const old = Date.now() - 6 * 3600_000;
-  for (const p of cfg.people) {
-    const runs: RunReport[] = Array.from({ length: cfg.prefill.runsPerPerson }, (_, i) => ({
-      id: `old-${p.id}-${i}`,
-      status: "done",
-      source: "slack",
-      channel: "C_OLD",
-      updatedAt: old + i * 1000,
-      turns: 1,
-    }));
-    db.replaceRuns(p.id, runs);
-  }
 }
 
 // ---- Slack: two real WebClients, as main.ts makes them --------------------------------------------
+const callsByChannel: Record<string, number> = {};
 // Bolt's WebClient with its default retries, as main.ts gets it (app.client and bolt.webApi.WebClient).
 const clientOpts = { slackApiUrl: cfg.slackUrl, logLevel: bolt.LogLevel.ERROR };
 const clients = { posts: new bolt.webApi.WebClient("xoxb-load-test", clientOpts), reads: new bolt.webApi.WebClient("xoxb-load-test", clientOpts) };
+const forward = splitCalls(clients);
 let relay: Relay | undefined;
 for (const scope of ["posts", "reads"] as const)
   logRateLimits(clients[scope], (m) => log(m), Date.now, { scope, onLimit: (method, sec) => relay?.rateLimited(scope, method, sec) });
@@ -138,7 +132,12 @@ relay = new Relay({
   build: { version: "load-test" },
   ...(cfg.sabotage === "nobudget" ? { budgets: { post: lots, edit: lots, read: lots, other: lots, lookup: lots } } : { budgets: DEFAULT_BUDGETS }),
   slack: {
-    call: splitCalls(clients),
+    // Counted on the way out, once per call the relay forwards (the client's own retries come after).
+    call: (method, args) => {
+      const channel = String(args.channel ?? "");
+      if (channel) callsByChannel[channel] = (callsByChannel[channel] ?? 0) + 1;
+      return forward(method, args);
+    },
     // files.uploadV2 is three Slack calls and the bytes; the fake takes the bytes and answers after
     // a delay that grows with size, so the relay holds each upload as long as it would in production.
     upload: async ({ file }) => {
@@ -198,6 +197,7 @@ function report(final = false): void {
     troubleSamples,
     rateLimitLines,
     edits: { waiting: quota.edits.waiting, saved: quota.edits.saved, delayed: quota.edits.delayed },
+    callsByChannel: { ...callsByChannel },
     ...(final ? { final: true } : {}),
   });
   eld.reset();

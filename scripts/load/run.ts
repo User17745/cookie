@@ -56,9 +56,11 @@ export const LIMITS = {
   pickupOverheadP95Ms: 10_000,
   /** The agent finished → the reply is in Slack. Includes the worker's 10 s poll. */
   replyP95Ms: 15_000,
-  /** The admin page's /api/state and the relay's /ready, while all this runs. */
+  /** The admin page's /api/state and the relay's /ready, while all this runs (no successful answer at all fails). */
   adminP95Ms: 500,
   readyP95Ms: 200,
+  /** Polls of either that failed or timed out, outside a planned relay restart. */
+  probeFailures: 0,
   /**
    * 429s from Slack for going over a limit (not the ones a scenario forces). Any one pauses a whole
    * Slack client (reads or posts) for everyone, so the relay should never draw one.
@@ -79,6 +81,8 @@ export const LIMITS = {
   runawayAcceptedPerMin: 130,
   /** The load generator's own event loop; above this the run measured the generator, not the relay. */
   generatorEldP99Ms: 100,
+  /** The generator's single worst stall: longer means the whole machine paused (asleep, say), so the run proves nothing. */
+  generatorEldMaxMs: 2000,
 };
 type LimitName = keyof typeof LIMITS;
 
@@ -258,6 +262,8 @@ interface Tracked {
   injectedAt: number;
   /** The worker got it from the relay. */
   workerAt?: number;
+  /** The thread the relay's batch ended in: where an answer to the whole batch goes. */
+  batchThread?: string;
   /** workerAt minus when its batch could close at the earliest: the last message's arrival plus that message's quiet window. */
   pickupOverhead?: number;
   /** The agent got it in a prompt. */
@@ -280,9 +286,7 @@ interface Tracked {
 
 class Ledger {
   readonly byToken = new Map<string, Tracked>();
-  /** Every top-level channel message each person sent, by "owner:channel": the relay may answer a batch under its last one. */
-  readonly sent = new Map<string, Array<{ ts: string; at: number }>>();
-  /** Answers posted under the same person's later message in that channel (their messages were batched). */
+  /** Answers posted under the last message of their batch rather than their own thread (messages batched together). */
   underLater = 0;
   seq = 0;
   /** Prompts the stub agent got that named a token it had already seen. */
@@ -314,14 +318,10 @@ class Ledger {
     for (const t of this.tokensIn(p.text)) {
       t.replies++;
       t.posts.push({ at: p.at, channel: p.channel, threadTs: p.threadTs, text: p.text.slice(0, 80) });
-      // In a channel the answer belongs in the request's thread. In a DM, anywhere in that DM: messages
-      // sent close together are answered together, under the last of them. The same goes for a top-level
-      // mention followed within a minute by the same person's message in that channel.
-      const later = () =>
-        t.thread === t.ts &&
-        (this.sent.get(`${t.owner}:${t.channel}`) ?? []).some((m) => m.ts === p.threadTs && m.at >= t.injectedAt && m.at - t.injectedAt < 60_000);
+      // In a channel the answer belongs in the request's thread, or under the last message of the batch
+      // the relay sent it in (messages sent close together are answered together). In a DM, anywhere in that DM.
       const inThread = p.channel === t.channel && p.threadTs === t.thread;
-      const underLater = !inThread && p.channel === t.channel && later();
+      const underLater = !inThread && p.channel === t.channel && !!t.batchThread && p.threadTs === t.batchThread;
       if (underLater) this.underLater++;
       const right = t.channel.startsWith("D") ? p.channel === t.channel : inThread || underLater;
       if (!right) t.misplaced++;
@@ -527,11 +527,14 @@ function startWorker(p: Person, url: string, dir: string, ledger: Ledger, t3: T3
     onRequest: (req, saved) => {
       const now = Date.now();
       const batch = req.messages.flatMap((m) => ledger.tokensIn(m.text ?? "")).filter((t) => !t.workerAt);
-      // A batch closes a quiet window after its last message, so every message in it is measured from there.
-      const closes = Math.max(...batch.map((t) => t.injectedAt + t.quietMs));
+      // A batch closes a quiet window after its last message (each message restarts the wait), so every
+      // message in it is measured from there; its answer goes in that last message's thread.
+      const last = batch.reduce<Tracked | undefined>((a, t) => (!a || t.injectedAt > a.injectedAt ? t : a), undefined);
+      const lastMsg = req.messages.at(-1);
       for (const t of batch) {
         t.workerAt = now;
-        t.pickupOverhead = now - closes;
+        t.pickupOverhead = now - (last!.injectedAt + last!.quietMs);
+        t.batchThread = lastMsg?.thread_ts ?? lastMsg?.ts;
       }
       return parts ? parts.worker.handle(req, saved) : onLog(`${p.id}: request before hello`);
     },
@@ -640,9 +643,14 @@ async function startRelay(cfg: RelayChildConfig, logFile: string, metrics: Metri
 }
 
 async function stopRelay(c: ChildHandle): Promise<void> {
-  if (c.proc.exitCode !== null) return;
+  // Gone already: exited, or killed by a signal (then exitCode stays null and signalCode is set).
+  if (c.proc.exitCode !== null || c.proc.signalCode !== null) return;
   const exited = new Promise((r) => c.proc.once("exit", r));
-  c.proc.send({ type: "stop" });
+  try {
+    c.proc.send({ type: "stop" }, (err) => err && c.proc.kill("SIGKILL"));
+  } catch {
+    c.proc.kill("SIGKILL");
+  }
   await Promise.race([exited, sleep(30_000).then(() => c.proc.kill("SIGKILL"))]);
 }
 
@@ -689,6 +697,17 @@ async function runPlan(plan: Plan): Promise<{ plan: Plan; verdict: Verdict; ok: 
   const runawayId = plan.runaway ? team.people.at(-1)!.id : "";
   const ledger = new Ledger();
   let child: ChildHandle | null = null;
+  /** What to undo when the scenario ends, however it ends: each added as it starts, undone last-first. */
+  const cleanups: Array<() => unknown> = [() => rmSync(dir, { recursive: true, force: true })];
+  let tornDown = false;
+  const teardown = async () => {
+    if (tornDown) return;
+    tornDown = true;
+    for (const undo of cleanups.reverse())
+      await Promise.resolve()
+        .then(undo)
+        .catch(() => {});
+  };
   const slack = new FakeSlack({
     botUserId: BOT,
     botId: BOT_ID,
@@ -722,380 +741,421 @@ async function runPlan(plan: Plan): Promise<{ plan: Plan; verdict: Verdict; ok: 
     },
   });
   const slackUrl = await slack.start();
-  const port = await freePort();
-  const metrics: Metrics[] = [];
-  const cfg: RelayChildConfig = {
-    slackUrl,
-    dbPath: path.join(dir, "relay.db"),
-    port,
-    adminPassword: "load-test-admin-password-1",
-    botUserId: BOT,
-    botId: BOT_ID,
-    teamId: TEAM,
-    adminId: team.people[0]!.id,
-    people: team.people.map((p) => ({ id: p.id, key: p.key })),
-    prefill: { events: 50_000, runsPerPerson: 30 },
-    sabotage: plan.sabotage,
-  };
-  say(`starting: ${plan.workers} workers, ${plan.minutes} min, ${plan.rate} requests/person/hour, limits ×${plan.limitScale}`);
-  child = await startRelay(cfg, logFile, metrics);
-  const firstPid = child.proc.pid;
-  const url = `http://127.0.0.1:${port}`;
+  cleanups.push(() => slack.stop());
+  try {
+    const port = await freePort();
+    const metrics: Metrics[] = [];
+    const cfg: RelayChildConfig = {
+      slackUrl,
+      dbPath: path.join(dir, "relay.db"),
+      port,
+      adminPassword: "load-test-admin-password-1",
+      botUserId: BOT,
+      botId: BOT_ID,
+      teamId: TEAM,
+      adminId: team.people[0]!.id,
+      people: team.people.map((p) => ({ id: p.id, key: p.key })),
+      prefill: { events: 50_000 },
+      sabotage: plan.sabotage,
+    };
+    say(`starting: ${plan.workers} workers, ${plan.minutes} min, ${plan.rate} requests/person/hour, limits ×${plan.limitScale}`);
+    child = await startRelay(cfg, logFile, metrics);
+    cleanups.push(() => child && stopRelay(child));
+    const firstPid = child.proc.pid;
+    const url = `http://127.0.0.1:${port}`;
 
-  // The generator's own event loop: if it's swamped, the numbers describe it, not the relay.
-  const genEld = monitorEventLoopDelay({ resolution: 10 });
-  genEld.enable();
-  const genP99: number[] = [];
-  const genTimer = setInterval(() => {
-    genP99.push(genEld.percentile(99) / 1e6);
-    genEld.reset();
-  }, 5000);
+    // The generator's own event loop: if it's swamped, the numbers describe it, not the relay.
+    const genEld = monitorEventLoopDelay({ resolution: 10 });
+    genEld.enable();
+    const genP99: number[] = [];
+    const genMax: number[] = [];
+    const genTimer = setInterval(() => {
+      genP99.push(genEld.percentile(99) / 1e6);
+      genMax.push(genEld.max / 1e6);
+      genEld.reset();
+    }, 5000);
+    cleanups.push(() => clearInterval(genTimer));
 
-  const agents = new Map(normal.map((p) => [p.id, stubT3(ledger)]));
-  const stacks = new Map<string, WorkerStack>(normal.map((p) => [p.id, startWorker(p, url, dir, ledger, agents.get(p.id)!, (l) => workerTrouble.push(l))]));
-  if (plan.runaway) stacks.set(runawayId, startRunaway(team.people.at(-1)!, url));
+    const agents = new Map(normal.map((p) => [p.id, stubT3(ledger)]));
+    const stacks = new Map<string, WorkerStack>(normal.map((p) => [p.id, startWorker(p, url, dir, ledger, agents.get(p.id)!, (l) => workerTrouble.push(l))]));
+    if (plan.runaway) stacks.set(runawayId, startRunaway(team.people.at(-1)!, url));
+    cleanups.push(() => {
+      for (const w of stacks.values()) w.stop();
+    });
 
-  // /ready and the admin page, polled the whole time as a watcher and the page itself would.
-  const readyMs: number[] = [];
-  const adminMs: number[] = [];
-  const connectedSeries: Array<{ at: number; n: number }> = [];
-  const readyTimer = setInterval(async () => {
-    const t = Date.now();
-    try {
-      const r = await fetch(`${url}/ready`, { signal: AbortSignal.timeout(5000) });
-      const body = (await r.json()) as { workersConnected?: number };
-      readyMs.push(Date.now() - t);
-      connectedSeries.push({ at: Date.now(), n: body.workersConnected ?? 0 });
-    } catch {
-      // the relay is restarting
-    }
-  }, 2000);
-  let cookie = "";
-  const adminTimer = setInterval(async () => {
-    try {
-      const base = `http://127.0.0.1:${child!.adminPort}`;
-      if (!cookie) {
-        const r = await fetch(`${base}/login`, {
-          method: "POST",
-          headers: { "content-type": "application/json", [ADMIN_HEADER]: "1" },
-          body: JSON.stringify({ password: cfg.adminPassword }),
-        });
-        cookie = (r.headers.get("set-cookie") ?? "").split(";")[0]!;
-      }
+    // /ready and the admin page, polled the whole time as a watcher and the page itself would.
+    const readyMs: number[] = [];
+    const adminMs: number[] = [];
+    /** Failed or timed-out polls, with when (a planned restart's window is let off later). */
+    const probeFails: number[] = [];
+    const connectedSeries: Array<{ at: number; n: number }> = [];
+    const readyTimer = setInterval(async () => {
       const t = Date.now();
-      const r = await fetch(`${base}/api/state`, { headers: { cookie }, signal: AbortSignal.timeout(10_000) });
-      await r.arrayBuffer();
-      if (r.ok) adminMs.push(Date.now() - t);
-      else cookie = "";
-    } catch {
-      cookie = "";
-    }
-  }, 5000);
-
-  // Wait for everyone to connect before the clock starts.
-  const connectStart = Date.now();
-  while ((connectedSeries.at(-1)?.n ?? 0) < stacks.size) {
-    if (Date.now() - connectStart > 120_000) throw new Error(`only ${connectedSeries.at(-1)?.n ?? 0} workers connected after 2 minutes`);
-    await sleep(500);
-  }
-  say(`all ${stacks.size} workers connected in ${Date.now() - connectStart} ms`);
-
-  // ---- Traffic ----
-  let tsN = 0;
-  const ts = () => `${Math.floor(Date.now() / 1000)}.${String(++tsN % 1_000_000).padStart(6, "0")}`;
-  const longThreads = Object.keys(team.members).map((c, i) => ({ channel: c, ts: `${1_700_000_000 + i}.000100` }));
-  let fileN = 0;
-  /** Away periods per person (churn): from, until (Infinity while still away). */
-  const away = new Map<string, Array<{ from: number; until: number }>>();
-  let paused = false;
-  const sendEvent = (event: Record<string, unknown>) => {
-    if (paused || !child?.proc.connected) return;
-    if (!event.thread_ts && String(event.channel).startsWith("C")) {
-      const key = `${event.user}:${event.channel}`;
-      ledger.sent.set(key, [...(ledger.sent.get(key) ?? []), { ts: String(event.ts), at: Date.now() }]);
-    }
-    child.proc.send({ type: "slack", event: { type: "message", ...event }, eventId: `Ev${event.ts}` });
-  };
-  /** Sometimes a file comes with the message: a log (masked by the relay) or a screenshot. */
-  const maybeFile = (channel: string) => {
-    if (rand() >= 0.2) return {};
-    const id = `F0LT${String(++fileN).padStart(6, "0")}`;
-    const text = rand() < 0.6;
-    const size = Math.floor(text ? between(100_000, 5_000_000) : between(200_000, 2_000_000));
-    slack.addFile(id, channel, size, text);
-    return { files: [{ id, name: text ? `${id}.log` : `${id}.png`, size, url_private_download: `https://files.slack.com/files-pri/${id}/download` }] };
-  };
-  /** How messages end changes the quiet window: "?" halves it, ":" doubles it, nothing leaves it. */
-  const ending = () => ["?", "", ":"][Math.floor(rand() * 3)]!;
-  /** One request from a person: a DM, or a mention in their team channel or all-hands, sometimes in a long thread. */
-  const request = (p: Person, thread?: { channel: string; ts: string }) => {
-    if (paused) return;
-    const at = ts();
-    if (!thread && rand() < 0.45) {
-      const text = `can you look at the failing build for me${ending()}`;
-      const t = ledger.next(p.id, p.dm, at, at, text);
-      sendEvent({ channel: p.dm, channel_type: "im", user: p.id, text: `${t.token} ${text}`, ts: at, ...maybeFile(p.dm) });
-      return;
-    }
-    const channel = thread?.channel ?? (rand() < 0.75 ? p.team : "C0ALLHANDS");
-    const inThread = thread ?? (rand() < 0.5 ? longThreads.find((l) => l.channel === channel) : undefined);
-    const text = `what do you make of this${ending()}`;
-    const t = ledger.next(p.id, channel, at, inThread?.ts ?? at, text);
-    sendEvent({
-      channel,
-      channel_type: "channel",
-      user: p.id,
-      text: `<@${BOT}> ${t.token} ${text}`,
-      ts: at,
-      ...(inThread ? { thread_ts: inThread.ts } : {}),
-      ...maybeFile(channel),
-    });
-  };
-  const chatter = (p: Person) => {
-    const channel = rand() < 0.7 ? p.team : "C0ALLHANDS";
-    const inThread = rand() < 0.3 ? longThreads.find((l) => l.channel === channel) : undefined;
-    sendEvent({
-      channel,
-      channel_type: "channel",
-      user: p.id,
-      text: "just some chatter about lunch and the release",
-      ts: ts(),
-      ...(inThread ? { thread_ts: inThread.ts } : {}),
-    });
-  };
-
-  const startedAt = Date.now();
-  const endAt = startedAt + plan.minutes * 60_000;
-  const running = () => Date.now() < endAt;
-  // A third of channel answers get a tagged follow-up in the same thread, a few minutes later.
-  ledger.onAnswered = (t) => {
-    if (t.channel.startsWith("D") || rand() >= 0.3) return;
-    const owner = team.people.find((p) => p.id === t.owner)!;
-    setTimeout(() => running() && request(owner, { channel: t.channel, ts: t.thread }), between(30_000, 240_000));
-  };
-  const loops: Array<Promise<void>> = [];
-  /** Calls `fn` at random (exponential) gaps averaging `perHour` an hour, until the traffic stops. */
-  const every = (perHour: number, fn: () => void) =>
-    perHour > 0 &&
-    loops.push(
-      (async () => {
-        await sleep(rand() * 5000);
-        while (running()) {
-          await sleep(Math.min(expWait(3_600_000 / perHour), endAt - Date.now() + 1));
-          if (running()) fn();
+      try {
+        const r = await fetch(`${url}/ready`, { signal: AbortSignal.timeout(5000) });
+        const body = (await r.json()) as { workersConnected?: number };
+        connectedSeries.push({ at: Date.now(), n: body.workersConnected ?? 0 });
+        if (r.ok) readyMs.push(Date.now() - t);
+        else probeFails.push(t);
+      } catch {
+        probeFails.push(t);
+      }
+    }, 2000);
+    cleanups.push(() => clearInterval(readyTimer));
+    let cookie = "";
+    const adminTimer = setInterval(async () => {
+      try {
+        const base = `http://127.0.0.1:${child!.adminPort}`;
+        if (!cookie) {
+          const r = await fetch(`${base}/login`, {
+            method: "POST",
+            headers: { "content-type": "application/json", [ADMIN_HEADER]: "1" },
+            body: JSON.stringify({ password: cfg.adminPassword }),
+          });
+          cookie = (r.headers.get("set-cookie") ?? "").split(";")[0]!;
         }
-      })(),
-    );
-  for (const p of normal) {
-    every(plan.rate, () => request(p));
-    every(plan.chatter, () => chatter(p));
-    every(plan.cards, () => stacks.get(p.id)?.card());
-  }
-  if (plan.burstAt !== undefined)
-    loops.push(
-      (async () => {
-        await sleep(plan.burstAt! * 1000);
-        say("burst: everyone asks at once");
-        for (const p of normal) request(p);
-      })(),
-    );
-  if (plan.readsPausedAt !== undefined)
-    loops.push(
-      (async () => {
-        await sleep(plan.readsPausedAt! * 60_000);
-        say("Slack refuses reads for 60 s");
-        slack.pause(["conversations.history", "conversations.replies"], 60_000);
-      })(),
-    );
-  let reconnectMs: number | undefined;
-  let restartedAt = Infinity;
-  if (plan.restartAt !== undefined)
-    loops.push(
-      (async () => {
-        await sleep(plan.restartAt! * 60_000);
-        say("restarting the relay");
-        paused = true; // Slack holds events while the app is disconnected (not replayed here)
-        const downAt = Date.now();
-        await stopRelay(child!);
-        child = await startRelay(cfg, logFile, metrics);
-        restartedAt = child.readyAt;
-        paused = false;
-        while ((connectedSeries.at(-1)?.at ?? 0) < child.readyAt || (connectedSeries.at(-1)?.n ?? 0) < normal.length) {
-          if (Date.now() - downAt > 180_000) break;
-          await sleep(250);
+        const t = Date.now();
+        const r = await fetch(`${base}/api/state`, { headers: { cookie }, signal: AbortSignal.timeout(10_000) });
+        await r.arrayBuffer();
+        if (r.ok) adminMs.push(Date.now() - t);
+        else {
+          cookie = "";
+          probeFails.push(t);
         }
-        reconnectMs = Date.now() - downAt;
-        say(`all workers back ${reconnectMs} ms after the relay started stopping`);
-      })(),
-    );
-  if (plan.churn)
-    loops.push(
-      (async () => {
-        // About one drop every 10 s: a laptop sleeping, changing networks or restarting its worker.
-        while (running()) {
-          await sleep(expWait(10_000));
-          const p = normal[Math.floor(rand() * normal.length)]!;
-          const periods = away.get(p.id) ?? [];
-          if (periods.some((a) => a.until === Infinity)) continue;
-          const period = { from: Date.now(), until: Infinity };
-          away.set(p.id, [...periods, period]);
-          stacks.get(p.id)!.stop();
-          // Mostly back within the relay's 2-minute hold, sometimes much later.
-          const gone = rand() < 0.8 ? between(5_000, 100_000) : between(150_000, 300_000);
-          setTimeout(() => {
-            stacks.set(
-              p.id,
-              startWorker(p, url, dir, ledger, agents.get(p.id)!, (l) => workerTrouble.push(l)),
+      } catch {
+        cookie = "";
+        probeFails.push(Date.now());
+      }
+    }, 5000);
+    cleanups.push(() => clearInterval(adminTimer));
+
+    // Wait for everyone to connect before the clock starts.
+    const connectStart = Date.now();
+    while ((connectedSeries.at(-1)?.n ?? 0) < stacks.size) {
+      if (Date.now() - connectStart > 120_000) throw new Error(`only ${connectedSeries.at(-1)?.n ?? 0} workers connected after 2 minutes`);
+      await sleep(500);
+    }
+    say(`all ${stacks.size} workers connected in ${Date.now() - connectStart} ms`);
+
+    // ---- Traffic ----
+    let tsN = 0;
+    const ts = () => `${Math.floor(Date.now() / 1000)}.${String(++tsN % 1_000_000).padStart(6, "0")}`;
+    const longThreads = Object.keys(team.members).map((c, i) => ({ channel: c, ts: `${1_700_000_000 + i}.000100` }));
+    let fileN = 0;
+    /** Churned workers' comebacks still to come: cancelled at teardown (they run during the drain). */
+    const churnTimers = new Set<NodeJS.Timeout>();
+    cleanups.push(() => {
+      for (const t of churnTimers) clearTimeout(t);
+    });
+    /** Away periods per person (churn): from, until (Infinity while still away). */
+    const away = new Map<string, Array<{ from: number; until: number }>>();
+    let paused = false;
+    const sendEvent = (event: Record<string, unknown>) => {
+      if (paused || !child?.proc.connected) return;
+      child.proc.send({ type: "slack", event: { type: "message", ...event }, eventId: `Ev${event.ts}` });
+    };
+    /** Sometimes a file comes with the message: a log (masked by the relay) or a screenshot. */
+    const maybeFile = (channel: string) => {
+      if (rand() >= 0.2) return {};
+      const id = `F0LT${String(++fileN).padStart(6, "0")}`;
+      const text = rand() < 0.6;
+      const size = Math.floor(text ? between(100_000, 5_000_000) : between(200_000, 2_000_000));
+      slack.addFile(id, channel, size, text);
+      return { files: [{ id, name: text ? `${id}.log` : `${id}.png`, size, url_private_download: `https://files.slack.com/files-pri/${id}/download` }] };
+    };
+    /** How messages end changes the quiet window: "?" halves it, ":" doubles it, nothing leaves it. */
+    const ending = () => ["?", "", ":"][Math.floor(rand() * 3)]!;
+    /** One request from a person: a DM, or a mention in their team channel or all-hands, sometimes in a long thread. */
+    const request = (p: Person, thread?: { channel: string; ts: string }) => {
+      if (paused) return;
+      const at = ts();
+      if (!thread && rand() < 0.45) {
+        const text = `can you look at the failing build for me${ending()}`;
+        const t = ledger.next(p.id, p.dm, at, at, text);
+        sendEvent({ channel: p.dm, channel_type: "im", user: p.id, text: `${t.token} ${text}`, ts: at, ...maybeFile(p.dm) });
+        return;
+      }
+      const channel = thread?.channel ?? (rand() < 0.75 ? p.team : "C0ALLHANDS");
+      const inThread = thread ?? (rand() < 0.5 ? longThreads.find((l) => l.channel === channel) : undefined);
+      const text = `what do you make of this${ending()}`;
+      const t = ledger.next(p.id, channel, at, inThread?.ts ?? at, text);
+      sendEvent({
+        channel,
+        channel_type: "channel",
+        user: p.id,
+        text: `<@${BOT}> ${t.token} ${text}`,
+        ts: at,
+        ...(inThread ? { thread_ts: inThread.ts } : {}),
+        ...maybeFile(channel),
+      });
+    };
+    const chatter = (p: Person) => {
+      const channel = rand() < 0.7 ? p.team : "C0ALLHANDS";
+      const inThread = rand() < 0.3 ? longThreads.find((l) => l.channel === channel) : undefined;
+      sendEvent({
+        channel,
+        channel_type: "channel",
+        user: p.id,
+        text: "just some chatter about lunch and the release",
+        ts: ts(),
+        ...(inThread ? { thread_ts: inThread.ts } : {}),
+      });
+    };
+
+    const startedAt = Date.now();
+    const endAt = startedAt + plan.minutes * 60_000;
+    const running = () => Date.now() < endAt;
+    // A third of channel answers get a tagged follow-up in the same thread, a few minutes later.
+    ledger.onAnswered = (t) => {
+      if (t.channel.startsWith("D") || rand() >= 0.3) return;
+      const owner = team.people.find((p) => p.id === t.owner)!;
+      setTimeout(() => running() && request(owner, { channel: t.channel, ts: t.thread }), between(30_000, 240_000));
+    };
+    const loops: Array<Promise<void>> = [];
+    /** Calls `fn` at random (exponential) gaps averaging `perHour` an hour, until the traffic stops. */
+    const every = (perHour: number, fn: () => void) =>
+      perHour > 0 &&
+      loops.push(
+        (async () => {
+          await sleep(rand() * 5000);
+          while (running()) {
+            await sleep(Math.min(expWait(3_600_000 / perHour), endAt - Date.now() + 1));
+            if (running()) fn();
+          }
+        })(),
+      );
+    for (const p of normal) {
+      every(plan.rate, () => request(p));
+      every(plan.chatter, () => chatter(p));
+      every(plan.cards, () => stacks.get(p.id)?.card());
+    }
+    if (plan.burstAt !== undefined)
+      loops.push(
+        (async () => {
+          await sleep(plan.burstAt! * 1000);
+          say("burst: everyone asks at once");
+          for (const p of normal) request(p);
+        })(),
+      );
+    if (plan.readsPausedAt !== undefined)
+      loops.push(
+        (async () => {
+          await sleep(plan.readsPausedAt! * 60_000);
+          say("Slack refuses reads for 60 s");
+          slack.pause(["conversations.history", "conversations.replies"], 60_000);
+        })(),
+      );
+    let reconnectMs: number | undefined;
+    let restartedAt = Infinity;
+    /** While the relay is down for a planned restart (and 30 s after): polls may fail then. */
+    let restartWindow = { from: Infinity, until: Infinity };
+    if (plan.restartAt !== undefined)
+      loops.push(
+        (async () => {
+          await sleep(plan.restartAt! * 60_000);
+          say("restarting the relay");
+          paused = true; // Slack holds events while the app is disconnected (not replayed here)
+          const downAt = Date.now();
+          restartWindow = { from: downAt, until: Infinity };
+          await stopRelay(child!);
+          child = await startRelay(cfg, logFile, metrics);
+          restartedAt = child.readyAt;
+          restartWindow.until = child.readyAt + 30_000;
+          paused = false;
+          while ((connectedSeries.at(-1)?.at ?? 0) < child.readyAt || (connectedSeries.at(-1)?.n ?? 0) < normal.length) {
+            if (Date.now() - downAt > 180_000) break;
+            await sleep(250);
+          }
+          reconnectMs = Date.now() - downAt;
+          say(`all workers back ${reconnectMs} ms after the relay started stopping`);
+        })(),
+      );
+    if (plan.churn)
+      loops.push(
+        (async () => {
+          // About one drop every 10 s: a laptop sleeping, changing networks or restarting its worker.
+          while (running()) {
+            await sleep(expWait(10_000));
+            const p = normal[Math.floor(rand() * normal.length)]!;
+            const periods = away.get(p.id) ?? [];
+            if (periods.some((a) => a.until === Infinity)) continue;
+            const period = { from: Date.now(), until: Infinity };
+            away.set(p.id, [...periods, period]);
+            stacks.get(p.id)!.stop();
+            // Mostly back within the relay's 2-minute hold, sometimes much later.
+            const gone = rand() < 0.8 ? between(5_000, 100_000) : between(150_000, 300_000);
+            churnTimers.add(
+              setTimeout(() => {
+                stacks.set(
+                  p.id,
+                  startWorker(p, url, dir, ledger, agents.get(p.id)!, (l) => workerTrouble.push(l)),
+                );
+                period.until = Date.now();
+              }, gone),
             );
-            period.until = Date.now();
-          }, gone);
-        }
-      })(),
-    );
-  const progress = setInterval(() => {
+          }
+        })(),
+      );
+    const progress = setInterval(() => {
+      const all = [...ledger.byToken.values()];
+      say(
+        `${Math.round((Date.now() - startedAt) / 1000)} s: ${all.length} asked, ${all.filter((t) => t.deliveredAt).length} with the agent, ${all.filter((t) => t.repliedAt).length} answered; relay p99 ${metrics.at(-1)?.eld.p99 ?? "?"} ms`,
+      );
+    }, 30_000);
+    cleanups.push(() => clearInterval(progress));
+    await Promise.all(loops);
+
+    // ---- Drain: wait until every request is answered or overdue ----
+    say("traffic stopped; waiting for the last answers");
+    const hardEnd = Date.now() + 3 * MAX_THINK_MS + 180_000;
+    // A token is overdue once its agent turn ended over 2 minutes ago, or it reached no agent long after it could have.
+    // With churn, the clock starts again when the owner's worker comes back (still away: not overdue).
+    const backBy = (owner: string, after: number) => {
+      const periods = (away.get(owner) ?? []).filter((a) => a.until > after);
+      return periods.some((a) => a.until === Infinity) ? Infinity : Math.max(after, ...periods.map((a) => a.until));
+    };
+    const overdue = (t: Tracked, now: number) =>
+      t.doneAt ? now > backBy(t.owner, t.doneAt) + 120_000 : now > backBy(t.owner, t.injectedAt) + 2 * MAX_THINK_MS + 180_000;
+    while (Date.now() < hardEnd && [...ledger.byToken.values()].some((t) => !t.repliedAt && !overdue(t, Date.now()))) await sleep(1000);
+    // Churned workers still away come back for the drain; wait for late duplicates too.
+    await sleep(10_000);
+    const slackCounts = structuredClone(slack.counts);
+    await teardown();
+
+    // ---- Verdict ----
     const all = [...ledger.byToken.values()];
-    say(
-      `${Math.round((Date.now() - startedAt) / 1000)} s: ${all.length} asked, ${all.filter((t) => t.deliveredAt).length} with the agent, ${all.filter((t) => t.repliedAt).length} answered; relay p99 ${metrics.at(-1)?.eld.p99 ?? "?"} ms`,
-    );
-  }, 30_000);
-  await Promise.all(loops);
-
-  // ---- Drain: wait until every request is answered or overdue ----
-  say("traffic stopped; waiting for the last answers");
-  const hardEnd = Date.now() + 3 * MAX_THINK_MS + 180_000;
-  // A token is overdue once its agent turn ended over 2 minutes ago, or it reached no agent long after it could have.
-  // With churn, the clock starts again when the owner's worker comes back (still away: not overdue).
-  const backBy = (owner: string, after: number) => {
-    const periods = (away.get(owner) ?? []).filter((a) => a.until > after);
-    return periods.some((a) => a.until === Infinity) ? Infinity : Math.max(after, ...periods.map((a) => a.until));
-  };
-  const overdue = (t: Tracked, now: number) =>
-    t.doneAt ? now > backBy(t.owner, t.doneAt) + 120_000 : now > backBy(t.owner, t.injectedAt) + 2 * MAX_THINK_MS + 180_000;
-  while (Date.now() < hardEnd && [...ledger.byToken.values()].some((t) => !t.repliedAt && !overdue(t, Date.now()))) await sleep(1000);
-  // Churned workers still away come back for the drain; wait for late duplicates too.
-  await sleep(10_000);
-  clearInterval(progress);
-  clearInterval(readyTimer);
-  clearInterval(adminTimer);
-  clearInterval(genTimer);
-  const slackCounts = structuredClone(slack.counts);
-  for (const w of stacks.values()) w.stop();
-  await stopRelay(child);
-  await slack.stop();
-
-  // ---- Verdict ----
-  const all = [...ledger.byToken.values()];
-  // A request whose owner's worker was away for longer than the relay holds requests isn't the relay's to deliver.
-  for (const t of all)
-    t.ownerAway = (away.get(t.owner) ?? []).some((a) => a.from <= t.injectedAt + t.quietMs && a.until > t.injectedAt + t.quietMs + QUEUE_TTL_MS);
-  const awayBetween = (owner: string, from: number, to: number) => (away.get(owner) ?? []).some((a) => a.from < to && a.until > from);
-  for (const t of all) {
-    t.ownerAwayAtPickup = awayBetween(t.owner, t.injectedAt, t.workerAt ?? Infinity);
-    t.ownerAwayAtReply = !!t.doneAt && awayBetween(t.owner, t.doneAt, t.repliedAt ?? Infinity);
+    // A request the relay queued for a worker that stayed away the whole time it holds requests
+    // (QUEUE_TTL_MS from when it queued it, per its log) isn't the relay's to deliver.
+    const queuedAt = new Map<string, number[]>();
+    for (const line of readFileSync(logFile, "utf8").split("\n")) {
+      const m = /^(\S+) request outcome=queued user=(\S+) channel=(\S+)/.exec(line);
+      if (m) queuedAt.set(`${m[2]}:${m[3]}`, [...(queuedAt.get(`${m[2]}:${m[3]}`) ?? []), Date.parse(m[1]!)]);
+    }
+    for (const t of all) {
+      const q = (queuedAt.get(`${t.owner}:${t.channel}`) ?? []).find((at) => at >= t.injectedAt && at <= t.injectedAt + t.quietMs + 60_000);
+      t.ownerAway = q !== undefined && (away.get(t.owner) ?? []).some((a) => a.from <= q && a.until >= q + QUEUE_TTL_MS);
+    }
+    const awayBetween = (owner: string, from: number, to: number) => (away.get(owner) ?? []).some((a) => a.from < to && a.until > from);
+    for (const t of all) {
+      t.ownerAwayAtPickup = awayBetween(t.owner, t.injectedAt, t.workerAt ?? Infinity);
+      t.ownerAwayAtReply = !!t.doneAt && awayBetween(t.owner, t.doneAt, t.repliedAt ?? Infinity);
+    }
+    const counted = all.filter((t) => !t.ownerAway);
+    const lost = counted.filter((t) => !t.deliveredAt || !t.repliedAt);
+    const pickups = counted.filter((t) => t.pickupOverhead !== undefined && !t.ownerAwayAtPickup).map((t) => t.pickupOverhead!);
+    // Reply latency is the relay's and worker's posting time: turns another message queued behind are left out (counted in facts).
+    const replies = counted.filter((t) => t.repliedAt && t.doneAt && !t.followed && !t.ownerAwayAtReply).map((t) => t.repliedAt! - t.doneAt!);
+    const half = metrics.filter((m) => m.at >= startedAt + (endAt - startedAt) / 2 && m.pid === child!.proc.pid);
+    const rssGrowthMb = half.length > 1 ? (half.at(-1)!.rss - Math.min(...half.map((m) => m.rss))) / 1e6 : 0;
+    // A restarted relay's first 30 s are start-up; every other window counts.
+    const eldWindows = metrics.filter((m) => m.pid === firstPid || m.at > restartedAt + 30_000);
+    const finals = lastPerProcess(metrics);
+    const refusedNormal = finals.flatMap((m) => Object.entries(m.refused)).reduce((s, [o, n]) => s + (o === runawayId ? 0 : n), 0);
+    // While the relay restarts, workers' calls fail with relay_disconnected and are tried again: expected then, nowhere else.
+    const trouble = [...troubleIn(logFile, [runawayId]), ...workerTrouble.filter((l) => !(plan.restartAt !== undefined && /relay_disconnected/.test(l)))];
+    const limited = Object.values(slackCounts.limited).reduce((s, n) => s + n, 0);
+    const minutesRun = (Date.now() - startedAt) / 60_000;
+    const runawayDm = plan.runaway ? team.people.at(-1)!.dm : "";
+    const forwardedBefore = metrics.filter((m) => m.pid === firstPid && m.at <= startedAt).at(-1)?.callsByChannel[runawayDm] ?? 0;
+    const runawayForwarded = finals.reduce((s, m) => s + (m.callsByChannel[runawayDm] ?? 0), 0) - forwardedBefore;
+    const value: Partial<Record<LimitName, number>> = {
+      lost: lost.length,
+      duplicateReplies: counted.filter((t) => t.replies > 1).length,
+      misplacedReplies: counted.filter((t) => t.misplaced > 0).length,
+      eldP99Ms: Math.max(0, ...eldWindows.map((m) => m.eld.p99)),
+      eldMaxMs: Math.max(0, ...eldWindows.map((m) => m.eld.max)),
+      pickupOverheadP95Ms: pct(pickups, 95),
+      replyP95Ms: pct(replies, 95),
+      // No successful answer at all is a failure, not a 0 ms p95.
+      adminP95Ms: adminMs.length ? pct(adminMs, 95) : Number.POSITIVE_INFINITY,
+      readyP95Ms: readyMs.length ? pct(readyMs, 95) : Number.POSITIVE_INFINITY,
+      probeFailures: probeFails.filter((at) => !(at >= restartWindow.from && at <= restartWindow.until)).length,
+      slack429: limited,
+      budgetRefusals: refusedNormal,
+      troubleLines: trouble.length,
+      rssGrowthMb: Math.round(rssGrowthMb),
+      generatorEldP99Ms: Math.round(Math.max(0, ...genP99)),
+      generatorEldMaxMs: Math.round(Math.max(0, ...genMax)),
+      ...(reconnectMs !== undefined ? { reconnectMs } : {}),
+      // Counted where the relay sends calls to Slack, in the runaway's DM, from when traffic started to the end.
+      ...(plan.runaway ? { runawayAcceptedPerMin: Math.round(runawayForwarded / minutesRun) } : {}),
+    };
+    const checks: Check[] = (Object.keys(value) as LimitName[]).map((name) => ({
+      name,
+      value: value[name]!,
+      limit: LIMITS[name],
+      pass: value[name]! <= LIMITS[name],
+      ...(plan.exempt[name] ? { exempt: plan.exempt[name] } : {}),
+    }));
+    const generatorChecks: LimitName[] = ["generatorEldP99Ms", "generatorEldMaxMs"];
+    const invalid = checks.find((c) => generatorChecks.includes(c.name) && !c.pass);
+    const failed = checks.filter((c) => !c.pass && !c.exempt && !generatorChecks.includes(c.name));
+    const verdict: Verdict = invalid ? "INVALID" : failed.length ? "FAIL" : "PASS";
+    // A control is right only when it fails for the reason it was built to.
+    const ok = plan.expectFailOn ? verdict === "FAIL" && failed.some((c) => plan.expectFailOn!.includes(c.name)) : verdict === "PASS";
+    const edits = finals.reduce((s, m) => ({ saved: s.saved + m.edits.saved, delayed: s.delayed + m.edits.delayed }), { saved: 0, delayed: 0 });
+    const kind = (t: Tracked) => (t.channel.startsWith("D") ? "dm" : t.thread === t.ts ? "channel" : "thread");
+    const facts = {
+      requests: all.length,
+      requestsExcusedOwnerAway: all.length - counted.length,
+      lostTokens: lost
+        .slice(0, 20)
+        .map((t) => `${t.token} ${kind(t)} (${!t.workerAt ? "never reached the worker" : !t.deliveredAt ? "never reached the agent" : "no reply"})`),
+      tokensSeenAgain: ledger.seenAgain,
+      answeredUnderLaterMessage: ledger.underLater,
+      /** Requests answered twice or in the wrong place, with every answer post. */
+      badReplies: counted
+        .filter((t) => t.replies > 1 || t.misplaced > 0)
+        .slice(0, 10)
+        .map((t) => ({ token: t.token, where: kind(t), channel: t.channel, thread: t.thread, injected: t.injectedAt, posts: t.posts })),
+      followedTurns: counted.filter((t) => t.followed).length,
+      pickupOverheadMs: spread(pickups),
+      agentStartMs: spread(counted.filter((t) => t.deliveredAt).map((t) => t.deliveredAt! - t.injectedAt)),
+      replyMs: spread(replies),
+      slowestReplies: counted
+        .filter((t) => t.repliedAt && t.doneAt && !t.followed)
+        .sort((a, b) => b.repliedAt! - b.doneAt! - (a.repliedAt! - a.doneAt!))
+        .slice(0, 5)
+        .map((t) => ({
+          token: t.token,
+          where: kind(t),
+          workerAt: (t.workerAt ?? 0) - t.injectedAt,
+          done: t.doneAt! - t.injectedAt,
+          replied: t.repliedAt! - t.injectedAt,
+        })),
+      relayRssMb: { start: Math.round((metrics[0]?.rss ?? 0) / 1e6), end: Math.round((metrics.at(-1)?.rss ?? 0) / 1e6) },
+      relayDbMb: Math.round((metrics.at(-1)?.dbBytes ?? 0) / 1e5) / 10,
+      relayProcesses: finals.length,
+      statusEdits: edits,
+      slackCallsPerMinute: Object.fromEntries(Object.entries(slackCounts.calls).map(([m, n]) => [m, Math.round((n / minutesRun) * 10) / 10])),
+      slackPeakPerMinute: Object.fromEntries(
+        Object.entries(slackCounts.peakPerMinute).map(([m, n]) => [m, `${n}${slack.limitFor(m) ? ` of ${slack.limitFor(m)}` : ""}`]),
+      ),
+      slack429ByMethod: slackCounts.limited,
+      slack429PostsByChannel: slackCounts.limitedPostsByChannel,
+      slackPausedOnPurpose: slackCounts.paused,
+      files: { uploads: slackCounts.uploads, downloads: slackCounts.downloads },
+      /** Slack calls the workers asked the relay for, by method; the fake's count minus these is roughly the relay's own. */
+      workerCalls,
+      /** Calls the runaway tried (refused ones included), next to the ones the relay forwarded. */
+      ...(plan.runaway ? { runawayAttempts: runawayCalls, runawayForwarded } : {}),
+      liftedMethods: argv.lift || "none",
+      postBurst: Number(argv["post-burst"]),
+      relayRateLimitLines: finals.reduce((s, m) => s + m.rateLimitLines, 0),
+      refusedByPerson: Object.fromEntries(finals.flatMap((m) => Object.entries(m.refused))),
+      troubleSamples: trouble.slice(0, 20).map((l) => l.slice(0, 300)),
+      workersConnectedAtEnd: connectedSeries.at(-1)?.n,
+    };
+    const result = { plan, verdict, ok, checks, facts };
+    writeFileSync(path.join(outDir, "result.json"), JSON.stringify(result, null, 2));
+    say(`${verdict}${plan.expectFailOn ? ` (a control: it should FAIL on ${plan.expectFailOn.join(" or ")}; ${ok ? "it did" : "it did NOT"})` : ""}`);
+    for (const c of checks)
+      say(`  ${c.pass ? "ok  " : c.exempt ? "skip" : "FAIL"} ${c.name}: ${c.value} (limit ${c.limit})${c.exempt && !c.pass ? ` — ${c.exempt}` : ""}`);
+    return result;
+  } finally {
+    // Whatever happened, nothing from this scenario keeps running into the next one.
+    await teardown();
   }
-  const counted = all.filter((t) => !t.ownerAway);
-  const lost = counted.filter((t) => !t.deliveredAt || !t.repliedAt);
-  const pickups = counted.filter((t) => t.pickupOverhead !== undefined && !t.ownerAwayAtPickup).map((t) => t.pickupOverhead!);
-  // Reply latency is the relay's and worker's posting time: turns another message queued behind are left out (counted in facts).
-  const replies = counted.filter((t) => t.repliedAt && t.doneAt && !t.followed && !t.ownerAwayAtReply).map((t) => t.repliedAt! - t.doneAt!);
-  const half = metrics.filter((m) => m.at >= startedAt + (endAt - startedAt) / 2 && m.pid === child!.proc.pid);
-  const rssGrowthMb = half.length > 1 ? (half.at(-1)!.rss - Math.min(...half.map((m) => m.rss))) / 1e6 : 0;
-  // A restarted relay's first 30 s are start-up; every other window counts.
-  const eldWindows = metrics.filter((m) => m.pid === firstPid || m.at > restartedAt + 30_000);
-  const finals = lastPerProcess(metrics);
-  const refusedNormal = finals.flatMap((m) => Object.entries(m.refused)).reduce((s, [o, n]) => s + (o === runawayId ? 0 : n), 0);
-  // While the relay restarts, workers' calls fail with relay_disconnected and are tried again: expected then, nowhere else.
-  const trouble = [...troubleIn(logFile, [runawayId]), ...workerTrouble.filter((l) => !(plan.restartAt !== undefined && /relay_disconnected/.test(l)))];
-  const limited = Object.values(slackCounts.limited).reduce((s, n) => s + n, 0);
-  const minutesRun = (Date.now() - startedAt) / 60_000;
-  const value: Partial<Record<LimitName, number>> = {
-    lost: lost.length,
-    duplicateReplies: counted.filter((t) => t.replies > 1).length,
-    misplacedReplies: counted.filter((t) => t.misplaced > 0).length,
-    eldP99Ms: Math.max(0, ...eldWindows.map((m) => m.eld.p99)),
-    eldMaxMs: Math.max(0, ...eldWindows.map((m) => m.eld.max)),
-    pickupOverheadP95Ms: pct(pickups, 95),
-    replyP95Ms: pct(replies, 95),
-    adminP95Ms: pct(adminMs, 95),
-    readyP95Ms: pct(readyMs, 95),
-    slack429: limited,
-    budgetRefusals: refusedNormal,
-    troubleLines: trouble.length,
-    rssGrowthMb: Math.round(rssGrowthMb),
-    generatorEldP99Ms: Math.round(Math.max(0, ...genP99)),
-    ...(reconnectMs !== undefined ? { reconnectMs } : {}),
-    ...(plan.runaway ? { runawayAcceptedPerMin: Math.round((runawayCalls - finals.reduce((s, m) => s + (m.refused[runawayId] ?? 0), 0)) / minutesRun) } : {}),
-  };
-  const checks: Check[] = (Object.keys(value) as LimitName[]).map((name) => ({
-    name,
-    value: value[name]!,
-    limit: LIMITS[name],
-    pass: value[name]! <= LIMITS[name],
-    ...(plan.exempt[name] ? { exempt: plan.exempt[name] } : {}),
-  }));
-  const invalid = checks.find((c) => c.name === "generatorEldP99Ms" && !c.pass);
-  const failed = checks.filter((c) => !c.pass && !c.exempt && c.name !== "generatorEldP99Ms");
-  const verdict: Verdict = invalid ? "INVALID" : failed.length ? "FAIL" : "PASS";
-  // A control is right only when it fails for the reason it was built to.
-  const ok = plan.expectFailOn ? verdict === "FAIL" && failed.some((c) => plan.expectFailOn!.includes(c.name)) : verdict === "PASS";
-  const edits = finals.reduce((s, m) => ({ saved: s.saved + m.edits.saved, delayed: s.delayed + m.edits.delayed }), { saved: 0, delayed: 0 });
-  const kind = (t: Tracked) => (t.channel.startsWith("D") ? "dm" : t.thread === t.ts ? "channel" : "thread");
-  const facts = {
-    requests: all.length,
-    requestsExcusedOwnerAway: all.length - counted.length,
-    lostTokens: lost
-      .slice(0, 20)
-      .map((t) => `${t.token} ${kind(t)} (${!t.workerAt ? "never reached the worker" : !t.deliveredAt ? "never reached the agent" : "no reply"})`),
-    tokensSeenAgain: ledger.seenAgain,
-    answeredUnderLaterMessage: ledger.underLater,
-    /** Requests answered twice or in the wrong place, with every answer post. */
-    badReplies: counted
-      .filter((t) => t.replies > 1 || t.misplaced > 0)
-      .slice(0, 10)
-      .map((t) => ({ token: t.token, where: kind(t), channel: t.channel, thread: t.thread, injected: t.injectedAt, posts: t.posts })),
-    followedTurns: counted.filter((t) => t.followed).length,
-    pickupOverheadMs: spread(pickups),
-    agentStartMs: spread(counted.filter((t) => t.deliveredAt).map((t) => t.deliveredAt! - t.injectedAt)),
-    replyMs: spread(replies),
-    slowestReplies: counted
-      .filter((t) => t.repliedAt && t.doneAt && !t.followed)
-      .sort((a, b) => b.repliedAt! - b.doneAt! - (a.repliedAt! - a.doneAt!))
-      .slice(0, 5)
-      .map((t) => ({
-        token: t.token,
-        where: kind(t),
-        workerAt: (t.workerAt ?? 0) - t.injectedAt,
-        done: t.doneAt! - t.injectedAt,
-        replied: t.repliedAt! - t.injectedAt,
-      })),
-    relayRssMb: { start: Math.round((metrics[0]?.rss ?? 0) / 1e6), end: Math.round((metrics.at(-1)?.rss ?? 0) / 1e6) },
-    relayDbMb: Math.round((metrics.at(-1)?.dbBytes ?? 0) / 1e5) / 10,
-    relayProcesses: finals.length,
-    statusEdits: edits,
-    slackCallsPerMinute: Object.fromEntries(Object.entries(slackCounts.calls).map(([m, n]) => [m, Math.round((n / minutesRun) * 10) / 10])),
-    slackPeakPerMinute: Object.fromEntries(
-      Object.entries(slackCounts.peakPerMinute).map(([m, n]) => [m, `${n}${slack.limitFor(m) ? ` of ${slack.limitFor(m)}` : ""}`]),
-    ),
-    slack429ByMethod: slackCounts.limited,
-    slack429PostsByChannel: slackCounts.limitedPostsByChannel,
-    slackPausedOnPurpose: slackCounts.paused,
-    files: { uploads: slackCounts.uploads, downloads: slackCounts.downloads },
-    /** Slack calls the workers asked the relay for, by method; the fake's count minus these is roughly the relay's own. */
-    workerCalls,
-    liftedMethods: argv.lift || "none",
-    postBurst: Number(argv["post-burst"]),
-    relayRateLimitLines: finals.reduce((s, m) => s + m.rateLimitLines, 0),
-    refusedByPerson: Object.fromEntries(finals.flatMap((m) => Object.entries(m.refused))),
-    troubleSamples: trouble.slice(0, 20).map((l) => l.slice(0, 300)),
-    workersConnectedAtEnd: connectedSeries.at(-1)?.n,
-  };
-  const result = { plan, verdict, ok, checks, facts };
-  writeFileSync(path.join(outDir, "result.json"), JSON.stringify(result, null, 2));
-  rmSync(dir, { recursive: true, force: true });
-  say(`${verdict}${plan.expectFailOn ? ` (a control: it should FAIL on ${plan.expectFailOn.join(" or ")}; ${ok ? "it did" : "it did NOT"})` : ""}`);
-  for (const c of checks)
-    say(`  ${c.pass ? "ok  " : c.exempt ? "skip" : "FAIL"} ${c.name}: ${c.value} (limit ${c.limit})${c.exempt && !c.pass ? ` — ${c.exempt}` : ""}`);
-  return result;
 }
 
 // ---- Main ---------------------------------------------------------------------------------------------

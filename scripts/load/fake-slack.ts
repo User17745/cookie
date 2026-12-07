@@ -109,7 +109,11 @@ export class FakeSlack {
       // Slack's file host: a shared file's bytes (the relay fetches these with the bot token).
       if (req.method === "GET" && req.url?.startsWith("/files-pri/")) return void this.#serveFile(req.url.split("/")[2] ?? "", res);
       // An upload's bytes (files.uploadV2 sends them to an upload URL, then completes the upload).
-      if (req.method === "POST" && req.url === "/upload") return void this.#receiveUpload(req, res);
+      // A transfer cut off half way fails only that transfer (no answer if the connection is gone).
+      if (req.method === "POST" && req.url === "/upload")
+        return void this.#receiveUpload(req, res).catch(() => {
+          if (!res.headersSent && !res.destroyed) res.writeHead(400).end();
+        });
       this.#handle(req)
         .then(({ status, body, retryAfter }) => {
           res.writeHead(status, { "content-type": "application/json", ...(retryAfter ? { "retry-after": String(retryAfter) } : {}) });
@@ -247,9 +251,9 @@ export class FakeSlack {
         return { ok: true, ts, channel: args.channel };
       }
       case "conversations.replies":
-        return this.#page(this.#thread(String(args.ts)), args);
+        return this.#page(this.#thread(String(args.channel), String(args.ts)), args);
       case "conversations.history":
-        return this.#page(this.#thread(`history-${args.channel}`).slice(0, 50), args);
+        return this.#page(this.#history(String(args.channel), args, now), args);
       case "files.info": {
         const f = this.#files.get(String(args.file));
         if (!f) return { ok: false, error: "file_not_found" };
@@ -274,23 +278,57 @@ export class FakeSlack {
     }
   }
 
-  /** A long thread under `parent`, made up once: six people taking turns, a few lines each. */
-  #thread(parent: string): FakeMessage[] {
-    let t = this.#threads.get(parent);
+  /** Who talks in a conversation: in a DM its owner and the bot; in a channel, six of its members. */
+  #talkers(channel: string, seed: string): Array<{ user: string; bot?: boolean }> {
+    const owner = Object.entries(this.#o.dmOf).find(([, dm]) => dm === channel)?.[0];
+    if (owner) return [{ user: owner }, { user: this.#o.botUserId, bot: true }];
+    const members = (this.#o.members[channel] ?? []).filter((m) => m !== this.#o.botUserId);
+    const first = [...seed].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % Math.max(1, members.length);
+    return Array.from({ length: Math.min(6, members.length) }, (_, i) => ({ user: members[(first + i) % members.length]! }));
+  }
+
+  /** A long thread under `parent` in `channel`, made up once: its talkers taking turns, a few lines each. */
+  #thread(channel: string, parent: string): FakeMessage[] {
+    const key = `${channel}:${parent}`;
+    let t = this.#threads.get(key);
     if (!t) {
-      // A handful of people talk in any one thread (six here), not the whole team.
-      const everyone = Object.keys(this.#o.names);
-      const first = [...parent].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % everyone.length;
-      const people = Array.from({ length: Math.min(6, everyone.length) }, (_, i) => everyone[(first + i) % everyone.length]!);
-      t = Array.from({ length: this.#o.threadLength }, (_, i) => ({
-        ts: `${1_700_000_000 + i}.000100`,
-        user: people[i % people.length],
-        text: `earlier message ${i} in this thread: some context someone typed, a link or two, and a question about the release`,
-        thread_ts: parent.startsWith("history-") ? undefined : parent,
-      }));
-      this.#threads.set(parent, t);
+      const people = this.#talkers(channel, parent);
+      t = Array.from({ length: this.#o.threadLength }, (_, i) => {
+        const who = people[i % people.length]!;
+        return {
+          ts: `${Number(parent.split(".")[0]) + i}.000100`,
+          ...(who.bot ? { bot_id: this.#o.botId } : { user: who.user }),
+          text: `earlier message ${i} in this thread: some context someone typed, a link or two, and a question about the release`,
+          thread_ts: parent,
+        };
+      });
+      this.#threads.set(key, t);
     }
     return t;
+  }
+
+  /**
+   * A conversation's recent top-level messages, as conversations.history returns them: one every
+   * 10 minutes going back a day before now, newest first, inside `oldest`/`latest` as Slack applies them.
+   */
+  #history(channel: string, args: Record<string, any>, now: number): FakeMessage[] {
+    const people = this.#talkers(channel, channel);
+    const newest = Math.floor(now / 1000);
+    const all: FakeMessage[] = Array.from({ length: 144 }, (_, i) => {
+      const who = people[i % people.length]!;
+      return {
+        ts: `${newest - 60 - i * 600}.000100`,
+        ...(who.bot ? { bot_id: this.#o.botId } : { user: who.user }),
+        text: `an earlier message from today (${i}): a question, an answer, a link`,
+      };
+    });
+    const oldest = args.oldest !== undefined ? Number(args.oldest) : -Infinity;
+    const latest = args.latest !== undefined ? Number(args.latest) : Infinity;
+    const inclusive = args.inclusive === true || args.inclusive === "true" || args.inclusive === "1";
+    return all.filter((m) => {
+      const ts = Number(m.ts);
+      return inclusive ? ts >= oldest && ts <= latest : ts > oldest && ts < latest;
+    });
   }
 
   /** One page of messages, as Slack pages them: `limit` at a time, with a cursor while there are more. */

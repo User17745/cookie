@@ -26,7 +26,8 @@ loop and marks the run INVALID if the generator, rather than the relay, was the 
 - **The relay** (`relay.ts`), in its own process, so the event-loop delay measured is the relay's
   alone. It's wired like `src/relay/main.ts`: two Slack clients, the rate-limit hooks, production
   settings (15 s quiet window, default budgets), and a file-backed `relay.db` pre-filled to where a
-  busy relay sits (50,000 events, 30 runs a person). Only Socket Mode is replaced: Slack events
+  busy relay sits (50,000 events). Runs aren't seeded: each worker replaces its owner's runs with its
+  own report when it connects, as in production. Only Socket Mode is replaced: Slack events
   arrive over IPC.
 - **N workers** (`run.ts`), each a real `RelayClient` + `Worker` + `Supervisor` + `SlackAdapter` with
   the features the relay's hello turns on (buttons, the private form). Their agent is a stub that
@@ -57,7 +58,7 @@ prompt and the answer posted back.
 | `runaway` | One extra worker posts, edits and reacts in a tight loop. |
 | `reads-paused` | Slack refuses `conversations.history`/`replies` for 60 s. |
 | `ramp` | `steady` at 50, 100 and 200 workers. |
-| `control-stall`, `control-nobudget` | Negative controls. They must FAIL, or the checks prove nothing. See below. |
+| `control-stall`, `control-nobudget` | Negative controls. They must FAIL, or the checks prove nothing. See below. `--scenario control` runs `control-stall`; `--scenario runaway` runs the budgeted runaway and then `control-nobudget`. |
 
 The negative controls:
 - **`control-stall`** stalls the relay's event loop 300 ms every 2 s.
