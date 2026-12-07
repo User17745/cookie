@@ -1985,9 +1985,14 @@ details.fold[open] > summary {
   bottom: 14%;
   right: clamp(var(--sp-5), 8vw, 160px);
   width: min(400px, calc(100% - 2 * var(--sp-5)));
+  /* Tall, but not a big empty box on a tall screen: centred between top and bottom when capped. */
+  max-height: 720px;
+  margin-block: auto;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  /* "safe": when the contents are taller than the card (a short window), they start at the top
+     and scroll, rather than overflowing past the top where they can't be reached. */
+  justify-content: safe center;
   gap: var(--sp-2);
   padding: var(--sp-5);
   overflow-y: auto;
@@ -1995,6 +2000,13 @@ details.fold[open] > summary {
   border: 1px solid var(--line);
   border-radius: 14px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
+}
+/* A short window that's still wide (a phone held sideways): the card takes the full height. */
+@media (min-width: 641px) and (max-height: 560px) {
+  .login-card {
+    top: var(--sp-3);
+    bottom: var(--sp-3);
+  }
 }
 /* A phone: the card along the bottom edge, the avatar over its top: about 60% shows, eyes whole
    (the card covers the rest).

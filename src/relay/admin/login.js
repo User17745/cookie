@@ -159,7 +159,7 @@ function fitToVisibleArea() {
   fitPage();
 }
 
-/** How far a pupil's middle may be from its eye's, in the picture's units (the eye's white is r 24, the pupil r 17.9). */
+/** How far a pupil's middle may be from its eye's, in the picture's units (the eye's white is drawn at r 23.4, the pupil r 17.9: 5.5 apart). */
 const PUPIL_REACH = 5;
 
 /**
