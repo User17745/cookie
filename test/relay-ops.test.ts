@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { REFRESH_GRACE_MS, SlackConnections } from "../src/relay/connections.ts";
+import { DEAD_SOCKET_GRACE_MS, REFRESH_GRACE_MS, SlackConnections } from "../src/relay/connections.ts";
 import { DatabaseSync } from "node:sqlite";
 import { RelayDb } from "../src/relay/db.ts";
 import { relayLines } from "../src/copy/lines.ts";
@@ -73,6 +73,40 @@ describe("a second relay on the same Slack app", () => {
     other.c.onFrame(disconnect("link_disabled"));
     other.c.onFrame(hello(2));
     expect(other.c.status().warning).toBeDefined();
+  });
+
+  it("after a network drop, expects Slack to count each socket closed in the last minute", () => {
+    const { c, dms, tick } = watcher();
+    c.onFrame(hello(1));
+    // No pong for 5 s: the client closes its socket and reconnects; Slack still counts the dead one.
+    c.onSocketClosed();
+    tick(6_000);
+    c.onFrame(hello(2));
+    expect(c.status()).toEqual({ count: 2 });
+    // Two drops close together: both dead sockets may still be counted.
+    c.onSocketClosed();
+    tick(6_000);
+    c.onFrame(hello(3));
+    expect(c.status()).toEqual({ count: 3 });
+    // One more than that is a second relay.
+    c.onFrame(hello(4));
+    expect(c.status().warning).toBeDefined();
+    expect(dms).toEqual([4]);
+  });
+
+  it("stops expecting a dropped socket once Slack would have let it go", () => {
+    const { c, tick } = watcher();
+    c.onSocketClosed();
+    tick(DEAD_SOCKET_GRACE_MS + 1);
+    c.onFrame(hello(2));
+    expect(c.status().warning).toBeDefined();
+  });
+
+  it("a second relay found at start-up still warns: a clean start has no dropped socket", () => {
+    const { c, dms } = watcher();
+    c.onFrame(hello(2));
+    expect(c.status().warning).toBeDefined();
+    expect(dms).toEqual([2]);
   });
 
   it("ignores events, junk and a hello with no usable count, and never logs a frame", () => {

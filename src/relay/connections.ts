@@ -5,14 +5,21 @@
 // Slack's `hello` frame, sent when a connection opens, is expected to say how many connections the
 // app has, as in Slack's Socket Mode docs:
 //   {"type":"hello","num_connections":2,"debug_info":{…},"connection_info":{"app_id":"A…"}}
-// Not confirmed against a live connection: @slack/socket-mode (3.2) never reads that field. It
-// reads `hello` and drops the rest, so the relay reads the raw frame (main.ts passes each one in
-// through the client's `ws_message` event). A hello with no usable count is logged once, so a
+// Checked against the live app on 2026-12-07: the count includes the socket that's opening.
+// @slack/socket-mode (3.2) never reads that field. It reads `hello` and drops the rest, so the
+// relay reads the raw frame (main.ts passes each one in through the client's `ws_message` event). A hello with no usable count is logged once, so a
 // change on Slack's side shows up as "unknown" rather than as one connection.
 //
 // While Slack refreshes a connection (a `disconnect` frame with reason `warning` or
 // `refresh_requested`), the client opens the new one before the old one closes, so a count of 2
 // is expected for a moment then. Only a count above what's expected raises the warning.
+//
+// The same goes after a socket of this relay's own closes (the client gave up on it: no pong for 5 s,
+// or a socket error). When the network drops, nothing reaches Slack to say so, and Slack keeps
+// counting the dead socket until its own pings go unanswered: about 40-45 s, measured on 2026-12-07.
+// The client reconnects well inside that, so the new socket's hello counts the dead one too. Each
+// socket closed in the last DEAD_SOCKET_GRACE_MS is expected to still be counted. A clean start has
+// none, so a second relay found at start-up still warns.
 //
 // Every raw frame passes through here, message text included. Only `type`, `num_connections` and
 // a disconnect's `reason` are read; nothing else is kept or logged.
@@ -20,6 +27,8 @@ import { securityLine } from "./db.ts";
 
 /** How long after a refresh notice a second connection is expected (the old one closing). */
 export const REFRESH_GRACE_MS = 60_000;
+/** How long Slack may keep counting one of this relay's sockets after it closed (measured at about 45 s). */
+export const DEAD_SOCKET_GRACE_MS = 60_000;
 
 export interface ConnectionsStatus {
   /** Connections Slack reported in its latest hello, when it said. */
@@ -32,6 +41,8 @@ export class SlackConnections {
   #count: number | undefined;
   #warning: string | undefined;
   #refreshUntil = 0;
+  /** When each of this relay's own sockets closed, within the last DEAD_SOCKET_GRACE_MS. */
+  #closedAt: number[] = [];
   #told = false;
   #noCountLogged = false;
   readonly #o: {
@@ -60,6 +71,11 @@ export class SlackConnections {
     };
   }
 
+  /** One of this relay's own sockets closed: Slack may count it for a while yet (see the top). */
+  onSocketClosed(): void {
+    this.#closedAt.push(this.#o.now());
+  }
+
   /** Reads one raw Socket Mode frame. Never throws: it runs inside the Slack client's own event. */
   onFrame(data: unknown): void {
     try {
@@ -79,7 +95,9 @@ export class SlackConnections {
         return;
       }
       this.#count = n;
-      const expected = this.#o.now() < this.#refreshUntil ? 2 : 1;
+      const now = this.#o.now();
+      this.#closedAt = this.#closedAt.filter((t) => now - t < DEAD_SOCKET_GRACE_MS);
+      const expected = 1 + (now < this.#refreshUntil ? 1 : 0) + this.#closedAt.length;
       if (n <= expected) {
         if (this.#warning) this.#o.log(`Slack reports ${n} connection${n === 1 ? "" : "s"} for this app again`);
         this.#warning = undefined;
