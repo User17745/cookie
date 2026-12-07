@@ -185,6 +185,13 @@ describe("admin server", () => {
       expect(r.text.length).toBeGreaterThan(1000);
     });
 
+    it("serves the sign-in page's big avatar to anyone", async () => {
+      const r = await send("GET", "/avatar.png");
+      expect(r.status).toBe(200);
+      expect(r.headers["content-type"]).toBe("image/png");
+      expect(r.text.length).toBeGreaterThan(10_000);
+    });
+
     it("serves the theme script to anyone, as the sign-in page applies the theme too", async () => {
       const r = await send("GET", "/theme.js");
       expect(r.status).toBe(200);

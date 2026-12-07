@@ -1727,7 +1727,7 @@ details.fold[open] > summary {
   color: inherit;
 }
 .login .credit {
-  margin-top: var(--sp-4);
+  margin: var(--sp-2) 0 0;
   text-align: center;
 }
 
@@ -1937,56 +1937,98 @@ details.fold[open] > summary {
   }
 }
 
-/* Sign-in page */
+/* Sign-in page. Nothing scrolls: the page is the visible area (--vvh and --vvt, set by login.js
+   from the visual viewport, so it shrinks with a phone's keyboard; 100dvh until then). On a wide
+   screen the avatar peeks in from the bottom-left corner and the card stands on the right; on a
+   phone the card rises from the bottom edge with the avatar peeking over its top. */
 .login-page {
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: var(--sp-4);
+  position: fixed;
+  top: var(--vvt, 0);
+  right: 0;
+  left: 0;
+  height: var(--vvh, 100vh);
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
 }
-/* On a phone the card starts near the top, so the on-screen keyboard (which takes the bottom half)
-   leaves the password and Sign in in view; the page shrinks with the keyboard (login.html's
-   viewport: interactive-widget=resizes-content). */
-/* The visible height, which shrinks as a phone's toolbars and keyboard come and go. */
-@supports (min-height: 100dvh) {
+@supports (height: 100dvh) {
   .login-page {
-    min-height: 100dvh;
+    height: var(--vvh, 100dvh);
   }
 }
-@media (max-width: 640px) {
-  .login-page {
-    place-items: start center;
-    padding-top: var(--sp-5);
-  }
-  .avatar {
-    width: 72px;
-    height: 72px;
-  }
+/* Not the admin page's <main>: no width cap or padding. --peek is the avatar's size, which the
+   phone's card also reads (to cover the avatar's lower part). */
+.login-page main.login {
+  --peek: min(56vh, 46vw, 640px);
+  position: relative;
+  max-width: none;
+  height: 100%;
+  margin: 0;
+  padding: 0;
 }
-.login {
-  width: 100%;
-  max-width: 380px;
+/* The avatar: the picture, with eyes drawn over it that login.js moves. About 70% of it shows: the
+   rest is past the window's bottom edge (and a sliver past the left). */
+.avatar {
+  position: absolute;
+  z-index: 0;
+  left: calc(var(--peek) * -0.04);
+  bottom: calc(var(--peek) * -0.3);
+  display: block;
+  width: var(--peek);
+  height: var(--peek);
+  filter: drop-shadow(0 12px 28px rgba(0, 0, 0, 0.12));
 }
 .login-card {
+  position: absolute;
+  z-index: 1;
+  top: 10%;
+  bottom: 14%;
+  right: clamp(var(--sp-5), 8vw, 160px);
+  width: min(400px, calc(100% - 2 * var(--sp-5)));
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: var(--sp-2);
-  padding: var(--sp-5) var(--sp-5) var(--sp-5);
+  padding: var(--sp-5);
+  overflow-y: auto;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 14px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
 }
-.login-head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  margin-bottom: var(--sp-1);
-}
-/* The avatar on the sign-in page: the picture, with eyes drawn over it that login.js moves. */
-.avatar {
-  display: block;
-  margin: 0 auto var(--sp-2);
+/* A phone: the card along the bottom edge, the avatar over its top: about 60% shows, eyes whole
+   (the card covers the rest).
+   When the keyboard takes room, the avatar shrinks first; if there's still too little, its top is
+   cut, never the card. */
+@media (max-width: 640px) {
+  .login-page main.login {
+    --peek: min(84vw, 380px, calc(var(--vvh, 100dvh) * 0.38));
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+  .avatar {
+    position: relative;
+    left: auto;
+    bottom: auto;
+    flex: none;
+    align-self: center;
+  }
+  .login-card {
+    position: relative;
+    top: auto;
+    bottom: auto;
+    right: auto;
+    width: 100%;
+    flex: none;
+    max-height: 100%;
+    justify-content: flex-start;
+    margin-top: calc(var(--peek) * -0.38);
+    padding-bottom: calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
+    border-width: 1px 0 0;
+    border-radius: 22px 22px 0 0;
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.1);
+  }
 }
 .avatar-white,
 .avatar-shine {

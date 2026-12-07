@@ -117,11 +117,13 @@ const ASSETS: Record<string, Asset> = {
   "/theme.js": { file: "theme.js", type: "text/javascript; charset=utf-8" },
   // The tab's icon: the avatar (site/favicon.png), credited at the foot of both pages.
   "/favicon.png": { file: "favicon.png", type: "image/png" },
+  // The same avatar at 512 px (Flaticon's own size), for the sign-in page's big, watching one.
+  "/avatar.png": { file: "avatar.png", type: "image/png" },
 };
 /** The sign-in page, served for any page path while signed out. */
 const LOGIN_PAGE: Asset = { file: "login.html", type: "text/html; charset=utf-8" };
 /** What a visitor without a session may load: the sign-in page and what it needs. */
-const PUBLIC = new Set(["/admin.css", "/login.js", "/theme.js", "/favicon.png"]);
+const PUBLIC = new Set(["/admin.css", "/login.js", "/theme.js", "/favicon.png", "/avatar.png"]);
 
 export interface AdminOptions {
   relay: Relay;
