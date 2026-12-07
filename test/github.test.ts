@@ -122,21 +122,32 @@ describe("snapshot helpers", () => {
 });
 
 describe("the /cook trigger", () => {
-  it("matches /cook or /cookie at the start of a line", () => {
+  it("matches /cook or /cookie anywhere, keeping the rest of the comment", () => {
     expect(parseTrigger("/cook fix the flaky test")).toBe("fix the flaky test");
     expect(parseTrigger("/cookie: why does this fail?")).toBe("why does this fail?");
     expect(parseTrigger("Context first.\n\n/cook take this one")).toBe("Context first.\n\ntake this one");
     expect(parseTrigger("  /COOK please")).toBe("please");
     expect(parseTrigger("/cook")).toBe("");
+    expect(parseTrigger("you could ask /cook for this")).toBe("you could ask for this");
+    expect(parseTrigger("Priya, can you check? /cook you too.")).toBe("Priya, can you check? you too.");
+    expect(parseTrigger("Looks off to me (/cook, please check)")).toBe("Looks off to me (please check)");
+    expect(parseTrigger("can you check this /cook")).toBe("can you check this");
   });
 
-  it("ignores it mid-line, in quotes, in code, and in Cookie's own comments", () => {
-    expect(parseTrigger("you could ask /cook for this")).toBeNull();
+  it("ignores it inside words, links and paths, in quotes, in code, and in Cookie's own comments", () => {
     expect(parseTrigger("> /cook do the thing")).toBeNull();
     expect(parseTrigger("```\n/cook do the thing\n```")).toBeNull();
+    expect(parseTrigger("reply with `/cook` to start one")).toBeNull();
     expect(parseTrigger(`/cook do it\n${MARKER}`)).toBeNull();
     expect(parseTrigger("/cooking tips")).toBeNull();
     expect(parseTrigger("/cookies")).toBeNull();
+    expect(parseTrigger("see https://example.com/cook for it")).toBeNull();
+    expect(parseTrigger("the /cook/recipes folder")).toBeNull();
+    expect(parseTrigger("ask @cook about it")).toBeNull();
+  });
+
+  it("takes the first /cook outside code when a quote or code mentions one too", () => {
+    expect(parseTrigger("> /cook old ask\n\n`/cook` again: /cook new ask")).toBe("> /cook old ask\n\n`/cook` again: new ask");
   });
 });
 

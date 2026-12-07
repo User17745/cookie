@@ -86,7 +86,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      while GitHub's review decision still says changes are requested, and comes once that's settled.
      Other comments from people only show as a count on the card.
    - **Merged / closed**, as before.
-5. **`/cook` or `/cookie` on GitHub.** Write it at the start of a line in your own comment, on an issue
+5. **`/cook` or `/cookie` on GitHub.** Write it anywhere in your own comment, on an issue
    or PR in any repo your `gh` login can see. There's no list of repos: the worker reads your own
    GitHub activity. Within a minute your worker puts 👀 on your comment, even if the agent is busy.
    - **Your own PR that Cookie didn't open:** a `/cook` on it also turns on everything above for that
@@ -249,8 +249,9 @@ Everything else is ignored, trigger or not. Also:
   `/cook`. They start only when a person asked you by name, for a PR by an owner, member or
   collaborator, in a repo that isn't public (or is in `GITHUB_AUTO_REVIEW_PUBLIC`). An outsider
   who opens a PR in a repo whose CODEOWNERS or team requests you can't start your agent.
-- **Where the trigger counts.** `/cook` only counts at the start of a line, outside quotes (`>`) and
-  code blocks.
+- **Where the trigger counts.** `/cook` counts anywhere in the comment, as a word of its own (not
+  `/cooking`, a link like `…/cook` or a path like `/cook/x`), outside quotes (`>`), code blocks and
+  `inline code`. Only `/`: `@cook` would notify whoever owns that GitHub login.
 - **Edited comments.** A comment someone else edited isn't a trigger. GitHub says who last edited
   a comment (GraphQL `lastEditedAt` and `editor`), and that's what is checked. Your own edits are
   fine. A comment in a review you submitted counts too: REST shows it as "updated" at submit time,

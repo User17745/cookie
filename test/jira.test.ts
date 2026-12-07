@@ -74,15 +74,28 @@ describe("events", () => {
   const opts = { ownerId: OWNER.accountId, trigger: "cookie", sinceMs: T0, seen: () => false };
   const c = (id: string, by: JiraUser, text: string, at = T0 + 1000): JiraComment => ({ id, author: by, created: iso(at), body: toAdf(text) });
 
-  it("only counts @cookie, /cookie and cookie: at the start", () => {
+  it("counts @cookie and /cookie anywhere, and cookie: at the start", () => {
     expect(afterTrigger("@cookie fix it", "cookie")).toBe("fix it");
     expect(afterTrigger("/Cookie", "cookie")).toBe("");
     expect(afterTrigger("cookie: please test", "cookie")).toBe("please test");
-    expect(afterTrigger("Cookie banner is broken", "cookie")).toBeNull();
-    expect(afterTrigger("the @cookie thing", "cookie")).toBeNull();
-    expect(afterTrigger("@cookies", "cookie")).toBeNull();
     expect(afterTrigger("/cook fix it", ["cookie", "cook"])).toBe("fix it");
     expect(afterTrigger("cook: dinner plans", ["cookie", "cook"])).toBe("dinner plans");
+    expect(afterTrigger("the @cookie thing", "cookie")).toBe("the thing");
+    // RD-590: a question for a teammate first, then the bot on a later line.
+    expect(afterTrigger("Srinath P Anupama can we please check?\n\n@cook you please also check.", ["cookie", "cook"])).toBe(
+      "Srinath P Anupama can we please check?\n\nyou please also check.",
+    );
+    expect(afterTrigger("can you look at this @cook", ["cookie", "cook"])).toBe("can you look at this");
+  });
+
+  it("doesn't count the word inside other words, links, email addresses or mid-sentence with a colon", () => {
+    expect(afterTrigger("Cookie banner is broken", "cookie")).toBeNull();
+    expect(afterTrigger("@cookies", "cookie")).toBeNull();
+    expect(afterTrigger("see https://example.com/cookie for it", "cookie")).toBeNull();
+    expect(afterTrigger("write to support@cookie.com", "cookie")).toBeNull();
+    expect(afterTrigger("mail @cookie.com about it", "cookie")).toBeNull();
+    expect(afterTrigger("the cookie: it's broken", "cookie")).toBeNull();
+    expect(afterTrigger("a @cookie-cutter fix", "cookie")).toBeNull();
   });
 
   it("reads exact verdicts; anything else is a note for the agent, mode words included", () => {
@@ -771,8 +784,8 @@ describe("JiraBridge", () => {
     const said = slack.inThread(row.threadTs).join("\n");
     // Still copied to Slack, with why it wasn't sent.
     expect(said).toContain("> @cookie please also handle the signup page");
-    expect(said).toContain("Not sent to the agent: Priya started it with");
-    expect(said).toContain("Not sent to the agent: Ravi started it with");
+    expect(said).toContain("Not sent to the agent: Priya wrote");
+    expect(said).toContain("Not sent to the agent: Ravi wrote");
     expect(said).not.toContain(jiraLines.sentAsAnswer);
     // The reporter's plain answer afterwards still counts.
     now += 60_000;

@@ -62,7 +62,7 @@ agent (Cookie)", so people can tell who asked for them and who's accountable.
 | You do | It does |
 | --- | --- |
 | Add the `cookie` label (Jira) | Starts a job on the ticket |
-| Comment `@cook …`, `/cook …` (as on GitHub) or `cook: …`; `@cookie`, `/cookie` and `cookie:` work too | Starts a job; the rest is your note. On a ticket that already has a job, it's the next message to that job |
+| Comment `@cook …`, `/cook …` (as on GitHub) or `cook: …`; `@cookie`, `/cookie` and `cookie:` work too. `@cook` and `/cook` count anywhere in the comment ("Priya, can you check? @cook you too"), as a word of its own (not in a link or an email address); `cook:` only at the start | Starts a job; the rest of the comment, without the trigger, is your note. On a ticket that already has a job, it's the next message to that job |
 | `@cook take BUG-123 …` / `@cook test BUG-123` (Slack, anywhere) | Starts a job; it's worked on in your DM, and a link is posted where you asked. Only for a key in a watched project, written in capitals; anything else ("test utf-8 handling") is an ordinary request. If the project is on more than one of your sites, it asks you to hand the ticket over on the ticket instead |
 | `test` in a job's thread (Slack) | In a build thread: starts the test job, or has it test again against the current PR. In an idle test thread: tests again |
 | Remove the `cookie` label | Stops every job on the ticket and stops following it. Putting the label back follows it again (no new turn unless you add a note) |
@@ -112,7 +112,7 @@ read, the job starts: the check is a courtesy, not a lock.
 - **The label is shared.** Every teammate uses the same `cookie` label, and only the person whose
   change adds it gets a trigger. Once it's on a ticket, a teammate hands it over with an `@cook`
   comment instead.
-- **An `@cook` comment is never an answer.** A comment that starts with the trigger word, whoever
+- **An `@cook` comment is never an answer.** A comment with the trigger in it, whoever
   wrote it, is a request for its writer's own agent. It's copied to your job's thread, but never sent
   to your agent as the answer to its questions, even from the reporter.
 
@@ -242,8 +242,8 @@ While the agent waits on its questions (the job is `needs_input`):
   Slack is copied: answer on the ticket instead.
 - **An answer on the ticket** is copied to the Slack thread and sent to the agent, but only when it's
   from the **reporter or you** (not the assignee: anyone who can assign can make themselves it). Anyone else's comment is copied to Slack only, with a
-  note that it wasn't passed on; you can pass it on by replying. So is a comment that starts with the
-  trigger word (a teammate's request for their own agent), and one someone else edited.
+  note that it wasn't passed on; you can pass it on by replying. So is a comment with the trigger
+  in it (a teammate's request for their own agent), and one someone else edited.
 - **The reporter's answer is quoted as theirs:** *"Priya wrote on the ticket (their words, for my
   question):"*, then their text with every line quoted (`> `). Your own answer goes as you wrote it,
   without your name.

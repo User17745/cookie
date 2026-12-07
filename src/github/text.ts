@@ -3,7 +3,8 @@
 import { footerLines, requestMarker, type PromptContext } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
 import { looksSecret } from "../shared/secrets.ts";
-import { brand } from "../brand.ts";
+import { brand, DEFAULT_TRIGGER, SHORT_TRIGGER } from "../brand.ts";
+import { findTrigger, withoutTrigger } from "../shared/trigger.ts";
 import type { Finding, PrSnapshot } from "./snapshot.ts";
 import { isFailing, isInfraFailure, parsePrUrl } from "./snapshot.ts";
 
@@ -23,27 +24,28 @@ export const GH_BUTTONS: Record<GhCommand, { label: string; style?: "primary" }>
 /** Hidden in everything the worker posts on GitHub, so its own comments are never read as triggers. */
 export const MARKER = "<!-- cookie -->";
 
-const TRIGGER = /^\s*\/(?:cook|cookie)\b[:,]?[ \t]*(.*)$/i;
-
 /**
- * The request in a comment that calls Cookie: a line starting with /cook or /cookie, outside
- * quotes and code blocks. Returns the comment's text without the trigger word, or null when the
- * comment doesn't call Cookie (or is Cookie's own).
+ * The request in a comment that calls the bot: `/cookie` or `/cook` anywhere in it, as a word of its
+ * own, outside quotes and code (blocks and `inline`). Returns the comment's text without the
+ * trigger, or null when the comment doesn't call the bot (or is the bot's own). Only `/`: on GitHub,
+ * `@cook` would notify whoever owns that login.
  */
 export function parseTrigger(body: string): string | null {
   if (body.includes(MARKER)) return null;
+  const text = body.replace(/\r\n/g, "\n");
+  // The same text with quotes and code blanked out (same length), so a match's place is the same in both.
   let inFence = false;
-  const lines = body.replace(/\r\n/g, "\n").split("\n");
-  for (const [i, line] of lines.entries()) {
-    if (/^\s*(```|~~~)/.test(line)) inFence = !inFence;
-    if (inFence || /^\s*>/.test(line)) continue;
-    const m = TRIGGER.exec(line);
-    if (!m) continue;
-    const rest = [m[1]!, ...lines.slice(i + 1)].join("\n").trim();
-    const before = lines.slice(0, i).join("\n").trim();
-    return [before, rest].filter(Boolean).join("\n\n");
-  }
-  return null;
+  const masked = text
+    .split("\n")
+    .map((line) => {
+      const fence = /^\s*(```|~~~)/.test(line);
+      if (fence) inFence = !inFence;
+      if (fence || inFence || /^\s*>/.test(line)) return " ".repeat(line.length);
+      return line.replace(/`[^`]*`/g, (c) => " ".repeat(c.length));
+    })
+    .join("\n");
+  const span = findTrigger(masked, [DEFAULT_TRIGGER, SHORT_TRIGGER], "/");
+  return span ? withoutTrigger(text, span) : null;
 }
 
 /** Slack mrkdwn → GitHub Markdown, for replies Cookie posts on GitHub. */

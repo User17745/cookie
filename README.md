@@ -112,7 +112,7 @@ and the [architecture walkthrough](https://www.youtube.com/watch?v=x_CUa4vRES0) 
   - The card has buttons that follow its state (Pause, Resume, Rerun failed CI, Mark ready, Retry
     the fix), and so do pings that ask for something. Only you can press them. Replying `pause`,
     `resume`, `rerun` or `ready` in the thread does the same; the card says so.
-  - Write `/cook` or `/cookie` at the start of a line in your own comment on GitHub, in any repo you
+  - Write `/cook` or `/cookie` anywhere in your own comment on GitHub, in any repo you
     can see, to ask your agent there. It answers there and in Slack, and an issue that asks for a change becomes a draft PR.
   - With `GITHUB_AUTO_REVIEW=on`, a teammate's PR where a person asked you by name for a review is
     reviewed on its own (not a team's request, and not on public repos unless you list them), and the
