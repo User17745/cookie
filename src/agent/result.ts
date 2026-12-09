@@ -41,21 +41,54 @@ export interface AgentResult {
   risk?: Risk;
   /** PR reviews: findings to post on the lines they're about, as one comment-only GitHub review. */
   comments?: LineComment[];
+  /** How many line comments the block had over `MAX_LINE_COMMENTS` (not posted, but noted). */
+  commentsOverCap?: number;
+  /** PR reviews: the full SHA of the head commit the agent reviewed, so line comments land on it. */
+  commit?: string;
 }
+
+/** The most line comments one review carries. */
+export const MAX_LINE_COMMENTS = 30;
+/** The longest a line comment's text can be; a longer one is cut, visibly. */
+const MAX_COMMENT_CHARS = 4000;
 
 export type MergeVerdict = "ok" | "fix_first" | "no";
 export type Risk = "low" | "medium" | "high";
 
 /**
  * A reply's folded sections (`<details><summary>Title</summary> … </details>`, which only GitHub
- * folds) as plain sections, for Slack and Jira: the title in bold, then its text.
+ * folds) as plain sections, for Slack and Jira: the title in bold, then its text. Only tags on lines
+ * of their own count, and code blocks are left exactly as they are.
  */
 export function unfold(text: string): string {
-  return text
-    .replace(/^[ \t]*<details>[ \t]*(?:\n[ \t]*)?<summary>(.*?)<\/summary>[ \t]*$/gim, (_, title: string) => `*${title.replace(/<[^>]+>/g, "").trim()}*`)
-    .replace(/^[ \t]*<\/?details>[ \t]*$/gim, "")
-    .replace(/\n{3,}/g, "\n\n")
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of text.split("\n")) {
+    if (/^\s*(```|~~~)/.test(line)) inFence = !inFence;
+    const tag =
+      inFence || /^\s*(```|~~~)/.test(line) ? null : /^\s*(?:<details(?:\s[^>]*)?>)?\s*(?:<summary>(.*?)<\/summary>)?\s*(<\/details>)?\s*$/i.exec(line);
+    if (!tag || !line.trim() || !/<\/?(details|summary)\b/i.test(line)) {
+      // Only one blank line in a row outside code (a dropped tag leaves its blank lines behind).
+      if (!inFence && !line.trim() && !(out.at(-1) ?? "x").trim()) continue;
+      out.push(line);
+      continue;
+    }
+    const title = tag[1]?.replace(/<[^>]+>/g, "").trim();
+    if (!title) continue;
+    // A section title starts its own paragraph.
+    if (out.at(-1)?.trim()) out.push("");
+    out.push(`*${title}*`);
+  }
+  return out
+    .join("\n")
+    .replace(/^\s*\n/, "")
     .trimEnd();
+}
+
+/** The reply with a review's verdict and risk lines on top (none when the result has neither). */
+export function withVerdict(reply: string, result: AgentResult | null): string {
+  const head = result ? verdictLines(result) : "";
+  return head ? `${head}\n\n${reply}`.trim() : reply;
 }
 
 /** One finding on a line of the PR's diff: `line` is in the new version of `path`. */
@@ -134,19 +167,20 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
   }
   if (r.merge === "ok" || r.merge === "fix_first" || r.merge === "no") result.merge = r.merge;
   if (r.risk === "low" || r.risk === "medium" || r.risk === "high") result.risk = r.risk;
+  if (typeof r.commit === "string" && /^[0-9a-f]{40}$/i.test(r.commit.trim())) result.commit = r.commit.trim().toLowerCase();
   if (Array.isArray(r.comments)) {
     const comments = r.comments
       .filter((c): c is Record<string, unknown> => !!c && typeof c === "object")
       .map((c) => ({ path: str(c.path), line: Number(c.line), startLine: Number(c.startLine), body: str(c.body) }))
       .filter((c) => c.path && c.body && Number.isInteger(c.line) && c.line > 0)
-      .slice(0, 30)
       .map((c) => ({
         path: c.path!.replace(/^\/+/, ""),
         line: c.line,
         ...(Number.isInteger(c.startLine) && c.startLine > 0 && c.startLine < c.line ? { startLine: c.startLine } : {}),
-        body: c.body!.slice(0, 4000),
+        body: c.body!.length > MAX_COMMENT_CHARS ? `${c.body!.slice(0, MAX_COMMENT_CHARS)}… (cut short)` : c.body!,
       }));
-    if (comments.length) result.comments = comments;
+    if (comments.length > MAX_LINE_COMMENTS) result.commentsOverCap = comments.length - MAX_LINE_COMMENTS;
+    if (comments.length) result.comments = comments.slice(0, MAX_LINE_COMMENTS);
   }
   if (Array.isArray(r.followUps)) {
     const followUps = r.followUps
@@ -177,6 +211,5 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
     );
   }
   // A review's verdict and risk open the reply, so every place it's posted shows them first.
-  const head = verdictLines(result);
-  return { reply: head ? `${head}\n\n${reply}`.trim() : reply, result };
+  return { reply: withVerdict(reply, result), result };
 }

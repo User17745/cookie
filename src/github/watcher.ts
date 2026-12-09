@@ -6,7 +6,10 @@
 // - the owner's activity feed: their own `/cook` comments, in any repo they can see, start or
 //   continue a conversation, answered on GitHub as well as in Slack.
 // See docs/GITHUB.md.
-import type { AgentResult, LineComment } from "../agent/result.ts";
+import type { AgentResult } from "../agent/result.ts";
+
+/** What a turn's result gives for its line comments. */
+type LineReview = Pick<AgentResult, "comments" | "commentsOverCap" | "commit">;
 import type { Store, RequestRow } from "../store/db.ts";
 import type { NewRequestInput, Requester, SupervisorHooks } from "../runs/supervisor.ts";
 import { anchorOf } from "../runs/supervisor.ts";
@@ -417,7 +420,7 @@ export class GithubWatcher implements SupervisorHooks {
         origin,
         origin.joined ? ghLines.answeredInSlack : info.reply,
         undefined,
-        origin.joined ? undefined : info.result.comments,
+        origin.joined ? undefined : info.result,
       );
       // Questions now on GitHub get the ✍️ Answer form in Slack (not a private-value ask: that has its own form).
       if (asks && posted && !info.result.secret) await this.#offerAnswer(row, origin, info.result);
@@ -1009,7 +1012,7 @@ export class GithubWatcher implements SupervisorHooks {
    * Posts on GitHub where the /cook was written (through the outbox). False when it looked like it
    * held a token and wasn't posted: Slack is told with `blocked` (the agent's answer by default).
    */
-  async #postAnswer(row: RequestRow, origin: Origin, reply: string, blocked = ghLines.secretBlocked, comments?: LineComment[]): Promise<boolean> {
+  async #postAnswer(row: RequestRow, origin: Origin, reply: string, blocked = ghLines.secretBlocked, review?: LineReview): Promise<boolean> {
     const body = githubBody(reply, await this.#sign(), { autoReview: !!origin.auto && !origin.joined });
     if (!body) {
       const where = `https://github.com/${origin.repo}/issues/${origin.number}`;
@@ -1029,7 +1032,7 @@ export class GithubWatcher implements SupervisorHooks {
         outcome: null,
         body,
       });
-      this.#enqueueLineComments(row, origin, comments);
+      await this.#enqueueLineComments(row, origin, review);
       await this.#flush();
       return true;
     }
@@ -1044,16 +1047,19 @@ export class GithubWatcher implements SupervisorHooks {
       outcome: null,
       body,
     });
-    this.#enqueueLineComments(row, origin, comments);
+    await this.#enqueueLineComments(row, origin, review);
     await this.#flush();
     return true;
   }
 
   /** A review's findings on the lines they're about: one comment-only GitHub review, posted after the summary. */
-  #enqueueLineComments(row: RequestRow, origin: Origin, comments: LineComment[] | undefined): void {
-    if (!comments?.length) return;
+  async #enqueueLineComments(row: RequestRow, origin: Origin, result: LineReview | undefined): Promise<void> {
+    if (!result?.comments?.length) return;
+    // The commit the agent read, so a push since doesn't shift the lines; without one, the head now
+    // (as close to what it read as the worker can tell). Unknown: GitHub uses the latest.
+    const commit = result.commit ?? (await this.#d.gh.prHead?.(origin.repo, origin.number).catch(() => undefined))?.sha;
     // #postAnswer has already signed its summary, so the signer is known.
-    const review = reviewPayload(comments, this.#signer);
+    const review = reviewPayload(result.comments, this.#signer, { commit, leftOut: { overCap: result.commentsOverCap } });
     if (!review) return;
     this.#d.gstore.enqueue({
       requestId: row.id,
@@ -1212,36 +1218,44 @@ export class GithubWatcher implements SupervisorHooks {
           }
         } else if (item.kind === "reply") await gh.replyToReview(item.repo, item.number, item.commentId!, item.body);
         else if (item.kind === "review") {
+          // After the summary: while an earlier post of this request waits (backing off), so does this.
+          if (gstore.waitingBefore(item.id, item.requestId)) continue;
           const review = JSON.parse(item.body) as ReviewPayload;
-          // Comments on lines the diff doesn't show would make GitHub refuse the whole review, so
-          // those go in one PR comment and the rest on the diff. Unknown lines: all are tried.
-          const shown = await gh
-            .diffLines?.(item.repo, item.number)
-            .catch((err) => (this.#d.log(`couldn't read the diff of ${item.repo}#${item.number}`, err), null));
-          const fits = (c: ReviewPayload["comments"][number]) => {
-            const lines = shown?.get(c.path);
-            if (!shown) return true;
-            if (!lines) return false;
-            for (let n = c.start_line ?? c.line; n <= c.line; n++) if (!lines.has(n)) return false;
-            return true;
-          };
-          let rest = review.comments.filter((c) => !fits(c));
-          const onDiff = review.comments.filter(fits);
-          // The review once only: a retry after it posted (the fallback comment failed) skips it.
-          if (onDiff.length && !item.replied) {
-            try {
-              if (!gh.review) throw new Error("no review support (422)");
-              await gh.review(item.repo, item.number, { ...review, comments: onDiff });
-              gstore.markReplied(item.id);
-            } catch (err) {
-              // GitHub still refused a line (422): every comment goes in the PR comment. Anything
-              // else (a network blip) is tried again as usual.
-              if (!/\b422\b|Unprocessable|Validation Failed/i.test(String(err))) throw err;
-              this.#d.log(`line comments on ${item.repo}#${item.number} didn't fit the diff; posting them as one comment`, err);
-              rest = review.comments;
+          if (item.replied) {
+            // The review posted on an earlier try; what's saved is exactly what's left to post.
+            if (review.comments.length) await gh.comment(item.repo, item.number, reviewFallback(review));
+          } else {
+            // Comments on lines the diff doesn't show would make GitHub refuse the whole review, so
+            // those go in one PR comment and the rest on the diff. Unknown lines: all are tried.
+            const shown = await gh
+              .diffLines?.(item.repo, item.number)
+              .catch((err) => (this.#d.log(`couldn't read the diff of ${item.repo}#${item.number}`, err), null));
+            const fits = (c: ReviewPayload["comments"][number]) => {
+              if (!shown) return true;
+              const lines = shown.get(c.path);
+              if (!lines) return false;
+              for (let n = c.start_line ?? c.line; n <= c.line; n++) if (!lines.has(n)) return false;
+              return true;
+            };
+            let rest = review.comments.filter((c) => !fits(c));
+            const onDiff = review.comments.filter(fits);
+            if (onDiff.length) {
+              try {
+                if (!gh.review) throw new Error("no review support (422)");
+                await gh.review(item.repo, item.number, { ...review, comments: onDiff });
+                // Saved with the review's success, so a retry posts exactly this rest, never the
+                // review again, whatever the diff says by then.
+                gstore.reviewPosted(item.id, JSON.stringify({ ...review, comments: rest }));
+              } catch (err) {
+                // GitHub still refused a line (422): every comment goes in the PR comment. Anything
+                // else (a network blip) is tried again as usual.
+                if (!/\b422\b|Unprocessable|Validation Failed/i.test(String(err))) throw err;
+                this.#d.log(`line comments on ${item.repo}#${item.number} didn't fit the diff; posting them as one comment`, err);
+                rest = review.comments;
+              }
             }
+            if (rest.length) await gh.comment(item.repo, item.number, reviewFallback({ ...review, comments: rest }));
           }
-          if (rest.length) await gh.comment(item.repo, item.number, reviewFallback({ ...review, comments: rest }));
         } else {
           const prUrl = `https://github.com/${item.repo}/pull/${item.number}`;
           if (!snaps.has(prUrl)) snaps.set(prUrl, await gh.pr(prUrl, settings.bots));

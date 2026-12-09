@@ -6,7 +6,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { Config } from "../config.ts";
 import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext, type PromptFile } from "../agent/prompt.ts";
-import { RESULT_TAG, parseAgentReply, unfold, type AgentResult } from "../agent/result.ts";
+import { RESULT_TAG, parseAgentReply, unfold, withVerdict, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
 import { SIGNATURE_REACTION, addStep, clipStep, lines, missedList, renderTimeline } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
@@ -896,7 +896,11 @@ export class Supervisor {
       const answerRun = cancelledQueued ? view.messages.filter((m) => m.role === "assistant").at(-1)?.runId : view.latestRunId;
       const texts = textsOf(answerRun);
       const parsed = parseAgentReply(texts.at(-1) ?? "");
-      if (!parsed.result && texts.length > 1) parsed.result = parseAgentReply(texts.join("\n\n")).result;
+      if (!parsed.result && texts.length > 1) {
+        // The block was in an earlier message: the reply still opens with its verdict lines.
+        parsed.result = parseAgentReply(texts.join("\n\n")).result;
+        parsed.reply = withVerdict(parsed.reply, parsed.result);
+      }
       await this.#endTurn(
         store.get(row.id)!,
         view,
@@ -1013,7 +1017,10 @@ export class Supervisor {
     // The agent finished when its last message carries the result block, whatever T3 then says
     // about the run (a message queued behind it and then cancelled marks it cancelled).
     let answered = !!parsed.result;
-    if (!parsed.result && runTexts.length > 1) parsed.result = parseAgentReply(runTexts.join("\n\n")).result;
+    if (!parsed.result && runTexts.length > 1) {
+      parsed.result = parseAgentReply(runTexts.join("\n\n")).result;
+      parsed.reply = withVerdict(parsed.reply, parsed.result);
+    }
 
     // Runs that finished between two checks (e.g. queued follow-ups): their replies are delivered
     // too, in order, and their PR link and media carry over to this result.
@@ -1283,7 +1290,10 @@ export class Supervisor {
       .map((id) => {
         const texts = view.messages.filter((m) => m.role === "assistant" && m.runId === id).map((m) => m.text);
         const p = parseAgentReply(texts.at(-1) ?? "");
-        if (!p.result && texts.length > 1) p.result = parseAgentReply(texts.join("\n\n")).result;
+        if (!p.result && texts.length > 1) {
+          p.result = parseAgentReply(texts.join("\n\n")).result;
+          p.reply = withVerdict(p.reply, p.result);
+        }
         return p;
       });
   }

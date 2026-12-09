@@ -9,7 +9,7 @@ import type { Finding, PrSnapshot } from "./snapshot.ts";
 import { MARKER, isFailing, isInfraFailure, parsePrUrl } from "./snapshot.ts";
 
 import type { FindingOutcome, Watch } from "./store.ts";
-import type { LineComment } from "../agent/result.ts";
+import { MAX_LINE_COMMENTS, type LineComment } from "../agent/result.ts";
 
 /** What the card's and pings' buttons do: the thread commands, plus `retry`. */
 export type GhCommand = "ready" | "rerun" | "retry" | "resume" | "pause";
@@ -106,19 +106,32 @@ export function githubBody(reply: string, signer?: Signer | null, opts: { autoRe
 /** A comment-only GitHub review: what `gh.review` posts (the REST API's field names). */
 export interface ReviewPayload {
   body: string;
+  /** The commit the agent reviewed: GitHub places the lines on it, or refuses them (422). */
+  commit_id?: string;
   comments: Array<{ path: string; line: number; side: "RIGHT"; start_line?: number; start_side?: "RIGHT"; body: string }>;
+}
+
+/** Comments the result block had but the review can't carry: over the cap, or cut short. */
+export interface LeftOut {
+  overCap?: number;
 }
 
 /**
  * A review's findings as comments on the lines they're about. Each is masked and marked like any
  * reply; one that looks like it holds a secret is left out. The review's own text is the signature,
- * so it's clear whose AI posted the comments. Null when no comment is left.
+ * so it's clear whose AI posted the comments, and it says how many were left out, so none goes
+ * missing without a word. Null when no comment is left.
  */
-export function reviewPayload(comments: LineComment[], signer?: Signer | null): ReviewPayload | null {
+export function reviewPayload(comments: LineComment[], signer?: Signer | null, opts: { commit?: string; leftOut?: LeftOut } = {}): ReviewPayload | null {
   const out: ReviewPayload["comments"] = [];
+  let secret = 0;
   for (const c of comments) {
     const body = redactText(slackToMarkdown(c.body));
-    if (!body || looksSecret(body)) continue;
+    if (!body) continue;
+    if (looksSecret(body)) {
+      secret++;
+      continue;
+    }
     out.push({
       path: c.path,
       line: c.line,
@@ -128,19 +141,41 @@ export function reviewPayload(comments: LineComment[], signer?: Signer | null): 
     });
   }
   if (!out.length) return null;
-  return { body: `<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>\n${MARKER}`, comments: out };
+  const notes = [
+    secret &&
+      `${secret} more ${secret === 1 ? "comment was" : "comments were"} left out: ${secret === 1 ? "it looked" : "they looked"} like ${secret === 1 ? "it" : "they"} held a token or key.`,
+    opts.leftOut?.overCap &&
+      `${opts.leftOut.overCap} more ${opts.leftOut.overCap === 1 ? "comment wasn't" : "comments weren't"} posted (over the limit of ${MAX_LINE_COMMENTS}); the summary lists every finding.`,
+  ].filter(Boolean);
+  const body = [...notes, `<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>`].join("\n\n");
+  return { body: `${body}\n${MARKER}`, ...(opts.commit ? { commit_id: opts.commit } : {}), comments: out };
 }
+
+/** GitHub's limit on one comment is 65,536 characters: the fallback stays under it with room to spare. */
+const FALLBACK_MAX = 60_000;
 
 /**
  * The same comments as one PR comment, for when GitHub won't place them on the diff (a line outside
- * the changes, or a file renamed since): nothing the review found is lost.
+ * the changes, or a file renamed since): nothing the review found is lost. Paths are masked like the
+ * rest, and a fallback too long for one comment stops with a note on how many didn't fit.
  */
 export function reviewFallback(review: ReviewPayload): string {
-  const items = review.comments.map((c) => {
-    const where = c.start_line ? `${c.path}:${c.start_line}-${c.line}` : `${c.path}:${c.line}`;
-    return `**\`${where}\`**\n\n${c.body.replace(MARKER, "").trim()}`;
-  });
-  return `${items.join("\n\n---\n\n")}\n\n${review.body}`;
+  const tail = `\n\n${review.body}`;
+  const parts: string[] = [];
+  let size = tail.length;
+  for (const [i, c] of review.comments.entries()) {
+    const path = redactText(c.path);
+    const where = c.start_line ? `${path}:${c.start_line}-${c.line}` : `${path}:${c.line}`;
+    const item = `**\`${where}\`**\n\n${c.body.replace(MARKER, "").trim()}`;
+    if (size + item.length + 200 > FALLBACK_MAX) {
+      const more = review.comments.length - i;
+      parts.push(`…and ${more} more ${more === 1 ? "comment" : "comments"}, too long for one GitHub comment; the summary lists every finding.`);
+      break;
+    }
+    parts.push(item);
+    size += item.length + 7;
+  }
+  return `${parts.join("\n\n---\n\n")}${tail}`;
 }
 
 /**

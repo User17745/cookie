@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAgentReply, unfold } from "../src/agent/result.ts";
+import { parseAgentReply, unfold, withVerdict } from "../src/agent/result.ts";
 import { buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, channelKindOf, type PromptContext } from "../src/agent/prompt.ts";
 import { chunkText, withFooter } from "../src/slack/blocks.ts";
 
@@ -25,8 +25,18 @@ describe("parseAgentReply", () => {
     const text =
       "Summary.\n\n<details>\n<summary>What I checked</summary>\n\n- auth\n- logs\n</details>\n<details><summary><b>Follow-ups</b></summary>\n\n1. Masking\n\n</details>";
     expect(unfold(text)).toBe("Summary.\n\n*What I checked*\n\n- auth\n- logs\n\n*Follow-ups*\n\n1. Masking");
+    // <details open>, a summary on a later line, and code blocks left exactly as they are.
+    expect(unfold("<details open>\n\n<summary>Logs</summary>\n\n```\n<details>\n\n\n</details>\n```\n</details>")).toBe(
+      "*Logs*\n\n```\n<details>\n\n\n</details>\n```",
+    );
     // Text without folds is unchanged; tags mid-line are left alone.
     expect(unfold("Use `<details>` for long logs.")).toBe("Use `<details>` for long logs.");
+  });
+
+  it("adds the verdict lines to a reply whose result block came from an earlier message", () => {
+    expect(withVerdict("Two fixes.", { status: "answered", merge: "no", risk: "high" })).toBe("⛔ *Don't merge*\n🔴 *Risk: high*\n\nTwo fixes.");
+    expect(withVerdict("Plain.", { status: "answered" })).toBe("Plain.");
+    expect(withVerdict("Plain.", null)).toBe("Plain.");
   });
 
   it("reads a review's line comments, dropping ones GitHub couldn't place", () => {
@@ -47,7 +57,15 @@ describe("parseAgentReply", () => {
       { path: "src/c.ts", line: 5, body: "Start after end: start dropped" },
     ]);
     const many = Array.from({ length: 40 }, (_, i) => ({ path: "a.ts", line: i + 1, body: "x" }));
-    expect(parseAgentReply(`\`\`\`json reply-result\n${JSON.stringify({ status: "answered", comments: many })}\n\`\`\``).result?.comments).toHaveLength(30);
+    const capped = parseAgentReply(`\`\`\`json reply-result\n${JSON.stringify({ status: "answered", comments: many })}\n\`\`\``).result!;
+    expect(capped.comments).toHaveLength(30);
+    expect(capped.commentsOverCap).toBe(10);
+    const long = parseAgentReply(
+      `\`\`\`json reply-result\n${JSON.stringify({ status: "answered", commit: "A".repeat(40), comments: [{ path: "a.ts", line: 1, body: "y".repeat(5000) }] })}\n\`\`\``,
+    ).result!;
+    expect(long.comments![0]!.body).toMatch(/^y{4000}… \(cut short\)$/);
+    expect(long.commit).toBe("a".repeat(40));
+    expect(parseAgentReply('```json reply-result\n{"status":"answered","commit":"abc123"}\n```').result).not.toHaveProperty("commit");
   });
 
   it("splits the reply from the result block", () => {

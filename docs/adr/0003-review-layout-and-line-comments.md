@@ -27,7 +27,13 @@ copied everywhere, which broke on GitHub and Jira:
    result block. The worker posts them as one GitHub review with `event: COMMENT`, after the summary
    comment. It never approves or requests changes: that would be the owner's account formally
    approving a review no person has checked. If GitHub refuses a line (HTTP 422, the line isn't in
-   the diff), the comments go in one PR comment instead, so nothing is lost.
+   the diff), the comments go in one PR comment instead, so nothing is lost. Before posting, the
+   worker reads which lines the diff shows, so only the comments it can't place go in that PR
+   comment. The review is sent with the commit the agent reviewed (`commit`, or the head when the
+   turn ended), so a later push can't move a comment onto other code. It waits for the summary to
+   post first. Once it's posted, what's left is saved with it, so a retry neither repeats nor
+   drops a comment. Comments left out (they looked like a secret, or went over the cap of 30) are
+   counted in the review's text.
 3. **The converters write each place's own format.** GitHub gets `-` lists and blank lines around
    tables; Jira gets lists inside list items.
 4. **The skill sets the layout.** It has the summary, a findings table with four severity words (Must fix,
@@ -51,3 +57,5 @@ copied everywhere, which broke on GitHub and Jira:
 - On a re-review, Cookie's own line comments that are now fixed aren't resolved automatically yet:
   the "Earlier findings / Now" table in the summary says which are fixed. See BACKLOG.md.
 - Jira has no folding in this change: `<details>` is GitHub only.
+- As with every other outbox post, a timeout after GitHub already created the review means the
+  retry posts it a second time.

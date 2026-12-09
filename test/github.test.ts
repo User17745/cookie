@@ -14,7 +14,7 @@ import {
   type PrSnapshot,
   type Finding,
 } from "../src/github/snapshot.ts";
-import { parseTrigger, slackToMarkdown, githubBody, MARKER, CARD_FOOTER, ghLines } from "../src/github/text.ts";
+import { parseTrigger, slackToMarkdown, githubBody, MARKER, CARD_FOOTER, ghLines, reviewFallback } from "../src/github/text.ts";
 import { looksSecret } from "../src/shared/secrets.ts";
 import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
@@ -171,6 +171,18 @@ describe("posting on GitHub", () => {
   it("turns • bullets into real lists, nested ones included, and leaves code alone", () => {
     expect(slackToMarkdown("*Checked*\n• one\n• two\n  • under two\n```\n• in code\n```")).toBe(
       "**Checked**\n- one\n- two\n  - under two\n```\n• in code\n```",
+    );
+  });
+
+  it("keeps the fallback comment under GitHub's limit, saying how many didn't fit, with paths masked", () => {
+    const big = "x".repeat(4000);
+    const comments = Array.from({ length: 30 }, (_, i) => ({ path: `src/f${i}.ts`, line: i + 1, side: "RIGHT" as const, body: big }));
+    const text = reviewFallback({ body: "sig", comments });
+    expect(text.length).toBeLessThan(65_536);
+    expect(text).toMatch(/…and \d+ more comments, too long for one GitHub comment/);
+    expect(text.endsWith("sig")).toBe(true);
+    expect(reviewFallback({ body: "sig", comments: [{ path: "users/jane@example.com.ts", line: 1, side: "RIGHT", body: "b" }] })).not.toContain(
+      "jane@example.com",
     );
   });
 
@@ -3483,6 +3495,59 @@ describe("GithubWatcher", () => {
         await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
         expect(gh.reviews).toHaveLength(0);
         expect(gh.posted[1]!.body).toContain("**`src/a.ts:12`**");
+      });
+
+      it("a retry after the review posted posts exactly the saved rest: none lost, none twice", async () => {
+        await start();
+        gh.diff = new Map([["acme/app#8", new Map([["src/a.ts", new Set([12])]])]]);
+        gh.failPosts = 1; // the fallback comment fails once (the summary was an edit, so it's unaffected)
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews).toHaveLength(1);
+        expect(gh.posted).toHaveLength(1); // only the "working on it" comment
+        // On the retry the diff can't be read, and src/a.ts has moved out of it: neither changes what's posted.
+        gh.diff = null;
+        minutes(10);
+        await w.poll();
+        expect(gh.reviews).toHaveLength(1);
+        expect(gh.posted).toHaveLength(2);
+        expect(gh.posted[1]!.body).toContain("**`src/b.ts:28-30`**");
+        expect(gh.posted[1]!.body).not.toContain("src/a.ts");
+        expect(gstore.outbox()).toHaveLength(0);
+      });
+
+      it("wait for the summary: while its edit backs off, the review isn't posted", async () => {
+        await start();
+        gh.failEdits = 1;
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews).toHaveLength(0);
+        minutes(10);
+        await w.poll();
+        expect(gh.edits.at(-1)!.body).toContain("Summary.");
+        expect(gh.reviews).toHaveLength(1);
+      });
+
+      it("are placed on the commit the agent reviewed, else on the head when the turn ended", async () => {
+        await start();
+        const sha = "a".repeat(40);
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments, commit: sha } });
+        expect(gh.reviews[0]!.review.commit_id).toBe(sha);
+        gh.reviews = [];
+        store.update("new1", { status: "done" });
+        gh.heads.set("acme/app#8", { sha: "b".repeat(40), open: true });
+        gh.comments_.push(comment({ id: 502, number: 8, onPr: true, body: "/cook again please" }));
+        await w.poll();
+        const second = store.get("new2")!;
+        await w.afterReply(second, { reply: "Again.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews[0]!.review.commit_id).toBe("b".repeat(40));
+      });
+
+      it("say how many comments were left out, and why", async () => {
+        await start();
+        const leaky = { path: "src/a.ts", line: 1, body: "The key is ghp_abcdefghijklmnopqrstuvwxyz0123456789" };
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: [leaky, lineComments[0]!], commentsOverCap: 3 } });
+        const body = gh.reviews[0]!.review.body;
+        expect(body).toContain("1 more comment was left out: it looked like it held a token or key.");
+        expect(body).toContain("3 more comments weren't posted (over the limit of 30)");
       });
 
       it("aren't posted when the owner answered in Slack", async () => {
