@@ -536,6 +536,8 @@ describe("service files", () => {
     expect(u).toContain('Environment="PATH=/n/bin:');
     expect(u).toContain("Restart=on-failure");
     expect(u).toContain("RestartSec=30");
+    // The worker exits 143 on SIGTERM (so launchd restarts it after a stray one, #110): a clean stop here.
+    expect(u).toContain("SuccessExitStatus=143");
     expect(u).toContain("WantedBy=default.target");
   });
   it("windows launcher", () => {
@@ -1120,6 +1122,31 @@ describe("install() failures", () => {
     const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh"] }));
     expect(code).toBe(0);
     for (const name of ["jira", "ntn", "aws"]) expect(output).toMatch(new RegExp(`warning: ${name} .* not found`));
+  });
+
+  it("names the jira CLI and how to get it, with a way round Homebrew for non-admins (#114)", async () => {
+    const home = tempHome("darwin");
+    const { output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh"] }));
+    const line = output.split("\n").find((l) => l.startsWith("  warning: jira (Jira) not found"))!;
+    expect(line).toContain("brew install user17745/tap/jira-cli-toolkit");
+    expect(line).toContain("jira auth login --profile <name>");
+    expect(line).toContain("https://github.com/User17745/jira-cli-toolkit/releases/latest");
+    expect(line).toContain("SHA256SUMS");
+    expect(line).not.toContain("ask your relay admin");
+  });
+
+  it("warns about a tool an installed skill needs, and only for skills that are installed (#115)", async () => {
+    const home = tempHome("darwin");
+    for (const skill of ["say-it-aloud", "walkthrough", "review-fix"]) {
+      fs.mkdirSync(path.join(home, ".agents", "skills", skill), { recursive: true });
+      fs.writeFileSync(path.join(home, ".agents", "skills", skill, "SKILL.md"), "x");
+    }
+    const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh", "coderabbit"] }));
+    expect(code).toBe(0);
+    expect(output).toContain("warning: ffmpeg not found, which the say-it-aloud and walkthrough skills need. macOS: brew install ffmpeg");
+    // Found: no warning. Its skill isn't installed: not looked for.
+    expect(output).not.toContain("warning: coderabbit");
+    expect(output).not.toContain("warning: sentry");
   });
 
   it("missing or signed-out gh only warns (GitHub is off) and leaves GITHUB_ACCOUNT unset", async () => {

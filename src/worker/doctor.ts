@@ -9,6 +9,17 @@ import { SLUG, brand, workspaceData } from "../brand.ts";
 import { VERSION } from "../version.ts";
 import { relayAddresses } from "./relay-client.ts";
 import { jiraProfiles } from "../jira/cli.ts";
+// The installer is plain JavaScript with no type declarations (tsconfig has no allowJs).
+// @ts-expect-error TS7016: typed where it's used (SkillTool).
+import * as installerJs from "../../scripts/install.mjs";
+
+/** A tool a team skill needs (scripts/install.mjs, SKILL_TOOLS), shared so installer and doctor agree. */
+interface SkillTool {
+  name: string;
+  skills: string[];
+  hint: string;
+}
+const SKILL_TOOLS = (installerJs as { SKILL_TOOLS: SkillTool[] }).SKILL_TOOLS;
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -37,7 +48,19 @@ export interface DoctorDeps {
   /** The key, in relay mode (read by the caller; never printed). */
   key?: string;
   ghBin?: string;
+  /** Whether a command is on PATH (default: looks through PATH). */
+  onPath?: (name: string) => boolean;
+  /** Waits (tests pass one that returns at once). */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+/**
+ * A worker that has just (re)started takes a few seconds to reconnect to the relay. While the
+ * service is running but the relay doesn't see it yet, the Pairing check asks again, every
+ * PAIRING_RETRY_MS, for up to PAIRING_WAIT_MS before it fails.
+ */
+export const PAIRING_WAIT_MS = 15_000;
+const PAIRING_RETRY_MS = 3_000;
 
 /**
  * The skills Cookie's prompts name: always slack-reply, plus Jira's and GitHub's when they're on.
@@ -57,6 +80,10 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
   const platform = d.platform ?? process.platform;
   const checks: Check[] = [];
   const add = (c: Check) => void checks.push(c);
+  const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  // Asked first (shown in its usual place below): Pairing waits for a worker that's running but
+  // hasn't reconnected yet.
+  const service = await serviceCheck(exec, platform, d.uid ?? process.getuid?.() ?? 0);
 
   add({ name: "Version", status: "ok", detail: `${brand.name} ${VERSION} · Node ${process.versions.node}` });
 
@@ -119,9 +146,17 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
     }
     if (d.key) {
       try {
-        const me = await d.fetch(`${http}/me`, { headers: { Authorization: `Bearer ${d.key}` } });
-        const r = (await me.json().catch(() => ({}))) as { paired?: boolean; online?: boolean };
-        if (me.status === 404) add({ name: "Pairing", status: "warn", detail: "this relay can't say (it's older than the check)" });
+        const ask = async () => {
+          const me = await d.fetch(`${http}/me`, { headers: { Authorization: `Bearer ${d.key}` } });
+          return { status: me.status, r: (await me.json().catch(() => ({}))) as { paired?: boolean; online?: boolean } };
+        };
+        let { status, r } = await ask();
+        // Right after a restart (`launchctl kickstart -k`, say) the worker is up but still reconnecting.
+        for (let waited = 0; status !== 404 && r.paired && !r.online && service.status === "ok" && waited < PAIRING_WAIT_MS; waited += PAIRING_RETRY_MS) {
+          await sleep(PAIRING_RETRY_MS);
+          ({ status, r } = await ask());
+        }
+        if (status === 404) add({ name: "Pairing", status: "warn", detail: "this relay can't say (it's older than the check)" });
         else if (!r.paired)
           add({
             name: "Pairing",
@@ -151,7 +186,7 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
   }
 
   // The background service the installer sets up.
-  add(await serviceCheck(exec, platform, d.uid ?? process.getuid?.() ?? 0));
+  add(service);
 
   // T3 Code: the CLI, and the workspace as a project (read only: `thread list`, never `project add`).
   if (!existsSync(config.t3Bin) && path.isAbsolute(config.t3Bin)) {
@@ -204,14 +239,7 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
   );
 
   // Logins the agent uses through its own CLIs.
-  if (config.github.enabled) {
-    const gh = await exec(d.ghBin ?? "gh", ["auth", "status"]);
-    add(
-      gh.code === 0
-        ? { name: "GitHub login", status: "ok", detail: "gh is signed in" }
-        : { name: "GitHub login", status: "warn", detail: "gh isn't signed in (or isn't installed)", fix: "Run `gh auth login`" },
-    );
-  }
+  if (config.github.enabled) add(await githubLoginCheck(exec, d.ghBin ?? "gh", config.github.account, home));
   if (!config.jira || !jira) {
     add({ name: "Jira", status: "ok", detail: "off (JIRA=off)" });
   } else {
@@ -246,6 +274,10 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
       }
     }
   }
+
+  // Tools the installed skills need (#115): one line, and only for skills that are installed.
+  const toolCheck = skillToolsCheck(home, d.onPath ?? ((n) => onPath(n, platform)));
+  if (toolCheck) add(toolCheck);
 
   // Downloaded files pile up in the inbox; `--cleanup` clears old ones.
   const inbox = path.join(workspaceData(config.workspace), "inbox");
@@ -290,6 +322,72 @@ export function agentAccessCheck(threadListJson: string): Check {
       fix,
     };
   return { name, status: "ok", detail: `your agent's newest thread runs as ${mode}` };
+}
+
+/**
+ * The tools the installed team skills need (SKILL_TOOLS), as one line; undefined when no installed
+ * skill needs one. A missing one is a warning: that skill fails the first time an agent uses it.
+ */
+export function skillToolsCheck(home: string, has: (name: string) => boolean): Check | undefined {
+  const needed = SKILL_TOOLS.map((t) => ({
+    ...t,
+    users: t.skills.filter((s) => [".agents", ".claude"].some((dir) => existsSync(path.join(home, dir, "skills", s, "SKILL.md")))),
+  })).filter((t) => t.users.length);
+  if (!needed.length) return undefined;
+  const missing = needed.filter((t) => !has(t.name));
+  if (!missing.length) return { name: "Skill tools", status: "ok", detail: needed.map((t) => t.name).join(", ") };
+  return {
+    name: "Skill tools",
+    status: "warn",
+    detail: `missing: ${missing.map((t) => `${t.name} (for ${t.users.join(", ")})`).join("; ")}`,
+    fix: missing.map((t) => `${t.name}: ${t.hint}`).join(" · "),
+  };
+}
+
+/** Whether `name` is an executable on PATH. */
+function onPath(name: string, platform: NodeJS.Platform): boolean {
+  const exts = platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+  return (process.env.PATH ?? "").split(path.delimiter).some((dir) =>
+    exts.some((ext) => {
+      try {
+        accessSync(path.join(dir, name + ext), constants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    }),
+  );
+}
+
+/**
+ * gh's login, and which account the worker watches GitHub as. GITHUB_ACCOUNT is written once, by
+ * the installer, and doesn't follow `gh auth switch`: when it differs from gh's active account that
+ * may be on purpose (a separate login for the worker), so it's shown, not warned about. A
+ * GITHUB_ACCOUNT gh has no login for is a warning: the worker can't use GitHub at all then.
+ */
+export async function githubLoginCheck(exec: DoctorExec, gh: string, account: string | undefined, home: string): Promise<Check> {
+  const name = "GitHub login";
+  const envFile = path.join(home, `.${SLUG}`, ".env");
+  if ((await exec(gh, ["auth", "status"])).code !== 0)
+    return { name, status: "warn", detail: "gh isn't signed in (or isn't installed)", fix: "Run `gh auth login`" };
+  // gh prints the status on stdout or stderr depending on its version; older gh has no --active.
+  const status = await exec(gh, ["auth", "status", "--active", "--hostname", "github.com"]);
+  const active = status.code === 0 ? /account ([A-Za-z0-9-]+)/.exec(`${status.stdout}\n${status.stderr}`)?.[1] : undefined;
+  if (!account) return { name, status: "ok", detail: `gh is signed in; watching GitHub as gh's active account${active ? ` (${active})` : ""}` };
+  // The same lookup the worker makes for every gh call (src/github/gh.ts). The token isn't kept.
+  if ((await exec(gh, ["auth", "token", "--hostname", "github.com", "--user", account])).code !== 0)
+    return {
+      name,
+      status: "warn",
+      detail: `GITHUB_ACCOUNT=${account}, but gh has no login for ${account}, so the worker can't use GitHub`,
+      fix: `Run \`gh auth login\` as ${account}, or set GITHUB_ACCOUNT in ${envFile} to a login \`gh auth status\` lists, then restart the worker`,
+    };
+  if (!active || active.toLowerCase() === account.toLowerCase()) return { name, status: "ok", detail: `gh is signed in; watching GitHub as ${account}` };
+  return {
+    name,
+    status: "ok",
+    detail: `gh is signed in; watching GitHub as ${account} (GITHUB_ACCOUNT), while gh's active account is ${active}. To watch as ${active}, set GITHUB_ACCOUNT=${active} in ${envFile} and restart the worker`,
+  };
 }
 
 async function serviceCheck(exec: DoctorExec, platform: NodeJS.Platform, uid: number): Promise<Check> {

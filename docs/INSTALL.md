@@ -46,6 +46,16 @@ Setting Cookie up for yourself, with no team relay to join? See
      without a password (`sudo -n`), so it may be skipped with a warning. Without gh, or without
      a sign-in, GitHub stays off; sign in later and run the install again to turn it on.
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
+     The `jira` CLI is [CLI Toolkit for Jira](https://github.com/User17745/jira-cli-toolkit):
+     `brew install user17745/tap/jira-cli-toolkit`, then `jira auth login --profile <name>`. On a Mac
+     where Homebrew stops at "Your Command Line Tools are too outdated" and you have no admin rights
+     to update them, put the release binary for your OS on your PATH as `jira` instead (for example
+     `~/.local/bin/jira`), after checking it against the release's `SHA256SUMS`. `brew upgrade`
+     won't update that copy.
+   - Optional: tools some of the skills need. The installer and `npm run doctor` look for them once
+     that skill is installed: `ffmpeg` (`say-it-aloud`, `walkthrough`), `coderabbit` (`review-fix`)
+     and `sentry` (`sentry-cli`). The `walkthrough` skill also downloads Playwright's Chromium
+     (about 150 MB) the first time it runs.
      With the `jira` CLI signed in, Jira works with no settings: the installer reports what it
      will watch, e.g. "Jira: on for profiles <name>, <name> (all projects)" (see
      [JIRA.md](JIRA.md#scope-profiles-and-projects)).
@@ -286,6 +296,13 @@ only knows about what's there. Pick a folder that holds, or points to, the repos
 an `AGENTS.md` saying which repo is which, where worktrees go, and which test accounts or dev URLs
 to use. Your existing projects folder is usually the right choice. You can change it later in
 `~/.cookiebot/.env` (`WORKER_WORKSPACE`) and restart the worker.
+
+Changing it keeps your history: the worker's database is `~/.cookiebot/cookiebot.db`, not in the
+workspace (set `WORKER_DB` to put it elsewhere). Versions up to 0.58 kept it in the workspace, as
+`cookiebot.db`; the worker moves that one to `~/.cookiebot` on its first start, unless there's
+already one there. On each start the worker also adds the workspace to T3 Code as a project (if T3
+Code is open; otherwise the first request does), and keeps its own `.cookiebot` folder in the
+workspace out of git with a `.gitignore`.
 
 ## Agent access
 
