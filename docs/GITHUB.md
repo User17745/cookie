@@ -109,6 +109,10 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      the link ("Can you please check this GitHub issue <link>?") and `For you:` with your comment; the agent reads the rest
      with `gh`. The `github-issue-support` skill has it check the issue is valid first, then fix it in
      a draft PR that says `Closes #N` (which gets the card and review handling), or say why not.
+     The reply goes on the issue either way. When that PR is merged while the conversation watches
+     it, the issue also gets "✅ #N, the PR for this issue, is merged" (since 0.62.0), so its last
+     word isn't "opened a draft PR". Once per issue and PR; a PR closed without merging, or one
+     already merged when the conversation first looked at it, gets no note.
    - **"Working on it" on GitHub.** When the turn is queued, the worker posts a comment there (or a
      reply in the review thread you wrote in): "🍪 Working on it". It's edited to show the
      same text as the Slack status line (the current step on top with the minutes, then the

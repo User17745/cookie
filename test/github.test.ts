@@ -1269,6 +1269,63 @@ describe("GithubWatcher", () => {
     expect(slack.updates.at(-1)!.text).toContain("merged 🎉");
   });
 
+  describe("a note on the issue the conversation started from, once its PR is merged", () => {
+    const issueNotes = () => gh.posted.filter((p) => p.body.includes("the PR for this issue, is merged"));
+
+    it("posts once on the linked issue, signed and marked", async () => {
+      gstore.link("acme/app#3", "r1");
+      await w.announcePr(row, PR);
+      gh.snap.state = "MERGED";
+      await w.poll();
+      expect(issueNotes()).toEqual([{ repo: "acme/app", number: 3, body: expect.stringContaining(`✅ [#7](${PR}), the PR for this issue, is merged.`) }]);
+      expect(issueNotes()[0]!.body).toContain("<!-- cookie -->");
+      await w.poll();
+      expect(issueNotes()).toHaveLength(1);
+    });
+
+    it("says nothing for a PR that was closed without merging, or one already merged at the first look", async () => {
+      gstore.link("acme/app#3", "r1");
+      await w.announcePr(row, PR);
+      gh.snap.state = "CLOSED";
+      await w.poll();
+      expect(issueNotes()).toEqual([]);
+      // A PR enrolled while already merged: nothing new happened while it was watched.
+      gstore.addWatch("r1", PR, true);
+      gh.snap.state = "MERGED";
+      await w.poll();
+      expect(issueNotes()).toEqual([]);
+    });
+
+    it("skips links that are PRs (the PR itself, or another the owner enrolled)", async () => {
+      gstore.link("acme/app#7", "r1");
+      gstore.link("acme/app#9", "r1");
+      gh.issueOver = { isPr: true };
+      await w.announcePr(row, PR);
+      gh.snap.state = "MERGED";
+      await w.poll();
+      expect(issueNotes()).toEqual([]);
+    });
+
+    it("isn't lost when GitHub refuses the post: it's sent on a later try", async () => {
+      gstore.link("acme/app#3", "r1");
+      await w.announcePr(row, PR);
+      gh.snap.state = "MERGED";
+      gh.failPosts = 1;
+      await w.poll();
+      expect(issueNotes()).toEqual([]);
+      minutes(5);
+      await w.poll();
+      expect(issueNotes()).toHaveLength(1);
+    });
+
+    it("a conversation with no linked issue posts nothing", async () => {
+      await w.announcePr(row, PR);
+      gh.snap.state = "MERGED";
+      await w.poll();
+      expect(issueNotes()).toEqual([]);
+    });
+  });
+
   it("pause stops automatic turns; stop pauses too", async () => {
     await w.announcePr(row, PR);
     expect(await w.command(row, "pause")).toContain("Paused");
