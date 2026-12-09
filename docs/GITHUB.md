@@ -184,6 +184,10 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      - The answer opens with two lines the worker writes from the agent's `reply-result` block,
        so they look the same on GitHub, in Slack and on Jira: the verdict (✅ Fine to merge,
        ⚠️ Merge after fixes or ⛔ Don't merge) and the risk (🟢 low, 🟡 medium or 🔴 high).
+     - On GitHub, a note goes above them, written by the worker: the automatic one above for an
+       automatic review, and for a `/cook` review (since 0.65.0) "This is an AI review, written on
+       behalf of …. AI can make mistakes: validate its findings before acting on them." An answer
+       with neither a verdict nor a risk (a fix, a question answered) gets no note.
      - Findings on a changed line go on that line as one comment-only review (never Approve or
        Request changes), signed on your behalf and masked like every other post. Since 0.64.0 that
        review also carries the summary as its body, and the "working on it" comment is deleted once

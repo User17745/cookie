@@ -9,7 +9,7 @@
 import type { AgentResult } from "../agent/result.ts";
 
 /** What a turn's result gives for its line comments. */
-type LineReview = Pick<AgentResult, "comments" | "commentsOverCap" | "commit">;
+type LineReview = Pick<AgentResult, "comments" | "commentsOverCap" | "commit" | "merge" | "risk">;
 import type { Store, RequestRow } from "../store/db.ts";
 import type { NewRequestInput, Requester, SupervisorHooks } from "../runs/supervisor.ts";
 import { anchorOf } from "../runs/supervisor.ts";
@@ -1051,7 +1051,9 @@ export class GithubWatcher implements SupervisorHooks {
    * held a token and wasn't posted: Slack is told with `blocked` (the agent's answer by default).
    */
   async #postAnswer(row: RequestRow, origin: Origin, reply: string, blocked = ghLines.secretBlocked, review?: LineReview): Promise<boolean> {
-    const body = githubBody(reply, await this.#sign(), { autoReview: !!origin.auto && !origin.joined });
+    // A review (it has a merge verdict or a risk) opens with a note that it's AI's and may be wrong;
+    // an automatic one says why it was written.
+    const body = githubBody(reply, await this.#sign(), { autoReview: !!origin.auto && !origin.joined, aiReview: !!(review?.merge || review?.risk) });
     if (!body) {
       const where = `https://github.com/${origin.repo}/issues/${origin.number}`;
       await this.#d.slack.post(row.channel, anchorOf(row), blocked(`<@${row.requesterId}>`, where)).catch(() => {});
