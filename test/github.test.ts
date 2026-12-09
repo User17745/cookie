@@ -2644,6 +2644,17 @@ describe("GithubWatcher", () => {
         w.ownerJoined("new1", ["let's talk about the retry loop here"]);
         expect(gstore.rereviews()).toEqual([]);
         expect(logs).toContain("acme/api#2: the owner joined new1 in Slack, no more re-reviews");
+      });
+
+      it("keeps following when the owner only sends a private-form value", async () => {
+        await reviewed();
+        w.ownerJoined("new1");
+        expect(gstore.rereviews()).toHaveLength(1);
+      });
+
+      it("after the owner takes it over, new commits aren't reviewed", async () => {
+        await reviewed();
+        w.ownerJoined("new1", ["let's talk about the retry loop here"]);
         head(B);
         minutes(3);
         await w.poll();

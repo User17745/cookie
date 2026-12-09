@@ -58,6 +58,12 @@ The owner chose "every push, debounced" and "incremental" on 2026-12-09.
 - **Noise:** each re-review is a new PR comment carrying the notice.
 - **State:** followed PRs live in the worker's `gh_rereview` table, so a restart carries on. A review
   started before 0.58.0 isn't followed.
+- **Accepted overlaps (from Cookie's review of #116):** the reviewed commit is read before the first
+  review starts, so a push during that review is covered again by the first re-review. A push the
+  agent itself makes (after a later `/cook` in that conversation asked for fixes) is re-reviewed too.
+  Both are bounded by the cap.
+- **Trust checked once:** the author's role and the repo's visibility are checked at the first
+  review only. If they change while the PR is open, re-reviews carry on (at most 10).
 - **Not covered:** no setting turns re-reviews off on their own (they come with
   `GITHUB_AUTO_REVIEW`); the 10-minute wait and the cap of 10 are constants. Revisit if teammates
   want them tunable.

@@ -269,10 +269,11 @@ export class GithubWatcher implements SupervisorHooks {
    */
   ownerJoined(requestId: string, said?: string[]): void {
     // An automatic review the owner has taken over in Slack: what follows is theirs, so new commits
-    // aren't re-reviewed on the PR any more (a /cook there still asks).
-    for (const r of this.#d.gstore.rereviews()) {
+    // aren't re-reviewed on the PR any more (a /cook there still asks). Only their own words count:
+    // a private-form value (no `said`) just answers what the agent asked.
+    for (const r of said ? this.#d.gstore.rereviews() : []) {
       if (r.requestId !== requestId) continue;
-      this.#d.gstore.dropRereview(r.target);
+      this.#unfollow(r.target);
       this.#d.log(`${r.repo}#${r.number}: the owner joined ${requestId} in Slack, no more re-reviews`);
     }
     const o = this.#d.gstore.origin(requestId);
@@ -1543,7 +1544,7 @@ export class GithubWatcher implements SupervisorHooks {
     for (const r of gstore.rereviews()) {
       const row = store.get(r.requestId);
       if (!row) {
-        gstore.dropRereview(r.target);
+        this.#unfollow(r.target);
         continue;
       }
       if (now - (this.#rereviewChecks.get(r.target) ?? 0) < REREVIEW_CHECK_MS) continue;
@@ -1556,7 +1557,7 @@ export class GithubWatcher implements SupervisorHooks {
         continue;
       }
       if (!head.open) {
-        gstore.dropRereview(r.target);
+        this.#unfollow(r.target);
         this.#d.log(`${r.repo}#${r.number} is closed or merged: no more re-reviews`);
         continue;
       }
@@ -1575,13 +1576,19 @@ export class GithubWatcher implements SupervisorHooks {
       if (row.status === "running" || row.status === "queued" || row.status === "needs_input") continue;
       const url = `https://github.com/${r.repo}/pull/${r.number}`;
       if (r.count >= MAX_REREVIEWS) {
-        gstore.dropRereview(r.target);
+        this.#unfollow(r.target);
         this.#d.log(`${r.repo}#${r.number} had ${MAX_REREVIEWS} re-reviews: no more`);
         await slack.post(row.channel, anchorOf(row), rereviewCapNote(url, r.repo, r.number, MAX_REREVIEWS)).catch(() => {});
         continue;
       }
       await this.#rereview(row, r, head.sha, url).catch((err) => this.#d.log(`re-review of ${r.repo}#${r.number} didn't start`, err));
     }
+  }
+
+  /** Stops following a PR for re-reviews. */
+  #unfollow(target: string): void {
+    this.#d.gstore.dropRereview(target);
+    this.#rereviewChecks.delete(target);
   }
 
   /** Continues the review's conversation with the changes from the reviewed commit to `sha`. */
@@ -1594,7 +1601,7 @@ export class GithubWatcher implements SupervisorHooks {
     } catch (err) {
       if (!LOST_CHANNEL.test(String(err))) throw err;
       // Its Slack thread can't be reached any more: stop following rather than start a new thread.
-      gstore.dropRereview(r.target);
+      this.#unfollow(r.target);
       this.#d.log(`${r.repo}#${r.number}: ${row.id}'s Slack thread can't be reached, no more re-reviews`);
       return;
     }
