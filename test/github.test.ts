@@ -2548,6 +2548,9 @@ describe("GithubWatcher", () => {
       const body = gh.reviews[0]!.review.body;
       // The notice first, then the verdict and risk lines.
       expect(body.indexOf("> [!NOTE]")).toBeLessThan(body.indexOf("⚠️ **Merge after fixes**"));
+      // Only the automatic note: never the /cook one as well.
+      expect(body).not.toContain("This is an AI review,");
+      expect(body.match(/\[!NOTE\]/g)).toHaveLength(1);
       expect(body).toContain("⚠️ **Merge after fixes**\n🟡 **Risk: medium**\n\nTwo small fixes.");
       expect(gh.deleted).toEqual([9001]);
       expect(gh.posted).toHaveLength(1); // only the "working on it" comment, now deleted
