@@ -176,8 +176,22 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
    - Like a `/cook`, it starts with a "working on it" comment on the PR (with the notice), which
      shows progress and then becomes the review.
    - Only new requests: the ones already in your notifications (or the search) when it's first
-     turned on are left alone. Each PR is reviewed once; after that, ask again with `/cook` (it starts a
-     fresh conversation, and its answers have no notice).
+     turned on are left alone. A request is reviewed once: a second request for the same PR doesn't
+     start another review. To ask again yourself, `/cook` on the PR (it starts a fresh conversation,
+     and its answers have no notice).
+   - **New commits are re-reviewed** (since 0.58.0; [ADR 0001](adr/0001-auto-re-review-on-push.md)).
+     After the review, the worker reads the PR's head commit every 3 minutes. Once a new head has
+     stayed put for 10 minutes (pushes come in bursts), the same conversation reviews only what
+     changed since the commit it last reviewed, and says which earlier findings are fixed and which
+     are still open. It's posted on the PR the same way, with the notice, and a 🔄 line in the DM
+     thread says it started.
+     - A push reset back to the reviewed commit isn't reviewed. A newer push while one is waiting
+       restarts the 10 minutes.
+     - It waits while the conversation is working or waiting for your answer.
+     - It stops for good when the PR closes or merges, when the conversation's Slack thread can't be
+       reached, or after 10 re-reviews (the DM thread says so; `/cook` still works).
+     - Followed PRs are kept in the worker's database (`gh_rereview`), so a restart carries on. A
+       review that started before 0.58.0, or whose head GitHub couldn't return, isn't followed.
    - If the worker stops after posting the DM heading but before the conversation is saved, the
      request is picked up again on the next start, so its DM heading (and "Working on it") can show
      twice.

@@ -118,6 +118,8 @@ export interface GhPort {
   reviewInfo(repo: string, number: number, viewer: string): Promise<GhReviewInfo>;
   /** True when the repo isn't public (private, or internal to an enterprise). */
   repoPrivate(repo: string): Promise<boolean>;
+  /** A PR's head commit, and whether it's still open (not closed or merged). One REST call. */
+  prHead?(repo: string, number: number): Promise<{ sha: string; open: boolean }>;
   /** Repos the owner was recently active in, newest first, from their activity feed. */
   activeRepos?(login: string): Promise<string[]>;
   /**
@@ -349,6 +351,14 @@ export class GhCli implements GhPort {
     if (!m) throw new Error(`bad repo: ${repo}`);
     const raw = await this.#json(["api", "graphql", "-F", `owner=${m[1]}`, "-F", `name=${m[2]}`, "-F", `number=${number}`, "-f", `query=${REVIEW_INFO_QUERY}`]);
     return parseReviewInfo(raw, viewer);
+  }
+
+  async prHead(repo: string, number: number): Promise<{ sha: string; open: boolean }> {
+    if (!REPO.test(repo)) throw new Error(`bad repo: ${repo}`);
+    const r = (await this.#json(["api", `repos/${repo}/pulls/${number}`])) as Record<string, any>;
+    const sha = String(r.head?.sha ?? "");
+    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`no head commit for ${repo}#${number}`);
+    return { sha, open: r.state === "open" };
   }
 
   async repoPrivate(repo: string): Promise<boolean> {
