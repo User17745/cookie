@@ -24,7 +24,13 @@ answer on whether their fixes landed.
 3. **Same posting rules as the first review:** a "working on it" comment with the automatic-review
    notice, edited into the answer; a question or an owner who joined in Slack keeps it off the PR.
 4. **Limits:** it waits while the conversation is working or waiting for the owner; it stops for
-   good when the PR closes or merges, when the Slack thread is gone, or after 10 re-reviews.
+   good when the PR closes or merges, when the owner writes in the review's Slack thread (they've
+   taken it over, and GITHUB.md promises nothing more goes on the PR then), when the Slack thread is
+   gone, or after 10 re-reviews. A re-review that can't start is reported, not retried: retrying
+   would repeat its Slack line every check.
+5. **Behaviour lives in the skill.** The prompt carries only the ask and the commit range. How to
+   re-review (report fixed and still-open findings, cope with a force-push) is in the
+   `github-pr-support` skill in agent-skills.
 
 The trust rule is unchanged: the first review still needs a person to ask the owner by name, the
 author to be an owner, member or collaborator, and the repo to be private (or allowed). Re-reviews

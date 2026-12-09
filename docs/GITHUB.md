@@ -188,8 +188,11 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      - A push reset back to the reviewed commit isn't reviewed. A newer push while one is waiting
        restarts the 10 minutes.
      - It waits while the conversation is working or waiting for your answer.
-     - It stops for good when the PR closes or merges, when the conversation's Slack thread can't be
-       reached, or after 10 re-reviews (the DM thread says so; `/cook` still works).
+     - It stops for good when the PR closes or merges, when you write in the review's Slack thread
+       (you've taken it over, as above), when that thread can't be reached, or after 10 re-reviews
+       (the DM thread says so). `/cook` on the PR still works.
+     - If a re-review can't start (the relay is unreachable, say), the DM thread and the "working on
+       it" comment say so. It isn't retried on its own; the next push is still re-reviewed.
      - Followed PRs are kept in the worker's database (`gh_rereview`), so a restart carries on. A
        review that started before 0.58.0, or whose head GitHub couldn't return, isn't followed.
    - If the worker stops after posting the DM heading but before the conversation is saved, the

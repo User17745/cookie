@@ -845,10 +845,13 @@ class FakeRuns implements GithubRuns {
     source = "slack",
     custom?: (ctx: PromptContext) => string,
   ) {
+    if (this.failFollowUp) throw new Error("relay_disconnected");
     this.followUps.push({ id: row.id, messages });
     if (custom) this.prompts.push(custom(this.ctx(row.id)));
     this.sources.push(source);
   }
+  /** submitFollowUp throws, as when the relay connection is down. */
+  failFollowUp = false;
   failStart = false;
   retried: string[] = [];
   async retry(row: RequestRow) {
@@ -2607,6 +2610,46 @@ describe("GithubWatcher", () => {
         expect(gstore.rereviews()).toEqual([]);
         expect(slack.posts.at(-1)!.text).toContain(`I've re-reviewed <https://github.com/acme/api/pull/2|acme/api#2> ${MAX_REREVIEWS} times`);
         expect(slack.posts.at(-1)!.text).toContain("`/cook`");
+      });
+
+      it("says so in the thread and on the PR when the re-review can't start, and still follows the next push", async () => {
+        await reviewed();
+        runs.failFollowUp = true;
+        head(B);
+        minutes(3);
+        await w.poll();
+        minutes(12);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        expect(slack.posts.at(-1)!.text).toBe("<@U1> I couldn't start on this (see the worker log). Reply here to try again.");
+        expect(gh.postedNow[1]!.body).toContain("I couldn't finish this.");
+        expect(logs).toContain("re-review of acme/api#2 didn't start");
+        // Not retried on its own…
+        runs.failFollowUp = false;
+        minutes(30);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        // …but the next push is reviewed from where it left off.
+        head(C);
+        minutes(3);
+        await w.poll();
+        minutes(12);
+        await w.poll();
+        expect(runs.followUps).toHaveLength(1);
+        expect(runs.prompts.at(-1)).toContain(`(${B}..${C})`);
+      });
+
+      it("stops following once the owner takes the review over in Slack", async () => {
+        await reviewed();
+        w.ownerJoined("new1", ["let's talk about the retry loop here"]);
+        expect(gstore.rereviews()).toEqual([]);
+        expect(logs).toContain("acme/api#2: the owner joined new1 in Slack, no more re-reviews");
+        head(B);
+        minutes(3);
+        await w.poll();
+        minutes(12);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
       });
 
       it("stops following when the conversation's Slack thread can't be reached", async () => {

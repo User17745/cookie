@@ -204,7 +204,7 @@ export function triggerPrompt(c: TriggerInput, ctx: PromptContext): string {
 export function rereviewPrompt(c: { url: string; from: string; to: string }, ctx: PromptContext): string {
   return [
     `New commits were pushed to the GitHub PR you reviewed: ${c.url}`,
-    `Can you please review what changed since your last review (${c.from}..${c.to}), and say which of your earlier findings are now fixed and which are still open? If ${c.from.slice(0, 7)} is no longer on the branch (a force-push), compare with what you reviewed as best you can.`,
+    `Can you please review what changed since your last review (${c.from}..${c.to}), and say which of your earlier findings are now fixed and which are still open?`,
     "Your reply is posted there too.",
     "",
     triggerSkill({ url: c.url, onPr: true, text: "" }),

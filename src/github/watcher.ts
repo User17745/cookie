@@ -268,6 +268,13 @@ export class GithubWatcher implements SupervisorHooks {
    * Slack), and the replies on GitHub threads are still posted when it ends.
    */
   ownerJoined(requestId: string, said?: string[]): void {
+    // An automatic review the owner has taken over in Slack: what follows is theirs, so new commits
+    // aren't re-reviewed on the PR any more (a /cook there still asks).
+    for (const r of this.#d.gstore.rereviews()) {
+      if (r.requestId !== requestId) continue;
+      this.#d.gstore.dropRereview(r.target);
+      this.#d.log(`${r.repo}#${r.number}: the owner joined ${requestId} in Slack, no more re-reviews`);
+    }
     const o = this.#d.gstore.origin(requestId);
     if (!o) return;
     if (o.kind === "trigger" && !o.joined && this.#d.store.get(requestId)?.status === "needs_input") {
@@ -1384,7 +1391,7 @@ export class GithubWatcher implements SupervisorHooks {
    * PRs where the owner's review was requested: each new one that passes #autoReviewGate gets a
    * conversation in the owner's DM that reviews it, and the review is posted on the PR with a notice
    * that it's automatic. Requests already there the first time are left alone (no backlog), and each
-   * PR is reviewed once: later reviews are the owner's own `/cook`.
+   * PR's request starts one review; its new commits are re-reviewed by #scanRereviews.
    */
   async #scanReviewRequests(viewer: string): Promise<void> {
     const { gh, gstore } = this.#d;
@@ -1601,6 +1608,9 @@ export class GithubWatcher implements SupervisorHooks {
         rereviewPrompt({ url, from: r.sha, to: sha }, ctx),
       );
     } catch (err) {
+      // Not tried again on its own (that would repeat the 🔄 line each time): said on the PR and in
+      // the thread. The next push is still followed.
+      await slack.post(row.channel, anchorOf(row), ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
       await this.#failedStart(started);
       throw err;
     }
