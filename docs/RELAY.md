@@ -453,7 +453,7 @@ once per person per day, as an ephemeral message only they see:
 **A worker that stopped and didn't come back** (#110). Jira and GitHub requests are found by the
 worker itself, so nobody is told when it's gone. When a worker closes its connection itself (a
 stop, not a machine asleep or off the network, which only drops it) and hasn't reconnected 10
-minutes later, the relay DMs its owner once for that stop, pointing at `npm run doctor`, and again
+minutes later, the relay DMs its owner once for that stop, pointing at `--doctor`, and again
 when it's back. Updates and restarts come back well within the 10 minutes. Revoked or unpaired
 people aren't told. The mark (`workers.stoppedTold`) is in relay.db, so a restarted relay doesn't
 DM again.

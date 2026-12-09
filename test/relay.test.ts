@@ -570,7 +570,7 @@ describe("relay", () => {
       now += 2000;
       await relay.sweep();
       expect(stoppedDms()).toHaveLength(1);
-      expect(stoppedDms()[0]!.args.text).toContain("npm run doctor");
+      expect(stoppedDms()[0]!.args.text).toContain("--doctor");
       // Once per stop, across sweeps and a relay restart.
       await relay.sweep();
       const again = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {} });
@@ -612,6 +612,18 @@ describe("relay", () => {
       await relay.sweep();
       expect(stoppedDms()).toEqual([]);
       expect(backDms()).toEqual([]);
+    });
+
+    it("doesn't take the relay's own stop for the worker's, however long the relay is down", async () => {
+      await pairPriya();
+      await relay.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      expect(db.roster().find((r) => r.user === PRIYA)!.closeReason).toBe("the relay stopped");
+      now += STOPPED_ALERT_MS * 6;
+      const again = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {} });
+      await again.sweep();
+      await again.stop();
+      expect(stoppedDms()).toEqual([]);
     });
 
     it("doesn't tell someone who was unpaired, and tries again when the DM didn't go", async () => {

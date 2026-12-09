@@ -603,7 +603,11 @@ export class Relay {
     // or a close that lands later tells its sender instead (see #lostToShutdown).
     const lost = this.#takeAllHeld();
     this.#stopping = true;
-    for (const c of this.#open) c.ws.close(1001);
+    for (const c of this.#open) {
+      // Not "the worker stopped": that would read as the worker's own stop, and DM its owner (#110).
+      c.closeWhy ??= "the relay stopped";
+      c.ws.close(1001);
+    }
     for (const ws of this.#pairing.values()) ws.close(1001);
     this.#wss.close();
     // Slack is still connected (main.ts stops it after this), so the senders can be told.
