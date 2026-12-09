@@ -689,22 +689,25 @@ export class GithubWatcher implements SupervisorHooks {
    * watches is merged. Once per issue and PR; queued, so a GitHub hiccup doesn't lose it.
    */
   async #issueMergedNotes(row: RequestRow, snap: PrSnapshot): Promise<void> {
-    const { gh, gstore } = this.#d;
-    const pr = parsePrUrl(snap.url);
-    if (!pr) return;
-    const prKey = `${pr.repo}#${pr.number}`.toLowerCase();
+    const { gstore } = this.#d;
+    const keyOf = (url: string) => {
+      const p = parsePrUrl(url);
+      return p ? `${p.repo}#${p.number}`.toLowerCase() : null;
+    };
+    const prKey = keyOf(snap.url);
+    if (!prKey) return;
+    // Links are kept for issues (a /cook there continues the conversation) and for the owner's PRs
+    // that are watched (#enroll): only an issue gets the note. Told apart from the watches, with no
+    // GitHub call, so a GitHub error can't lose the note (this runs once, at the merge).
+    const watchedPrs = new Set(gstore.watches().map((w) => keyOf(w.prUrl)));
     let queued = false;
     for (const target of gstore.linkedTo(row.id)) {
       const m = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(target);
-      if (!m || target === prKey) continue;
+      if (!m || target === prKey || watchedPrs.has(target)) continue;
       const seenKey = `merged-note:${target}:${prKey}`;
       if (gstore.seen(seenKey)) continue;
       const repo = m[1]!;
       const number = Number(m[2]);
-      // Links are kept for issues (a /cook there continues the conversation) and for the owner's
-      // enrolled PRs: only an issue gets the note.
-      const issue = await gh.issue(repo, number).catch(() => null);
-      if (!issue || issue.isPr) continue;
       const body = githubBody(ghLines.issuePrMerged(snap.url, snap.number), await this.#sign());
       gstore.markSeen(seenKey);
       if (!body) continue;

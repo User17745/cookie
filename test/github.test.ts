@@ -1296,10 +1296,13 @@ describe("GithubWatcher", () => {
       expect(issueNotes()).toEqual([]);
     });
 
-    it("skips links that are PRs (the PR itself, or another the owner enrolled)", async () => {
+    it("skips links that are PRs (the PR itself, or another the owner enrolled), with no GitHub call", async () => {
       gstore.link("acme/app#7", "r1");
       gstore.link("acme/app#9", "r1");
-      gh.issueOver = { isPr: true };
+      gstore.addWatch("r9", "https://github.com/acme/app/pull/9", false);
+      gh.issue = async () => {
+        throw new Error("HTTP 502");
+      };
       await w.announcePr(row, PR);
       gh.snap.state = "MERGED";
       await w.poll();
@@ -1314,6 +1317,17 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(issueNotes()).toEqual([]);
       minutes(5);
+      await w.poll();
+      expect(issueNotes()).toHaveLength(1);
+    });
+
+    it("doesn't depend on GitHub answering about the issue", async () => {
+      gstore.link("acme/app#3", "r1");
+      gh.issue = async () => {
+        throw new Error("HTTP 502");
+      };
+      await w.announcePr(row, PR);
+      gh.snap.state = "MERGED";
       await w.poll();
       expect(issueNotes()).toHaveLength(1);
     });
