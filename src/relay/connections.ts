@@ -79,8 +79,10 @@ export class SlackConnections {
 
   /** What /ready and the admin page show. */
   status(): ConnectionsStatus {
+    // Once Slack has had time to drop this relay's own old sockets, they're no longer counted.
+    const settled = this.#o.now() - this.#helloAt >= LET_GO_MS;
     return {
-      ...(this.#count !== undefined ? { count: this.#count - (this.#o.now() - this.#helloAt >= LET_GO_MS ? this.#ownOld : 0) } : {}),
+      ...(this.#count !== undefined ? { count: this.#count - (settled ? this.#ownOld : 0) } : {}),
       ...(this.#warning ? { warning: this.#warning } : {}),
     };
   }
