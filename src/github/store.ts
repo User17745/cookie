@@ -456,6 +456,11 @@ export class GithubStore {
     this.#db.prepare(`UPDATE gh_outbox SET body = ?, replied = 1 WHERE id = ?`).run(rest, id);
   }
 
+  /** Replaces a waiting post's body (what's left to post), without marking it replied. */
+  rewrite(id: number, body: string): void {
+    this.#db.prepare(`UPDATE gh_outbox SET body = ? WHERE id = ?`).run(body, id);
+  }
+
   /** Whether a post queued before `id` for the same request is still waiting (due now or backing off). */
   waitingBefore(id: number, requestId: string): boolean {
     return !!this.#db.prepare(`SELECT 1 FROM gh_outbox WHERE requestId = ? AND id < ? LIMIT 1`).get(requestId, id);

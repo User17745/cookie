@@ -185,8 +185,15 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
        so they look the same on GitHub, in Slack and on Jira: the verdict (✅ Fine to merge,
        ⚠️ Merge after fixes or ⛔ Don't merge) and the risk (🟢 low, 🟡 medium or 🔴 high).
      - Findings on a changed line go on that line as one comment-only review (never Approve or
-       Request changes), signed on your behalf and masked like every other post. When GitHub
-       can't place a line (it isn't in the diff), they're posted as one PR comment instead.
+       Request changes), signed on your behalf and masked like every other post. Since 0.64.0 that
+       review also carries the summary as its body, and the "working on it" comment is deleted once
+       it's posted, so the answer is one item on the PR ([ADR 0005](adr/0005-one-review-item.md)).
+       If GitHub won't delete it, it's edited to "✅ The review is posted below." A `/cook` written
+       as a line comment still gets its answer as a reply there, with the line comments as their
+       own review.
+     - When GitHub can't place a line (it isn't in the diff), that comment goes in one PR comment
+       beside the review. When none can be placed, the summary goes in the "working on it" comment
+       as before, and the line comments in one PR comment.
    - Only new requests: the ones already in your notifications (or the search) when it's first
      turned on are left alone. A request is reviewed once: a second request for the same PR doesn't
      start another review. To ask again yourself, `/cook` on the PR (it starts a fresh conversation,

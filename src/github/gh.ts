@@ -136,6 +136,8 @@ export interface GhPort {
   review?(repo: string, prNumber: number, review: ReviewPayload): Promise<number>;
   /** The lines a PR's diff shows in each file's new version: the ones a review comment can be on. */
   diffLines?(repo: string, prNumber: number): Promise<Map<string, Set<number>>>;
+  /** Deletes an issue or PR conversation comment the worker posted. */
+  deleteComment?(repo: string, id: number): Promise<void>;
   /** Replaces the text of a comment the worker posted (an issue/PR comment, or a review-thread reply). */
   editComment(repo: string, kind: GhComment["kind"], id: number, body: string): Promise<void>;
   /**
@@ -435,6 +437,11 @@ export class GhCli implements GhPort {
       files.set(f.filename, newSideLines(f.patch ?? ""));
     }
     return files;
+  }
+
+  async deleteComment(repo: string, id: number): Promise<void> {
+    if (!REPO.test(repo)) throw new Error(`bad repo: ${repo}`);
+    await this.#post(repo, ["api", "-X", "DELETE", `repos/${repo}/issues/comments/${id}`]);
   }
 
   async editComment(repo: string, kind: GhComment["kind"], id: number, body: string): Promise<void> {
