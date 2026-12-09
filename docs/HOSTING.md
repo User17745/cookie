@@ -42,10 +42,12 @@ Slack before installing anything.
 **One relay per Slack app.** Slack gives each message to just one of an app's connections, so two
 relays on the same tokens (an old host left running after a move, or a test copy) each see some of
 the messages and some of the workers. The relay reports Slack's connection count as
-`slackConnections` on `/ready` (from the `num_connections` in Slack's `hello`; not yet confirmed
-against a live connection). More than one logs `security slack_connections count=2`, adds a
-`warning` to `/ready`, shows on the admin page, and DMs the admin once per run. No
-`slackConnections` means unknown, not one. Fix: stop the other relay.
+`slackConnections` on `/ready` (from the `num_connections` in Slack's `hello`, checked against a
+live connection). Slack sends that count only when the relay connects, and after a network drop or
+a sleep it still counts the relay's own dead connection for up to a minute: `/ready` can say `2`
+then, with no `warning`, and reads `1` again a minute later. More connections than that log
+`security slack_connections count=2`, add a `warning` to `/ready`, show on the admin page, and DM
+the admin once per run. No `slackConnections` means unknown, not one. Fix: stop the other relay.
 
 ## 3. Give it an address teammates can reach
 

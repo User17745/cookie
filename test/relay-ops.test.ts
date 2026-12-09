@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEAD_SOCKET_GRACE_MS, REFRESH_GRACE_MS, SlackConnections } from "../src/relay/connections.ts";
+import { DEAD_SOCKET_GRACE_MS, LET_GO_MS, REFRESH_GRACE_MS, SlackConnections } from "../src/relay/connections.ts";
 import { DatabaseSync } from "node:sqlite";
 import { RelayDb } from "../src/relay/db.ts";
 import { relayLines } from "../src/copy/lines.ts";
@@ -92,6 +92,38 @@ describe("a second relay on the same Slack app", () => {
     c.onFrame(hello(4));
     expect(c.status().warning).toBeDefined();
     expect(dms).toEqual([4]);
+  });
+
+  it("reads 1 again once Slack has let this relay's own old sockets go, not before", () => {
+    const { c, tick } = watcher();
+    c.onFrame(hello(1));
+    // A sleep or network drop: Slack's hello on reconnect counts the dead socket too.
+    c.onSocketClosed();
+    tick(6_000);
+    c.onFrame(hello(2));
+    tick(LET_GO_MS - 1);
+    expect(c.status()).toEqual({ count: 2 });
+    tick(1);
+    expect(c.status()).toEqual({ count: 1 });
+    // Hours later, still 1, though Slack sends no new count until the next reconnect.
+    tick(14 * 3_600_000);
+    expect(c.status()).toEqual({ count: 1 });
+    // The same after a refresh, where the old socket closes just after the new one opens.
+    const r = watcher();
+    r.c.onFrame(disconnect("refresh_requested"));
+    r.c.onFrame(hello(2));
+    r.tick(LET_GO_MS);
+    expect(r.c.status()).toEqual({ count: 1 });
+  });
+
+  it("a count that raised the warning stays as Slack gave it", () => {
+    const { c, tick } = watcher();
+    c.onSocketClosed();
+    tick(6_000);
+    // One dead socket explains 2, not 3: the third is another relay.
+    c.onFrame(hello(3));
+    tick(LET_GO_MS * 10);
+    expect(c.status()).toMatchObject({ count: 3, warning: expect.any(String) });
   });
 
   it("stops expecting a dropped socket once Slack would have let it go", () => {
