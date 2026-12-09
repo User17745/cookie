@@ -557,6 +557,17 @@ describe("GhCli", () => {
     await expect(new GhCli("gh", async () => ({ stdout: "", stderr: "HTTP 404", code: 1 })).repoPrivate("Org/Gone")).rejects.toThrow(/HTTP 404/);
   });
 
+  it("deletes a conversation comment", async () => {
+    const calls: string[][] = [];
+    const gh = new GhCli("gh", async (_b, args) => {
+      calls.push(args);
+      return { stdout: "", stderr: "", code: 0 };
+    });
+    await gh.deleteComment("Org/Repo", 42);
+    expect(calls[0]).toEqual(["api", "-X", "DELETE", "repos/Org/Repo/issues/comments/42"]);
+    await expect(gh.deleteComment("bad name", 42)).rejects.toThrow(/bad repo/);
+  });
+
   it("reads a PR's head commit and whether it's open", async () => {
     const calls: string[][] = [];
     let pr: Record<string, unknown> = {};
@@ -787,6 +798,14 @@ class FakeGh implements GhPort {
     if (err) throw new Error(err);
     this.reviews.push({ repo, number, review });
     return 7000 + this.reviews.length;
+  }
+  deleted: number[] = [];
+  /** The error the next `deleteComment` calls throw (one per entry). */
+  deleteErrors: string[] = [];
+  async deleteComment(_repo: string, id: number) {
+    const err = this.deleteErrors.shift();
+    if (err) throw new Error(err);
+    this.deleted.push(id);
   }
   edits: Array<{ repo: string; kind: string; id: number; body: string }> = [];
   /** Conversation comments as they read now: posted, then edited (the "working on it" one becomes the answer). */
@@ -2522,13 +2541,16 @@ describe("GithubWatcher", () => {
         'Two small fixes.\n\n```json reply-result\n{"status":"answered","merge":"fix_first","risk":"medium","comments":[{"path":"src/a.ts","line":4,"body":"*Must fix* · x"}]}\n```',
       );
       await w.afterReply(store.get("new1")!, { reply, result });
-      const body = gh.postedNow[0]!.body;
-      // The notice first, then the verdict and risk lines.
-      expect(body.indexOf("> [!NOTE]")).toBeLessThan(body.indexOf("⚠️ **Merge after fixes**"));
-      expect(body).toContain("⚠️ **Merge after fixes**\n🟡 **Risk: medium**\n\nTwo small fixes.");
+      // One review: the summary as its body, the finding on its line; the "working on it" comment goes.
       expect(gh.reviews).toEqual([
         { repo: "acme/api", number: 2, review: expect.objectContaining({ comments: [expect.objectContaining({ path: "src/a.ts", line: 4 })] }) },
       ]);
+      const body = gh.reviews[0]!.review.body;
+      // The notice first, then the verdict and risk lines.
+      expect(body.indexOf("> [!NOTE]")).toBeLessThan(body.indexOf("⚠️ **Merge after fixes**"));
+      expect(body).toContain("⚠️ **Merge after fixes**\n🟡 **Risk: medium**\n\nTwo small fixes.");
+      expect(gh.deleted).toEqual([9001]);
+      expect(gh.posted).toHaveLength(1); // only the "working on it" comment, now deleted
     });
 
     it("a later /cook on that PR starts a fresh conversation, and its answer has no notice", async () => {
@@ -3488,6 +3510,18 @@ describe("GithubWatcher", () => {
       expect(gh.repliesNow).toEqual([{ commentId: 77, body: expect.stringContaining("Fixed in abc123.") }]);
     });
 
+    it("an inline /cook's answer stays a reply in its thread, with the line comments as their own review", async () => {
+      w = make(["acme/app"]);
+      gh.comments_ = [comment({ kind: "review", onPr: true, number: 8, id: 77 })];
+      await w.poll();
+      const comments = [{ path: "src/a.ts", line: 12, body: "*Must fix* · `x` can be null here." }];
+      await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments } });
+      expect(gh.repliesNow).toEqual([{ commentId: 77, body: expect.stringContaining("Summary.") }]);
+      expect(gh.reviews).toHaveLength(1);
+      expect(gh.reviews[0]!.review.body).not.toContain("Summary.");
+      expect(gh.deleted).toEqual([]);
+    });
+
     describe("a review's comments on lines", () => {
       const lineComments = [
         { path: "src/a.ts", line: 12, body: "*Must fix* · `x` can be null here." },
@@ -3500,11 +3534,15 @@ describe("GithubWatcher", () => {
         await w.poll();
       };
 
-      it("go on the diff as one comment-only review, posted after the summary", async () => {
+      it("go on the diff with the summary as one comment-only review, which replaces the 'working on it' comment", async () => {
         await start();
         await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
-        expect(gh.postedNow[0]!.body).toContain("Summary.");
         expect(gh.reviews).toHaveLength(1);
+        expect(gh.reviews[0]!.review.body).toMatch(/^Summary\.\n\n<sub>/);
+        // The "working on it" comment is gone; nothing else was posted or edited.
+        expect(gh.deleted).toEqual([9001]);
+        expect(gh.posted).toHaveLength(1);
+        expect(gh.edits.filter((e) => e.body.includes("Summary."))).toEqual([]);
         const { review } = gh.reviews[0]!;
         expect(gh.reviews[0]).toMatchObject({ repo: "acme/app", number: 8 });
         expect(review.comments).toEqual([
@@ -3528,6 +3566,9 @@ describe("GithubWatcher", () => {
         gh.reviewErrors = ["gh api failed (1): Unprocessable Entity (HTTP 422): Line could not be resolved"];
         await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
         expect(gh.reviews).toHaveLength(0);
+        // As before the single review: the summary in the "working on it" comment, kept.
+        expect(gh.postedNow[0]!.body).toContain("Summary.");
+        expect(gh.deleted).toEqual([]);
         expect(gh.posted).toHaveLength(2);
         const fallback = gh.posted[1]!.body;
         expect(fallback).toContain("**`src/a.ts:12`**");
@@ -3601,15 +3642,51 @@ describe("GithubWatcher", () => {
         expect(gstore.outbox()).toHaveLength(0);
       });
 
-      it("wait for the summary: while its edit backs off, the review isn't posted", async () => {
+      it("leave a pointer in the 'working on it' comment when GitHub won't delete it", async () => {
         await start();
-        gh.failEdits = 1;
+        gh.deleteErrors = ["HTTP 403"];
         await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
-        expect(gh.reviews).toHaveLength(0);
+        expect(gh.reviews).toHaveLength(1);
+        expect(gh.deleted).toEqual([]);
+        expect(gh.postedNow[0]!.body).toContain("✅ The review is posted below.");
+        expect(gh.postedNow[0]!.body).not.toContain("Working on it");
+        expect(gstore.outbox()).toHaveLength(0);
+      });
+
+      it("when nothing fits the diff and the summary's edit fails for now, a retry posts each part once", async () => {
+        await start();
+        gh.diff = new Map([["acme/app#8", new Map([["README.md", new Set([1])]])]]);
+        gh.failPosts = 1; // the line comments' PR comment fails once, after the summary went in
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.postedNow[0]!.body).toContain("Summary.");
+        expect(gh.posted).toHaveLength(1);
         minutes(10);
         await w.poll();
-        expect(gh.edits.at(-1)!.body).toContain("Summary.");
+        expect(gh.edits.filter((e) => e.body.includes("Summary."))).toHaveLength(1);
+        expect(gh.posted).toHaveLength(2);
+        expect(gh.posted[1]!.body).toContain("**`src/a.ts:12`**");
+        expect(gstore.outbox()).toHaveLength(0);
+      });
+
+      it("a passing error on the review keeps the 'working on it' comment until the review is posted", async () => {
+        await start();
+        gh.reviewErrors = ["HTTP 502"];
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.deleted).toEqual([]);
+        minutes(10);
+        await w.poll();
         expect(gh.reviews).toHaveLength(1);
+        expect(gh.reviews[0]!.review.body).toContain("Summary.");
+        expect(gh.deleted).toEqual([9001]);
+      });
+
+      it("put the left-out notes in the review above its signature", async () => {
+        await start();
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments, commentsOverCap: 2 } });
+        const body = gh.reviews[0]!.review.body;
+        expect(body.indexOf("Summary.")).toBeLessThan(body.indexOf("2 more comments weren't posted"));
+        expect(body.indexOf("2 more comments weren't posted")).toBeLessThan(body.indexOf("<sub>"));
+        expect(body.match(new RegExp(MARKER, "g"))).toHaveLength(1);
       });
 
       it("are placed on the commit the agent reviewed, else on the head when the turn ended", async () => {

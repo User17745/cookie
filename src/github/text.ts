@@ -112,6 +112,24 @@ export interface ReviewPayload {
   /** The commit the agent reviewed: GitHub places the lines on it, or refuses them (422). */
   commit_id?: string;
   comments: Array<{ path: string; line: number; side: "RIGHT"; start_line?: number; start_side?: "RIGHT"; body: string }>;
+  /**
+   * The answer (signed), when the review carries it as its body: the summary and its line comments
+   * are then one item on the PR (ADR 0005). Not sent as is: see reviewBody.
+   */
+  summary?: string;
+  /** The "working on it" comment that review replaces: deleted once the review is posted. */
+  progressId?: number;
+  /** The lines couldn't go on the diff and the summary was posted as a comment: only the fallback is left. */
+  summaryPosted?: boolean;
+}
+
+/** What a review carrying the answer says: the summary, with the left-out notes above its signature. */
+export function reviewBody(review: ReviewPayload): string {
+  const summary = review.summary ?? "";
+  const notes = review.body.slice(0, review.body.length - review.sig.length).trim();
+  if (!notes) return summary;
+  const at = summary.lastIndexOf("\n\n<sub>");
+  return at < 0 ? `${summary}\n\n${notes}` : `${summary.slice(0, at)}\n\n${notes}${summary.slice(at)}`;
 }
 
 /** Comments the result block had but the review can't carry: over the cap, or cut short. */
@@ -459,6 +477,8 @@ export const progressLines = {
   stopped: "⏹️ Stopped by its owner. A new `/cook` here starts it again.",
   inSlack: "⏸️ This continues with its owner in Slack. Nothing more is posted here unless they ask for it with `/cook`.",
   secret: "⚠️ The answer stayed in Slack: it looked like it held a token or key, so it isn't posted here.",
+  /** Left in place of this comment when GitHub won't delete it once the review is posted. */
+  reviewPosted: "✅ The review is posted below.",
 };
 
 export const ghLines = {

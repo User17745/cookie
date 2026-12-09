@@ -16,7 +16,7 @@ import { anchorOf } from "../runs/supervisor.ts";
 import type { GhComment, GhPort, GhReviewRequest } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
-import type { Answered, GithubStore, Origin, Rereview, Watch } from "./store.ts";
+import type { Answered, GithubStore, Origin, OutboxItem, Rereview, Watch } from "./store.ts";
 import {
   AUTO_REVIEW_ASK,
   autoReviewHead,
@@ -28,6 +28,7 @@ import {
   parseTrigger,
   progressLines,
   renderCard,
+  reviewBody,
   reviewFallback,
   reviewPayload,
   rereviewCapNote,
@@ -1057,6 +1058,26 @@ export class GithubWatcher implements SupervisorHooks {
       await this.#editProgress(row, origin, progressLines.secret);
       return false;
     }
+    // A review with comments on lines: one GitHub review carries the summary and the line comments,
+    // and replaces the "working on it" comment, so the answer is one item on the PR (ADR 0005). Not
+    // for a /cook written in a review thread: its answer is a reply there.
+    if (origin.commentKind !== "review" && origin.progressKind !== "review") {
+      const payload = await this.#linePayload(origin, review);
+      if (payload?.comments.length) {
+        this.#d.gstore.enqueue({
+          requestId: row.id,
+          kind: "review",
+          repo: origin.repo,
+          number: origin.number,
+          commentId: null,
+          url: null,
+          outcome: null,
+          body: JSON.stringify({ ...payload, summary: body, ...(origin.progressId ? { progressId: origin.progressId } : {}) }),
+        });
+        await this.#flush();
+        return true;
+      }
+    }
     // The answer replaces the "working on it" comment.
     if (origin.progressId) {
       this.#d.gstore.enqueue({
@@ -1089,14 +1110,19 @@ export class GithubWatcher implements SupervisorHooks {
     return true;
   }
 
-  /** A review's findings on the lines they're about: one comment-only GitHub review, posted after the summary. */
-  async #enqueueLineComments(row: RequestRow, origin: Origin, result: LineReview | undefined): Promise<void> {
-    if (!result?.comments?.length) return;
+  /** The line comments of a result as a review, masked and capped; null when there's nothing to post. */
+  async #linePayload(origin: Origin, result: LineReview | undefined): Promise<ReviewPayload | null> {
+    if (!result?.comments?.length) return null;
     // The commit the agent read, so a push since doesn't shift the lines; without one, the head now
     // (as close to what it read as the worker can tell). Unknown: GitHub uses the latest.
     const commit = result.commit ?? (await this.#d.gh.prHead?.(origin.repo, origin.number).catch(() => undefined))?.sha;
     // #postAnswer has already signed its summary, so the signer is known.
-    const review = reviewPayload(result.comments, this.#signer, { commit, leftOut: { overCap: result.commentsOverCap } });
+    return reviewPayload(result.comments, this.#signer, { commit, leftOut: { overCap: result.commentsOverCap } });
+  }
+
+  /** A review's findings on the lines they're about: one comment-only GitHub review, posted after the summary. */
+  async #enqueueLineComments(row: RequestRow, origin: Origin, result: LineReview | undefined): Promise<void> {
+    const review = await this.#linePayload(origin, result);
     if (!review) return;
     this.#d.gstore.enqueue({
       requestId: row.id,
@@ -1258,7 +1284,8 @@ export class GithubWatcher implements SupervisorHooks {
           // After the summary: while an earlier post of this request waits (backing off), so does this.
           if (gstore.waitingBefore(item.id, item.requestId)) continue;
           const review = JSON.parse(item.body) as ReviewPayload;
-          if (item.replied) {
+          if (review.summary) await this.#postSummaryReview(item, review);
+          else if (item.replied) {
             // The review posted on an earlier try; what's saved is exactly what's left to post.
             if (review.comments.length) await gh.comment(item.repo, item.number, reviewFallback(review, { beside: true }));
           } else if (!review.comments.length) {
@@ -1332,6 +1359,87 @@ export class GithubWatcher implements SupervisorHooks {
         else gstore.failedTry(item.id, 60_000);
       }
     }
+  }
+
+  /**
+   * A review that carries the answer: the summary as its body and the line comments on the diff, in
+   * one GitHub review; then the "working on it" comment goes. Lines the diff doesn't show go in one
+   * PR comment beside it. If none can go on the diff (or GitHub refuses one, 422), it's as before
+   * the single review: the summary in the "working on it" comment, and the line comments in one PR
+   * comment. Each step is saved as it succeeds, so a retry neither repeats nor drops anything.
+   */
+  async #postSummaryReview(item: OutboxItem, review: ReviewPayload): Promise<void> {
+    const { gh, gstore } = this.#d;
+    // The review posted on an earlier try: what's saved is exactly what's left to post.
+    if (item.replied) {
+      if (review.comments.length) await gh.comment(item.repo, item.number, reviewFallback(review, { beside: true }));
+      return;
+    }
+    // The summary went in as a comment on an earlier try: only the line comments are left.
+    if (review.summaryPosted) {
+      await gh.comment(item.repo, item.number, reviewFallback(review));
+      return;
+    }
+    // Comments on lines the diff doesn't show would make GitHub refuse the whole review.
+    const shown = await gh
+      .diffLines?.(item.repo, item.number)
+      .catch((err) => (this.#d.log(`couldn't read the diff of ${item.repo}#${item.number}`, err), null));
+    const fits = (c: ReviewPayload["comments"][number]) => {
+      if (!shown) return true;
+      const lines = shown.get(c.path);
+      if (!lines) return false;
+      for (let n = c.start_line ?? c.line; n <= c.line; n++) if (!lines.has(n)) return false;
+      return true;
+    };
+    const onDiff = review.comments.filter(fits);
+    const rest = review.comments.filter((c) => !fits(c));
+    let posted = false;
+    if (onDiff.length) {
+      try {
+        if (!gh.review) throw new Error("no review support (422)");
+        await gh.review(item.repo, item.number, { ...review, body: reviewBody(review), comments: onDiff });
+        posted = true;
+      } catch (err) {
+        // GitHub still refused a line: as before the single review. Anything else is tried again.
+        if (!/\b422\b|Unprocessable|Validation Failed/i.test(String(err))) throw err;
+        this.#d.log(`line comments on ${item.repo}#${item.number} didn't fit the diff; posting them as one comment`, err);
+      }
+    }
+    if (posted) {
+      gstore.reviewPosted(item.id, JSON.stringify({ ...review, comments: rest }));
+      await this.#dropProgress(item, review.progressId);
+      if (rest.length) await gh.comment(item.repo, item.number, reviewFallback({ ...review, comments: rest }, { beside: true }));
+      return;
+    }
+    // Nothing on the diff: the summary where the answer always went, then every line comment in one PR comment.
+    let edited = false;
+    if (review.progressId) {
+      try {
+        await gh.editComment(item.repo, "issue", review.progressId, review.summary!);
+        edited = true;
+      } catch (err) {
+        // The "working on it" comment was deleted: a new comment instead.
+        if (!/\b404\b|Not Found/i.test(String(err))) throw err;
+      }
+    }
+    if (!edited) await gh.comment(item.repo, item.number, review.summary!);
+    gstore.rewrite(item.id, JSON.stringify({ ...review, summaryPosted: true }));
+    await gh.comment(item.repo, item.number, reviewFallback(review));
+  }
+
+  /** The "working on it" comment a review replaced: deleted, or, if GitHub won't, pointing at the review. */
+  async #dropProgress(item: OutboxItem, progressId: number | undefined): Promise<void> {
+    if (!progressId) return;
+    const { gh } = this.#d;
+    try {
+      if (!gh.deleteComment) throw new Error("no delete support");
+      await gh.deleteComment(item.repo, progressId);
+      return;
+    } catch (err) {
+      this.#d.log(`couldn't delete the "working on it" comment on ${item.repo}#${item.number}`, err);
+    }
+    const body = githubBody(progressLines.reviewPosted, this.#signer);
+    if (body) await gh.editComment(item.repo, "issue", progressId, body).catch((err) => this.#d.log(`couldn't edit it either`, err));
   }
 
   /** Edits the PR card, or posts it the first time there's something to show. */
