@@ -1611,7 +1611,7 @@ export async function uninstall(o) {
   log(`\n${failed ? "Done, except what's listed above" : "Done"}${dry ? " (dry run, nothing was changed)" : ""}.`);
   const ws = workspace && expandHome(workspace, home);
   if (ws && !(ws === workerDir || ws.startsWith(workerDir + path.sep))) {
-    // The database lives in the worker's folder (removed above) since 0.59; an older one may still be in the workspace.
+    // The database lives in the worker's folder (removed above) since 0.60; an older one may still be in the workspace.
     const oldDb = fs.existsSync(path.join(ws, `${SLUG}.db`)) ? ` and an older ${brand.name} database (${SLUG}.db)` : "";
     log(`  Left in place: your workspace ${ws}, with its .${SLUG} folder${oldDb} (delete them if you like).`);
   }

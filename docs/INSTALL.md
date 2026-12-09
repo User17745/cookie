@@ -298,7 +298,7 @@ to use. Your existing projects folder is usually the right choice. You can chang
 `~/.cookiebot/.env` (`WORKER_WORKSPACE`) and restart the worker.
 
 Changing it keeps your history: the worker's database is `~/.cookiebot/cookiebot.db`, not in the
-workspace (set `WORKER_DB` to put it elsewhere). Versions up to 0.58 kept it in the workspace, as
+workspace (set `WORKER_DB` to put it elsewhere). Versions before 0.60 kept it in the workspace, as
 `cookiebot.db`; the worker moves that one to `~/.cookiebot` on its first start, unless there's
 already one there. On each start the worker also adds the workspace to T3 Code as a project (if T3
 Code is open; otherwise the first request does), and keeps its own `.cookiebot` folder in the
@@ -499,7 +499,7 @@ want to keep first.
 Your history goes with it: the worker's database is `~/.cookiebot/cookiebot.db`.
 
 It leaves alone what's yours: a workspace folder outside `~/.cookiebot` (with the worker's
-`.cookiebot` folder there, and a `cookiebot.db` from 0.58 or older that was never moved; delete them
+`.cookiebot` folder there, and a `cookiebot.db` from before 0.60 that was never moved; delete them
 if you like), the skills (your agents
 may use them), Claude Code, T3 Code and your other tools. The pairing stops working once the key is
 gone; your admin can remove you (Revoke on the relay's admin page, or its revoke command).

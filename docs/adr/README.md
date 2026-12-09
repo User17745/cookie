@@ -9,4 +9,4 @@ Each record has these sections: Status, Context, Decision, Options considered, C
 | No. | Decision | Status |
 |---|---|---|
 | [0001](0001-auto-re-review-on-push.md) | Automatic reviews re-review new commits, after a quiet period, incrementally | Accepted (0.58.0) |
-| [0002](0002-worker-db-in-worker-home.md) | The worker's database lives in the worker's home, not the workspace | Accepted (0.59.0) |
+| [0002](0002-worker-db-in-worker-home.md) | The worker's database lives in the worker's home, not the workspace | Accepted (0.60.0) |

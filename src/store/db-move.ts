@@ -1,6 +1,6 @@
 // Moves the worker's database out of the workspace and into the worker's home (#111).
 //
-// Up to 0.58 the database defaulted to `<workspace>/cookiebot.db`, so changing WORKER_WORKSPACE
+// Before 0.60 the database defaulted to `<workspace>/cookiebot.db`, so changing WORKER_WORKSPACE
 // quietly started an empty one: jobs, threads and Jira/GitHub state were left in the old folder.
 // It now defaults to `~/.cookiebot/cookiebot.db` (config.ts, workerDbPath). A service start that
 // finds one still in the workspace, and none in the home, moves it once, before anything opens it.

@@ -1,13 +1,13 @@
 # 0002: The worker's database lives in the worker's home, not the workspace
 
-- **Status:** Accepted, 2026-12-09, shipped in 0.59.0.
+- **Status:** Accepted, 2026-12-09, shipped in 0.60.0.
 - **Where:** `src/config.ts` (`workerDbPath`, `oldDbPath`), `src/store/db-move.ts` (`moveDb`),
   `src/index.ts` (`prepareWorkspace`), [INSTALL.md](../INSTALL.md) "Your workspace folder".
 - **Issue:** [#111](https://github.com/User17745/cookie/issues/111).
 
 ## Context
 
-Up to 0.58 the worker's database defaulted to `<workspace>/cookiebot.db`. `docs/INSTALL.md` tells
+Before 0.60 the worker's database defaulted to `<workspace>/cookiebot.db`. `docs/INSTALL.md` tells
 people they can change `WORKER_WORKSPACE` later. Doing that quietly started a new, empty database:
 jobs, threads and the Jira and GitHub state stayed behind in the old folder. The new folder also
 wasn't a T3 Code project until the first request, and the worker's `.cookiebot` folder showed up as
@@ -43,7 +43,7 @@ untracked when the workspace is a git repo.
 ## Consequences
 
 - Uninstalling now removes the database with `~/.cookiebot`. Before, it was left in the workspace.
-- Going back to 0.58 or older after the move finds no database in the workspace and starts an empty
+- Going back to a version before 0.60 after the move finds no database in the workspace and starts an empty
   one. To go back, set `WORKER_DB=~/.cookiebot/cookiebot.db` first.
 - Two workers on one machine with different workspaces would share a database unless one sets
   `WORKER_DB`. The installer sets up only one worker per user, so this isn't a supported setup.

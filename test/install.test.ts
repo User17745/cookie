@@ -2099,7 +2099,7 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     expect(output).not.toContain("pnpm relay");
   });
 
-  it.skipIf(process.platform === "win32")("uninstall names a database a 0.58 worker left in the workspace, and not one that's gone (#111)", async () => {
+  it.skipIf(process.platform === "win32")("uninstall names a database an older worker left in the workspace, and not one that's gone (#111)", async () => {
     const home = tempHome();
     const ws = path.join(home, "code");
     fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
