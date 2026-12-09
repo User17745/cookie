@@ -1370,8 +1370,10 @@ export class GithubWatcher implements SupervisorHooks {
    */
   async #postSummaryReview(item: OutboxItem, review: ReviewPayload): Promise<void> {
     const { gh, gstore } = this.#d;
-    // The review posted on an earlier try: what's saved is exactly what's left to post.
+    // The review posted on an earlier try: what's saved is exactly what's left to post, including the
+    // "working on it" comment if the worker stopped before it went.
     if (item.replied) {
+      if (review.progressId) await this.#dropProgress(item, review);
       if (review.comments.length) await gh.comment(item.repo, item.number, reviewFallback(review, { beside: true }));
       return;
     }
@@ -1406,8 +1408,9 @@ export class GithubWatcher implements SupervisorHooks {
       }
     }
     if (posted) {
-      gstore.reviewPosted(item.id, JSON.stringify({ ...review, comments: rest }));
-      await this.#dropProgress(item, review.progressId);
+      const left = { ...review, comments: rest };
+      gstore.reviewPosted(item.id, JSON.stringify(left));
+      await this.#dropProgress(item, left);
       if (rest.length) await gh.comment(item.repo, item.number, reviewFallback({ ...review, comments: rest }, { beside: true }));
       return;
     }
@@ -1427,19 +1430,27 @@ export class GithubWatcher implements SupervisorHooks {
     await gh.comment(item.repo, item.number, reviewFallback(review));
   }
 
-  /** The "working on it" comment a review replaced: deleted, or, if GitHub won't, pointing at the review. */
-  async #dropProgress(item: OutboxItem, progressId: number | undefined): Promise<void> {
+  /**
+   * The "working on it" comment a posted review replaced: deleted, or, if GitHub won't, pointing at
+   * the review. Then forgotten (saved), so a retry for what's left doesn't touch it again.
+   * `left` is what's saved for the item (a posted review: replied).
+   */
+  async #dropProgress(item: OutboxItem, left: ReviewPayload): Promise<void> {
+    const progressId = left.progressId;
     if (!progressId) return;
-    const { gh } = this.#d;
+    const { gh, gstore } = this.#d;
+    let deleted = false;
     try {
       if (!gh.deleteComment) throw new Error("no delete support");
       await gh.deleteComment(item.repo, progressId);
-      return;
+      deleted = true;
     } catch (err) {
       this.#d.log(`couldn't delete the "working on it" comment on ${item.repo}#${item.number}`, err);
     }
-    const body = githubBody(progressLines.reviewPosted, this.#signer);
+    const body = !deleted && githubBody(progressLines.reviewPosted, this.#signer);
     if (body) await gh.editComment(item.repo, "issue", progressId, body).catch((err) => this.#d.log(`couldn't edit it either`, err));
+    const { progressId: _gone, ...rest } = left;
+    gstore.rewrite(item.id, JSON.stringify(rest));
   }
 
   /** Edits the PR card, or posts it the first time there's something to show. */

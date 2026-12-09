@@ -452,13 +452,13 @@ export class GithubStore {
    * A review item whose review posted: its body becomes only what's left to post (the comments that
    * go in a PR comment), and it's marked replied, in one step, so a retry posts exactly that.
    */
+  reviewPosted(id: number, rest: string): void {
+    this.#db.prepare(`UPDATE gh_outbox SET body = ?, replied = 1 WHERE id = ?`).run(rest, id);
+  }
+
   /** Replaces a waiting post's body (what's left to post), without marking it replied. */
   rewrite(id: number, body: string): void {
     this.#db.prepare(`UPDATE gh_outbox SET body = ? WHERE id = ?`).run(body, id);
-  }
-
-  reviewPosted(id: number, rest: string): void {
-    this.#db.prepare(`UPDATE gh_outbox SET body = ?, replied = 1 WHERE id = ?`).run(rest, id);
   }
 
   /** Whether a post queued before `id` for the same request is still waiting (due now or backing off). */

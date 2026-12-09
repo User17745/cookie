@@ -3642,6 +3642,33 @@ describe("GithubWatcher", () => {
         expect(gstore.outbox()).toHaveLength(0);
       });
 
+      it("delete the 'working on it' comment on the retry when the worker stopped right after the review posted", async () => {
+        await start();
+        // As saved by a worker that stopped between posting the review and deleting the comment.
+        gstore.enqueue({ requestId: "new1", kind: "review", repo: "acme/app", number: 8, commentId: null, url: null, outcome: null, body: "{}" });
+        const item = gstore.outbox().at(-1)!;
+        gstore.reviewPosted(item.id, JSON.stringify({ body: "sig", sig: "sig", comments: [], summary: "Summary.", progressId: 9001 }));
+        await w.poll();
+        expect(gh.deleted).toEqual([9001]);
+        expect(gh.reviews).toEqual([]);
+        expect(gstore.outbox()).toHaveLength(0);
+      });
+
+      it("a retry for the comments left after the review doesn't touch the deleted 'working on it' comment again", async () => {
+        await start();
+        gh.diff = new Map([["acme/app#8", new Map([["src/a.ts", new Set([12])]])]]);
+        gh.failPosts = 1; // the off-diff comment fails once, after the review and the delete
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.deleted).toEqual([9001]);
+        gh.deleteErrors = ["HTTP 404"];
+        minutes(10);
+        await w.poll();
+        expect(gh.deleted).toEqual([9001]);
+        expect(gh.deleteErrors).toEqual(["HTTP 404"]); // never asked
+        expect(gh.edits.filter((e) => e.id === 9001)).toEqual([]);
+        expect(gh.posted).toHaveLength(2);
+      });
+
       it("leave a pointer in the 'working on it' comment when GitHub won't delete it", async () => {
         await start();
         gh.deleteErrors = ["HTTP 403"];
