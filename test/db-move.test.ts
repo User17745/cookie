@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { moveDb } from "../src/store/db-move.ts";
-import { oldDbPath, workerDbPath } from "../src/config.ts";
+import { hasDb, oldDbPath, workerDbPath } from "../src/config.ts";
 import { SLUG, workerHome } from "../src/brand.ts";
 
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), "db-move-"));
@@ -66,11 +66,35 @@ describe("moveDb", () => {
     const dir = tmp();
     const from = path.join(dir, "old.db");
     const to = path.join(dir, "new.db");
-    writeFileSync(to, "");
+    walDb(to).close();
     walDb(from).close();
     expect(moveDb(from, to, () => {})).toBe(to);
     expect(existsSync(from)).toBe(true);
     expect(moveDb(path.join(dir, "missing.db"), path.join(dir, "other.db"), () => {})).toBe(path.join(dir, "missing.db"));
+  });
+
+  it("replaces an empty file in the new place instead of taking it for the database", () => {
+    const dir = tmp();
+    const from = path.join(dir, "ws.db");
+    walDb(from).close();
+    const to = path.join(dir, "home.db");
+    writeFileSync(to, "");
+    expect(hasDb(to)).toBe(false);
+    expect(workerDbPath({}, "/w", (p) => (p === oldDbPath("/w") ? true : hasDb(p)))).toBe(oldDbPath("/w"));
+    expect(moveDb(from, to, () => {})).toBe(to);
+    const moved = new DatabaseSync(to);
+    expect(moved.prepare("SELECT count(*) AS n FROM jobs").get()).toEqual({ n: 2 });
+    moved.close();
+    expect(existsSync(from)).toBe(false);
+  });
+
+  it("counts a 0-byte file with data in its -wal as a database (a new WAL database before its first checkpoint)", () => {
+    const dir = tmp();
+    const f = path.join(dir, "x.db");
+    writeFileSync(f, "");
+    writeFileSync(`${f}-wal`, "x");
+    expect(hasDb(f)).toBe(true);
+    expect(hasDb(path.join(dir, "none.db"))).toBe(false);
   });
 
   it("keeps using the old one, untouched, when the move fails", () => {

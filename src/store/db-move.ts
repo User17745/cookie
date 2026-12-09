@@ -9,18 +9,20 @@
 // across volumes) under a temporary name, checked, then renamed into place, so a crash part-way
 // leaves the old database as it was and nothing half-written under the new name. Only then are the
 // old files removed. When anything fails, the worker keeps using the old one where it is.
-import { existsSync, renameSync, rmSync } from "node:fs";
+import { renameSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { hasDb } from "../config.ts";
 
 /** The database's own files: the file itself, and SQLite's write-ahead log and shared-memory index. */
 const parts = (file: string): string[] => [file, `${file}-wal`, `${file}-shm`];
 
 /**
  * Moves the database at `from` to `to` (see the top). Returns where the worker's database is now:
- * `to` once moved, else `from`. Does nothing when `to` already exists or `from` doesn't.
+ * `to` once moved, else `from`. Does nothing when there's already a database at `to`, or none at
+ * `from` (an empty file counts as none: config.ts, hasDb).
  */
 export function moveDb(from: string, to: string, log: (line: string) => void): string {
-  if (from === to || existsSync(to) || !existsSync(from)) return existsSync(to) ? to : from;
+  if (from === to || hasDb(to) || !hasDb(from)) return hasDb(to) ? to : from;
   const tmp = `${to}.moving`;
   try {
     for (const p of parts(tmp)) rmSync(p, { force: true });
@@ -37,6 +39,8 @@ export function moveDb(from: string, to: string, log: (line: string) => void): s
     } finally {
       copy.close();
     }
+    // An empty file in the new place (see hasDb) is replaced.
+    for (const p of parts(to)) rmSync(p, { force: true });
     renameSync(tmp, to);
   } catch (err) {
     for (const p of parts(tmp)) rmSync(p, { force: true });

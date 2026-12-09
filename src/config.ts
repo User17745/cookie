@@ -1,6 +1,6 @@
 // Worker settings, from the worker's .env (written by the installer, see brand.ts) and/or the repo's
 // .env. The worker talks to Slack only through a relay (RELAY_URL), which holds the Slack tokens.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
@@ -226,7 +226,23 @@ export const oldDbPath = (workspace: string): string => path.join(workspace, `${
  * until a service start moves it (src/store/db-move.ts). So `--doctor` and `--cleanup` never make
  * an empty one in the home first, which the move would then take for the real one.
  */
-export function workerDbPath(env: NodeJS.ProcessEnv, workspace: string, exists: (p: string) => boolean = existsSync): string {
+/**
+ * Whether there's a database at `file` with anything in it: a 0-byte file with no -wal (left by
+ * something that opened the path and wrote nothing) counts as none, so it can't stand in for the
+ * real one. In WAL mode a new database's own file can stay 0 bytes while its data is in the -wal.
+ */
+export function hasDb(file: string): boolean {
+  const size = (p: string) => {
+    try {
+      return statSync(p).size;
+    } catch {
+      return -1;
+    }
+  };
+  return size(file) > 0 || (size(file) === 0 && size(`${file}-wal`) > 0);
+}
+
+export function workerDbPath(env: NodeJS.ProcessEnv, workspace: string, exists: (p: string) => boolean = hasDb): string {
   const set = setting(env, "WORKER_DB");
   if (set) return path.resolve(expandHome(set));
   const home = path.join(workerHome(), `${SLUG}.db`);
