@@ -185,7 +185,7 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
        so they look the same on GitHub, in Slack and on Jira: the verdict (✅ Fine to merge,
        ⚠️ Merge after fixes or ⛔ Don't merge) and the risk (🟢 low, 🟡 medium or 🔴 high).
      - Findings on a changed line go on that line as one comment-only review (never Approve or
-       Request changes), signed on your behalf and masked like every other post. Since 0.63.0 that
+       Request changes), signed on your behalf and masked like every other post. Since 0.64.0 that
        review also carries the summary as its body, and the "working on it" comment is deleted once
        it's posted, so the answer is one item on the PR ([ADR 0005](adr/0005-one-review-item.md)).
        If GitHub won't delete it, it's edited to "✅ The review is posted below." A `/cook` written

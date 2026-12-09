@@ -1,6 +1,6 @@
 # 0005: A review with line comments is one item on the PR
 
-- **Status:** Accepted, 2026-12-10, shipped in 0.63.0. Changes how [ADR 0003](0003-review-layout-and-line-comments.md)
+- **Status:** Accepted, 2026-12-10, shipped in 0.64.0. Changes how [ADR 0003](0003-review-layout-and-line-comments.md)
   posts its line comments; the layout itself is unchanged.
 - **Where:** `src/github/watcher.ts` (`#postAnswer`, `#postSummaryReview`, `#dropProgress`),
   `src/github/text.ts` (`ReviewPayload.summary`, `reviewBody`), `src/github/gh.ts` (`deleteComment`),
