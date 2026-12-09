@@ -120,8 +120,13 @@ describe("the product name lives only in brand.ts", () => {
     { file: "runs/supervisor.ts", line: /\(\?:reply\|cookie\)-result/, why: "the same older block name, taken out of replies" },
     {
       file: "github/text.ts",
-      line: /<!-- cookie -->|\(\?:cook\|cookie\)/,
-      why: "the marker on GitHub comments already posted, and the command people type there: renaming either would orphan existing threads",
+      line: /\(\?:cook\|cookie\)/,
+      why: "the command people type on GitHub: renaming it would orphan existing threads",
+    },
+    {
+      file: "github/snapshot.ts",
+      line: /<!-- cookie -->/,
+      why: "the marker on GitHub comments already posted (text.ts re-exports it): renaming it would orphan existing threads",
     },
   ];
 

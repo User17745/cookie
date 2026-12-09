@@ -76,6 +76,12 @@ export function bareLogin(login: string): string {
 }
 
 /**
+ * Hidden in everything the worker posts on GitHub (see text.ts), so its own comments are never read
+ * as triggers, and its own review comments never count as open threads from people.
+ */
+export const MARKER = "<!-- cookie -->";
+
+/**
  * True for an allow-listed AI reviewer. It must be a GitHub App (a Bot), not only a matching
  * name: some of these names are also ordinary user accounts (greptile-apps is).
  */
@@ -125,6 +131,8 @@ export function parseSnapshot(raw: unknown, bots: ReadonlySet<string>): PrSnapsh
     const first = t.comments?.nodes?.[0];
     if (!first) continue;
     if (!isReviewBot(first.author, bots)) {
+      // A line comment from the owner's own review: not a person's thread waiting on the owner.
+      if (String(first.body ?? "").includes(MARKER)) continue;
       const a = first.author as Author;
       if (!t.isResolved && !t.isOutdated && a?.login && a.__typename !== "Bot" && a.login !== pr.author?.login) {
         humanThreads.push({ url: first.url, author: a.login, path: t.path ?? null });

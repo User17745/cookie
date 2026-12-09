@@ -8,6 +8,7 @@ import type { JiraConfig } from "../config.ts";
 import type { JiraStore, Store, RequestRow } from "../store/db.ts";
 import type { AfterReplyInfo, Requester, Supervisor, SupervisorHooks } from "../runs/supervisor.ts";
 import type { PromptContext } from "../agent/prompt.ts";
+import { unfold } from "../agent/result.ts";
 import { redactText } from "../relay/redact.ts";
 import { retryable } from "../slack/transport.ts";
 import { DEFAULT_TRIGGER, SHORT_TRIGGER, brand } from "../brand.ts";
@@ -1053,7 +1054,7 @@ export class JiraBridge {
     await this.#whoami();
     const extra: string[] = [];
     try {
-      let doc = toAdf(this.#clean(info.reply));
+      let doc = toAdf(unfold(this.#clean(info.reply)));
       if (status === "needs_input") {
         const reporter = (await jira.issue(key)).reporter;
         if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };

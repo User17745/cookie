@@ -1,9 +1,74 @@
 import { describe, expect, it } from "vitest";
-import { parseAgentReply } from "../src/agent/result.ts";
+import { parseAgentReply, unfold, withVerdict } from "../src/agent/result.ts";
 import { buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, channelKindOf, type PromptContext } from "../src/agent/prompt.ts";
 import { chunkText, withFooter } from "../src/slack/blocks.ts";
 
 describe("parseAgentReply", () => {
+  it("opens a review with its verdict and risk, each on its own line", () => {
+    const block = (json: string) => `The 403 handling contradicts the docs.\n\n\`\`\`json reply-result\n${json}\n\`\`\``;
+    expect(parseAgentReply(block('{"status":"answered","merge":"fix_first","risk":"medium"}')).reply).toBe(
+      "⚠️ *Merge after fixes*\n🟡 *Risk: medium*\n\nThe 403 handling contradicts the docs.",
+    );
+    expect(parseAgentReply(block('{"status":"answered","merge":"ok","risk":"high"}')).reply.split("\n").slice(0, 2)).toEqual([
+      "✅ *Fine to merge*",
+      "🔴 *Risk: high*",
+    ]);
+    expect(parseAgentReply(block('{"status":"answered","merge":"no"}')).reply.split("\n")[0]).toBe("⛔ *Don't merge*");
+    // Anything else is ignored: no line, no field.
+    const odd = parseAgentReply(block('{"status":"answered","merge":"maybe","risk":"medium-high"}'));
+    expect(odd.reply).toBe("The 403 handling contradicts the docs.");
+    expect(odd.result).not.toHaveProperty("merge");
+    expect(odd.result).not.toHaveProperty("risk");
+  });
+
+  it("shows folded sections as plain ones outside GitHub", () => {
+    const text =
+      "Summary.\n\n<details>\n<summary>What I checked</summary>\n\n- auth\n- logs\n</details>\n<details><summary><b>Follow-ups</b></summary>\n\n1. Masking\n\n</details>";
+    expect(unfold(text)).toBe("Summary.\n\n*What I checked*\n\n- auth\n- logs\n\n*Follow-ups*\n\n1. Masking");
+    // <details open>, a summary on a later line, and code blocks left exactly as they are.
+    expect(unfold("<details open>\n\n<summary>Logs</summary>\n\n```\n<details>\n\n\n</details>\n```\n</details>")).toBe(
+      "*Logs*\n\n```\n<details>\n\n\n</details>\n```",
+    );
+    // Text without folds is unchanged; tags mid-line are left alone.
+    expect(unfold("Use `<details>` for long logs.")).toBe("Use `<details>` for long logs.");
+  });
+
+  it("adds the verdict lines to a reply whose result block came from an earlier message", () => {
+    expect(withVerdict("Two fixes.", { status: "answered", merge: "no", risk: "high" })).toBe("⛔ *Don't merge*\n🔴 *Risk: high*\n\nTwo fixes.");
+    expect(withVerdict("Plain.", { status: "answered" })).toBe("Plain.");
+    expect(withVerdict("Plain.", null)).toBe("Plain.");
+  });
+
+  it("reads a review's line comments, dropping ones GitHub couldn't place", () => {
+    const comments = [
+      { path: "/src/a.ts", line: 12, body: "Must fix" },
+      { path: "src/b.ts", line: 30, startLine: 28, body: "A range" },
+      { path: "src/c.ts", line: 5, startLine: 9, body: "Start after end: start dropped" },
+      { path: "src/d.ts", line: 0, body: "No line" },
+      { path: "src/e.ts", line: 2.5, body: "Not a line" },
+      { path: "src/f.ts", line: 3, body: "  " },
+      { line: 3, body: "No path" },
+      "not an object",
+    ];
+    const { result } = parseAgentReply(`Hi\n\`\`\`json reply-result\n${JSON.stringify({ status: "answered", comments })}\n\`\`\``);
+    expect(result?.comments).toEqual([
+      { path: "src/a.ts", line: 12, body: "Must fix" },
+      { path: "src/b.ts", line: 30, startLine: 28, body: "A range" },
+      { path: "src/c.ts", line: 5, body: "Start after end: start dropped" },
+    ]);
+    const many = Array.from({ length: 40 }, (_, i) => ({ path: "a.ts", line: i + 1, body: "x" }));
+    const capped = parseAgentReply(`\`\`\`json reply-result\n${JSON.stringify({ status: "answered", comments: many })}\n\`\`\``).result!;
+    expect(capped.comments).toHaveLength(30);
+    expect(capped.commentsOverCap).toBe(10);
+    const long = parseAgentReply(
+      `\`\`\`json reply-result\n${JSON.stringify({ status: "answered", commit: "A".repeat(40), comments: [{ path: "a.ts", line: 1, body: "y".repeat(5000) }] })}\n\`\`\``,
+    ).result!;
+    // Kept whole here: it's cut after masking, when it's posted.
+    expect(long.comments![0]!.body).toBe("y".repeat(5000));
+    expect(long.commit).toBe("a".repeat(40));
+    expect(parseAgentReply('```json reply-result\n{"status":"answered","commit":"abc123"}\n```').result).not.toHaveProperty("commit");
+  });
+
   it("splits the reply from the result block", () => {
     const text = [
       "Done! The CTA is now neon green.",

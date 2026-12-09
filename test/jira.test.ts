@@ -33,6 +33,21 @@ describe("adf", () => {
     expect(doc.content[3]!.attrs).toEqual({ language: "ts" });
   });
 
+  it("keeps an indented list inside the item above it", () => {
+    // Seen on a real ticket: "I left behind:" and the things under it came out as one flat list.
+    const doc = toAdf("• Tests pass\n• I left behind:\n  • the worktrees\n  • Docker running\n• Metro is stopped\n\nAfter");
+    expect(doc.content.map((n) => n.type)).toEqual(["bulletList", "paragraph"]);
+    const items = doc.content[0]!.content!;
+    expect(items).toHaveLength(3);
+    expect(items[1]!.content!.map((n) => n.type)).toEqual(["paragraph", "bulletList"]);
+    expect(items[1]!.content![1]!.content!.map((li) => adfToText(li))).toEqual(["the worktrees", "Docker running"]);
+    expect(adfToText(items[2]!)).toBe("Metro is stopped");
+    // A numbered list with bullets under an item, and a bullet list right after it.
+    const mixed = toAdf("1. Fix it\n   - in a.ts\n2. Test it\n- separate");
+    expect(mixed.content.map((n) => n.type)).toEqual(["orderedList", "bulletList"]);
+    expect(mixed.content[0]!.content![0]!.content![1]!.type).toBe("bulletList");
+  });
+
   it("keeps snake_case words and lone asterisks as plain text", () => {
     expect(toAdf("call get_user_id now, 2 * 3 = 6").content[0]!.content).toEqual([{ type: "text", text: "call get_user_id now, 2 * 3 = 6" }]);
   });

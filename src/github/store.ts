@@ -89,12 +89,13 @@ export interface Origin {
  *   resolved too when `outcome` is "fixed".
  * - reply: in the review thread of comment `commentId`.
  * - comment: on the issue or PR.
+ * - review: a comment-only review with comments on lines; `body` is its JSON (a ReviewPayload).
  */
 export interface OutboxItem {
   id: number;
   requestId: string;
   /** edit-issue / edit-review: replace the text of comment `commentId` (the "working on it" one). */
-  kind: "finding" | "reply" | "comment" | "edit-issue" | "edit-review";
+  kind: "finding" | "reply" | "comment" | "edit-issue" | "edit-review" | "review";
   repo: string;
   number: number;
   commentId: number | null;
@@ -440,6 +441,19 @@ export class GithubStore {
 
   markReplied(id: number): void {
     this.#db.prepare(`UPDATE gh_outbox SET replied = 1 WHERE id = ?`).run(id);
+  }
+
+  /**
+   * A review item whose review posted: its body becomes only what's left to post (the comments that
+   * go in a PR comment), and it's marked replied, in one step, so a retry posts exactly that.
+   */
+  reviewPosted(id: number, rest: string): void {
+    this.#db.prepare(`UPDATE gh_outbox SET body = ?, replied = 1 WHERE id = ?`).run(rest, id);
+  }
+
+  /** Whether a post queued before `id` for the same request is still waiting (due now or backing off). */
+  waitingBefore(id: number, requestId: string): boolean {
+    return !!this.#db.prepare(`SELECT 1 FROM gh_outbox WHERE requestId = ? AND id < ? LIMIT 1`).get(requestId, id);
   }
 
   delivered(id: number): void {

@@ -129,6 +129,11 @@ From the video tour (`site/tour.html`, v0.52.2):
 
 These are left until one of them causes a real problem.
 
+**A review's own line comments aren't resolved on a re-review** (v0.61.0, [ADR 0003](adr/0003-review-layout-and-line-comments.md)).
+The worker resolves an AI reviewer's thread once it's fixed, but not the line comments Cookie's own
+review posted. On a re-review, the summary's "Earlier findings / Now" table says which are fixed;
+the threads stay open until someone resolves them.
+
 **A PR card stuck in an unreachable channel** (v0.44.0). A `/cook` on a PR always starts a fresh DM
 conversation, so it no longer moves the PR's card away from a conversation whose channel the bot
 can't post in any more (left or archived). The card, pings and automatic fixes stay there.

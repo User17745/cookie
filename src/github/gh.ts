@@ -4,6 +4,7 @@
 import { spawnRunner, type Runner } from "../agent/t3.ts";
 import type { AppTokens } from "./app.ts";
 import { parseSnapshot, type PrSnapshot } from "./snapshot.ts";
+import type { ReviewPayload } from "./text.ts";
 
 /** A comment on an issue or PR: a conversation comment, or an inline review comment. */
 export interface GhComment {
@@ -131,6 +132,10 @@ export interface GhPort {
   comment(repo: string, number: number, body: string): Promise<number>;
   /** A reply in an inline review comment's thread. Returns its id. */
   replyToReview(repo: string, prNumber: number, commentId: number, body: string): Promise<number>;
+  /** A comment-only review (never approve or request changes) with comments on lines. Returns its id. */
+  review?(repo: string, prNumber: number, review: ReviewPayload): Promise<number>;
+  /** The lines a PR's diff shows in each file's new version: the ones a review comment can be on. */
+  diffLines?(repo: string, prNumber: number): Promise<Map<string, Set<number>>>;
   /** Replaces the text of a comment the worker posted (an issue/PR comment, or a review-thread reply). */
   editComment(repo: string, kind: GhComment["kind"], id: number, body: string): Promise<void>;
   /**
@@ -411,6 +416,27 @@ export class GhCli implements GhPort {
     );
   }
 
+  async review(repo: string, prNumber: number, review: ReviewPayload): Promise<number> {
+    return idOf(
+      await this.#post(
+        repo,
+        ["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/reviews`, "--input", "-", "--jq", ".id"],
+        JSON.stringify({ event: "COMMENT", body: review.body, comments: review.comments, ...(review.commit_id ? { commit_id: review.commit_id } : {}) }),
+      ),
+    );
+  }
+
+  async diffLines(repo: string, prNumber: number): Promise<Map<string, Set<number>>> {
+    const out = await this.#gh(["api", "--paginate", `repos/${repo}/pulls/${prNumber}/files?per_page=100`, "--jq", ".[] | {filename, patch}"]);
+    const files = new Map<string, Set<number>>();
+    for (const line of out.split("\n")) {
+      if (!line.trim()) continue;
+      const f = JSON.parse(line) as { filename: string; patch?: string | null };
+      files.set(f.filename, newSideLines(f.patch ?? ""));
+    }
+    return files;
+  }
+
   async editComment(repo: string, kind: GhComment["kind"], id: number, body: string): Promise<void> {
     const path = kind === "issue" ? "issues/comments" : "pulls/comments";
     await this.#post(repo, ["api", "-X", "PATCH", `repos/${repo}/${path}/${id}`, "--input", "-", "--jq", ".id"], JSON.stringify({ body }));
@@ -476,4 +502,20 @@ export function runIdsOf(urls: Array<string | null>): number[] {
     if (m) ids.add(Number(m[1]));
   }
   return [...ids];
+}
+
+/**
+ * The line numbers a unified diff patch shows in the file's new version (context and added lines):
+ * where GitHub lets a review comment go. A file without a patch (binary, too big) has none.
+ */
+export function newSideLines(patch: string): Set<number> {
+  const lines = new Set<number>();
+  let n = 0;
+  for (const l of patch.split("\n")) {
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l);
+    if (hunk) n = Number(hunk[1]);
+    else if (n && (l.startsWith("+") || l.startsWith(" "))) lines.add(n++);
+    // "-" lines are only in the old version; "\ No newline at end of file" is a note.
+  }
+  return lines;
 }

@@ -14,13 +14,14 @@ import {
   type PrSnapshot,
   type Finding,
 } from "../src/github/snapshot.ts";
-import { parseTrigger, slackToMarkdown, githubBody, MARKER, CARD_FOOTER, ghLines } from "../src/github/text.ts";
+import { parseTrigger, slackToMarkdown, githubBody, MARKER, CARD_FOOTER, ghLines, reviewFallback } from "../src/github/text.ts";
 import { looksSecret } from "../src/shared/secrets.ts";
 import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
 import { GithubWatcher, MAX_REREVIEWS, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";
 import type { GhComment, GhIssue, GhPort, GhReviewInfo, GhReviewRequest } from "../src/github/gh.ts";
-import { runIdsOf, GhCli, parseReviewInfo, REVIEW_INFO_QUERY } from "../src/github/gh.ts";
+import type { ReviewPayload } from "../src/github/text.ts";
+import { runIdsOf, GhCli, newSideLines, parseReviewInfo, REVIEW_INFO_QUERY } from "../src/github/gh.ts";
 import { Store, type RequestRow } from "../src/store/db.ts";
 import type { NewRequestInput, Requester } from "../src/runs/supervisor.ts";
 import { Supervisor, combineHooks, type SlackPort } from "../src/runs/supervisor.ts";
@@ -71,6 +72,14 @@ describe("parseSnapshot on real reviewer payloads", () => {
     const s = parseSnapshot(raw, BOTS);
     expect(s.findings).toHaveLength(0);
     expect(s.humanThreads).toEqual([{ url: first.url, author: "maria", path: "catalog/catalog-patch.yaml" }]);
+  });
+
+  it("doesn't count the owner's own review comments as threads from people", () => {
+    const raw = fixture("coderabbit");
+    const first = raw.data.repository.pullRequest.reviewThreads.nodes[0].comments.nodes[0];
+    first.author = { login: "owner-gh", __typename: "User" };
+    first.body = `**Must fix** · x\n${MARKER}`;
+    expect(parseSnapshot(raw, BOTS).humanThreads).toEqual([]);
   });
 
   it("throws when the PR isn't there", () => {
@@ -157,6 +166,39 @@ describe("posting on GitHub", () => {
     expect(slackToMarkdown("*Done.* See <https://x.io/a|the PR> and <https://x.io/b>. <@U123> ~old~")).toBe(
       "**Done.** See [the PR](https://x.io/a) and https://x.io/b.  ~~old~~",
     );
+  });
+
+  it("turns • bullets into real lists, nested ones included, and leaves code alone", () => {
+    expect(slackToMarkdown("*Checked*\n• one\n• two\n  • under two\n```\n• in code\n```")).toBe(
+      "**Checked**\n- one\n- two\n  - under two\n```\n• in code\n```",
+    );
+  });
+
+  it("keeps the fallback comment under GitHub's limit, saying how many didn't fit, with paths masked", () => {
+    const big = "x".repeat(4000);
+    const comments = Array.from({ length: 30 }, (_, i) => ({ path: `src/f${i}.ts`, line: i + 1, side: "RIGHT" as const, body: big }));
+    const text = reviewFallback({ body: "sig", sig: "sig", comments });
+    expect(text.length).toBeLessThan(65_536);
+    expect(text).toMatch(/…and \d+ more comments, too long for one GitHub comment/);
+    expect(text.endsWith("sig")).toBe(true);
+    expect(reviewFallback({ body: "sig", sig: "sig", comments: [{ path: "users/jane@example.com.ts", line: 1, side: "RIGHT", body: "b" }] })).not.toContain(
+      "jane@example.com",
+    );
+  });
+
+  it("reads which new-version lines a diff shows", () => {
+    const patch = "@@ -1,3 +1,4 @@\n line one\n-old two\n+new two\n+added\n line three\n@@ -40,2 +41,2 @@\n ctx\n-x\n+y\n\\ No newline at end of file";
+    expect([...newSideLines(patch)]).toEqual([1, 2, 3, 4, 41, 42]);
+    expect(newSideLines("").size).toBe(0);
+  });
+
+  it("keeps a table apart from the lines around it, so they don't become rows", () => {
+    // Seen in a real review: two bullets right after a table were read as two more rows.
+    expect(slackToMarkdown("*TypeScript*\n| | Base | PR |\n|---|---|---|\n| Errors | 316 | 358 |\n• 41 of the new errors are StatusBar props")).toBe(
+      "**TypeScript**\n\n| | Base | PR |\n|---|---|---|\n| Errors | 316 | 358 |\n\n- 41 of the new errors are StatusBar props",
+    );
+    // Already apart: unchanged.
+    expect(slackToMarkdown("Intro\n\n| A |\n|---|\n| 1 |\n\nAfter")).toBe("Intro\n\n| A |\n|---|\n| 1 |\n\nAfter");
   });
 
   it("masks personal details and adds the marker", () => {
@@ -338,6 +380,21 @@ describe("GhCli", () => {
     expect(calls[0]!.args).toEqual(["api", "-X", "POST", "repos/o/r/issues/5/comments", "--input", "-", "--jq", ".id"]);
     expect(JSON.parse(calls[0]!.stdin!)).toEqual({ body: "hello `$(rm -rf ~)`" });
   });
+  it("posts a comment-only review on the reviewed commit", async () => {
+    const calls: Array<{ args: string[]; stdin?: string }> = [];
+    const gh = new GhCli("gh", async (_bin, args, stdin) => {
+      calls.push({ args, stdin });
+      return { stdout: "77\n", stderr: "", code: 0 };
+    });
+    const comments = [{ path: "a.ts", line: 3, side: "RIGHT" as const, body: "x" }];
+    expect(await gh.review("o/r", 5, { body: "notes", sig: "sig", commit_id: "c".repeat(40), comments })).toBe(77);
+    expect(calls[0]!.args).toEqual(["api", "-X", "POST", "repos/o/r/pulls/5/reviews", "--input", "-", "--jq", ".id"]);
+    // Only GitHub's fields: the signature-only copy stays local.
+    expect(JSON.parse(calls[0]!.stdin!)).toEqual({ event: "COMMENT", body: "notes", comments, commit_id: "c".repeat(40) });
+    await gh.review("o/r", 5, { body: "notes", sig: "sig", comments });
+    expect(JSON.parse(calls[1]!.stdin!)).not.toHaveProperty("commit_id");
+  });
+
   it("edits a comment it posted, in the conversation or a review thread", async () => {
     const calls: Array<{ args: string[]; stdin?: string }> = [];
     const gh = new GhCli("gh", async (_bin, args, stdin) => {
@@ -715,6 +772,21 @@ class FakeGh implements GhPort {
   async replyToReview(_r: string, _n: number, commentId: number, body: string) {
     this.replies.push({ commentId, body });
     return 8000 + this.replies.length;
+  }
+  reviews: Array<{ repo: string; number: number; review: ReviewPayload }> = [];
+  /** The error the next `review` calls throw (one per entry). */
+  reviewErrors: string[] = [];
+  /** What `diffLines` returns ("owner/repo#12"): a file's lines the diff shows. Unset: no diff read. */
+  diff: Map<string, Map<string, Set<number>>> | null = null;
+  async diffLines(repo: string, number: number) {
+    if (!this.diff) throw new Error("HTTP 502");
+    return this.diff.get(`${repo}#${number}`) ?? new Map();
+  }
+  async review(repo: string, number: number, review: ReviewPayload) {
+    const err = this.reviewErrors.shift();
+    if (err) throw new Error(err);
+    this.reviews.push({ repo, number, review });
+    return 7000 + this.reviews.length;
   }
   edits: Array<{ repo: string; kind: string; id: number; body: string }> = [];
   /** Conversation comments as they read now: posted, then edited (the "working on it" one becomes the answer). */
@@ -2369,6 +2441,25 @@ describe("GithubWatcher", () => {
       expect(gh.postedNow[0]!.body).toContain("on behalf of Owner Name ([owner-gh]");
     });
 
+    it("an automatic review opens with its verdict and risk, and puts findings on their lines", async () => {
+      w = auto();
+      await w.poll();
+      gh.issueOver = prOf(2);
+      gh.reviewRequests_ = [req(2)];
+      await w.poll();
+      const { reply, result } = parseAgentReply(
+        'Two small fixes.\n\n```json reply-result\n{"status":"answered","merge":"fix_first","risk":"medium","comments":[{"path":"src/a.ts","line":4,"body":"*Must fix* · x"}]}\n```',
+      );
+      await w.afterReply(store.get("new1")!, { reply, result });
+      const body = gh.postedNow[0]!.body;
+      // The notice first, then the verdict and risk lines.
+      expect(body.indexOf("> [!NOTE]")).toBeLessThan(body.indexOf("⚠️ **Merge after fixes**"));
+      expect(body).toContain("⚠️ **Merge after fixes**\n🟡 **Risk: medium**\n\nTwo small fixes.");
+      expect(gh.reviews).toEqual([
+        { repo: "acme/api", number: 2, review: expect.objectContaining({ comments: [expect.objectContaining({ path: "src/a.ts", line: 4 })] }) },
+      ]);
+    });
+
     it("a later /cook on that PR starts a fresh conversation, and its answer has no notice", async () => {
       w = auto();
       await w.poll();
@@ -3324,6 +3415,192 @@ describe("GithubWatcher", () => {
       await w.poll();
       await w.afterReply(store.get("new1")!, { reply: "Fixed in abc123.", result: { status: "done" } });
       expect(gh.repliesNow).toEqual([{ commentId: 77, body: expect.stringContaining("Fixed in abc123.") }]);
+    });
+
+    describe("a review's comments on lines", () => {
+      const lineComments = [
+        { path: "src/a.ts", line: 12, body: "*Must fix* · `x` can be null here." },
+        { path: "src/b.ts", line: 30, startLine: 28, body: "*Nit* · This block repeats the one above." },
+      ];
+      const start = async () => {
+        w = make(["acme/app"]);
+        gh.issueOver = { isPr: true, author: "someone" };
+        gh.comments_ = [comment({ number: 8, onPr: true, body: "/cook please review this PR" })];
+        await w.poll();
+      };
+
+      it("go on the diff as one comment-only review, posted after the summary", async () => {
+        await start();
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.postedNow[0]!.body).toContain("Summary.");
+        expect(gh.reviews).toHaveLength(1);
+        const { review } = gh.reviews[0]!;
+        expect(gh.reviews[0]).toMatchObject({ repo: "acme/app", number: 8 });
+        expect(review.comments).toEqual([
+          { path: "src/a.ts", line: 12, side: "RIGHT", body: `**Must fix** · \`x\` can be null here.\n${MARKER}` },
+          {
+            path: "src/b.ts",
+            line: 30,
+            side: "RIGHT",
+            start_line: 28,
+            start_side: "RIGHT",
+            body: `**Nit** · This block repeats the one above.\n${MARKER}`,
+          },
+        ]);
+        // Whose AI wrote them, and marked so they're never read as a /cook.
+        expect(review.body).toContain("on behalf of Owner Name ([owner-gh](https://github.com/owner-gh))");
+        expect(review.body).toContain(MARKER);
+      });
+
+      it("go in one PR comment when GitHub can't place a line on the diff", async () => {
+        await start();
+        gh.reviewErrors = ["gh api failed (1): Unprocessable Entity (HTTP 422): Line could not be resolved"];
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews).toHaveLength(0);
+        expect(gh.posted).toHaveLength(2);
+        const fallback = gh.posted[1]!.body;
+        expect(fallback).toContain("**`src/a.ts:12`**");
+        expect(fallback).toContain("**`src/b.ts:28-30`**");
+        expect(fallback).toContain("`x` can be null here.");
+        expect(fallback.match(new RegExp(MARKER, "g"))).toHaveLength(1);
+      });
+
+      it("are tried again after a passing GitHub error, not turned into a comment", async () => {
+        await start();
+        gh.reviewErrors = ["HTTP 502"];
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews).toHaveLength(0);
+        expect(gh.posted).toHaveLength(1);
+        expect(gstore.outbox()).toHaveLength(0); // backing off: not due yet
+        minutes(10);
+        await w.poll();
+        expect(gh.reviews).toHaveLength(1);
+      });
+
+      it("leave out a comment that looks like it holds a secret", async () => {
+        await start();
+        const leaky = [{ path: "src/a.ts", line: 1, body: "The key is ghp_abcdefghijklmnopqrstuvwxyz0123456789" }, lineComments[0]!];
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: leaky } });
+        expect(gh.reviews[0]!.review.comments.map((c) => c.path)).toEqual(["src/a.ts"]);
+        expect(gh.reviews[0]!.review.comments[0]!.body).toContain("can be null");
+      });
+
+      it("put only the lines the diff shows on it; the rest go in one PR comment", async () => {
+        await start();
+        // src/a.ts line 12 is in the diff; src/b.ts shows 29-30 but not 28, so its range can't go there.
+        gh.diff = new Map([
+          [
+            "acme/app#8",
+            new Map([
+              ["src/a.ts", new Set([11, 12, 13])],
+              ["src/b.ts", new Set([29, 30])],
+            ]),
+          ],
+        ]);
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews.map((r) => r.review.comments.map((c) => c.path))).toEqual([["src/a.ts"]]);
+        expect(gh.posted).toHaveLength(2);
+        expect(gh.posted[1]!.body).toContain("**`src/b.ts:28-30`**");
+        expect(gh.posted[1]!.body).not.toContain("src/a.ts");
+      });
+
+      it("go in one PR comment when none of the lines is in the diff, with no empty review", async () => {
+        await start();
+        gh.diff = new Map([["acme/app#8", new Map([["README.md", new Set([1])]])]]);
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews).toHaveLength(0);
+        expect(gh.posted[1]!.body).toContain("**`src/a.ts:12`**");
+      });
+
+      it("a retry after the review posted posts exactly the saved rest: none lost, none twice", async () => {
+        await start();
+        gh.diff = new Map([["acme/app#8", new Map([["src/a.ts", new Set([12])]])]]);
+        gh.failPosts = 1; // the fallback comment fails once (the summary was an edit, so it's unaffected)
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews).toHaveLength(1);
+        expect(gh.posted).toHaveLength(1); // only the "working on it" comment
+        // On the retry the diff can't be read, and src/a.ts has moved out of it: neither changes what's posted.
+        gh.diff = null;
+        minutes(10);
+        await w.poll();
+        expect(gh.reviews).toHaveLength(1);
+        expect(gh.posted).toHaveLength(2);
+        expect(gh.posted[1]!.body).toContain("**`src/b.ts:28-30`**");
+        expect(gh.posted[1]!.body).not.toContain("src/a.ts");
+        expect(gstore.outbox()).toHaveLength(0);
+      });
+
+      it("wait for the summary: while its edit backs off, the review isn't posted", async () => {
+        await start();
+        gh.failEdits = 1;
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews).toHaveLength(0);
+        minutes(10);
+        await w.poll();
+        expect(gh.edits.at(-1)!.body).toContain("Summary.");
+        expect(gh.reviews).toHaveLength(1);
+      });
+
+      it("are placed on the commit the agent reviewed, else on the head when the turn ended", async () => {
+        await start();
+        const sha = "a".repeat(40);
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments, commit: sha } });
+        expect(gh.reviews[0]!.review.commit_id).toBe(sha);
+        gh.reviews = [];
+        store.update("new1", { status: "done" });
+        gh.heads.set("acme/app#8", { sha: "b".repeat(40), open: true });
+        gh.comments_.push(comment({ id: 502, number: 8, onPr: true, body: "/cook again please" }));
+        await w.poll();
+        const second = store.get("new2")!;
+        await w.afterReply(second, { reply: "Again.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews[0]!.review.commit_id).toBe("b".repeat(40));
+      });
+
+      it("say so on the PR when every line comment was left out", async () => {
+        await start();
+        const leaky = [{ path: "src/a.ts", line: 1, body: "The key is ghp_abcdefghijklmnopqrstuvwxyz0123456789" }];
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: leaky } });
+        expect(gh.reviews).toHaveLength(0);
+        expect(gh.posted).toHaveLength(2);
+        expect(gh.posted[1]!.body).toContain("1 line comment was left out: it looked like it held a token or key.");
+        expect(gh.posted[1]!.body).not.toContain("ghp_");
+      });
+
+      it("don't repeat the left-out notes in a fallback posted beside the review", async () => {
+        await start();
+        gh.diff = new Map([["acme/app#8", new Map([["src/a.ts", new Set([12])]])]]);
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments, commentsOverCap: 2 } });
+        expect(gh.reviews[0]!.review.body).toContain("2 more comments weren't posted");
+        expect(gh.posted[1]!.body).toContain("src/b.ts:28-30");
+        expect(gh.posted[1]!.body).not.toContain("weren't posted");
+        expect(gh.posted[1]!.body).toContain("on behalf of");
+      });
+
+      it("mask a comment before cutting it to length", async () => {
+        await start();
+        const body = `${"y".repeat(3990)} jane@example.com and more`;
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: [{ path: "src/a.ts", line: 12, body }] } });
+        const posted = gh.reviews[0]!.review.comments[0]!.body;
+        expect(posted).not.toContain("jane");
+        expect(posted).toContain("… (cut short)");
+      });
+
+      it("say how many comments were left out, and why", async () => {
+        await start();
+        const leaky = { path: "src/a.ts", line: 1, body: "The key is ghp_abcdefghijklmnopqrstuvwxyz0123456789" };
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: [leaky, lineComments[0]!], commentsOverCap: 3 } });
+        const body = gh.reviews[0]!.review.body;
+        expect(body).toContain("1 more comment was left out: it looked like it held a token or key.");
+        expect(body).toContain("3 more comments weren't posted (over the limit of 30)");
+      });
+
+      it("aren't posted when the owner answered in Slack", async () => {
+        await start();
+        w.ownerJoined("new1");
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments } });
+        expect(gh.reviews).toHaveLength(0);
+        expect(gh.postedNow.map((p) => p.body).join("\n")).not.toContain("can be null");
+      });
     });
 
     it("ignores other people, bots, its own comments, quotes and old ones", async () => {

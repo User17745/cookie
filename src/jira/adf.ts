@@ -53,7 +53,7 @@ export function inline(text: string, marks: Mark[] = []): AdfNode[] {
 
 const link = (href: string): Mark => ({ type: "link", attrs: { href } });
 
-const BULLET = /^\s*(?:[-*•])\s+(.*)$/;
+const BULLET = /^\s*(?:[-*•◦▪])\s+(.*)$/;
 const NUMBERED = /^\s*\d+[.)]\s+(.*)$/;
 const HEADING = /^(#{1,6})\s+(.*)$/;
 const TABLE_ROW = /^\s*\|.*\|\s*$/;
@@ -66,6 +66,39 @@ function cells(row: string): string[] {
     .replace(/\|$/, "")
     .split("|")
     .map((c) => c.trim());
+}
+
+type ListKind = "bulletList" | "orderedList";
+const listKind = (line: string): ListKind | null => (BULLET.test(line) ? "bulletList" : NUMBERED.test(line) ? "orderedList" : null);
+const indentOf = (line: string) => (/^[ \t]*/.exec(line)![0] ?? "").replace(/\t/g, "    ").length;
+
+/**
+ * The list that starts at `lines[start]`, up to the first line that isn't a list item. An item
+ * indented further than the one before it starts a list inside that item, so "I left behind:" and
+ * the things under it stay grouped. Returns the list and the index of the first line after it.
+ */
+function listAt(lines: string[], start: number): { node: AdfNode; end: number } {
+  const kind = listKind(lines[start]!)!;
+  const base = indentOf(lines[start]!);
+  const items: AdfNode[] = [];
+  let i = start;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const k = listKind(line);
+    const indent = indentOf(line);
+    if (!k || indent < base - 1) break;
+    if (indent > base + 1 && items.length) {
+      const sub = listAt(lines, i);
+      items.at(-1)!.content!.push(sub.node);
+      i = sub.end;
+      continue;
+    }
+    if (k !== kind) break;
+    const re = k === "bulletList" ? BULLET : NUMBERED;
+    items.push({ type: "listItem", content: [{ type: "paragraph", content: inline(re.exec(line)![1]!) }] });
+    i++;
+  }
+  return { node: { type: kind, content: items }, end: i };
 }
 
 /** Slack/Markdown text as an ADF document. */
@@ -113,16 +146,11 @@ export function toAdf(text: string): AdfDoc {
       });
       continue;
     }
-    const list = BULLET.test(line) ? "bulletList" : NUMBERED.test(line) ? "orderedList" : null;
-    if (list) {
+    if (listKind(line)) {
       flush();
-      const re = list === "bulletList" ? BULLET : NUMBERED;
-      const items: AdfNode[] = [];
-      for (; i < lines.length && re.test(lines[i]!); i++) {
-        items.push({ type: "listItem", content: [{ type: "paragraph", content: inline(re.exec(lines[i]!)![1]!) }] });
-      }
-      i--;
-      content.push({ type: list, content: items });
+      const { node, end } = listAt(lines, i);
+      content.push(node);
+      i = end - 1;
       continue;
     }
     const h = HEADING.exec(line);
