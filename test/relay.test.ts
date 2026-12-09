@@ -14,6 +14,8 @@ import { relayLines } from "../src/copy/lines.ts";
 import {
   Relay,
   OFFLINE_HOLD_MS,
+  STOPPED_ALERT_MS,
+  WORKER_STOPPED,
   QUEUE_TTL_MS,
   SECRET_ACK_MS,
   SECRET_ACTION,
@@ -552,6 +554,148 @@ describe("relay", () => {
       await waitFor(() => again.got.hello);
       again.client.report([run("mine", { statusTs: line.ts })] as never);
       await waitFor(() => db.runs().length === 1 && db.runs()[0]!.heldAt === null);
+    });
+  });
+
+  describe("stopped worker alert (#110)", () => {
+    const stoppedDms = () => slack.of("chat.postMessage").filter((c) => c.args.channel === PRIYA && String(c.args.text).includes("hasn't come back"));
+    const backDms = () => slack.of("chat.postMessage").filter((c) => c.args.channel === PRIYA && String(c.args.text).includes("worker is back"));
+
+    it("DMs the owner once when their worker stopped and hasn't come back, and again when it's back", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      now += STOPPED_ALERT_MS - 1000;
+      await relay.sweep();
+      expect(stoppedDms()).toEqual([]);
+      now += 2000;
+      await relay.sweep();
+      expect(stoppedDms()).toHaveLength(1);
+      expect(stoppedDms()[0]!.args.text).toContain("--doctor");
+      // Once per stop, across sweeps and a relay restart.
+      await relay.sweep();
+      const again = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {} });
+      await again.sweep();
+      await again.stop();
+      expect(stoppedDms()).toHaveLength(1);
+      const back = connect(KEY_A);
+      await waitFor(() => back.got.hello);
+      await waitFor(() => backDms().length === 1);
+      // A second stop is a new one: told again.
+      back.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      now += STOPPED_ALERT_MS + 1000;
+      await relay.sweep();
+      expect(stoppedDms()).toHaveLength(2);
+    });
+
+    it("says nothing when the worker comes back in time, or when the connection just dropped (sleep)", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      now += 60_000;
+      const back = connect(KEY_A);
+      await waitFor(() => back.got.hello);
+      now += STOPPED_ALERT_MS * 2;
+      await relay.sweep();
+      back.client.stop();
+      const raw = rawWorker(KEY_A);
+      await waitFor(() => raw.got.messages.some((m) => m.type === "hello"));
+      raw.ws.terminate();
+      await waitFor(
+        () =>
+          db
+            .roster()
+            .find((r) => r.user === PRIYA)
+            ?.closeReason?.includes("dropped") ?? false,
+      );
+      now += STOPPED_ALERT_MS * 2;
+      await relay.sweep();
+      expect(stoppedDms()).toEqual([]);
+      expect(backDms()).toEqual([]);
+    });
+
+    it("doesn't take the relay's own stop for the worker's, however long the relay is down", async () => {
+      await pairPriya();
+      await relay.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      expect(db.roster().find((r) => r.user === PRIYA)!.closeReason).toBe("the relay stopped");
+      now += STOPPED_ALERT_MS * 6;
+      const again = new Relay({ db, slack, botUserId: BOT, adminId: ADMIN, quietMs: 20, guideUrl: "https://guide", now: () => now, log: () => {} });
+      await again.sweep();
+      await again.stop();
+      expect(stoppedDms()).toEqual([]);
+    });
+
+    it("doesn't tell someone who was unpaired, and tries again when the DM didn't go", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      now += STOPPED_ALERT_MS + 1000;
+      const realCall = slack.call.bind(slack);
+      slack.call = async (method, args) => {
+        if (method === "chat.postMessage" && String(args.text).includes("hasn't come back"))
+          throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+        return realCall(method, args);
+      };
+      await relay.sweep();
+      slack.call = realCall;
+      expect(stoppedDms()).toEqual([]);
+      await relay.sweep();
+      expect(stoppedDms()).toHaveLength(1);
+      db.unpair(PRIYA);
+      db.forgetStoppedTold(PRIYA);
+      await relay.sweep();
+      expect(stoppedDms()).toHaveLength(1);
+    });
+
+    it("a stop is claimed once, so overlapping sweeps can't both DM it, and never for someone unpaired meanwhile", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      now += STOPPED_ALERT_MS + 1000;
+      // Both sweeps saw the stop before either claimed it.
+      const [seen] = db.stoppedUntold(WORKER_STOPPED, now);
+      expect(db.markStoppedTold(PRIYA, seen!.since)).toBe(true);
+      expect(db.markStoppedTold(PRIYA, seen!.since)).toBe(false);
+      // Unpaired after a sweep listed them: the claim fails.
+      db.forgetStoppedTold(PRIYA);
+      db.unpair(PRIYA);
+      expect(db.markStoppedTold(PRIYA, seen!.since)).toBe(false);
+    });
+
+    it("tells them it's back on a later connect when the first \"back\" DM didn't go", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      now += STOPPED_ALERT_MS + 1000;
+      await relay.sweep();
+      expect(stoppedDms()).toHaveLength(1);
+      const realCall = slack.call.bind(slack);
+      let failed = 0;
+      slack.call = async (method, args) => {
+        if (method === "chat.postMessage" && String(args.text).includes("worker is back")) {
+          failed++;
+          throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+        }
+        return realCall(method, args);
+      };
+      const back = connect(KEY_A);
+      await waitFor(() => back.got.hello);
+      await waitFor(() => failed === 1);
+      slack.call = realCall;
+      back.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      const again = connect(KEY_A);
+      await waitFor(() => again.got.hello);
+      await waitFor(() => backDms().length === 1);
+      // Told once: the next connect has nothing to say.
+      again.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      const third = connect(KEY_A);
+      await waitFor(() => third.got.hello);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(backDms()).toHaveLength(1);
     });
   });
 

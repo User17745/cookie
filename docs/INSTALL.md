@@ -478,6 +478,32 @@ On Linux, the installer turns on `loginctl enable-linger` so the worker keeps ru
 logged out (uninstalling turns it off again, unless it was already on). If your system doesn't allow
 that, it says to run `sudo loginctl enable-linger $USER`.
 
+### Stopping the worker (macOS)
+
+Next to the worker, the installer sets up a small watchdog (`com.cookiebot.watchdog`). Every 2
+minutes it loads the worker's job again if something has unloaded it (it once vanished after a
+sleep, #110), and logs a line saying so. It never restarts a worker that's loaded and has stopped
+on purpose. So a plain `launchctl bootout` comes back within 2 minutes. To stop the worker until
+you start it again:
+
+```sh
+launchctl disable gui/$(id -u)/com.cookiebot.worker
+launchctl bootout gui/$(id -u)/com.cookiebot.worker
+```
+
+To start it again, `launchctl enable` the same name, then
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cookiebot.worker.plist`, or run the
+installer again. `doctor` has a Watchdog line. Stopping it this way closes its connection
+cleanly, so 10 minutes later the relay DMs you that it stopped (see below); that's expected.
+
+If the worker stops and doesn't come back within 10 minutes, the relay DMs you, and again when
+it's back. Only a clean close the relay receives counts as a stop:
+
+- Shutting down or logging out closes it cleanly, so it counts: you get the "stopped" DM 10
+  minutes later and the "back" DM at your next login.
+- A sleeping Mac or a dropped network isn't a stop, so it doesn't alert. Neither does a worker
+  that stops while the network is down: the relay never sees it close.
+
 ## Uninstall
 
 The installer's summary prints the command. With the installer's own Node (`~/.cookiebot/node`) or
@@ -489,7 +515,7 @@ node ~/.cookiebot/app/scripts/install.mjs --uninstall             # add --dry-ru
 
 On Windows: `node "$env:USERPROFILE\.cookiebot\app\scripts\install.mjs" --uninstall`.
 
-It undoes what the installer did: stops and removes the worker's service, and your own relay if
+It undoes what the installer did: stops and removes the worker's service and its watchdog, and your own relay if
 the installer set one up (its service and `~/.cookiebot-relay`, with the tokens and pairings; the
 Slack app stays). On Linux it also removes the T3 Code service it set up, and turns off
 `enable-linger` if it was the installer that turned it on. It removes the telemetry setting it

@@ -1,4 +1,4 @@
-import { brand } from "../brand.ts";
+import { brand, SLUG } from "../brand.ts";
 // Every user-facing line the bot says lives in src/copy/, so the wording is tuned in one place.
 
 export type Rand = () => number;
@@ -289,6 +289,12 @@ export const relayLines = {
   /** A sender whose Slack team isn't this workspace's (a guest from elsewhere, or on Enterprise Grid a sibling workspace). */
   externalSender: (admin: string) =>
     `You're in another Slack workspace or organisation, so I haven't passed this on. If you work here, ask <@${admin}> about it.`,
+  /** A worker that stopped (not a machine asleep) and hasn't come back for a while (#110). `since`: when it stopped. */
+  workerStopped: (since: number) =>
+    `Your ${brand.name} worker stopped at ${slackTime(since)} and hasn't come back, so Slack requests can't reach it and Jira and GitHub ones wait until it's back. If you didn't stop it, run \`node ~/.${SLUG}/app/src/index.ts --doctor\`: it says how to start it again. I'll tell you when it's back.`,
+  get workerBack() {
+    return `Your ${brand.name} worker is back, and picks up the Jira and GitHub requests that came in meanwhile.`;
+  },
   homeOffline: `Your agent's machine is offline, so there's nothing to show yet. This tab fills in once it's back.`,
   linkPrompt: (key: string) => `You linked *${key}*. Hand it to your agent?`,
   linkBuild: "Build it",
