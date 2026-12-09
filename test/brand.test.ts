@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { DEFAULT_EMOJI, DEFAULT_TRIGGER, SCRIPT_BASE, SHORT_TRIGGER, SLUG, brand, docUrl, workspaceData } from "../src/brand.ts";
+import { DEFAULT_EMOJI, DEFAULT_TRIGGER, SCRIPT_BASE, SHORT_TRIGGER, SLUG, brand, docUrl, workerHome, workspaceData } from "../src/brand.ts";
 import { DEFAULT_SCRIPT_BASE } from "../src/relay/relay.ts";
 import fs from "node:fs";
 import os from "node:os";
@@ -75,7 +75,7 @@ describe("names on disk", () => {
   it("reads only the current setting names", () => {
     const c = loadConfig({ RELAY_URL: "https://r", WORKER_WORKSPACE: "/w", SLACKO_WORKSPACE: "/old" });
     expect(c.workspace).toBe(path.resolve("/w"));
-    expect(c.dbPath).toBe(path.join(path.resolve("/w"), `${SLUG}.db`));
+    expect(c.dbPath).toBe(path.join(workerHome(), `${SLUG}.db`));
   });
 });
 

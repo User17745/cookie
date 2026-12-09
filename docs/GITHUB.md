@@ -489,7 +489,7 @@ when `auto` is set, so automatic review and CI fixes, including failed ones, sta
 | `GITHUB_APP_KEY_FILE` | (none) | The App's private key, e.g. `~/.cookiebot/github-app.pem` |
 | `GITHUB_AUTO_REVIEW` | `off` | `on`: review PRs where a person asked you by name for a review, and post the review (with a notice). See "Reviews when your review is requested" for what's skipped |
 | `GITHUB_AUTO_REVIEW_PUBLIC` | (none) | Public repos where automatic reviews may start anyway, as `owner/repo` separated by commas or spaces. Every other public repo is skipped |
-| `GITHUB_ACCOUNT` | gh's active account, written by the installer | The `gh` login the worker uses on GitHub, and whose `/cook` comments count. With several `gh` logins, set it to the one that can see your repos. Re-running the installer keeps it. |
+| `GITHUB_ACCOUNT` | gh's active account, written by the installer | The `gh` login the worker uses on GitHub, and whose `/cook` comments count. With several `gh` logins, set it to the one that can see your repos. It's set once: re-running the installer keeps it, and it doesn't follow `gh auth switch`. `npm run doctor` shows it next to gh's active account, and warns when gh has no login for it. |
 | `GITHUB_REVIEW_BOTS` | `coderabbitai,greptile-apps,macroscopeapp` | AI reviewers whose findings are fixed automatically |
 | `GITHUB_POLL_MS` | `60000` | How often to check GitHub |
 | `GITHUB_MAX_ROUNDS` | `3` | Review rounds per PR before stopping |

@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { agentAccessCheck, formatDoctor, requiredSkills, runDoctor, type DoctorDeps, type DoctorExec } from "../src/worker/doctor.ts";
+import { agentAccessCheck, formatDoctor, requiredSkills, runDoctor, skillToolsCheck, type DoctorDeps, type DoctorExec } from "../src/worker/doctor.ts";
 import type { Config } from "../src/config.ts";
 import { workspaceData } from "../src/brand.ts";
 
@@ -29,6 +29,7 @@ function setup(
     skills?: string[];
     jira?: boolean | { profiles?: string[]; projects?: string[] };
     keyMode?: number;
+    sequences?: Record<string, Array<{ status: number; body: unknown }>>;
   } = {},
 ) {
   const home = mkdtempSync(path.join(os.tmpdir(), "doctor-"));
@@ -78,6 +79,8 @@ function setup(
     ...over.relay,
   };
   const fetched: Array<{ url: string; auth?: string }> = [];
+  const slept: number[] = [];
+  const sequences: Record<string, Array<{ status: number; body: unknown }>> = { ...over.sequences };
   const deps: DoctorDeps = {
     config,
     exec,
@@ -85,14 +88,22 @@ function setup(
     home,
     platform: "darwin",
     uid: 501,
+    sleep: async (ms) => void slept.push(ms),
     fetch: async (url, init) => {
       fetched.push({ url, auth: init?.headers?.Authorization });
-      const r = relay[new URL(url).pathname as keyof typeof relay] ?? { status: 404, body: "not found" };
+      const path = new URL(url).pathname;
+      // A list of answers is given out in turn (the last one repeats): a worker that reconnects.
+      const seq = sequences[path];
+      if (seq) {
+        const r = seq.length > 1 ? seq.shift()! : seq[0]!;
+        return { ok: r.status < 300, status: r.status, json: async () => r.body, text: async () => String(r.body) };
+      }
+      const r = relay[path as keyof typeof relay] ?? { status: 404, body: "not found" };
       if (r.status === -1) throw new Error("ECONNREFUSED");
       return { ok: r.status < 300, status: r.status, json: async () => r.body, text: async () => String(r.body) };
     },
   };
-  return { deps, calls, fetched, home };
+  return { deps, calls, fetched, home, slept };
 }
 
 describe("doctor", () => {
@@ -142,6 +153,91 @@ describe("doctor", () => {
     const checks = await runDoctor(b.deps);
     expect(checks.find((c) => c.name === "Relay")).toMatchObject({ status: "ok" });
     expect(checks.find((c) => c.name === "Pairing")).toMatchObject({ status: "warn" });
+  });
+
+  it("waits for a worker that's running but still reconnecting after a restart (#113)", async () => {
+    const offline = { status: 200, body: { paired: true, online: false } };
+    const a = setup({ sequences: { "/me": [offline, offline, { status: 200, body: { paired: true, online: true } }] } });
+    const checks = await runDoctor(a.deps);
+    expect(checks.find((c) => c.name === "Pairing")).toMatchObject({ status: "ok" });
+    expect(a.slept).toEqual([3000, 3000]);
+    expect(formatDoctor(checks).split("\n").at(-1)).toBe("All good.");
+
+    // Still not connected after the wait: fails as before, having waited no more than 15 s.
+    const b = setup({ relay: { "/me": offline } });
+    expect((await runDoctor(b.deps)).find((c) => c.name === "Pairing")).toMatchObject({ status: "fail" });
+    expect(b.slept.reduce((x, y) => x + y, 0)).toBe(15_000);
+
+    // No service running: nothing to wait for, so it fails at once.
+    const c = setup({ relay: { "/me": offline }, exec: { "launchctl print": { code: 113 } } });
+    expect((await runDoctor(c.deps)).find((c) => c.name === "Pairing")).toMatchObject({ status: "fail" });
+    expect(c.slept).toEqual([]);
+
+    // Windows: the Service check only sees the scheduled task, not a running worker, so no wait.
+    const w = setup({ relay: { "/me": offline } });
+    w.deps.platform = "win32";
+    await runDoctor(w.deps);
+    expect(w.slept).toEqual([]);
+
+    // Not paired at all: no wait either.
+    const d = setup({ relay: { "/me": { status: 200, body: { paired: false } } } });
+    await runDoctor(d.deps);
+    expect(d.slept).toEqual([]);
+  });
+
+  it("shows which account GitHub is watched as, and warns only when GITHUB_ACCOUNT has no gh login (#112)", async () => {
+    const active = (login: string) => ({ code: 0, stdout: `github.com\n  ✓ Logged in to github.com account ${login} (keyring)\n  - Active account: true\n` });
+    const github = async (account: string | undefined, exec: Record<string, { code: number; stdout?: string; stderr?: string }>) => {
+      const s = setup({ exec });
+      (s.deps.config.github as { account?: string }).account = account;
+      return { check: (await runDoctor(s.deps)).find((c) => c.name === "GitHub login")!, calls: s.calls };
+    };
+
+    // Pinned to gh's active account.
+    expect((await github("work-login", { "gh auth status --active": active("work-login") })).check).toMatchObject({
+      status: "ok",
+      detail: "gh is signed in; watching GitHub as work-login",
+    });
+
+    // gh switched since the install: shown, with how to follow it, but not a warning (it may be on purpose).
+    const switched = await github("old-login", { "gh auth status --active": active("work-login") });
+    expect(switched.check.status).toBe("ok");
+    expect(switched.check.detail).toContain("watching GitHub as old-login (GITHUB_ACCOUNT), while gh's active account is work-login");
+    expect(switched.check.detail).toContain("set GITHUB_ACCOUNT=work-login in");
+    expect(switched.calls).toContain("gh auth token --hostname github.com --user old-login");
+
+    // No gh login for the pinned account: the worker can't use GitHub.
+    const gone = await github("old-login", { "gh auth status --active": active("work-login"), "gh auth token": { code: 1, stderr: "no oauth token found" } });
+    expect(gone.check).toMatchObject({ status: "warn" });
+    expect(gone.check.detail).toContain("gh has no login for old-login");
+    expect(gone.check.fix).toContain("gh auth login");
+
+    // Nothing pinned: whichever account gh has active. Older gh with no --active: still fine.
+    expect((await github(undefined, { "gh auth status --active": active("work-login") })).check.detail).toBe(
+      "gh is signed in; watching GitHub as gh's active account (work-login)",
+    );
+    expect((await github("old-login", { "gh auth status --active": { code: 1, stderr: "unknown flag: --active" } })).check).toMatchObject({
+      status: "ok",
+      detail: "gh is signed in; watching GitHub as old-login",
+    });
+  });
+
+  it("checks the tools installed skills need, as one line, and only for skills that are installed (#115)", async () => {
+    const { home, deps } = setup({
+      skills: ["slack-reply", "github-issue-support", "github-pr-support", "say-it-aloud", "walkthrough", "sentry-cli", "review-fix"],
+    });
+    const check = skillToolsCheck(home, (n) => n === "sentry");
+    expect(check).toMatchObject({ name: "Skill tools", status: "warn", detail: "missing: ffmpeg (for say-it-aloud, walkthrough)" });
+    expect(check!.fix).toContain("brew install ffmpeg");
+    expect(check!.fix).not.toContain("coderabbit");
+    expect(skillToolsCheck(home, () => true)).toEqual({ name: "Skill tools", status: "ok", detail: "ffmpeg, sentry" });
+    // Wired into the report.
+    deps.onPath = () => false;
+    expect((await runDoctor(deps)).find((c) => c.name === "Skill tools")?.status).toBe("warn");
+    // review-fix's coderabbit is optional (the skill falls back without it): never warned about.
+    expect(check!.detail).not.toContain("coderabbit");
+    // No skill that needs a tool: no line at all.
+    expect(skillToolsCheck(setup().home, () => false)).toBeUndefined();
   });
 
   it("can't reach the relay: says so once, and checks the rest", async () => {

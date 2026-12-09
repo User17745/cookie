@@ -536,6 +536,8 @@ describe("service files", () => {
     expect(u).toContain('Environment="PATH=/n/bin:');
     expect(u).toContain("Restart=on-failure");
     expect(u).toContain("RestartSec=30");
+    // The worker exits 143 on SIGTERM (so launchd restarts it after a stray one, #110): a clean stop here.
+    expect(u).toContain("SuccessExitStatus=143");
     expect(u).toContain("WantedBy=default.target");
   });
   it("windows launcher", () => {
@@ -1120,6 +1122,31 @@ describe("install() failures", () => {
     const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh"] }));
     expect(code).toBe(0);
     for (const name of ["jira", "ntn", "aws"]) expect(output).toMatch(new RegExp(`warning: ${name} .* not found`));
+  });
+
+  it("names the jira CLI and how to get it, with a way round Homebrew for non-admins (#114)", async () => {
+    const home = tempHome("darwin");
+    const { output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh"] }));
+    const line = output.split("\n").find((l) => l.startsWith("  warning: jira (Jira) not found"))!;
+    expect(line).toContain("brew install user17745/tap/jira-cli-toolkit");
+    expect(line).toContain("jira auth login --profile <name>");
+    expect(line).toContain("https://github.com/User17745/jira-cli-toolkit/releases/latest");
+    expect(line).toContain("SHA256SUMS");
+    expect(line).not.toContain("ask your relay admin");
+  });
+
+  it("warns about a tool an installed skill needs, and only for skills that are installed (#115)", async () => {
+    const home = tempHome("darwin");
+    for (const skill of ["say-it-aloud", "walkthrough", "review-fix"]) {
+      fs.mkdirSync(path.join(home, ".agents", "skills", skill), { recursive: true });
+      fs.writeFileSync(path.join(home, ".agents", "skills", skill, "SKILL.md"), "x");
+    }
+    const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh", "coderabbit"] }));
+    expect(code).toBe(0);
+    expect(output).toContain("warning: ffmpeg not found, which the say-it-aloud and walkthrough skills need. macOS: brew install ffmpeg");
+    // review-fix's coderabbit is optional; sentry-cli isn't installed, so sentry isn't looked for.
+    expect(output).not.toContain("warning: coderabbit");
+    expect(output).not.toContain("warning: sentry");
   });
 
   it("missing or signed-out gh only warns (GitHub is off) and leaves GITHUB_ACCOUNT unset", async () => {
@@ -2070,6 +2097,25 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     const { output } = await runInstall("linux", home, ["--uninstall"]);
     expect(output).toContain("Revoke on the relay's admin page");
     expect(output).not.toContain("pnpm relay");
+  });
+
+  it.skipIf(process.platform === "win32")("uninstall names a database an older worker left in the workspace, and not one that's gone (#111)", async () => {
+    const home = tempHome();
+    const ws = path.join(home, "code");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.mkdirSync(ws);
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), `WORKER_WORKSPACE=${ws}\n`);
+    fs.writeFileSync(path.join(ws, "cookiebot.db"), "");
+    const left = await runInstall("linux", home, ["--uninstall"]);
+    expect(left.output).toContain(`Left in place: your workspace ${ws}, with its .cookiebot folder and an older`);
+
+    const home2 = tempHome();
+    const ws2 = path.join(home2, "code");
+    fs.mkdirSync(path.join(home2, ".cookiebot"), { recursive: true });
+    fs.mkdirSync(ws2);
+    fs.writeFileSync(path.join(home2, ".cookiebot", ".env"), `WORKER_WORKSPACE=${ws2}\n`);
+    const moved = await runInstall("linux", home2, ["--uninstall"]);
+    expect(moved.output).toContain(`Left in place: your workspace ${ws2}, with its .cookiebot folder (delete them if you like).`);
   });
 
   it("Windows uninstall also stops the relay's node, which runs from the same app folder", async () => {

@@ -212,9 +212,26 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       maxRounds: intEnv(env, "GITHUB_MAX_ROUNDS", 3),
       maxCiFixes: intEnv(env, "GITHUB_MAX_CI_FIXES", 3),
     },
-    dbPath: path.resolve(expandHome(setting(env, "WORKER_DB") || path.join(workspace, `${SLUG}.db`))),
+    dbPath: workerDbPath(env, workspace),
     jira: loadJira(env),
   };
+}
+
+/** Where the worker's database was before it moved to the worker's home: `<workspace>/cookiebot.db`. */
+export const oldDbPath = (workspace: string): string => path.join(workspace, `${SLUG}.db`);
+
+/**
+ * WORKER_DB, else `~/.cookiebot/cookiebot.db`, so changing the workspace doesn't start an empty one.
+ * A database still in the workspace from before (and none in the home yet) is used where it is
+ * until a service start moves it (src/store/db-move.ts). So `--doctor` and `--cleanup` never make
+ * an empty one in the home first, which the move would then take for the real one.
+ */
+export function workerDbPath(env: NodeJS.ProcessEnv, workspace: string, exists: (p: string) => boolean = existsSync): string {
+  const set = setting(env, "WORKER_DB");
+  if (set) return path.resolve(expandHome(set));
+  const home = path.join(workerHome(), `${SLUG}.db`);
+  const old = oldDbPath(workspace);
+  return !exists(home) && exists(old) ? old : home;
 }
 
 /** GITHUB_AUTO_REVIEW_PUBLIC: owner/repo names, separated by commas or spaces. Empty: no public repo. */

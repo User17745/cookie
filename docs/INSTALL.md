@@ -46,6 +46,16 @@ Setting Cookie up for yourself, with no team relay to join? See
      without a password (`sudo -n`), so it may be skipped with a warning. Without gh, or without
      a sign-in, GitHub stays off; sign in later and run the install again to turn it on.
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
+     The `jira` CLI is [CLI Toolkit for Jira](https://github.com/User17745/jira-cli-toolkit):
+     `brew install user17745/tap/jira-cli-toolkit`, then `jira auth login --profile <name>`. On a Mac
+     where Homebrew stops at "Your Command Line Tools are too outdated" and you have no admin rights
+     to update them, put the release binary for your OS on your PATH as `jira` instead (for example
+     `~/.local/bin/jira`), after checking it against the release's `SHA256SUMS`. `brew upgrade`
+     won't update that copy.
+   - Optional: tools some of the skills need. The installer and `npm run doctor` look for them once
+     that skill is installed: `ffmpeg` (`say-it-aloud`, `walkthrough`) and `sentry` (`sentry-cli`).
+     `review-fix` uses `coderabbit` when it's there and other reviewers when it isn't. The `walkthrough` skill also downloads Playwright's Chromium
+     (about 150 MB) the first time it runs.
      With the `jira` CLI signed in, Jira works with no settings: the installer reports what it
      will watch, e.g. "Jira: on for profiles <name>, <name> (all projects)" (see
      [JIRA.md](JIRA.md#scope-profiles-and-projects)).
@@ -287,6 +297,13 @@ an `AGENTS.md` saying which repo is which, where worktrees go, and which test ac
 to use. Your existing projects folder is usually the right choice. You can change it later in
 `~/.cookiebot/.env` (`WORKER_WORKSPACE`) and restart the worker.
 
+Changing it keeps your history: the worker's database is `~/.cookiebot/cookiebot.db`, not in the
+workspace (set `WORKER_DB` to put it elsewhere). Versions before 0.60 kept it in the workspace, as
+`cookiebot.db`; the worker moves that one to `~/.cookiebot` on its first start, unless there's
+already one there. On each start the worker also adds the workspace to T3 Code as a project (if T3
+Code is open; otherwise the first request does), and keeps its own `.cookiebot` folder in the
+workspace out of git with a `.gitignore`.
+
 ## Agent access
 
 Your agent runs with the permissions T3 Code gives new threads: **Settings > Default permissions**
@@ -479,7 +496,10 @@ Slack app stays). On Linux it also removes the T3 Code service it set up, and tu
 added, and deletes `~/.cookiebot`: your settings, your key, the app, and the default workspace. Copy out anything you
 want to keep first.
 
+Your history goes with it: the worker's database is `~/.cookiebot/cookiebot.db`.
+
 It leaves alone what's yours: a workspace folder outside `~/.cookiebot` (with the worker's
-`cookiebot.db` and its `.cookiebot` folder there; delete them if you like), the skills (your agents
+`.cookiebot` folder there, and a `cookiebot.db` from before 0.60 that was never moved; delete them
+if you like), the skills (your agents
 may use them), Claude Code, T3 Code and your other tools. The pairing stops working once the key is
 gone; your admin can remove you (Revoke on the relay's admin page, or its revoke command).

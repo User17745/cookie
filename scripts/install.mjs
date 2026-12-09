@@ -98,10 +98,37 @@ export const relayDir = (/** @type {string} */ home) => path.join(home, `.${SLUG
 
 /** Optional CLIs the agents can use. We only detect them; we never install them. */
 export const OPTIONAL_CLIS = [
-  { name: "jira", what: "Jira", hint: "ask your relay admin for the team's jira CLI setup" },
+  {
+    name: "jira",
+    what: "Jira",
+    // The Homebrew formula only downloads a prebuilt binary, but Homebrew still refuses to run with
+    // outdated Command Line Tools, which a non-admin can't update (#114): the release binary works then.
+    hint: "CLI Toolkit for Jira (https://github.com/User17745/jira-cli-toolkit): brew install user17745/tap/jira-cli-toolkit, then jira auth login --profile <name>. If brew can't install it (outdated Command Line Tools without admin rights), put the binary for your OS from https://github.com/User17745/jira-cli-toolkit/releases/latest on your PATH as `jira` (e.g. ~/.local/bin/jira), checked against the release's SHA256SUMS; brew upgrade won't update that copy",
+  },
   { name: "ntn", what: "Notion", hint: "Notion CLI: https://developers.notion.com" },
   { name: "aws", what: "AWS", hint: "https://aws.amazon.com/cli/" },
 ];
+
+/**
+ * Tools some of the team skills need, which the installer and `--doctor` look for once that skill
+ * is installed (#115). Like OPTIONAL_CLIS, only detected, never installed. A skill missing its tool
+ * fails the first time an agent uses it, often in the middle of a request.
+ * Not listed: review-fix's `coderabbit` (the skill falls back to other reviewers without it), and
+ * walkthrough's Chromium (Playwright downloads it on first use).
+ */
+export const SKILL_TOOLS = [
+  { name: "ffmpeg", skills: ["say-it-aloud", "walkthrough"], hint: "macOS: brew install ffmpeg; others: https://ffmpeg.org/download.html" },
+  { name: "sentry", skills: ["sentry-cli"], hint: "curl https://cli.sentry.dev/install -fsS | bash, then sentry auth login" },
+];
+
+/**
+ * Whether a skill is installed where agents find it: ~/.agents/skills or ~/.claude/skills.
+ * @param {string} home
+ * @param {string} skill
+ */
+export function skillInstalled(home, skill) {
+  return [".agents", ".claude"].some((dir) => fs.existsSync(path.join(home, dir, "skills", skill, "SKILL.md")));
+}
 
 /** How to get gh, per OS. */
 const GH_HINT = {
@@ -557,6 +584,8 @@ Environment=${q(`PATH=${servicePath(nodePath, home)}`)}
 Environment="T3CODE_TELEMETRY_ENABLED=false"
 Restart=on-failure
 RestartSec=30
+# The worker exits 143 on SIGTERM (so launchd restarts it after a stray one); here that's a clean stop.
+SuccessExitStatus=143
 
 [Install]
 WantedBy=default.target
@@ -1050,6 +1079,12 @@ export async function install(opts) {
       fetch: /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch),
     });
     if (!ok) log("  warning: team skills were not installed. Re-run the installer later, or use --no-skills.");
+  }
+  // Tools the installed skills need (none to look for when no skill that needs one is installed).
+  for (const tool of SKILL_TOOLS) {
+    const users = tool.skills.filter((s) => skillInstalled(home, s));
+    if (users.length && !(await onPath(tool.name)))
+      log(`  warning: ${tool.name} not found, which the ${users.join(" and ")} skill${users.length > 1 ? "s need" : " needs"}. ${tool.hint}`);
   }
 
   // 4. Preferences ------------------------------------------------------------------------------
@@ -1576,7 +1611,9 @@ export async function uninstall(o) {
   log(`\n${failed ? "Done, except what's listed above" : "Done"}${dry ? " (dry run, nothing was changed)" : ""}.`);
   const ws = workspace && expandHome(workspace, home);
   if (ws && !(ws === workerDir || ws.startsWith(workerDir + path.sep))) {
-    log(`  Left in place: your workspace ${ws}, with ${brand.name}'s database and its .${SLUG} folder (delete them if you like).`);
+    // The database lives in the worker's folder (removed above) since 0.60; an older one may still be in the workspace.
+    const oldDb = fs.existsSync(path.join(ws, `${SLUG}.db`)) ? ` and an older ${brand.name} database (${SLUG}.db)` : "";
+    log(`  Left in place: your workspace ${ws}, with its .${SLUG} folder${oldDb} (delete them if you like).`);
   }
   log(
     `  Left in place: the skills (your agents may use them), Claude Code, gh and your other tools, and T3 Code unless it was the one the installer set up in ${workerDir}.`,

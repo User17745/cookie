@@ -8,16 +8,17 @@
 //
 // Settings come from WORKER_ENV_FILE (default .env in the worker's home, see brand.ts), which wins over
 // the shell, then the repo's .env for anything still unset.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { loadConfig, loadSettings, noRelayMessage, type Config } from "./config.ts";
-import { brand, workerHome } from "./brand.ts";
+import { loadConfig, loadSettings, noRelayMessage, oldDbPath, type Config } from "./config.ts";
+import { SLUG, brand, workerHome, workspaceData } from "./brand.ts";
 import { T3Cli, winQuote } from "./agent/t3.ts";
 import { T3Activity } from "./agent/t3-activity.ts";
 import { Store } from "./store/db.ts";
+import { moveDb } from "./store/db-move.ts";
 import { Supervisor } from "./runs/supervisor.ts";
 import { SlackAdapter } from "./slack/adapter.ts";
 import { Worker, repeat } from "./worker/worker.ts";
@@ -293,6 +294,32 @@ function startPolling(supervisor: Supervisor, worker: Worker, ms: number): void 
   polls.push(repeat(() => worker.sweepSecrets(), 3600_000, { now: true, onError: (err) => log("cleaning up private values failed", err) }));
 }
 
+/**
+ * A service start, before anything opens the database (#111): moves a database left in the
+ * workspace by an older version to the worker's home; keeps the worker's own folder in the
+ * workspace out of git (the workspace is often a repo); and adds the workspace to T3 Code as a
+ * project, so a changed WORKER_WORKSPACE shows up there (and in `--doctor`) before the first
+ * request. T3 may not be open yet at login: the first request adds it then, as before.
+ */
+function prepareWorkspace(cfg: Config): void {
+  if (!process.env.WORKER_DB?.trim() && cfg.dbPath === oldDbPath(cfg.workspace))
+    cfg.dbPath = moveDb(cfg.dbPath, path.join(workerHome(), `${SLUG}.db`), (m) => log(m));
+  try {
+    const own = workspaceData(cfg.workspace);
+    const ignore = path.join(own, ".gitignore");
+    if (!existsSync(ignore)) {
+      mkdirSync(own, { recursive: true });
+      // Everything in it, this file too: inbox downloads, run outputs and secrets.
+      writeFileSync(ignore, "*\n");
+    }
+  } catch (err) {
+    log(`couldn't write ${path.join(workspaceData(cfg.workspace), ".gitignore")}`, (err as Error).message);
+  }
+  new T3Cli(cfg.t3Bin)
+    .ensureProject(cfg.workspace)
+    .catch((err) => log(`couldn't add ${cfg.workspace} to T3 Code yet (the first request tries again)`, (err as Error).message));
+}
+
 async function runRelayMode(cfg: Config): Promise<void> {
   const key = loadOrCreateKey(cfg.keyFile);
   // Masked in anything posted to Jira or GitHub, and refused in uploads (see src/shared/secrets.ts).
@@ -314,6 +341,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       ),
     );
     await waitOutPairing(pairingFile, () => log("waiting before connecting: `--pair` is running on this machine"));
+    prepareWorkspace(cfg);
   }
   const jiraOn = pairOnly ? { profiles: [], found: [] } : await watchedJiraProfiles(cfg);
   let identity = { botUserId: "", ownerId: "" };
@@ -469,7 +497,11 @@ async function shutdown(signal: string, code = 0): Promise<void> {
   process.exit(code);
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));
-process.on("SIGTERM", () => void shutdown("SIGTERM"));
+// A SIGTERM exits 143 (128 + SIGTERM), not 0, so launchd's KeepAlive (SuccessfulExit = false)
+// starts the worker again after one that didn't come with a stop: a power event, or someone's
+// `launchctl kill` (#110). A deliberate stop (`launchctl bootout`, the installer, uninstalling)
+// unloads the job, so nothing restarts it; systemd's unit counts 143 as a clean stop.
+process.on("SIGTERM", () => void shutdown("SIGTERM", 143));
 
 /** `--doctor`: a read-only check of this worker; exits 1 when something needs fixing. */
 async function doctor(cfg: Config): Promise<void> {
