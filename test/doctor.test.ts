@@ -173,6 +173,12 @@ describe("doctor", () => {
     expect((await runDoctor(c.deps)).find((c) => c.name === "Pairing")).toMatchObject({ status: "fail" });
     expect(c.slept).toEqual([]);
 
+    // Windows: the Service check only sees the scheduled task, not a running worker, so no wait.
+    const w = setup({ relay: { "/me": offline } });
+    w.deps.platform = "win32";
+    await runDoctor(w.deps);
+    expect(w.slept).toEqual([]);
+
     // Not paired at all: no wait either.
     const d = setup({ relay: { "/me": { status: 200, body: { paired: false } } } });
     await runDoctor(d.deps);
@@ -217,7 +223,9 @@ describe("doctor", () => {
   });
 
   it("checks the tools installed skills need, as one line, and only for skills that are installed (#115)", async () => {
-    const { home, deps } = setup({ skills: ["slack-reply", "github-issue-support", "github-pr-support", "say-it-aloud", "walkthrough", "sentry-cli"] });
+    const { home, deps } = setup({
+      skills: ["slack-reply", "github-issue-support", "github-pr-support", "say-it-aloud", "walkthrough", "sentry-cli", "review-fix"],
+    });
     const check = skillToolsCheck(home, (n) => n === "sentry");
     expect(check).toMatchObject({ name: "Skill tools", status: "warn", detail: "missing: ffmpeg (for say-it-aloud, walkthrough)" });
     expect(check!.fix).toContain("brew install ffmpeg");
@@ -226,6 +234,8 @@ describe("doctor", () => {
     // Wired into the report.
     deps.onPath = () => false;
     expect((await runDoctor(deps)).find((c) => c.name === "Skill tools")?.status).toBe("warn");
+    // review-fix's coderabbit is optional (the skill falls back without it): never warned about.
+    expect(check!.detail).not.toContain("coderabbit");
     // No skill that needs a tool: no line at all.
     expect(skillToolsCheck(setup().home, () => false)).toBeUndefined();
   });

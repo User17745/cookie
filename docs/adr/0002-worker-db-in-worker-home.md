@@ -43,5 +43,7 @@ untracked when the workspace is a git repo.
 ## Consequences
 
 - Uninstalling now removes the database with `~/.cookiebot`. Before, it was left in the workspace.
+- Going back to 0.58 or older after the move finds no database in the workspace and starts an empty
+  one. To go back, set `WORKER_DB=~/.cookiebot/cookiebot.db` first.
 - Two workers on one machine with different workspaces would share a database unless one sets
   `WORKER_DB`. The installer sets up only one worker per user, so this isn't a supported setup.

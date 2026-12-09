@@ -53,8 +53,8 @@ Setting Cookie up for yourself, with no team relay to join? See
      `~/.local/bin/jira`), after checking it against the release's `SHA256SUMS`. `brew upgrade`
      won't update that copy.
    - Optional: tools some of the skills need. The installer and `npm run doctor` look for them once
-     that skill is installed: `ffmpeg` (`say-it-aloud`, `walkthrough`), `coderabbit` (`review-fix`)
-     and `sentry` (`sentry-cli`). The `walkthrough` skill also downloads Playwright's Chromium
+     that skill is installed: `ffmpeg` (`say-it-aloud`, `walkthrough`) and `sentry` (`sentry-cli`).
+     `review-fix` uses `coderabbit` when it's there and other reviewers when it isn't. The `walkthrough` skill also downloads Playwright's Chromium
      (about 150 MB) the first time it runs.
      With the `jira` CLI signed in, Jira works with no settings: the installer reports what it
      will watch, e.g. "Jira: on for profiles <name>, <name> (all projects)" (see
@@ -496,7 +496,10 @@ Slack app stays). On Linux it also removes the T3 Code service it set up, and tu
 added, and deletes `~/.cookiebot`: your settings, your key, the app, and the default workspace. Copy out anything you
 want to keep first.
 
+Your history goes with it: the worker's database is `~/.cookiebot/cookiebot.db`.
+
 It leaves alone what's yours: a workspace folder outside `~/.cookiebot` (with the worker's
-`cookiebot.db` and its `.cookiebot` folder there; delete them if you like), the skills (your agents
+`.cookiebot` folder there, and a `cookiebot.db` from 0.58 or older that was never moved; delete them
+if you like), the skills (your agents
 may use them), Claude Code, T3 Code and your other tools. The pairing stops working once the key is
 gone; your admin can remove you (Revoke on the relay's admin page, or its revoke command).

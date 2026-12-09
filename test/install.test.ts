@@ -1144,7 +1144,7 @@ describe("install() failures", () => {
     const { code, output } = await runInstall("darwin", home, ["--yes", "--no-skills", "--no-service"], fakeRunner({ onPath: ["gh", "coderabbit"] }));
     expect(code).toBe(0);
     expect(output).toContain("warning: ffmpeg not found, which the say-it-aloud and walkthrough skills need. macOS: brew install ffmpeg");
-    // Found: no warning. Its skill isn't installed: not looked for.
+    // review-fix's coderabbit is optional; sentry-cli isn't installed, so sentry isn't looked for.
     expect(output).not.toContain("warning: coderabbit");
     expect(output).not.toContain("warning: sentry");
   });
@@ -2097,6 +2097,25 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     const { output } = await runInstall("linux", home, ["--uninstall"]);
     expect(output).toContain("Revoke on the relay's admin page");
     expect(output).not.toContain("pnpm relay");
+  });
+
+  it.skipIf(process.platform === "win32")("uninstall names a database a 0.58 worker left in the workspace, and not one that's gone (#111)", async () => {
+    const home = tempHome();
+    const ws = path.join(home, "code");
+    fs.mkdirSync(path.join(home, ".cookiebot"), { recursive: true });
+    fs.mkdirSync(ws);
+    fs.writeFileSync(path.join(home, ".cookiebot", ".env"), `WORKER_WORKSPACE=${ws}\n`);
+    fs.writeFileSync(path.join(ws, "cookiebot.db"), "");
+    const left = await runInstall("linux", home, ["--uninstall"]);
+    expect(left.output).toContain(`Left in place: your workspace ${ws}, with its .cookiebot folder and an older`);
+
+    const home2 = tempHome();
+    const ws2 = path.join(home2, "code");
+    fs.mkdirSync(path.join(home2, ".cookiebot"), { recursive: true });
+    fs.mkdirSync(ws2);
+    fs.writeFileSync(path.join(home2, ".cookiebot", ".env"), `WORKER_WORKSPACE=${ws2}\n`);
+    const moved = await runInstall("linux", home2, ["--uninstall"]);
+    expect(moved.output).toContain(`Left in place: your workspace ${ws2}, with its .cookiebot folder (delete them if you like).`);
   });
 
   it("Windows uninstall also stops the relay's node, which runs from the same app folder", async () => {

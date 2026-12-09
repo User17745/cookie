@@ -113,11 +113,11 @@ export const OPTIONAL_CLIS = [
  * Tools some of the team skills need, which the installer and `--doctor` look for once that skill
  * is installed (#115). Like OPTIONAL_CLIS, only detected, never installed. A skill missing its tool
  * fails the first time an agent uses it, often in the middle of a request.
- * (walkthrough's Chromium isn't checked: Playwright downloads it on first use.)
+ * Not listed: review-fix's `coderabbit` (the skill falls back to other reviewers without it), and
+ * walkthrough's Chromium (Playwright downloads it on first use).
  */
 export const SKILL_TOOLS = [
   { name: "ffmpeg", skills: ["say-it-aloud", "walkthrough"], hint: "macOS: brew install ffmpeg; others: https://ffmpeg.org/download.html" },
-  { name: "coderabbit", skills: ["review-fix"], hint: "curl -fsSL https://cli.coderabbit.ai/install.sh | sh, then coderabbit auth login" },
   { name: "sentry", skills: ["sentry-cli"], hint: "curl https://cli.sentry.dev/install -fsS | bash, then sentry auth login" },
 ];
 

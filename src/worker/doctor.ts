@@ -152,7 +152,9 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
         };
         let { status, r } = await ask();
         // Right after a restart (`launchctl kickstart -k`, say) the worker is up but still reconnecting.
-        for (let waited = 0; status !== 404 && r.paired && !r.online && service.status === "ok" && waited < PAIRING_WAIT_MS; waited += PAIRING_RETRY_MS) {
+        // Only where the Service check sees a running process (on Windows it only sees the task).
+        const running = service.status === "ok" && (platform === "darwin" || platform === "linux");
+        for (let waited = 0; status !== 404 && r.paired && !r.online && running && waited < PAIRING_WAIT_MS; waited += PAIRING_RETRY_MS) {
           await sleep(PAIRING_RETRY_MS);
           ({ status, r } = await ask());
         }
