@@ -40,14 +40,16 @@ describe("moveDb", () => {
     const dir = tmp();
     const from = path.join(dir, "ws", `${SLUG}.db`);
     mkdirSync(path.dirname(from));
-    // Left open, so the rows are only in the -wal when the move reads it.
+    // Left open, so the rows are only in the -wal when the move reads it. Windows can't delete a
+    // file that's open, so there it's closed first (a service start has nothing open either).
     const open = walDb(from);
     expect(existsSync(`${from}-wal`)).toBe(true);
+    if (process.platform === "win32") open.close();
     const to = path.join(dir, "home", `${SLUG}.db`);
     mkdirSync(path.dirname(to));
     const logs: string[] = [];
     expect(moveDb(from, to, (l) => logs.push(l))).toBe(to);
-    open.close();
+    if (process.platform !== "win32") open.close();
     const moved = new DatabaseSync(to);
     expect(
       moved
