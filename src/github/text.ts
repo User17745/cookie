@@ -97,6 +97,16 @@ export function autoReviewHead(url: string, repo: string, number: number, title:
   return `🍪 Your review was requested on <${url}|${repo}#${number}> · ${title}\nI'm reviewing it, and I'll post the review on the PR with a note that it's an automatic AI review.`;
 }
 
+/** The DM thread note when new commits on an automatically reviewed PR start a re-review. */
+export function rereviewNote(url: string, repo: string, number: number): string {
+  return `🔄 New commits on <${url}|${repo}#${number}> since my last review. I'm reviewing what changed, and I'll post it on the PR.`;
+}
+
+/** The DM thread note when a PR has had its last automatic re-review. */
+export function rereviewCapNote(url: string, repo: string, number: number, max: number): string {
+  return `I've re-reviewed <${url}|${repo}#${number}> ${max} times, so I'll stop following its new commits. Write \`/cook\` on the PR to ask for another review.`;
+}
+
 /** "Ada ([ada-l](https://github.com/ada-l))", "[ada-l](…)" without a name, "its owner" without a login. */
 function signedBy(signer?: Signer | null): string {
   if (!signer?.login || !/^[A-Za-z0-9-]+$/.test(signer.login)) return "its owner";
@@ -185,6 +195,21 @@ function triggerSkill(c: TriggerInput): string {
 /** A /cook comment that starts a conversation: the ask and the link; the agent reads the rest with `gh`. */
 export function triggerPrompt(c: TriggerInput, ctx: PromptContext): string {
   return [`Can you please check this GitHub ${kindOf(c)}? ${c.url}`, ...forYou(c, ctx), "", triggerSkill(c), ...footerLines(ctx)].join("\n");
+}
+
+/**
+ * New commits on a PR this conversation reviewed automatically: review only what changed since the
+ * last review, and say which earlier findings are fixed. Its answer is posted on the PR.
+ */
+export function rereviewPrompt(c: { url: string; from: string; to: string }, ctx: PromptContext): string {
+  return [
+    `New commits were pushed to the GitHub PR you reviewed: ${c.url}`,
+    `Can you please review what changed since your last review (${c.from}..${c.to}), and say which of your earlier findings are now fixed and which are still open?`,
+    "Your reply is posted there too.",
+    "",
+    triggerSkill({ url: c.url, onPr: true, text: "" }),
+    ...footerLines(ctx),
+  ].join("\n");
 }
 
 /** A /cook comment that continues a conversation already running. Its answer goes there too. */

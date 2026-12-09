@@ -18,7 +18,7 @@ import { parseTrigger, slackToMarkdown, githubBody, MARKER, CARD_FOOTER, ghLines
 import { looksSecret } from "../src/shared/secrets.ts";
 import type { Widget, WidgetEvent } from "../src/slack/widgets.ts";
 import { GithubStore } from "../src/github/store.ts";
-import { GithubWatcher, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";
+import { GithubWatcher, MAX_REREVIEWS, type GithubRuns, type GithubSlack } from "../src/github/watcher.ts";
 import type { GhComment, GhIssue, GhPort, GhReviewInfo, GhReviewRequest } from "../src/github/gh.ts";
 import { runIdsOf, GhCli, parseReviewInfo, REVIEW_INFO_QUERY } from "../src/github/gh.ts";
 import { Store, type RequestRow } from "../src/store/db.ts";
@@ -500,6 +500,24 @@ describe("GhCli", () => {
     await expect(new GhCli("gh", async () => ({ stdout: "", stderr: "HTTP 404", code: 1 })).repoPrivate("Org/Gone")).rejects.toThrow(/HTTP 404/);
   });
 
+  it("reads a PR's head commit and whether it's open", async () => {
+    const calls: string[][] = [];
+    let pr: Record<string, unknown> = {};
+    const gh = new GhCli("gh", async (_b, args) => {
+      calls.push(args);
+      return { stdout: JSON.stringify(pr), stderr: "", code: 0 };
+    });
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    pr = { state: "open", head: { sha } };
+    expect(await gh.prHead("Org/Repo", 7)).toEqual({ sha, open: true });
+    expect(calls[0]).toEqual(["api", "repos/Org/Repo/pulls/7"]);
+    pr = { state: "closed", merged: true, head: { sha } };
+    expect(await gh.prHead("Org/Repo", 7)).toEqual({ sha, open: false });
+    pr = { state: "open", head: {} };
+    await expect(gh.prHead("Org/Repo", 7)).rejects.toThrow(/no head commit/);
+    await expect(gh.prHead("bad name", 7)).rejects.toThrow(/bad repo/);
+  });
+
   it("lists the repos in the owner's feed, newest first, once each", async () => {
     const events = [{ repo: { name: "Org/Repo" } }, { repo: { name: "org/other" } }, { repo: { name: "org/repo" } }, { repo: { name: "bad name" } }];
     const gh = new GhCli("gh", async () => ({ stdout: JSON.stringify(events), stderr: "", code: 0 }));
@@ -669,6 +687,15 @@ class FakeGh implements GhPort {
     if (this.visibilityFails.has(repo)) throw new Error("HTTP 502");
     return !this.publicRepos.has(repo);
   }
+  /** Each PR's head commit and whether it's open ("owner/repo#12"); one not listed can't be read. */
+  heads = new Map<string, { sha: string; open: boolean }>();
+  headCalls = 0;
+  async prHead(repo: string, number: number) {
+    this.headCalls++;
+    const h = this.heads.get(`${repo}#${number}`);
+    if (!h) throw new Error("HTTP 502");
+    return h;
+  }
   reviewRequests_: GhReviewRequest[] = [];
   reviewSince: Array<string | null> = [];
   async reviewRequests(since: string | null) {
@@ -818,10 +845,13 @@ class FakeRuns implements GithubRuns {
     source = "slack",
     custom?: (ctx: PromptContext) => string,
   ) {
+    if (this.failFollowUp) throw new Error("relay_disconnected");
     this.followUps.push({ id: row.id, messages });
     if (custom) this.prompts.push(custom(this.ctx(row.id)));
     this.sources.push(source);
   }
+  /** submitFollowUp throws, as when the relay connection is down. */
+  failFollowUp = false;
   failStart = false;
   retried: string[] = [];
   async retry(row: RequestRow) {
@@ -2425,6 +2455,261 @@ describe("GithubWatcher", () => {
       minutes(1);
       await w.poll();
       expect(runs.news).toHaveLength(1);
+    });
+
+    describe("re-reviews after new commits", () => {
+      const A = "a".repeat(40);
+      const B = "b".repeat(40);
+      const C = "c".repeat(40);
+      const head = (sha: string, open = true) => gh.heads.set("acme/api#2", { sha, open });
+      /** The review of acme/api#2 at commit A, finished. */
+      const reviewed = async () => {
+        w = auto();
+        await w.poll();
+        gh.issueOver = prOf(2);
+        gh.reviewRequests_ = [req(2)];
+        head(A);
+        await w.poll();
+        expect(runs.news).toHaveLength(1);
+        await w.afterReply(store.get("new1")!, { reply: "*Verdict:* needs work", result: { status: "answered" } });
+        store.update("new1", { status: "done" });
+      };
+
+      it("reviews what changed once a push has settled, in the same conversation, and posts it on the PR with the notice", async () => {
+        await reviewed();
+        expect(gstore.rereviews()).toEqual([expect.objectContaining({ target: "acme/api#2", requestId: "new1", sha: A, count: 0 })]);
+        head(B);
+        minutes(3);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        minutes(9); // 9 minutes since B was seen: not settled yet
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        minutes(3);
+        await w.poll();
+        expect(runs.followUps).toEqual([{ id: "new1", messages: ["New commits on acme/api#2"] }]);
+        expect(runs.sources.at(-1)).toBe("github");
+        const prompt = runs.prompts.at(-1)!;
+        expect(prompt).toContain("New commits were pushed to the GitHub PR you reviewed: https://github.com/acme/api/pull/2");
+        expect(prompt).toContain(`what changed since your last review (${A}..${B})`);
+        expect(prompt).toContain("which of your earlier findings are now fixed and which are still open");
+        expect(prompt).toContain("Use the 'github-pr-support' skill.");
+        expect(slack.posts.at(-1)!.text).toContain("🔄 New commits on <https://github.com/acme/api/pull/2|acme/api#2> since my last review");
+        expect(slack.posts.at(-1)!.threadTs).toBe(store.get("new1")!.threadTs);
+        expect(gstore.rereviews()[0]).toEqual(expect.objectContaining({ sha: B, pendingSha: null, count: 1 }));
+        // A new "working on it" comment with the notice, which becomes the re-review.
+        expect(gh.posted).toHaveLength(2);
+        expect(gh.posted[1]!.body).toContain("> [!NOTE]");
+        await w.afterReply(store.get("new1")!, { reply: "Fixed: 2 of 3. Still open: the retry loop.", result: { status: "answered" } });
+        expect(gh.postedNow[1]!.body).toContain("Still open: the retry loop.");
+        expect(gh.postedNow[1]!.body).toContain("> [!NOTE]");
+        // Nothing new after that: no second re-review.
+        store.update("new1", { status: "done" });
+        minutes(30);
+        await w.poll();
+        expect(runs.followUps).toHaveLength(1);
+      });
+
+      it("waits for a burst of pushes to stop, then reviews them together", async () => {
+        await reviewed();
+        head(B);
+        minutes(3);
+        await w.poll();
+        minutes(6);
+        head(C); // pushed again before B settled: the wait starts again from C
+        await w.poll();
+        minutes(6);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        minutes(6);
+        await w.poll();
+        expect(runs.followUps).toHaveLength(1);
+        expect(runs.prompts.at(-1)).toContain(`(${A}..${C})`);
+      });
+
+      it("doesn't review a push that was reset back to the reviewed commit", async () => {
+        await reviewed();
+        head(B);
+        minutes(3);
+        await w.poll();
+        head(A);
+        minutes(3);
+        await w.poll();
+        expect(gstore.rereviews()[0]).toEqual(expect.objectContaining({ sha: A, pendingSha: null }));
+        minutes(30);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+      });
+
+      it("waits while the conversation is working or waiting for the owner's answer", async () => {
+        await reviewed();
+        store.update("new1", { status: "needs_input" });
+        head(B);
+        minutes(3);
+        await w.poll();
+        minutes(15);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        store.update("new1", { status: "running" });
+        minutes(3);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        store.update("new1", { status: "done" });
+        minutes(3);
+        await w.poll();
+        expect(runs.followUps).toHaveLength(1);
+      });
+
+      it("reads each PR's head at most every 3 minutes", async () => {
+        await reviewed();
+        const calls = gh.headCalls;
+        for (let i = 0; i < 6; i++) {
+          minutes(1);
+          await w.poll();
+        }
+        expect(gh.headCalls - calls).toBe(2);
+      });
+
+      it("stops following a PR once it's closed or merged", async () => {
+        await reviewed();
+        head(B, false);
+        minutes(3);
+        await w.poll();
+        expect(gstore.rereviews()).toEqual([]);
+        expect(logs).toContain("acme/api#2 is closed or merged: no more re-reviews");
+        minutes(30);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+      });
+
+      it("keeps following when GitHub can't say the head for a while", async () => {
+        await reviewed();
+        gh.heads.clear();
+        minutes(3);
+        await w.poll();
+        expect(gstore.rereviews()).toHaveLength(1);
+        head(B);
+        minutes(3);
+        await w.poll();
+        minutes(12);
+        await w.poll();
+        expect(runs.followUps).toHaveLength(1);
+      });
+
+      it(`stops after ${MAX_REREVIEWS} re-reviews and says so in the DM thread`, async () => {
+        await reviewed();
+        for (let i = 1; i <= MAX_REREVIEWS + 1; i++) {
+          head(i % 2 ? B : C);
+          minutes(3);
+          await w.poll();
+          minutes(12);
+          await w.poll();
+          store.update("new1", { status: "done" });
+        }
+        expect(runs.followUps).toHaveLength(MAX_REREVIEWS);
+        expect(gstore.rereviews()).toEqual([]);
+        expect(slack.posts.at(-1)!.text).toContain(`I've re-reviewed <https://github.com/acme/api/pull/2|acme/api#2> ${MAX_REREVIEWS} times`);
+        expect(slack.posts.at(-1)!.text).toContain("`/cook`");
+      });
+
+      it("says so in the thread and on the PR when the re-review can't start, and still follows the next push", async () => {
+        await reviewed();
+        runs.failFollowUp = true;
+        head(B);
+        minutes(3);
+        await w.poll();
+        minutes(12);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        expect(slack.posts.at(-1)!.text).toBe("<@U1> I couldn't start on this (see the worker log). Reply here to try again.");
+        expect(gh.postedNow[1]!.body).toContain("I couldn't finish this.");
+        expect(logs).toContain("re-review of acme/api#2 didn't start");
+        // Not retried on its own…
+        runs.failFollowUp = false;
+        minutes(30);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        // …but the next push is reviewed from where it left off.
+        head(C);
+        minutes(3);
+        await w.poll();
+        minutes(12);
+        await w.poll();
+        expect(runs.followUps).toHaveLength(1);
+        expect(runs.prompts.at(-1)).toContain(`(${B}..${C})`);
+      });
+
+      it("stops following once the owner takes the review over in Slack", async () => {
+        await reviewed();
+        w.ownerJoined("new1", ["let's talk about the retry loop here"]);
+        expect(gstore.rereviews()).toEqual([]);
+        expect(logs).toContain("acme/api#2: the owner joined new1 in Slack, no more re-reviews");
+      });
+
+      it("keeps following when the owner only sends a private-form value", async () => {
+        await reviewed();
+        w.ownerJoined("new1");
+        expect(gstore.rereviews()).toHaveLength(1);
+      });
+
+      it("after the owner takes it over, new commits aren't reviewed", async () => {
+        await reviewed();
+        w.ownerJoined("new1", ["let's talk about the retry loop here"]);
+        head(B);
+        minutes(3);
+        await w.poll();
+        minutes(12);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+      });
+
+      it("stops following when the conversation's Slack thread can't be reached", async () => {
+        await reviewed();
+        slack.lost.set("D1", "channel_not_found");
+        head(B);
+        minutes(3);
+        await w.poll();
+        minutes(12);
+        await w.poll();
+        expect(runs.followUps).toEqual([]);
+        expect(gstore.rereviews()).toEqual([]);
+      });
+
+      it("isn't set up when the PR's head couldn't be read at the first review (the review still runs)", async () => {
+        w = auto();
+        await w.poll();
+        gh.issueOver = prOf(2);
+        gh.reviewRequests_ = [req(2)];
+        await w.poll();
+        expect(runs.news).toHaveLength(1);
+        expect(gstore.rereviews()).toEqual([]);
+      });
+
+      it("a /cook conversation on someone else's PR isn't followed", async () => {
+        w = auto();
+        await w.poll();
+        head(A);
+        gh.issueOver = prOf(2);
+        gh.comments_ = [
+          {
+            id: 901,
+            kind: "issue",
+            author: "owner-gh",
+            authorType: "User",
+            body: "/cook have a look",
+            url: "https://github.com/acme/api/pull/2#issuecomment-901",
+            repo: "acme/api",
+            number: 2,
+            onPr: true,
+            createdAt: now,
+            updatedAt: now,
+            nodeId: "IC_901",
+          },
+        ];
+        await w.poll();
+        expect(runs.news).toHaveLength(1);
+        expect(gstore.rereviews()).toEqual([]);
+      });
     });
 
     describe("who and where it starts for", () => {

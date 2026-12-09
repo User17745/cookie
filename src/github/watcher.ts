@@ -13,7 +13,7 @@ import { anchorOf } from "../runs/supervisor.ts";
 import type { GhComment, GhPort, GhReviewRequest } from "./gh.ts";
 import { runIdsOf } from "./gh.ts";
 import { bodyFindings, botsCaughtUp, isFailing, isInfraFailure, parsePrUrl, ticketKey, type PrSnapshot } from "./snapshot.ts";
-import type { Answered, GithubStore, Origin, Watch } from "./store.ts";
+import type { Answered, GithubStore, Origin, Rereview, Watch } from "./store.ts";
 import {
   AUTO_REVIEW_ASK,
   autoReviewHead,
@@ -25,6 +25,9 @@ import {
   parseTrigger,
   progressLines,
   renderCard,
+  rereviewCapNote,
+  rereviewNote,
+  rereviewPrompt,
   reviewPrompt,
   triggerFollowUp,
   triggerNote,
@@ -134,6 +137,13 @@ const REVIEW_SEARCH_CURSOR = "review-search";
  * who can open a PR there (GitHub's author_association).
  */
 const AUTO_REVIEW_AUTHORS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+/**
+ * Re-reviews of an automatically reviewed PR: its head is read at most this often, a new head must
+ * stay put this long (pushes come in bursts) before it's reviewed, and a PR gets at most this many.
+ */
+const REREVIEW_CHECK_MS = 3 * 60_000;
+export const REREVIEW_QUIET_MS = 10 * 60_000;
+export const MAX_REREVIEWS = 10;
 /** How long a repo's visibility (public or not) is reused before asking GitHub again. */
 const VISIBILITY_TTL_MS = 10 * 60_000;
 /** gh_cursor row: when the owner's activity feed was first read. */
@@ -163,6 +173,8 @@ export class GithubWatcher implements SupervisorHooks {
   readonly #pings = new Map<string, string>();
   /** When each closed PR was last read for a reopen, by conversation (in memory: a restart reads each once). */
   readonly #reopenChecks = new Map<string, number>();
+  /** When each followed PR's head was last read for a re-review, by target (in memory). */
+  readonly #rereviewChecks = new Map<string, number>();
   /** Repos the owner was recently active in (see #repoComments), and when they were listed. */
   #activeRepos: string[] = [];
   #activeReposAt = 0;
@@ -256,6 +268,14 @@ export class GithubWatcher implements SupervisorHooks {
    * Slack), and the replies on GitHub threads are still posted when it ends.
    */
   ownerJoined(requestId: string, said?: string[]): void {
+    // An automatic review the owner has taken over in Slack: what follows is theirs, so new commits
+    // aren't re-reviewed on the PR any more (a /cook there still asks). Only their own words count:
+    // a private-form value (no `said`) just answers what the agent asked.
+    for (const r of said ? this.#d.gstore.rereviews() : []) {
+      if (r.requestId !== requestId) continue;
+      this.#unfollow(r.target);
+      this.#d.log(`${r.repo}#${r.number}: the owner joined ${requestId} in Slack, no more re-reviews`);
+    }
     const o = this.#d.gstore.origin(requestId);
     if (!o) return;
     if (o.kind === "trigger" && !o.joined && this.#d.store.get(requestId)?.status === "needs_input") {
@@ -644,7 +664,10 @@ export class GithubWatcher implements SupervisorHooks {
         }
       }
       await this.#scanTriggers(viewer);
-      if (this.#d.settings.autoReview) await this.#scanReviewRequests(viewer);
+      if (this.#d.settings.autoReview) {
+        await this.#scanReviewRequests(viewer);
+        await this.#scanRereviews();
+      }
     } finally {
       this.#polling = false;
     }
@@ -1369,7 +1392,7 @@ export class GithubWatcher implements SupervisorHooks {
    * PRs where the owner's review was requested: each new one that passes #autoReviewGate gets a
    * conversation in the owner's DM that reviews it, and the review is posted on the PR with a notice
    * that it's automatic. Requests already there the first time are left alone (no backlog), and each
-   * PR is reviewed once: later reviews are the owner's own `/cook`.
+   * PR's request starts one review; its new commits are re-reviewed by #scanRereviews.
    */
   async #scanReviewRequests(viewer: string): Promise<void> {
     const { gh, gstore } = this.#d;
@@ -1476,6 +1499,9 @@ export class GithubWatcher implements SupervisorHooks {
     // thread): never a second review. Not before, so a worker that stops in between picks the request
     // up again after a restart (its DM heading is then posted again), as for a /cook.
     const handled = () => gstore.markSeen(reviewKey(r.repo, r.number));
+    // The commit this review sees: later pushes are re-reviewed from it (#scanRereviews). Without
+    // it, the review still runs, just without re-reviews.
+    const head = gh.prHead ? await gh.prHead(r.repo, r.number).catch(() => null) : null;
     const base = { kind: "trigger" as const, repo: r.repo, number: r.number, commentId: null, commentKind: null, auto: 1 };
     const origin = { ...base, ...(await this.#startProgress(base)) };
     try {
@@ -1492,6 +1518,7 @@ export class GithubWatcher implements SupervisorHooks {
         onCreated: (row) => {
           handled();
           gstore.setOrigin({ requestId: row.id, ...origin });
+          if (head) gstore.setRereview({ repo: r.repo, number: r.number, requestId: row.id, sha: head.sha });
         },
       });
       this.#d.log(`review requested on ${pr.url}: started ${created.id}`);
@@ -1502,6 +1529,99 @@ export class GithubWatcher implements SupervisorHooks {
       throw err;
     }
     return "done";
+  }
+
+  /**
+   * Automatically reviewed PRs with new commits. Once a new head has stayed put for
+   * REREVIEW_QUIET_MS, the conversation that reviewed the PR reviews what changed since, and its
+   * answer is posted on the PR with the automatic-review notice. A PR stops being followed when it
+   * closes or merges, when its conversation or Slack thread is gone, or after MAX_REREVIEWS.
+   */
+  async #scanRereviews(): Promise<void> {
+    const { gh, gstore, store, slack } = this.#d;
+    if (!gh.prHead) return;
+    const now = this.#d.now();
+    for (const r of gstore.rereviews()) {
+      const row = store.get(r.requestId);
+      if (!row) {
+        this.#unfollow(r.target);
+        continue;
+      }
+      if (now - (this.#rereviewChecks.get(r.target) ?? 0) < REREVIEW_CHECK_MS) continue;
+      this.#rereviewChecks.set(r.target, now);
+      let head: { sha: string; open: boolean };
+      try {
+        head = await gh.prHead(r.repo, r.number);
+      } catch (err) {
+        this.#d.log(`checking ${r.repo}#${r.number} for new commits failed`, err);
+        continue;
+      }
+      if (!head.open) {
+        this.#unfollow(r.target);
+        this.#d.log(`${r.repo}#${r.number} is closed or merged: no more re-reviews`);
+        continue;
+      }
+      if (head.sha === r.sha) {
+        // Pushed and then reset back to what was reviewed: nothing new.
+        if (r.pendingSha) gstore.updateRereview(r.target, { pendingSha: null, pendingAt: null });
+        continue;
+      }
+      // A newer head than the one waiting: the quiet period starts again from it.
+      if (head.sha !== r.pendingSha) {
+        gstore.updateRereview(r.target, { pendingSha: head.sha, pendingAt: now });
+        continue;
+      }
+      if (now - (r.pendingAt ?? now) < REREVIEW_QUIET_MS) continue;
+      // Working, or waiting for the owner's answer: tried again at a later check.
+      if (row.status === "running" || row.status === "queued" || row.status === "needs_input") continue;
+      const url = `https://github.com/${r.repo}/pull/${r.number}`;
+      if (r.count >= MAX_REREVIEWS) {
+        this.#unfollow(r.target);
+        this.#d.log(`${r.repo}#${r.number} had ${MAX_REREVIEWS} re-reviews: no more`);
+        await slack.post(row.channel, anchorOf(row), rereviewCapNote(url, r.repo, r.number, MAX_REREVIEWS)).catch(() => {});
+        continue;
+      }
+      await this.#rereview(row, r, head.sha, url).catch((err) => this.#d.log(`re-review of ${r.repo}#${r.number} didn't start`, err));
+    }
+  }
+
+  /** Stops following a PR for re-reviews. */
+  #unfollow(target: string): void {
+    this.#d.gstore.dropRereview(target);
+    this.#rereviewChecks.delete(target);
+  }
+
+  /** Continues the review's conversation with the changes from the reviewed commit to `sha`. */
+  async #rereview(row: RequestRow, r: Rereview, sha: string, url: string): Promise<void> {
+    const { gstore, runs, slack } = this.#d;
+    const ownerId = this.#d.ownerId();
+    const requester = { id: ownerId, name: await slack.userName(ownerId) };
+    try {
+      await slack.post(row.channel, anchorOf(row), rereviewNote(url, r.repo, r.number));
+    } catch (err) {
+      if (!LOST_CHANNEL.test(String(err))) throw err;
+      // Its Slack thread can't be reached any more: stop following rather than start a new thread.
+      this.#unfollow(r.target);
+      this.#d.log(`${r.repo}#${r.number}: ${row.id}'s Slack thread can't be reached, no more re-reviews`);
+      return;
+    }
+    // Moved on before the turn is queued, so a worker that stops in between doesn't review this push twice.
+    gstore.updateRereview(r.target, { sha, pendingSha: null, pendingAt: null, count: r.count + 1 });
+    const base = { kind: "trigger" as const, repo: r.repo, number: r.number, commentId: null, commentKind: null, auto: 1 };
+    const started = { ...base, ...(await this.#startProgress(base)) };
+    gstore.setOrigin({ requestId: row.id, ...started });
+    try {
+      await runs.submitFollowUp(row, requester, [`New commits on ${r.repo}#${r.number}`], undefined, undefined, "github", (ctx) =>
+        rereviewPrompt({ url, from: r.sha, to: sha }, ctx),
+      );
+    } catch (err) {
+      // Not tried again on its own (that would repeat the 🔄 line each time): said on the PR and in
+      // the thread. The next push is still followed.
+      await slack.post(row.channel, anchorOf(row), ghLines.startFailed(`<@${ownerId}>`)).catch(() => {});
+      await this.#failedStart(started);
+      throw err;
+    }
+    this.#d.log(`new commits on ${url}: re-review ${r.count + 1} continues ${row.id}`);
   }
 
   /**

@@ -135,6 +135,26 @@ export interface Ask {
   message?: { channel: string; ts: string; text: string };
 }
 
+/**
+ * A PR reviewed automatically (its owner's review was requested), followed for new pushes: once its
+ * head has moved and stayed put for a while, the same conversation reviews what changed.
+ */
+export interface Rereview {
+  /** "owner/repo#12", lower case. */
+  target: string;
+  repo: string;
+  number: number;
+  /** The conversation that reviewed it, continued by each re-review. */
+  requestId: string;
+  /** The head commit last reviewed. */
+  sha: string;
+  /** A newer head commit waiting for the push to settle, and when it was first seen. */
+  pendingSha: string | null;
+  pendingAt: number | null;
+  /** Re-reviews done so far (capped). */
+  count: number;
+}
+
 export interface FindingOutcome {
   url: string;
   prUrl: string;
@@ -209,6 +229,12 @@ export class GithubStore {
       kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, commentId INTEGER, url TEXT, outcome TEXT,
       body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL,
       replied INTEGER NOT NULL DEFAULT 0, nextAt INTEGER NOT NULL DEFAULT 0`,
+    );
+    // Automatically reviewed PRs followed for new pushes (see Rereview).
+    this.#table(
+      "gh_rereview",
+      `target TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, requestId TEXT NOT NULL,
+      sha TEXT NOT NULL, pendingSha TEXT, pendingAt INTEGER, count INTEGER NOT NULL DEFAULT 0`,
     );
     // A /cook turn's open round of questions (see Ask). `asked` is JSON, null once the round is closed.
     this.#table("gh_ask", `requestId TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0, asked TEXT, message TEXT`);
@@ -443,6 +469,27 @@ export class GithubStore {
          FROM gh_findings WHERE at >= ? GROUP BY bot ORDER BY bot`,
       )
       .all(sinceMs) as unknown as Array<{ bot: string; fixed: number; pushedBack: number }>;
+  }
+
+  /** Starts following a PR for re-reviews (replacing an earlier entry for it). */
+  setRereview(r: Pick<Rereview, "repo" | "number" | "requestId" | "sha">): void {
+    this.#db
+      .prepare(`INSERT OR REPLACE INTO gh_rereview (target, repo, number, requestId, sha, pendingSha, pendingAt, count) VALUES (?, ?, ?, ?, ?, NULL, NULL, 0)`)
+      .run(`${r.repo}#${r.number}`.toLowerCase(), r.repo, r.number, r.requestId, r.sha);
+  }
+
+  rereviews(): Rereview[] {
+    return this.#db.prepare(`SELECT * FROM gh_rereview`).all() as unknown as Rereview[];
+  }
+
+  updateRereview(target: string, patch: Partial<Pick<Rereview, "sha" | "pendingSha" | "pendingAt" | "count">>): void {
+    const keys = Object.keys(patch) as Array<keyof typeof patch>;
+    if (!keys.length) return;
+    this.#db.prepare(`UPDATE gh_rereview SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE target = ?`).run(...keys.map((k) => patch[k] ?? null), target);
+  }
+
+  dropRereview(target: string): void {
+    this.#db.prepare(`DELETE FROM gh_rereview WHERE target = ?`).run(target);
   }
 
   close(): void {
