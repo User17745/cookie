@@ -298,6 +298,17 @@ describe("doctor", () => {
     expect(off.find((c) => c.name === "Jira")).toMatchObject({ status: "ok", detail: "off (JIRA=off)" });
   });
 
+  it("macOS: says whether the watchdog that reloads an unloaded worker is there (#110)", async () => {
+    const on = await runDoctor(setup().deps);
+    expect(on.find((c) => c.name === "Watchdog")).toMatchObject({ status: "ok" });
+    const off = await runDoctor(setup({ exec: { "launchctl print gui/501/com.cookiebot.watchdog": { code: 113 } } }).deps);
+    expect(off.find((c) => c.name === "Watchdog")).toMatchObject({ status: "warn", fix: "Run the installer again" });
+    // The worker itself still counts as running, so the pairing check still waits for a reconnect.
+    expect(off.find((c) => c.name === "Service")).toMatchObject({ status: "ok" });
+    const lin = await runDoctor({ ...setup().deps, platform: "linux" });
+    expect(lin.some((c) => c.name === "Watchdog")).toBe(false);
+  });
+
   it("checks systemd on Linux and the scheduled task on Windows", async () => {
     const lin = setup({ exec: { systemctl: { code: 3, stdout: "inactive\n" } } });
     expect((await runDoctor({ ...lin.deps, platform: "linux" })).find((c) => c.name === "Service")).toMatchObject({

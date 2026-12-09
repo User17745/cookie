@@ -77,6 +77,8 @@ interface FakeOptions {
   agentCheck?: { code: number; stdout: string; stderr?: string };
   /** The service manager already knows a relay service by the installer's name (default: no). */
   relayKnown?: boolean;
+  /** The macOS watchdog agent is loaded (default: no). */
+  watchdogLoaded?: boolean;
 }
 
 const JIRA_PROFILES = JSON.stringify({
@@ -134,6 +136,11 @@ function fakeRunner(o: FakeOptions = {}) {
       (cmd === "schtasks" && args[0] === "/Query")
     )
       return o.relayKnown ? ok : fail(1);
+    // The watchdog is its own job: loaded or not, it doesn't change what `print` says about the worker.
+    if (cmd === "launchctl" && args[1]?.endsWith(".watchdog")) {
+      if (args[0] === "print") return o.watchdogLoaded ? ok : fail(113);
+      if (args[0] === "bootout") return ok;
+    }
     if (cmd === "launchctl" && args[0] === "bootout") bootedOut = true;
     if (cmd === "launchctl" && args[0] === "print") {
       const still = o.loadedCode === 0 && (!bootedOut || lingering-- > 0);
@@ -390,8 +397,17 @@ describe("uninstall", () => {
     const plist = path.join(mac, "Library", "LaunchAgents", "com.cookiebot.worker.plist");
     fs.mkdirSync(path.dirname(plist), { recursive: true });
     fs.writeFileSync(plist, "<plist/>");
-    expect((await go("darwin", mac)).calls).toEqual(["launchctl bootout gui/501/com.cookiebot.worker", "launchctl print gui/501/com.cookiebot.worker"]);
+    const watchdog = path.join(path.dirname(plist), "com.cookiebot.watchdog.plist");
+    fs.writeFileSync(watchdog, "<plist/>");
+    // The watchdog goes first, so it can't load the worker again while it's being removed.
+    expect((await go("darwin", mac)).calls).toEqual([
+      "launchctl bootout gui/501/com.cookiebot.watchdog",
+      "launchctl print gui/501/com.cookiebot.watchdog",
+      "launchctl bootout gui/501/com.cookiebot.worker",
+      "launchctl print gui/501/com.cookiebot.worker",
+    ]);
     expect(fs.existsSync(plist)).toBe(false);
+    expect(fs.existsSync(watchdog)).toBe(false);
     expect((await go("win32", tempHome("win32"))).calls).toEqual(["schtasks /End /TN", "schtasks /Delete /TN", "powershell -NoProfile -Command"]);
   });
 
@@ -563,7 +579,7 @@ describe("service files", () => {
 
 describe("install() dry run", () => {
   const cases: Array<[string, string[]]> = [
-    ["darwin", ["npm install", "tar -xzf", "node", "node", "launchctl bootstrap"]],
+    ["darwin", ["npm install", "tar -xzf", "node", "node", "launchctl enable", "launchctl bootstrap", "launchctl bootstrap"]],
     ["linux", ["npm install", "tar -xzf", "node", "node", "systemctl --user", "systemctl --user", "systemctl --user", "loginctl enable-linger"]],
     ["win32", ["npm.cmd install", "tar -xzf", "node", "node", "schtasks /Create", "schtasks /End", "schtasks /Run"]],
   ];
@@ -731,13 +747,18 @@ describe("install() real run with a fake runner", () => {
       "node " + calls.find((c) => c.args.some((a) => a.endsWith("install.mjs")))!.args[0] + " --skills-only",
       `node ${path.join(APP, "src", "index.ts")} --pair`,
       "launchctl bootout gui/501/com.cookiebot.worker",
+      "launchctl enable gui/501/com.cookiebot.worker",
+      `launchctl bootstrap gui/501`,
+      // The watchdog, after the worker.
       `launchctl bootstrap gui/501`,
     ]);
+    const watchdog = path.join(home, "Library", "LaunchAgents", "com.cookiebot.watchdog.plist");
+    expect(calls.filter((c) => c.args[0] === "bootstrap").map((c) => c.args[2])).toEqual([plist, watchdog]);
+    expect(fs.readFileSync(watchdog, "utf8")).toContain(`'${plist}'`);
     const pair = calls.find((c) => c.args.includes("--pair"))!;
     expect(pair.cmd).toBe(NODE);
     expect(pair.opts.env).toEqual({ WORKER_ENV_FILE: path.join(home, ".cookiebot", ".env") });
     expect(pair.opts.stdio).toBe("inherit");
-    expect(calls.find((c) => c.args[0] === "bootstrap")!.args).toEqual(["bootstrap", "gui/501", plist]);
   });
 
   it("pairs with an invite: the token goes to the pairing step only, never into the .env or the log", async () => {
@@ -759,8 +780,8 @@ describe("install() real run with a fake runner", () => {
     });
     expect(code).toBe(0);
     const launchctl = calls.filter((c) => c.cmd === "launchctl").map((c) => c.args[0]);
-    // print (loaded) · bootout · print ×3 still there · print gone · bootstrap
-    expect(launchctl).toEqual(["print", "bootout", "print", "print", "print", "print", "bootstrap"]);
+    // print (watchdog, not loaded) · print (loaded) · bootout · print ×3 still there · print gone · enable · bootstrap · bootstrap (watchdog)
+    expect(launchctl).toEqual(["print", "print", "bootout", "print", "print", "print", "print", "enable", "bootstrap", "bootstrap"]);
     expect(waits).toEqual([500, 500, 500]);
   });
 
@@ -769,7 +790,27 @@ describe("install() real run with a fake runner", () => {
     const fake = fakeRunner({ loadedCode: 0, bootstrapCodes: [5, 5] });
     const { code, calls } = await runInstall("darwin", home, ["--yes", "--no-skills"], fake, undefined, undefined, undefined, { sleep: async () => {} });
     expect(code).toBe(0);
-    expect(calls.filter((c) => c.args[0] === "bootstrap")).toHaveLength(3);
+    // Three for the worker, then one for the watchdog.
+    expect(calls.filter((c) => c.args[0] === "bootstrap")).toHaveLength(4);
+  });
+
+  it("macOS: stops a loaded watchdog before replacing the worker, and runs on without one that won't start", async () => {
+    const home = tempHome("darwin");
+    const { code, calls, output } = await runInstall(
+      "darwin",
+      home,
+      ["--yes", "--no-skills"],
+      fakeRunner({ loadedCode: 0, watchdogLoaded: true, bootstrapCodes: [0, 37] }),
+      undefined,
+      undefined,
+      undefined,
+      { sleep: async () => {} },
+    );
+    expect(code).toBe(0);
+    const order = calls.filter((c) => c.cmd === "launchctl" && c.args[0] !== "print").map((c) => `${c.args[0]} ${c.args.at(-1)}`);
+    expect(order[0]).toBe("bootout gui/501/com.cookiebot.watchdog");
+    expect(order[1]).toBe("bootout gui/501/com.cookiebot.worker");
+    expect(output).toContain("couldn't start the watchdog");
   });
 
   it("macOS: gives up with the error when bootstrap keeps failing, and on any other error at once", async () => {

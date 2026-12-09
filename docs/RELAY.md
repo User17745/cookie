@@ -450,6 +450,14 @@ once per person per day, as an ephemeral message only they see:
   it reconnects in the next 2 minutes." It's queued, and dropped after 2 minutes with a second
   notice.
 
+**A worker that stopped and didn't come back** (#110). Jira and GitHub requests are found by the
+worker itself, so nobody is told when it's gone. When a worker closes its connection itself (a
+stop, not a machine asleep or off the network, which only drops it) and hasn't reconnected 10
+minutes later, the relay DMs its owner once for that stop, pointing at `npm run doctor`, and again
+when it's back. Updates and restarts come back well within the 10 minutes. Revoked or unpaired
+people aren't told. The mark (`workers.stoppedTold`) is in relay.db, so a restarted relay doesn't
+DM again.
+
 ## Setup guide: pairing a new person
 
 This is how someone links their worker to their Slack account, without anyone handing out secrets.

@@ -189,6 +189,22 @@ export async function runDoctor(d: DoctorDeps): Promise<Check[]> {
 
   // The background service the installer sets up.
   add(service);
+  // macOS: the agent that loads the worker's job again if something unloads it (#110). Not when
+  // the worker's job isn't loaded either: the Service line's fix (the installer) sets up both.
+  if (platform === "darwin" && service.status !== "warn") {
+    const watchdog = `com.${SLUG}.watchdog`;
+    const loaded = (await exec("launchctl", ["print", `gui/${d.uid ?? process.getuid?.() ?? 0}/${watchdog}`])).code === 0;
+    add(
+      loaded
+        ? { name: "Watchdog", status: "ok", detail: `${watchdog} is loaded` }
+        : {
+            name: "Watchdog",
+            status: "warn",
+            detail: `${watchdog} isn't loaded, so nothing loads the worker again if it's unloaded`,
+            fix: "Run the installer again",
+          },
+    );
+  }
 
   // T3 Code: the CLI, and the workspace as a project (read only: `thread list`, never `project add`).
   if (!existsSync(config.t3Bin) && path.isAbsolute(config.t3Bin)) {

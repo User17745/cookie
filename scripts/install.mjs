@@ -78,6 +78,10 @@ export const GUIDE_URL = "https://github.com/User17745/cookie/blob/main/docs/INS
 /** A relay address the installer accepts. */
 export const RELAY_URL_RE = /^(https?|wss?):\/\/[^\s/]+/;
 export const SERVICE_LABEL = `com.${SLUG}.worker`;
+/** macOS: the agent that loads the worker's job again if something unloads it (#110). See watchdogPlist. */
+export const WATCHDOG_LABEL = `com.${SLUG}.watchdog`;
+/** How often (seconds) the watchdog looks. */
+export const WATCHDOG_INTERVAL_S = 120;
 export const MIN_NODE_MAJOR = 24;
 /** The Windows scheduled task. */
 export const TASK_NAME = SLUG;
@@ -554,6 +558,56 @@ ${r.args.map((a) => `    <string>${xml(a)}</string>\n`).join("")}  </array>
   <!-- Standard, not Background: macOS starves Background jobs of CPU and network when the Mac is busy, which drops the worker off the relay. -->
   <key>ProcessType</key>
   <string>Standard</string>
+  <key>StandardOutPath</key>
+  <string>${xml(log)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xml(log)}</string>
+</dict>
+</plist>
+`;
+}
+
+/** Single-quotes a string for /bin/sh. */
+function shQuote(/** @type {string} */ s) {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * macOS: a second LaunchAgent that, every WATCHDOG_INTERVAL_S, loads the worker's job again when
+ * something has unloaded it while its plist is still installed (#110: the job was gone after a
+ * sleep, and KeepAlive can't help a job launchd no longer has). It never touches a loaded job, so
+ * a worker that stopped on purpose (refusal.ts) stays stopped. To stop the worker for good, unload
+ * and disable it (`launchctl disable`): launchd won't load a disabled job, so the watchdog can't
+ * either. Uninstalling removes the worker's plist, and the watchdog then does nothing.
+ * @param {{ home: string }} opts
+ */
+export function watchdogPlist({ home }) {
+  const worker = path.join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
+  const log = path.join(home, "Library", "Logs", `${SLUG}.log`);
+  const script = [
+    `p=${shQuote(worker)}`,
+    `d="gui/$(id -u)"`,
+    `[ -f "$p" ] || exit 0`,
+    `launchctl print "$d/${SERVICE_LABEL}" >/dev/null 2>&1 && exit 0`,
+    `launchctl bootstrap "$d" "$p" 2>/dev/null && echo "$(date '+%Y-%m-%d %H:%M:%S') ${brand.tag} watchdog: ${SERVICE_LABEL} wasn't loaded; loaded it again"`,
+    `exit 0`,
+  ].join("; ");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${WATCHDOG_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>${xml(script)}</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>${WATCHDOG_INTERVAL_S}</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
   <key>StandardOutPath</key>
   <string>${xml(log)}</string>
   <key>StandardErrorPath</key>
@@ -1249,13 +1303,23 @@ export async function install(opts) {
     if (platform === "darwin") {
       const uid = opts.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
       const target = `gui/${uid}/${SERVICE_LABEL}`;
+      const watchdog = { target: `gui/${uid}/${WATCHDOG_LABEL}`, file: path.join(path.dirname(svc.file), `${WATCHDOG_LABEL}.plist`) };
+      // The watchdog first, so it can't load the worker's job while it's being replaced.
+      await launchdStop({ target: watchdog.target, dry, exec, act, sleep });
       write(svc.file, launchdPlist(svcOpts));
       if (!dry) fs.mkdirSync(path.dirname(svc.log), { recursive: true });
       if (dry) log(`  [dry-run] would stop the old service first if loaded: launchctl bootout ${target}`);
       // The old worker finishes what it's doing first; launchdStop waits for it.
       await launchdStop({ target, dry, exec, act, sleep });
+      // Installing is a start: undo a `launchctl disable` (a stop for good), which would block it.
+      await act("launchctl", ["enable", target], { stdio: "pipe" });
       const res = await launchdStart({ uid, file: svc.file, dry, act, sleep });
       if (res.code !== 0) return failService(log, `launchctl bootstrap failed (exit ${res.code}). ${res.stderr}`.trim());
+      write(watchdog.file, watchdogPlist({ home }));
+      const dog = await launchdStart({ uid, file: watchdog.file, dry, act, sleep });
+      // The worker runs without it; only a job something unloads isn't loaded again.
+      if (dog.code !== 0)
+        log(`  couldn't start the watchdog (launchctl bootstrap exit ${dog.code}); the worker runs without it. Run the installer again to retry.`);
     } else if (platform === "win32") {
       write(svc.file, windowsCmd(svcOpts));
       // schtasks reads task XML as UTF-16 (with its byte-order mark).
@@ -1551,12 +1615,14 @@ export async function uninstall(o) {
   if (platform === "darwin") {
     const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
     const target = `gui/${uid}/${SERVICE_LABEL}`;
-    const targets = [target, ...(ownRelay ? [`gui/${uid}/${RELAY_SERVICE_LABEL}`] : [])];
+    // The watchdog first, so it can't load the worker again while it's being removed.
+    const targets = [`gui/${uid}/${WATCHDOG_LABEL}`, target, ...(ownRelay ? [`gui/${uid}/${RELAY_SERVICE_LABEL}`] : [])];
     for (const t of targets) {
       await act("launchctl", ["bootout", t], { stdio: "pipe" });
       // bootout returns before the process has exited; wait (up to 30 s) so it isn't still writing to the folder.
       for (let i = 0; i < 60 && !dry && (await o.exec("launchctl", ["print", t], { stdio: "pipe" })).code === 0; i++) await (o.sleep ?? sleepMs)(500);
     }
+    remove(path.join(path.dirname(svc.file), `${WATCHDOG_LABEL}.plist`));
     remove(svc.file);
     if (ownRelay) remove(servicePaths(platform, home, "relay").file);
   } else if (platform === "win32") {
@@ -2246,7 +2312,9 @@ export function stopNodeCommand(scripts) {
 async function stopWorkerService(o) {
   if (o.platform === "darwin") {
     const uid = o.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
-    await launchdStop({ target: `gui/${uid}/${SERVICE_LABEL}`, dry: o.dry, exec: o.exec, act: o.act, sleep: o.sleep });
+    // The watchdog first, or it would load the worker again (step 8 starts both).
+    for (const label of [WATCHDOG_LABEL, SERVICE_LABEL])
+      await launchdStop({ target: `gui/${uid}/${label}`, dry: o.dry, exec: o.exec, act: o.act, sleep: o.sleep });
   } else if (o.platform === "win32") {
     await o.act("schtasks", ["/End", "/TN", TASK_NAME], { stdio: "pipe" });
     // Ending the task can leave its node.exe running: stop it too.

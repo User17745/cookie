@@ -208,6 +208,14 @@ const ratelimitedError = () => Object.assign(new Error("ratelimited"), { data: {
 const NO_SUCH_CONVERSATION = new Set(["channel_not_found", "not_in_channel"]);
 /** How long a worker is offline before its runs' status lines are marked on hold. */
 export const OFFLINE_HOLD_MS = 15 * 60_000;
+/**
+ * How long a worker that stopped cleanly (it closed its connection, so not a machine asleep or off
+ * the network) stays away before its owner is DMed (#110). An update or a restart is back well
+ * within this; a stop nothing restarts isn't, and Jira and GitHub requests wait unseen meanwhile.
+ */
+export const STOPPED_ALERT_MS = 10 * 60_000;
+/** The disconnect reason recorded when the worker itself closed the connection. */
+export const WORKER_STOPPED = "the worker stopped";
 /** How long a channel's "not solo" is remembered. */
 const SOLO_TTL_MS = 10 * 60_000;
 /** How long the relay remembers whether a channel is shared with another organisation. */
@@ -304,7 +312,7 @@ interface PeerInfo {
 
 /** Plain words for a close the relay didn't make, by WebSocket close code. */
 function closeReason(code: number): string {
-  if (code === 1000 || code === 1001) return "the worker stopped";
+  if (code === 1000 || code === 1001) return WORKER_STOPPED;
   if (code === 1006) return "the connection dropped (network or sleep)";
   return `closed (code ${code})`;
 }
@@ -1074,6 +1082,12 @@ export class Relay {
     ws.on("close", (code) => this.#onWorkerClose(conn, code));
     this.#o.db.workerConnected(owner, { version: peer?.version, protocol: peer?.protocol });
     this.#o.log(`worker connected for ${owner}${peer?.version ? ` (v${peer.version})` : ""}`);
+    // Told it had stopped (#110): told it's back.
+    let back = false;
+    this.#keep(() => {
+      back = this.#o.db.clearStoppedTold(owner);
+    });
+    if (back) void this.#dm(owner, relayLines.workerBack);
     // A worker on an older protocol still works, but misses what's newer and will be refused once
     // the relay stops accepting it. With many people the admin can't chase each one, so the owner
     // is told once per protocol revision (not per release, which would be too often).
@@ -2286,6 +2300,7 @@ export class Relay {
     for (const scope of this.#o.db.expirePauses()) this.#o.log(`pause on ${scope === "*" ? "everything" : scope} ended (its time was up)`);
     await this.#edits.flush();
     await this.#holdOfflineRuns(now);
+    await this.#tellStopped(now);
     // A worker reports its runs only when they change, so a connected worker's old reports still hold.
     const stale = this.#o.db.dropRunsReportedBefore(now - STALE_RUN_MS, (owner) => this.#conns.has(owner));
     if (stale) this.#o.log(`deleted ${stale} run report${stale === 1 ? "" : "s"} not updated for a day`);
@@ -2331,6 +2346,19 @@ export class Relay {
       } catch (err) {
         this.#o.log(`couldn't put ${r.owner}'s run ${r.id} on hold`, slackErrorCode(err) ?? err);
       }
+    }
+  }
+
+  /**
+   * A worker that stopped cleanly and hasn't come back in STOPPED_ALERT_MS: its owner is DMed once
+   * per stop (#110). A sleeping or offline machine drops its connection without closing it, so it
+   * isn't told about. Marked before sending, unmarked if the DM didn't go, so a later sweep tries again.
+   */
+  async #tellStopped(now: number): Promise<void> {
+    for (const w of this.#o.db.stoppedUntold(WORKER_STOPPED, now - STOPPED_ALERT_MS)) {
+      if (this.#conns.has(w.user) || !this.#o.db.markStoppedTold(w.user, w.since)) continue;
+      this.#o.log(`DMing ${w.user}: their worker stopped ${Math.round((now - w.since) / 60_000)} minutes ago and hasn't come back`);
+      if (!(await this.#dm(w.user, relayLines.workerStopped(w.since)))) this.#keep(() => this.#o.db.forgetStoppedTold(w.user));
     }
   }
 

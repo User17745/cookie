@@ -159,6 +159,9 @@ export class RelayDb {
     // Relay's update nudge), so they're told once per revision, across restarts. Older databases get it added.
     const workerColumns = new Set((this.#db.prepare(`PRAGMA table_info(workers)`).all() as Array<{ name: string }>).map((c) => c.name));
     if (!workerColumns.has("updateTold")) this.#db.exec(`ALTER TABLE workers ADD COLUMN updateTold INTEGER;`);
+    // The `since` of the stop the person was DMed about (see Relay's stopped-worker alert, #110), so
+    // they're told once per stop, across relay restarts.
+    if (!workerColumns.has("stoppedTold")) this.#db.exec(`ALTER TABLE workers ADD COLUMN stoppedTold INTEGER;`);
     // Admin changes: who was allowed, revoked, paired, unpaired or paused, when, and by whom.
     this.#db.exec(
       `CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT);`,
@@ -477,6 +480,35 @@ export class RelayDb {
   /** Undoes firstUpdateNudge when its DM didn't go, so the next connect tries again. */
   forgetUpdateNudge(user: string): void {
     this.#db.prepare(`UPDATE workers SET updateTold = NULL WHERE user = ?`).run(user);
+  }
+
+  /**
+   * Workers that closed their connection with `reason` (a clean stop) at or before `before` and
+   * haven't been back since, whose owners aren't told about this stop yet. Revoked or unpaired
+   * owners are left out. For the stopped-worker alert (#110).
+   */
+  stoppedUntold(reason: string, before: number): Array<{ user: string; since: number }> {
+    return this.#db
+      .prepare(
+        `SELECT w.user, w.since FROM workers w JOIN allowed a ON a.user = w.user JOIN keys k ON k.user = w.user
+         WHERE w.online = 0 AND w.closeReason = ? AND w.since <= ? AND (w.stoppedTold IS NULL OR w.stoppedTold <> w.since)`,
+      )
+      .all(reason, before) as never;
+  }
+
+  /** Records that the person was told about the stop that started at `since`. False when that stop is over (they're back, or stopped again). */
+  markStoppedTold(user: string, since: number): boolean {
+    return Number(this.#db.prepare(`UPDATE workers SET stoppedTold = since WHERE user = ? AND online = 0 AND since = ?`).run(user, since).changes) > 0;
+  }
+
+  /** Undoes markStoppedTold when its DM didn't go, so the next sweep tries again. */
+  forgetStoppedTold(user: string): void {
+    this.#db.prepare(`UPDATE workers SET stoppedTold = NULL WHERE user = ?`).run(user);
+  }
+
+  /** Clears the mark when the worker is back. True when the person had been told it stopped (so they're told it's back). */
+  clearStoppedTold(user: string): boolean {
+    return Number(this.#db.prepare(`UPDATE workers SET stoppedTold = NULL WHERE user = ? AND stoppedTold IS NOT NULL`).run(user).changes) > 0;
   }
 
   workerSeen(user: string): void {
