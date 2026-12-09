@@ -89,12 +89,13 @@ export interface Origin {
  *   resolved too when `outcome` is "fixed".
  * - reply: in the review thread of comment `commentId`.
  * - comment: on the issue or PR.
+ * - review: a comment-only review with comments on lines; `body` is its JSON (a ReviewPayload).
  */
 export interface OutboxItem {
   id: number;
   requestId: string;
   /** edit-issue / edit-review: replace the text of comment `commentId` (the "working on it" one). */
-  kind: "finding" | "reply" | "comment" | "edit-issue" | "edit-review";
+  kind: "finding" | "reply" | "comment" | "edit-issue" | "edit-review" | "review";
   repo: string;
   number: number;
   commentId: number | null;

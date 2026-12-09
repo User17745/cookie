@@ -175,6 +175,14 @@ adds GitHub as a second place it listens, with Slack staying the place it talks 
      validating before anyone acts on them.
    - Like a `/cook`, it starts with a "working on it" comment on the PR (with the notice), which
      shows progress and then becomes the review.
+   - **How a review reads** (since 0.61.0; [ADR 0003](adr/0003-review-layout-and-line-comments.md)).
+     This applies to a `/cook` review too.
+     - The answer opens with two lines the worker writes from the agent's `reply-result` block,
+       so they look the same on GitHub, in Slack and on Jira: the verdict (✅ Fine to merge,
+       ⚠️ Merge after fixes or ⛔ Don't merge) and the risk (🟢 low, 🟡 medium or 🔴 high).
+     - Findings on a changed line go on that line as one comment-only review (never Approve or
+       Request changes), signed on your behalf and masked like every other post. When GitHub
+       can't place a line (it isn't in the diff), they're posted as one PR comment instead.
    - Only new requests: the ones already in your notifications (or the search) when it's first
      turned on are left alone. A request is reviewed once: a second request for the same PR doesn't
      start another review. To ask again yourself, `/cook` on the PR (it starts a fresh conversation,

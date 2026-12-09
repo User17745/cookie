@@ -6,9 +6,10 @@ import { looksSecret } from "../shared/secrets.ts";
 import { brand, DEFAULT_TRIGGER, SHORT_TRIGGER } from "../brand.ts";
 import { findTrigger, withoutTrigger } from "../shared/trigger.ts";
 import type { Finding, PrSnapshot } from "./snapshot.ts";
-import { isFailing, isInfraFailure, parsePrUrl } from "./snapshot.ts";
+import { MARKER, isFailing, isInfraFailure, parsePrUrl } from "./snapshot.ts";
 
 import type { FindingOutcome, Watch } from "./store.ts";
+import type { LineComment } from "../agent/result.ts";
 
 /** What the card's and pings' buttons do: the thread commands, plus `retry`. */
 export type GhCommand = "ready" | "rerun" | "retry" | "resume" | "pause";
@@ -22,7 +23,7 @@ export const GH_BUTTONS: Record<GhCommand, { label: string; style?: "primary" }>
 };
 
 /** Hidden in everything the worker posts on GitHub, so its own comments are never read as triggers. */
-export const MARKER = "<!-- cookie -->";
+export { MARKER };
 
 /**
  * The request in a comment that calls the bot: `/cookie` or `/cook` anywhere in it, as a word of its
@@ -48,9 +49,34 @@ export function parseTrigger(body: string): string | null {
   return span ? withoutTrigger(text, span) : null;
 }
 
+const TABLE_LINE = /^\s*\|.*\|\s*$/;
+
+/**
+ * Line by line, outside code blocks: Slack's `•` bullets become Markdown list items (GitHub shows a
+ * `•` line as plain text, so a list came out as one paragraph), and a table gets a blank line before
+ * and after it (without one, GitHub reads the lines after a table as more rows).
+ */
+function markdownBlocks(text: string): string {
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
+    if (/^\s*(```|~~~)/.test(line)) inFence = !inFence;
+    if (inFence || /^\s*(```|~~~)/.test(line)) {
+      out.push(line);
+      continue;
+    }
+    const prev = out.at(-1) ?? "";
+    const isTable = TABLE_LINE.test(line);
+    const wasTable = TABLE_LINE.test(prev);
+    if (line.trim() && prev.trim() && isTable !== wasTable) out.push("");
+    out.push(line.replace(/^(\s*)[•◦▪]\s+/, "$1- "));
+  }
+  return out.join("\n");
+}
+
 /** Slack mrkdwn → GitHub Markdown, for replies Cookie posts on GitHub. */
 export function slackToMarkdown(text: string): string {
-  return text
+  return markdownBlocks(text)
     .replace(/<@[UW][A-Z0-9]+>/g, "")
     .replace(/<(https?:\/\/[^|>]+)\|([^>]+)>/g, "[$2]($1)")
     .replace(/<(https?:\/\/[^>]+)>/g, "$1")
@@ -75,6 +101,46 @@ export function githubBody(reply: string, signer?: Signer | null, opts: { autoRe
   if (!body || looksSecret(body)) return null;
   const notice = opts.autoReview ? `${autoReviewNotice(signer)}\n\n` : "";
   return `${notice}${body}\n\n<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>\n${MARKER}`;
+}
+
+/** A comment-only GitHub review: what `gh.review` posts (the REST API's field names). */
+export interface ReviewPayload {
+  body: string;
+  comments: Array<{ path: string; line: number; side: "RIGHT"; start_line?: number; start_side?: "RIGHT"; body: string }>;
+}
+
+/**
+ * A review's findings as comments on the lines they're about. Each is masked and marked like any
+ * reply; one that looks like it holds a secret is left out. The review's own text is the signature,
+ * so it's clear whose AI posted the comments. Null when no comment is left.
+ */
+export function reviewPayload(comments: LineComment[], signer?: Signer | null): ReviewPayload | null {
+  const out: ReviewPayload["comments"] = [];
+  for (const c of comments) {
+    const body = redactText(slackToMarkdown(c.body));
+    if (!body || looksSecret(body)) continue;
+    out.push({
+      path: c.path,
+      line: c.line,
+      side: "RIGHT",
+      ...(c.startLine ? { start_line: c.startLine, start_side: "RIGHT" as const } : {}),
+      body: `${body}\n${MARKER}`,
+    });
+  }
+  if (!out.length) return null;
+  return { body: `<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>\n${MARKER}`, comments: out };
+}
+
+/**
+ * The same comments as one PR comment, for when GitHub won't place them on the diff (a line outside
+ * the changes, or a file renamed since): nothing the review found is lost.
+ */
+export function reviewFallback(review: ReviewPayload): string {
+  const items = review.comments.map((c) => {
+    const where = c.start_line ? `${c.path}:${c.start_line}-${c.line}` : `${c.path}:${c.line}`;
+    return `**\`${where}\`**\n\n${c.body.replace(MARKER, "").trim()}`;
+  });
+  return `${items.join("\n\n---\n\n")}\n\n${review.body}`;
 }
 
 /**

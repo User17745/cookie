@@ -6,7 +6,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { Config } from "../config.ts";
 import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type ChannelKind, type PromptContext, type PromptFile } from "../agent/prompt.ts";
-import { RESULT_TAG, parseAgentReply, type AgentResult } from "../agent/result.ts";
+import { RESULT_TAG, parseAgentReply, unfold, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
 import { SIGNATURE_REACTION, addStep, clipStep, lines, missedList, renderTimeline } from "../copy/lines.ts";
 import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
@@ -1071,7 +1071,7 @@ export class Supervisor {
     // reply). Without a choice, short answers to top-level messages go inline. Anything with a PR or
     // files always goes in the thread, as do channels with other people in them.
     const replacement = quietTurn && needsOwner ? hooks.slackReplacement?.(row.id, t3Failed || result?.status === "failed") : undefined;
-    const replyText = `${quietTurn && needsOwner ? `<@${row.requesterId}> ` : ""}${replacement ?? (parsed.reply || "_(The agent finished without a reply.)_")}`;
+    const replyText = `${quietTurn && needsOwner ? `<@${row.requesterId}> ` : ""}${replacement ?? (unfold(parsed.reply) || "_(The agent finished without a reply.)_")}`;
     const inDm = row.channelKind === "dm" || row.channelKind === "group_dm" || !!row.solo;
     let step = 0;
     // Posts one reply message, unless an earlier try at this turn already did. A post that may work
@@ -1093,7 +1093,7 @@ export class Supervisor {
     };
     // Only earlier runs that answered (they have a result block). A run without one ended
     // unfinished, e.g. to wait for background tests: its text was a progress note, not a reply.
-    if (!quiet) for (const e of earlier) if (e.reply && e.result) for (const part of splitLong(e.reply)) await say(anchorOf(row), part);
+    if (!quiet) for (const e of earlier) if (e.reply && e.result) for (const part of splitLong(unfold(e.reply))) await say(anchorOf(row), part);
     // A DM conversation answers each top-level message like a new one; otherwise only the first turn
     // of a top-level request can go inline (later turns are thread replies). The turn count from
     // before this run's first try, so a retry posts to the same place.
