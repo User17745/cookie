@@ -22,6 +22,11 @@
 // socket closed in the last DEAD_SOCKET_GRACE_MS is expected to still be counted. A clean start has
 // none, so a second relay found at start-up still warns.
 //
+// What /ready shows: Slack only reports a count when a socket opens, so a hello that counted a dead or
+// refreshing socket of this relay's own would keep showing 2 until the next reconnect, long after
+// Slack let the old socket go. Once LET_GO_MS has passed since that hello, the sockets it explained
+// are left out, and the count reads 1 again. A count that raised the warning is shown as Slack gave it.
+//
 // Every raw frame passes through here, message text included. Only `type`, `num_connections` and
 // a disconnect's `reason` are read; nothing else is kept or logged.
 import { securityLine } from "./db.ts";
@@ -30,9 +35,14 @@ import { securityLine } from "./db.ts";
 export const REFRESH_GRACE_MS = 60_000;
 /** How long Slack may keep counting one of this relay's sockets after it closed (measured at about 45 s). */
 export const DEAD_SOCKET_GRACE_MS = 60_000;
+/** After a hello, how long until Slack has surely dropped the old sockets it counted (the longer of the two graces). */
+export const LET_GO_MS = Math.max(REFRESH_GRACE_MS, DEAD_SOCKET_GRACE_MS);
 
 export interface ConnectionsStatus {
-  /** Connections Slack reported in its latest hello, when it said. */
+  /**
+   * Connections Slack has for this app, when its hello said: the latest hello's count, less this
+   * relay's own old sockets it counted once LET_GO_MS has passed (see the top).
+   */
   count?: number;
   /** Set while that's more than this relay's own connection. */
   warning?: string;
@@ -40,6 +50,9 @@ export interface ConnectionsStatus {
 
 export class SlackConnections {
   #count: number | undefined;
+  /** How many of #count were this relay's own closing sockets, and when that hello came. */
+  #ownOld = 0;
+  #helloAt = 0;
   #warning: string | undefined;
   #refreshUntil = 0;
   /** When each of this relay's own sockets closed, within the last DEAD_SOCKET_GRACE_MS. */
@@ -67,7 +80,7 @@ export class SlackConnections {
   /** What /ready and the admin page show. */
   status(): ConnectionsStatus {
     return {
-      ...(this.#count !== undefined ? { count: this.#count } : {}),
+      ...(this.#count !== undefined ? { count: this.#count - (this.#o.now() - this.#helloAt >= LET_GO_MS ? this.#ownOld : 0) } : {}),
       ...(this.#warning ? { warning: this.#warning } : {}),
     };
   }
@@ -97,13 +110,16 @@ export class SlackConnections {
       }
       this.#count = n;
       const now = this.#o.now();
+      this.#helloAt = now;
       this.#closedAt = this.#closedAt.filter((t) => now - t < DEAD_SOCKET_GRACE_MS);
       const expected = 1 + (now < this.#refreshUntil ? 1 : 0) + this.#closedAt.length;
       if (n <= expected) {
+        this.#ownOld = n - 1;
         if (this.#warning) this.#o.log(`Slack reports ${n} connection${n === 1 ? "" : "s"} for this app again`);
         this.#warning = undefined;
         return;
       }
+      this.#ownOld = 0;
       this.#warning = this.#o.warningText(n);
       this.#o.log(securityLine("slack_connections", { count: String(n) }));
       if (this.#told) return;
