@@ -3522,6 +3522,38 @@ describe("GithubWatcher", () => {
       expect(gh.deleted).toEqual([]);
     });
 
+    describe("the AI-review note on a /cook review", () => {
+      const start = async () => {
+        w = make(["acme/app"]);
+        gh.issueOver = { isPr: true, author: "someone" };
+        gh.comments_ = [comment({ number: 8, onPr: true, body: "/cook please review this PR" })];
+        await w.poll();
+      };
+
+      it("opens a review (an answer with a verdict or risk) with the note, above the verdict", async () => {
+        await start();
+        const { reply, result } = parseAgentReply('Looks fine.\n\n```json reply-result\n{"status":"answered","merge":"ok","risk":"low"}\n```');
+        await w.afterReply(store.get("new1")!, { reply, result });
+        const body = gh.postedNow[0]!.body;
+        expect(body).toMatch(/^> \[!NOTE\]\n> This is an AI review, written on behalf of Owner Name \(\[owner-gh\]/);
+        expect(body).toContain("> AI can make mistakes: validate its findings before acting on them.");
+        expect(body.indexOf("[!NOTE]")).toBeLessThan(body.indexOf("✅ **Fine to merge**"));
+      });
+
+      it("goes on a single review with line comments too", async () => {
+        await start();
+        const comments = [{ path: "src/a.ts", line: 12, body: "*Must fix* · x" }];
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", merge: "fix_first", risk: "medium", comments } });
+        expect(gh.reviews[0]!.review.body).toMatch(/^> \[!NOTE\]\n> This is an AI review/);
+      });
+
+      it("isn't on an answer that isn't a review", async () => {
+        await start();
+        await w.afterReply(store.get("new1")!, { reply: "Fixed in abc123.", result: { status: "done" } });
+        expect(gh.postedNow[0]!.body).not.toContain("[!NOTE]");
+      });
+    });
+
     describe("a review's comments on lines", () => {
       const lineComments = [
         { path: "src/a.ts", line: 12, body: "*Must fix* · `x` can be null here." },

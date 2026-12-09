@@ -96,10 +96,10 @@ export interface Signer {
  * naming the owner, and Cookie's marker. The login is a link, not an @mention, so nobody is notified.
  * Null when it looks like it holds a secret (then nothing is posted and the owner is told).
  */
-export function githubBody(reply: string, signer?: Signer | null, opts: { autoReview?: boolean } = {}): string | null {
+export function githubBody(reply: string, signer?: Signer | null, opts: { autoReview?: boolean; aiReview?: boolean } = {}): string | null {
   const body = redactText(slackToMarkdown(reply));
   if (!body || looksSecret(body)) return null;
-  const notice = opts.autoReview ? `${autoReviewNotice(signer)}\n\n` : "";
+  const notice = opts.autoReview ? `${autoReviewNotice(signer)}\n\n` : opts.aiReview ? `${aiReviewNotice(signer)}\n\n` : "";
   return `${notice}${body}\n\n<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>\n${MARKER}`;
 }
 
@@ -213,6 +213,18 @@ export function autoReviewNotice(signer?: Signer | null): string {
     "> [!NOTE]",
     `> This is an automatic AI review, written on behalf of ${signedBy(signer)} because their review was requested.`,
     "> Its findings haven't been checked by a person yet: validate them before acting on them.",
+  ].join("\n");
+}
+
+/**
+ * Opens a review someone asked for with `/cook` (an answer with a merge verdict or risk): written by
+ * the code, never by the agent, like the automatic one.
+ */
+export function aiReviewNotice(signer?: Signer | null): string {
+  return [
+    "> [!NOTE]",
+    `> This is an AI review, written on behalf of ${signedBy(signer)}.`,
+    "> AI can make mistakes: validate its findings before acting on them.",
   ].join("\n");
 }
 
