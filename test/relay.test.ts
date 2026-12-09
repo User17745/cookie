@@ -15,6 +15,7 @@ import {
   Relay,
   OFFLINE_HOLD_MS,
   STOPPED_ALERT_MS,
+  WORKER_STOPPED,
   QUEUE_TTL_MS,
   SECRET_ACK_MS,
   SECRET_ACTION,
@@ -646,6 +647,55 @@ describe("relay", () => {
       db.forgetStoppedTold(PRIYA);
       await relay.sweep();
       expect(stoppedDms()).toHaveLength(1);
+    });
+
+    it("a stop is claimed once, so overlapping sweeps can't both DM it, and never for someone unpaired meanwhile", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      now += STOPPED_ALERT_MS + 1000;
+      // Both sweeps saw the stop before either claimed it.
+      const [seen] = db.stoppedUntold(WORKER_STOPPED, now);
+      expect(db.markStoppedTold(PRIYA, seen!.since)).toBe(true);
+      expect(db.markStoppedTold(PRIYA, seen!.since)).toBe(false);
+      // Unpaired after a sweep listed them: the claim fails.
+      db.forgetStoppedTold(PRIYA);
+      db.unpair(PRIYA);
+      expect(db.markStoppedTold(PRIYA, seen!.since)).toBe(false);
+    });
+
+    it("tells them it's back on a later connect when the first \"back\" DM didn't go", async () => {
+      const w = await pairPriya();
+      w.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      now += STOPPED_ALERT_MS + 1000;
+      await relay.sweep();
+      expect(stoppedDms()).toHaveLength(1);
+      const realCall = slack.call.bind(slack);
+      let failed = 0;
+      slack.call = async (method, args) => {
+        if (method === "chat.postMessage" && String(args.text).includes("worker is back")) {
+          failed++;
+          throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+        }
+        return realCall(method, args);
+      };
+      const back = connect(KEY_A);
+      await waitFor(() => back.got.hello);
+      await waitFor(() => failed === 1);
+      slack.call = realCall;
+      back.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      const again = connect(KEY_A);
+      await waitFor(() => again.got.hello);
+      await waitFor(() => backDms().length === 1);
+      // Told once: the next connect has nothing to say.
+      again.client.stop();
+      await waitFor(() => !db.roster().find((r) => r.user === PRIYA)!.online);
+      const third = connect(KEY_A);
+      await waitFor(() => third.got.hello);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(backDms()).toHaveLength(1);
     });
   });
 

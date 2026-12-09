@@ -496,9 +496,19 @@ export class RelayDb {
       .all(reason, before) as never;
   }
 
-  /** Records that the person was told about the stop that started at `since`. False when that stop is over (they're back, or stopped again). */
+  /**
+   * Claims telling the person about the stop that started at `since`. False when that stop is over
+   * (they're back, or stopped again), another sweep already claimed it, or they're no longer allowed
+   * or paired (a revoke or unpair can land while an earlier DM in the same sweep is being sent).
+   */
   markStoppedTold(user: string, since: number): boolean {
-    return Number(this.#db.prepare(`UPDATE workers SET stoppedTold = since WHERE user = ? AND online = 0 AND since = ?`).run(user, since).changes) > 0;
+    const r = this.#db
+      .prepare(
+        `UPDATE workers SET stoppedTold = since WHERE user = ? AND online = 0 AND since = ? AND (stoppedTold IS NULL OR stoppedTold <> since)
+           AND EXISTS (SELECT 1 FROM allowed a WHERE a.user = workers.user) AND EXISTS (SELECT 1 FROM keys k WHERE k.user = workers.user)`,
+      )
+      .run(user, since);
+    return Number(r.changes) > 0;
   }
 
   /** Undoes markStoppedTold when its DM didn't go, so the next sweep tries again. */
@@ -506,9 +516,21 @@ export class RelayDb {
     this.#db.prepare(`UPDATE workers SET stoppedTold = NULL WHERE user = ?`).run(user);
   }
 
-  /** Clears the mark when the worker is back. True when the person had been told it stopped (so they're told it's back). */
-  clearStoppedTold(user: string): boolean {
-    return Number(this.#db.prepare(`UPDATE workers SET stoppedTold = NULL WHERE user = ? AND stoppedTold IS NOT NULL`).run(user).changes) > 0;
+  /**
+   * Clears the mark when the worker is back. The mark it cleared (the person had been told it
+   * stopped, so they're told it's back), or null. Cleared before the "back" DM, so two quick
+   * reconnects can't both send it; put back with restoreStoppedTold if the DM didn't go.
+   */
+  clearStoppedTold(user: string): number | null {
+    const row = this.#db.prepare(`SELECT stoppedTold FROM workers WHERE user = ?`).get(user) as { stoppedTold: number | null } | undefined;
+    if (row?.stoppedTold == null) return null;
+    this.#db.prepare(`UPDATE workers SET stoppedTold = NULL WHERE user = ?`).run(user);
+    return row.stoppedTold;
+  }
+
+  /** Puts back the mark clearStoppedTold cleared when the "back" DM didn't go, so the next connect tells them. Not over a newer mark. */
+  restoreStoppedTold(user: string, told: number): void {
+    this.#db.prepare(`UPDATE workers SET stoppedTold = ? WHERE user = ? AND stoppedTold IS NULL`).run(told, user);
   }
 
   workerSeen(user: string): void {

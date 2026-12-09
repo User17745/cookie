@@ -1086,12 +1086,14 @@ export class Relay {
     ws.on("close", (code) => this.#onWorkerClose(conn, code));
     this.#o.db.workerConnected(owner, { version: peer?.version, protocol: peer?.protocol });
     this.#o.log(`worker connected for ${owner}${peer?.version ? ` (v${peer.version})` : ""}`);
-    // Told it had stopped (#110): told it's back.
-    let back = false;
+    // Told it had stopped (#110): told it's back. Unmarked before sending, so two quick reconnects
+    // can't both send it; marked again if it didn't go, so they're told on a later connect.
+    let told: number | null = null;
     this.#keep(() => {
-      back = this.#o.db.clearStoppedTold(owner);
+      told = this.#o.db.clearStoppedTold(owner);
     });
-    if (back) void this.#dm(owner, relayLines.workerBack);
+    const wasTold = told as number | null;
+    if (wasTold !== null) void this.#dm(owner, relayLines.workerBack).then((ok) => ok || this.#keep(() => this.#o.db.restoreStoppedTold(owner, wasTold)));
     // A worker on an older protocol still works, but misses what's newer and will be refused once
     // the relay stops accepting it. With many people the admin can't chase each one, so the owner
     // is told once per protocol revision (not per release, which would be too often).

@@ -493,10 +493,16 @@ launchctl bootout gui/$(id -u)/com.cookiebot.worker
 
 To start it again, `launchctl enable` the same name, then
 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cookiebot.worker.plist`, or run the
-installer again. `doctor` has a Watchdog line.
+installer again. `doctor` has a Watchdog line. Stopping it this way closes its connection
+cleanly, so 10 minutes later the relay DMs you that it stopped (see below); that's expected.
 
 If the worker stops and doesn't come back within 10 minutes, the relay DMs you, and again when
-it's back. A sleeping Mac isn't a stop, so it doesn't.
+it's back. Only a clean close the relay receives counts as a stop:
+
+- Shutting down or logging out closes it cleanly, so it counts: you get the "stopped" DM 10
+  minutes later and the "back" DM at your next login.
+- A sleeping Mac or a dropped network isn't a stop, so it doesn't alert. Neither does a worker
+  that stops while the network is down: the relay never sees it close.
 
 ## Uninstall
 
