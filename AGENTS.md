@@ -69,3 +69,12 @@ Live tests use the owner's own sandboxes, never real team tickets, repos or chan
 listed in `~/.cookiebot/test-grounds.md` on the owner's machine. It's local and never committed.
 Read it before a live test, and if it's missing, ask. Known gaps and features not built yet are in
 [docs/BACKLOG.md](docs/BACKLOG.md).
+
+## The `pr-assets` branch
+
+`pr-assets` is an orphan branch that holds screenshots for PR descriptions (the `pyar-e` skill puts
+them there, one folder per PR branch). It never merges into `main` and has no PR. Don't delete it
+or count it as unfinished work.
+
+## "Done"
+- When the user asks to get things "done" in this project, they mean of course the code and everything else that might be needed to the job, but then also raise and babysit a PR till it is merged, updating/redeploying the latest copy of the tool on the local machine accordingly.
