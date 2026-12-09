@@ -63,7 +63,8 @@ describe("parseAgentReply", () => {
     const long = parseAgentReply(
       `\`\`\`json reply-result\n${JSON.stringify({ status: "answered", commit: "A".repeat(40), comments: [{ path: "a.ts", line: 1, body: "y".repeat(5000) }] })}\n\`\`\``,
     ).result!;
-    expect(long.comments![0]!.body).toMatch(/^y{4000}… \(cut short\)$/);
+    // Kept whole here: it's cut after masking, when it's posted.
+    expect(long.comments![0]!.body).toBe("y".repeat(5000));
     expect(long.commit).toBe("a".repeat(40));
     expect(parseAgentReply('```json reply-result\n{"status":"answered","commit":"abc123"}\n```').result).not.toHaveProperty("commit");
   });

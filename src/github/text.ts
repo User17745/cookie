@@ -9,7 +9,7 @@ import type { Finding, PrSnapshot } from "./snapshot.ts";
 import { MARKER, isFailing, isInfraFailure, parsePrUrl } from "./snapshot.ts";
 
 import type { FindingOutcome, Watch } from "./store.ts";
-import { MAX_LINE_COMMENTS, type LineComment } from "../agent/result.ts";
+import { MAX_COMMENT_CHARS, MAX_LINE_COMMENTS, type LineComment } from "../agent/result.ts";
 
 /** What the card's and pings' buttons do: the thread commands, plus `retry`. */
 export type GhCommand = "ready" | "rerun" | "retry" | "resume" | "pause";
@@ -105,7 +105,10 @@ export function githubBody(reply: string, signer?: Signer | null, opts: { autoRe
 
 /** A comment-only GitHub review: what `gh.review` posts (the REST API's field names). */
 export interface ReviewPayload {
+  /** The review's text: notes on left-out comments, then the signature. */
   body: string;
+  /** Just the signature (not sent): what a fallback posted beside the review ends with, so the notes aren't repeated. */
+  sig: string;
   /** The commit the agent reviewed: GitHub places the lines on it, or refuses them (422). */
   commit_id?: string;
   comments: Array<{ path: string; line: number; side: "RIGHT"; start_line?: number; start_side?: "RIGHT"; body: string }>;
@@ -126,12 +129,13 @@ export function reviewPayload(comments: LineComment[], signer?: Signer | null, o
   const out: ReviewPayload["comments"] = [];
   let secret = 0;
   for (const c of comments) {
-    const body = redactText(slackToMarkdown(c.body));
-    if (!body) continue;
-    if (looksSecret(body)) {
+    const masked = redactText(slackToMarkdown(c.body));
+    if (!masked) continue;
+    if (looksSecret(masked)) {
       secret++;
       continue;
     }
+    const body = masked.length > MAX_COMMENT_CHARS ? `${masked.slice(0, MAX_COMMENT_CHARS)}… (cut short)` : masked;
     out.push({
       path: c.path,
       line: c.line,
@@ -140,15 +144,18 @@ export function reviewPayload(comments: LineComment[], signer?: Signer | null, o
       body: `${body}\n${MARKER}`,
     });
   }
-  if (!out.length) return null;
   const notes = [
     secret &&
-      `${secret} more ${secret === 1 ? "comment was" : "comments were"} left out: ${secret === 1 ? "it looked" : "they looked"} like ${secret === 1 ? "it" : "they"} held a token or key.`,
+      (out.length
+        ? `${secret} more ${secret === 1 ? "comment was" : "comments were"} left out: ${secret === 1 ? "it looked" : "they looked"} like ${secret === 1 ? "it" : "they"} held a token or key.`
+        : `${secret} line ${secret === 1 ? "comment was" : "comments were"} left out: ${secret === 1 ? "it looked" : "they looked"} like ${secret === 1 ? "it" : "they"} held a token or key. The summary lists every finding.`),
     opts.leftOut?.overCap &&
       `${opts.leftOut.overCap} more ${opts.leftOut.overCap === 1 ? "comment wasn't" : "comments weren't"} posted (over the limit of ${MAX_LINE_COMMENTS}); the summary lists every finding.`,
   ].filter(Boolean);
-  const body = [...notes, `<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>`].join("\n\n");
-  return { body: `${body}\n${MARKER}`, ...(opts.commit ? { commit_id: opts.commit } : {}), comments: out };
+  // Nothing to post and nothing to say.
+  if (!out.length && !notes.length) return null;
+  const sig = `<sub>${brand.name}, on behalf of ${signedBy(signer)}</sub>\n${MARKER}`;
+  return { body: [...notes, sig].join("\n\n"), sig, ...(opts.commit ? { commit_id: opts.commit } : {}), comments: out };
 }
 
 /** GitHub's limit on one comment is 65,536 characters: the fallback stays under it with room to spare. */
@@ -159,8 +166,9 @@ const FALLBACK_MAX = 60_000;
  * the changes, or a file renamed since): nothing the review found is lost. Paths are masked like the
  * rest, and a fallback too long for one comment stops with a note on how many didn't fit.
  */
-export function reviewFallback(review: ReviewPayload): string {
-  const tail = `\n\n${review.body}`;
+export function reviewFallback(review: Omit<ReviewPayload, "sig"> & { sig?: string }, opts: { beside?: boolean } = {}): string {
+  // Beside a posted review, the notes are already on it: only the signature here.
+  const tail = `\n\n${opts.beside && review.sig ? review.sig : review.body}`;
   const parts: string[] = [];
   let size = tail.length;
   for (const [i, c] of review.comments.entries()) {

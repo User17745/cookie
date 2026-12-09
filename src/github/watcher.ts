@@ -1223,7 +1223,10 @@ export class GithubWatcher implements SupervisorHooks {
           const review = JSON.parse(item.body) as ReviewPayload;
           if (item.replied) {
             // The review posted on an earlier try; what's saved is exactly what's left to post.
-            if (review.comments.length) await gh.comment(item.repo, item.number, reviewFallback(review));
+            if (review.comments.length) await gh.comment(item.repo, item.number, reviewFallback(review, { beside: true }));
+          } else if (!review.comments.length) {
+            // Every line comment was left out: the note saying so still goes on the PR.
+            await gh.comment(item.repo, item.number, review.body);
           } else {
             // Comments on lines the diff doesn't show would make GitHub refuse the whole review, so
             // those go in one PR comment and the rest on the diff. Unknown lines: all are tried.
@@ -1238,6 +1241,7 @@ export class GithubWatcher implements SupervisorHooks {
               return true;
             };
             let rest = review.comments.filter((c) => !fits(c));
+            let beside = false;
             const onDiff = review.comments.filter(fits);
             if (onDiff.length) {
               try {
@@ -1246,6 +1250,7 @@ export class GithubWatcher implements SupervisorHooks {
                 // Saved with the review's success, so a retry posts exactly this rest, never the
                 // review again, whatever the diff says by then.
                 gstore.reviewPosted(item.id, JSON.stringify({ ...review, comments: rest }));
+                beside = true;
               } catch (err) {
                 // GitHub still refused a line (422): every comment goes in the PR comment. Anything
                 // else (a network blip) is tried again as usual.
@@ -1254,7 +1259,7 @@ export class GithubWatcher implements SupervisorHooks {
                 rest = review.comments;
               }
             }
-            if (rest.length) await gh.comment(item.repo, item.number, reviewFallback({ ...review, comments: rest }));
+            if (rest.length) await gh.comment(item.repo, item.number, reviewFallback({ ...review, comments: rest }, { beside }));
           }
         } else {
           const prUrl = `https://github.com/${item.repo}/pull/${item.number}`;

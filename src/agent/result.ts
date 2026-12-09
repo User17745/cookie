@@ -49,8 +49,8 @@ export interface AgentResult {
 
 /** The most line comments one review carries. */
 export const MAX_LINE_COMMENTS = 30;
-/** The longest a line comment's text can be; a longer one is cut, visibly. */
-const MAX_COMMENT_CHARS = 4000;
+/** The longest a line comment's text can be once masked; a longer one is cut, visibly. */
+export const MAX_COMMENT_CHARS = 4000;
 
 export type MergeVerdict = "ok" | "fix_first" | "no";
 export type Risk = "low" | "medium" | "high";
@@ -177,7 +177,8 @@ export function parseAgentReply(text: string): { reply: string; result: AgentRes
         path: c.path!.replace(/^\/+/, ""),
         line: c.line,
         ...(Number.isInteger(c.startLine) && c.startLine > 0 && c.startLine < c.line ? { startLine: c.startLine } : {}),
-        body: c.body!.length > MAX_COMMENT_CHARS ? `${c.body!.slice(0, MAX_COMMENT_CHARS)}… (cut short)` : c.body!,
+        // Cut to length only after masking (text.ts), so a secret across the cut is still masked.
+        body: c.body!.slice(0, 20_000),
       }));
     if (comments.length > MAX_LINE_COMMENTS) result.commentsOverCap = comments.length - MAX_LINE_COMMENTS;
     if (comments.length) result.comments = comments.slice(0, MAX_LINE_COMMENTS);

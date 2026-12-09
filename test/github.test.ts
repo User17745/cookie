@@ -177,11 +177,11 @@ describe("posting on GitHub", () => {
   it("keeps the fallback comment under GitHub's limit, saying how many didn't fit, with paths masked", () => {
     const big = "x".repeat(4000);
     const comments = Array.from({ length: 30 }, (_, i) => ({ path: `src/f${i}.ts`, line: i + 1, side: "RIGHT" as const, body: big }));
-    const text = reviewFallback({ body: "sig", comments });
+    const text = reviewFallback({ body: "sig", sig: "sig", comments });
     expect(text.length).toBeLessThan(65_536);
     expect(text).toMatch(/…and \d+ more comments, too long for one GitHub comment/);
     expect(text.endsWith("sig")).toBe(true);
-    expect(reviewFallback({ body: "sig", comments: [{ path: "users/jane@example.com.ts", line: 1, side: "RIGHT", body: "b" }] })).not.toContain(
+    expect(reviewFallback({ body: "sig", sig: "sig", comments: [{ path: "users/jane@example.com.ts", line: 1, side: "RIGHT", body: "b" }] })).not.toContain(
       "jane@example.com",
     );
   });
@@ -380,6 +380,21 @@ describe("GhCli", () => {
     expect(calls[0]!.args).toEqual(["api", "-X", "POST", "repos/o/r/issues/5/comments", "--input", "-", "--jq", ".id"]);
     expect(JSON.parse(calls[0]!.stdin!)).toEqual({ body: "hello `$(rm -rf ~)`" });
   });
+  it("posts a comment-only review on the reviewed commit", async () => {
+    const calls: Array<{ args: string[]; stdin?: string }> = [];
+    const gh = new GhCli("gh", async (_bin, args, stdin) => {
+      calls.push({ args, stdin });
+      return { stdout: "77\n", stderr: "", code: 0 };
+    });
+    const comments = [{ path: "a.ts", line: 3, side: "RIGHT" as const, body: "x" }];
+    expect(await gh.review("o/r", 5, { body: "notes", sig: "sig", commit_id: "c".repeat(40), comments })).toBe(77);
+    expect(calls[0]!.args).toEqual(["api", "-X", "POST", "repos/o/r/pulls/5/reviews", "--input", "-", "--jq", ".id"]);
+    // Only GitHub's fields: the signature-only copy stays local.
+    expect(JSON.parse(calls[0]!.stdin!)).toEqual({ event: "COMMENT", body: "notes", comments, commit_id: "c".repeat(40) });
+    await gh.review("o/r", 5, { body: "notes", sig: "sig", comments });
+    expect(JSON.parse(calls[1]!.stdin!)).not.toHaveProperty("commit_id");
+  });
+
   it("edits a comment it posted, in the conversation or a review thread", async () => {
     const calls: Array<{ args: string[]; stdin?: string }> = [];
     const gh = new GhCli("gh", async (_bin, args, stdin) => {
@@ -3539,6 +3554,35 @@ describe("GithubWatcher", () => {
         const second = store.get("new2")!;
         await w.afterReply(second, { reply: "Again.", result: { status: "answered", comments: lineComments } });
         expect(gh.reviews[0]!.review.commit_id).toBe("b".repeat(40));
+      });
+
+      it("say so on the PR when every line comment was left out", async () => {
+        await start();
+        const leaky = [{ path: "src/a.ts", line: 1, body: "The key is ghp_abcdefghijklmnopqrstuvwxyz0123456789" }];
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: leaky } });
+        expect(gh.reviews).toHaveLength(0);
+        expect(gh.posted).toHaveLength(2);
+        expect(gh.posted[1]!.body).toContain("1 line comment was left out: it looked like it held a token or key.");
+        expect(gh.posted[1]!.body).not.toContain("ghp_");
+      });
+
+      it("don't repeat the left-out notes in a fallback posted beside the review", async () => {
+        await start();
+        gh.diff = new Map([["acme/app#8", new Map([["src/a.ts", new Set([12])]])]]);
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: lineComments, commentsOverCap: 2 } });
+        expect(gh.reviews[0]!.review.body).toContain("2 more comments weren't posted");
+        expect(gh.posted[1]!.body).toContain("src/b.ts:28-30");
+        expect(gh.posted[1]!.body).not.toContain("weren't posted");
+        expect(gh.posted[1]!.body).toContain("on behalf of");
+      });
+
+      it("mask a comment before cutting it to length", async () => {
+        await start();
+        const body = `${"y".repeat(3990)} jane@example.com and more`;
+        await w.afterReply(store.get("new1")!, { reply: "Summary.", result: { status: "answered", comments: [{ path: "src/a.ts", line: 12, body }] } });
+        const posted = gh.reviews[0]!.review.comments[0]!.body;
+        expect(posted).not.toContain("jane");
+        expect(posted).toContain("… (cut short)");
       });
 
       it("say how many comments were left out, and why", async () => {

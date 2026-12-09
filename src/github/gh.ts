@@ -421,7 +421,7 @@ export class GhCli implements GhPort {
       await this.#post(
         repo,
         ["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/reviews`, "--input", "-", "--jq", ".id"],
-        JSON.stringify({ event: "COMMENT", body: review.body, comments: review.comments }),
+        JSON.stringify({ event: "COMMENT", body: review.body, comments: review.comments, ...(review.commit_id ? { commit_id: review.commit_id } : {}) }),
       ),
     );
   }
