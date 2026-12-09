@@ -396,6 +396,11 @@ export class GithubStore {
     this.#db.prepare(`INSERT OR REPLACE INTO gh_link (target, requestId) VALUES (?, ?)`).run(target, requestId);
   }
 
+  /** Every issue or PR linked to a conversation ("owner/repo#12", lower case). */
+  linkedTo(requestId: string): string[] {
+    return (this.#db.prepare(`SELECT target FROM gh_link WHERE requestId = ?`).all(requestId) as Array<{ target: string }>).map((r) => r.target);
+  }
+
   linked(target: string): string | undefined {
     return (this.#db.prepare(`SELECT requestId FROM gh_link WHERE target = ?`).get(target) as { requestId: string } | undefined)?.requestId;
   }

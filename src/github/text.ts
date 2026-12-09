@@ -513,6 +513,8 @@ export const ghLines = {
   alreadyReady: "It's already marked ready for review.",
   noPr: "There's no open PR in this conversation yet.",
   commandFailed: (what: string) => `I couldn't ${what} on GitHub just now. Try again in a minute.`,
+  /** On the issue a conversation started from, once the PR it opened for it is merged. */
+  issuePrMerged: (prUrl: string, number: number) => `✅ [#${number}](${prUrl}), the PR for this issue, is merged.`,
   buttonStale: "That button is for a PR that's merged, closed or no longer watched here, so nothing happened.",
   retrying: "🔁 Retrying the last fix.",
   nothingToRetry: "Nothing to retry: the last fix didn't fail.",

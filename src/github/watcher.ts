@@ -685,6 +685,40 @@ export class GithubWatcher implements SupervisorHooks {
   }
 
   /**
+   * A note on each issue linked to the conversation (the one its /cook came from) that the PR it
+   * watches is merged. Once per issue and PR; queued, so a GitHub hiccup doesn't lose it.
+   */
+  async #issueMergedNotes(row: RequestRow, snap: PrSnapshot): Promise<void> {
+    const { gstore } = this.#d;
+    const keyOf = (url: string) => {
+      const p = parsePrUrl(url);
+      return p ? `${p.repo}#${p.number}`.toLowerCase() : null;
+    };
+    const prKey = keyOf(snap.url);
+    if (!prKey) return;
+    // Links are kept for issues (a /cook there continues the conversation) and for the owner's PRs
+    // that are watched (#enroll): only an issue gets the note. Told apart from the watches, with no
+    // GitHub call, so a GitHub error can't lose the note (this runs once, at the merge).
+    const watchedPrs = new Set(gstore.watches().map((w) => keyOf(w.prUrl)));
+    let queued = false;
+    for (const target of gstore.linkedTo(row.id)) {
+      const m = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(target);
+      if (!m || target === prKey || watchedPrs.has(target)) continue;
+      const seenKey = `merged-note:${target}:${prKey}`;
+      if (gstore.seen(seenKey)) continue;
+      const repo = m[1]!;
+      const number = Number(m[2]);
+      const body = githubBody(ghLines.issuePrMerged(snap.url, snap.number), await this.#sign());
+      gstore.markSeen(seenKey);
+      if (!body) continue;
+      gstore.enqueue({ requestId: row.id, kind: "comment", repo, number, commentId: null, url: null, outcome: null, body });
+      queued = true;
+      this.#d.log(`${snap.url} merged: noted on ${repo}#${number}`);
+    }
+    if (queued) await this.#flush();
+  }
+
+  /**
    * A closed PR can be reopened (a merged one can't): read again now and then, for a while after it
    * closed (`updatedAt` stays at its close, as nothing is written while it stays closed).
    */
@@ -736,6 +770,9 @@ export class GithubWatcher implements SupervisorHooks {
       // Still closed, as already known (a look for a reopen): nothing to write.
       if (w.state === snap.state && head === w.headSha && !firstLook) return;
       await this.#card(row, { ...w, ...patch }, snap, mine, false, firstLook);
+      // Merged while watched (not already merged at the first look): the issue the conversation
+      // started from says so, since its last word was the reply that opened the PR.
+      if (snap.state === "MERGED" && !firstLook) await this.#issueMergedNotes(row, snap);
       gstore.updateWatch(row.id, patch);
       return;
     }
