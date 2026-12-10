@@ -2,7 +2,8 @@
 // which worker (if any) a message is for, and makes Slack calls for workers after checking them.
 // See docs/RELAY.md. The Slack connection is passed in (src/relay/index.ts), so tests can use a fake.
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import type { Duplex } from "node:stream";
+import { Readable, type Duplex } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { isIP } from "node:net";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
@@ -55,8 +56,8 @@ import type { ConnectionsStatus } from "./connections.ts";
 export interface RelaySlack {
   call(method: string, args: Record<string, unknown>): Promise<any>;
   upload(args: { channel_id: string; thread_ts?: string; file: Buffer; filename: string; title: string; initial_comment?: string }): Promise<void>;
-  /** GET a Slack-hosted file with the bot token. */
-  fetchFile(url: string): Promise<Response>;
+  /** GET a Slack-hosted file with the bot token. `signal` stops it when the worker goes away. */
+  fetchFile(url: string, signal?: AbortSignal): Promise<Response>;
 }
 
 export interface RelayOptions {
@@ -261,6 +262,10 @@ const MEMBERSHIP_SUBTYPES = new Set(["channel_join", "channel_leave", "group_joi
 export const PING_MS = 30_000;
 /** On shutdown, how long to wait for batches still being sent before closing worker connections. */
 const STOP_WAIT_MS = 10_000;
+/**
+ * The most the relay holds in memory for one file: an upload, or a text file it masks on the way
+ * down. Other downloads (images, videos, PDFs) stream through with no cap but Slack's own.
+ */
 const MAX_FILE = 50 * 1024 * 1024;
 /** A file posted this soon after its owner's labelled message in the same thread needs no label of its own. */
 const LABEL_COVERS_MS = 10 * 60_000;
@@ -534,7 +539,7 @@ export class Relay {
           quota.called("files.uploadV2");
           return opts.slack.upload(args);
         },
-        fetchFile: (url) => opts.slack.fetchFile(url),
+        fetchFile: (url, signal) => opts.slack.fetchFile(url, signal),
       },
     };
     this.#edits = new StatusEdits({
@@ -2661,7 +2666,11 @@ export class Relay {
     return false;
   }
 
-  /** GET /files/:id — a file shared in a conversation the owner is a member of. */
+  /**
+   * GET /files/:id — a file shared in a conversation the owner is a member of. A text file is read
+   * whole and masked, so it's capped at MAX_FILE (413 past it). Anything else streams from Slack to
+   * the worker as it arrives: no cap, and never held whole in memory (ADR 0006).
+   */
   async #download(owner: string, id: string, res: ServerResponse): Promise<void> {
     if (!/^F[A-Z0-9]{6,}$/.test(id)) return void res.writeHead(400).end("bad file id");
     if (!this.#charge(owner, "files.info", res)) return;
@@ -2688,7 +2697,9 @@ export class Relay {
     for (const c of where) if ((allowed = await member(c))) break;
     if (!allowed && limited) return void res.writeHead(429, { "Retry-After": "1" }).end("ratelimited");
     if (!allowed) return void res.writeHead(403).end("not shared with you");
-    if ((f.size ?? 0) > MAX_FILE) return void res.writeHead(413).end("too large");
+    // A text file is masked whole (see below), so it's the one kind with a cap.
+    const text = isTextFile({ name: f.name, mode: f.mode, mimetype: f.mimetype });
+    if (text && (f.size ?? 0) > MAX_FILE) return void res.writeHead(413).end("too large");
     const src = String(f.url_private_download ?? f.url_private ?? "");
     // Only ever fetch from Slack's own file host with the bot token.
     let host = "";
@@ -2698,15 +2709,27 @@ export class Relay {
       // fall through
     }
     if (host !== "files.slack.com") return void res.writeHead(502).end("unexpected file host");
-    const up = await this.#o.slack.fetchFile(src);
+    // The worker hanging up (or its own timeout) stops the fetch from Slack too.
+    const stop = new AbortController();
+    res.on("close", () => stop.abort());
+    const up = await this.#o.slack.fetchFile(src, stop.signal);
     const type = up.headers.get("content-type") ?? "application/octet-stream";
     if (!up.ok || type.startsWith("text/html")) return void res.writeHead(502).end("couldn't fetch the file");
-    const raw = Buffer.from(await up.arrayBuffer());
-    if (raw.length > MAX_FILE) return void res.writeHead(413).end("too large");
     // A snippet or text file is masked like message text; images, PDFs and other binary files aren't.
-    const text = isTextFile({ name: f.name, mode: f.mode, mimetype: f.mimetype || type });
-    const body = text ? redactFileBody(raw) : raw;
-    res.writeHead(200, { "Content-Type": type, "Content-Length": body.length }).end(body);
+    if (text || isTextFile({ name: f.name, mode: f.mode, mimetype: type })) {
+      const raw = Buffer.from(await up.arrayBuffer());
+      if (raw.length > MAX_FILE) return void res.writeHead(413).end("too large");
+      const body = redactFileBody(raw);
+      return void res.writeHead(200, { "Content-Type": type, "Content-Length": body.length }).end(body);
+    }
+    // fetch hands over a compressed body decompressed but keeps the compressed length: passed on,
+    // it would make a cut-off file look whole. Only an uncompressed body's length is the file's.
+    const length = up.headers.get("content-encoding") ? null : up.headers.get("content-length");
+    res.writeHead(200, { "Content-Type": type, ...(length && /^\d+$/.test(length) ? { "Content-Length": length } : {}) });
+    if (!up.body) return void res.end();
+    // A failure partway (Slack or the worker dropped) just ends the response: the worker sees a
+    // short or broken body and counts the file as not downloaded.
+    await pipeline(Readable.fromWeb(up.body as import("node:stream/web").ReadableStream), res).catch(() => res.destroy());
   }
 
   /** POST /upload?channel=&thread_ts=&filename=&title= — raw bytes, into a conversation the owner is in. */

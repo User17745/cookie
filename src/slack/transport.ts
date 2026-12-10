@@ -7,8 +7,8 @@ import type { SlackFileRef } from "../shared/protocol.ts";
 export interface SlackTransport {
   /** A Slack Web API call. Rejects with the Slack error code (e.g. "not_in_channel"). */
   call(method: string, args: Record<string, unknown>): Promise<any>;
-  /** Downloads a Slack file to `dest`. Returns false when it couldn't. */
-  download(file: SlackFileRef, dest: string): Promise<boolean>;
+  /** Downloads a Slack file to `dest`. False when it couldn't; "too_large" when the relay refused its size. */
+  download(file: SlackFileRef, dest: string): Promise<boolean | "too_large">;
   upload(channel: string, threadTs: string, files: Array<{ path: string; title: string }>): Promise<void>;
 }
 

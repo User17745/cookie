@@ -6,6 +6,14 @@ import type { WidgetEvent } from "../slack/widgets.ts";
 /** Why a batch was sent to the worker. */
 export type Trigger = "dm" | "mention" | "solo";
 
+/**
+ * How long one Slack file may take end to end (Slack to the relay to the worker). Files have no
+ * size cap but Slack's own (about 1 GB), so this is generous; a stalled one still ends.
+ */
+export const FILE_TRANSFER_MS = 30 * 60_000;
+/** A Slack file transfer with no new bytes for this long has stalled, and is given up. */
+export const FILE_IDLE_MS = 60_000;
+
 export interface SlackFileRef {
   id: string;
   name?: string;

@@ -18,6 +18,7 @@ import { BackupStatus, backupFromPage, backupNow, listBackups, scheduleBackups }
 import { SlackConnections, socketEvents } from "./connections.ts";
 import { relaySettings, restartCommand } from "./settings.ts";
 import { VERSION, gitCommit } from "../version.ts";
+import { FILE_TRANSFER_MS } from "../shared/protocol.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 // The relay's .env wins over the shell, so Slack tokens some other tool left there can't pick the app.
@@ -167,7 +168,12 @@ async function start(): Promise<void> {
         // Slack's types want thread_ts present only when posting into a thread.
         await app.client.files.uploadV2(thread_ts ? { ...rest, thread_ts } : rest);
       },
-      fetchFile: (url) => fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) }),
+      // A big video can take a while: a long ceiling, and the relay stops it sooner if the worker hangs up.
+      fetchFile: (url, signal) =>
+        fetch(url, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.any([AbortSignal.timeout(FILE_TRANSFER_MS), ...(signal ? [signal] : [])]),
+        }),
     },
   });
   app.event("message", async ({ event, body }) => relay.onSlackMessage(event as unknown as Record<string, unknown>, (body as { event_id?: string }).event_id));

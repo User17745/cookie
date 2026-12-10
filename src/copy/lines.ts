@@ -249,9 +249,9 @@ export function usageReport(periods: Array<{ label: string; rows: UsageRow[] }>)
   return out.join("\n");
 }
 
-const MISSED_REASON = { too_large: "over 50 MB", limit: "only 10 files per message", failed: "the download failed" } as const;
+const MISSED_REASON = { too_large: "a text file over 50 MB", limit: "only 10 files per message", failed: "the download failed" } as const;
 
-/** "`a.pdf` (over 50 MB), `b.png` (the download failed)", at most 8 named. The relay masks it like any post. */
+/** "`a.log` (a text file over 50 MB), `b.png` (the download failed)", at most 8 named. The relay masks it like any post. */
 export function missedList(missed: ReadonlyArray<{ name: string; reason: keyof typeof MISSED_REASON | string }>): string {
   const shown = missed
     .slice(0, 8)

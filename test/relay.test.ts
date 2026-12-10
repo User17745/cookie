@@ -4013,6 +4013,47 @@ describe("relay", () => {
       expect(await (await get("F0000014")).text()).toBe("nothing personal");
     });
 
+    it("streams a big binary file through whatever its size, and caps only text files it has to mask", async () => {
+      await pairPriya();
+      const get = (id: string) => fetch(`${url}/files/${id}`, { headers: { Authorization: `Bearer ${KEY_A}` } });
+      const video = randomBytes(4 * 1024 * 1024);
+      slack.files.F0000051 = {
+        id: "F0000051",
+        channels: [CHAN],
+        url_private_download: "https://files.slack.com/v",
+        name: "rec.mp4",
+        mimetype: "video/mp4",
+        size: 300 * 1024 * 1024,
+      };
+      slack.fileBodies["https://files.slack.com/v"] = { body: video, type: "video/mp4" };
+      // Before: anything Slack said was over 50 MB was refused (413) before it was even fetched.
+      const res = await get("F0000051");
+      expect(res.status).toBe(200);
+      expect(Buffer.compare(Buffer.from(await res.arrayBuffer()), video)).toBe(0);
+      // A text file is read whole to be masked: that one still has a cap.
+      slack.files.F0000052 = {
+        id: "F0000052",
+        channels: [CHAN],
+        url_private_download: "https://files.slack.com/t",
+        name: "app.log",
+        mimetype: "text/plain",
+        size: 60 * 1024 * 1024,
+      };
+      const big = await get("F0000052");
+      expect(big.status).toBe(413);
+      expect(slack.fileBodies["https://files.slack.com/t"]).toBeUndefined();
+      // A compressed body comes out of fetch decompressed: its compressed length isn't the file's.
+      const fetchFile = slack.fetchFile.bind(slack);
+      slack.fetchFile = async (u: string) =>
+        u === "https://files.slack.com/v"
+          ? new Response(video, { headers: { "content-type": "video/mp4", "content-encoding": "gzip", "content-length": "10" } })
+          : fetchFile(u);
+      const zipped = await get("F0000051");
+      expect(zipped.headers.get("content-length")).toBeNull();
+      expect(Buffer.compare(Buffer.from(await zipped.arrayBuffer()), video)).toBe(0);
+      slack.fetchFile = fetchFile;
+    });
+
     it("masks file names in a request and in history a worker reads", async () => {
       const w = await pairPriya();
       const file = { id: "F0000021", name: "jane@acme.com cv.pdf", title: "cv for 9876543210", size: 3 };
