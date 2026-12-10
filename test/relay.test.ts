@@ -4042,6 +4042,16 @@ describe("relay", () => {
       const big = await get("F0000052");
       expect(big.status).toBe(413);
       expect(slack.fileBodies["https://files.slack.com/t"]).toBeUndefined();
+      // A compressed body comes out of fetch decompressed: its compressed length isn't the file's.
+      const fetchFile = slack.fetchFile.bind(slack);
+      slack.fetchFile = async (u: string) =>
+        u === "https://files.slack.com/v"
+          ? new Response(video, { headers: { "content-type": "video/mp4", "content-encoding": "gzip", "content-length": "10" } })
+          : fetchFile(u);
+      const zipped = await get("F0000051");
+      expect(zipped.headers.get("content-length")).toBeNull();
+      expect(Buffer.compare(Buffer.from(await zipped.arrayBuffer()), video)).toBe(0);
+      slack.fetchFile = fetchFile;
     });
 
     it("masks file names in a request and in history a worker reads", async () => {

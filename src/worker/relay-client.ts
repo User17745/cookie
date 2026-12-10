@@ -4,7 +4,7 @@
 // worker only sees the SlackTransport interface.
 import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream } from "node:stream/web";
 import path from "node:path";
@@ -15,6 +15,7 @@ import { VERSION } from "../version.ts";
 import {
   BOT_ID,
   CLOSE,
+  FILE_IDLE_MS,
   FILE_TRANSFER_MS,
   peerRevision,
   PROTOCOL,
@@ -167,6 +168,8 @@ export interface RelayClientOptions {
   deadAfterMs?: number;
   /** For tests: how long a connect may take before it's given up and retried. */
   handshakeTimeoutMs?: number;
+  /** For tests: how long a file download may go without new bytes before it's given up. */
+  fileIdleMs?: number;
 }
 
 export class RelayClient implements SlackTransport {
@@ -200,6 +203,7 @@ export class RelayClient implements SlackTransport {
       repinOwner: false,
       deadAfterMs: DEAD_AFTER_MS,
       handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
+      fileIdleMs: FILE_IDLE_MS,
       ...opts,
     };
     this.#addr = relayAddresses(opts.url);
@@ -475,18 +479,33 @@ export class RelayClient implements SlackTransport {
   /**
    * Streams the file to disk as it arrives (a video can be hundreds of MB), through a `.part` file
    * so a broken download never leaves a short file under the real name. "too_large": the relay
-   * refused it (a text file over its cap). False: anything else that went wrong.
+   * refused it (a text file over its cap). False: anything else that went wrong, including a
+   * transfer with no new bytes for FILE_IDLE_MS (a stalled one isn't left to run the full 30 minutes).
    */
   async download(file: SlackFileRef, dest: string): Promise<boolean | "too_large"> {
     const part = `${dest}.part`;
+    const idle = new AbortController();
+    const idleMs = this.#o.fileIdleMs;
+    let timer = setTimeout(() => idle.abort(new Error("stalled")), idleMs);
+    const alive = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => idle.abort(new Error("stalled")), idleMs);
+    };
     try {
       const res = await fetch(`${this.#addr.http}/files/${encodeURIComponent(file.id)}`, {
         headers: { Authorization: `Bearer ${this.#o.key}` },
-        signal: AbortSignal.timeout(FILE_TRANSFER_MS),
+        signal: AbortSignal.any([AbortSignal.timeout(FILE_TRANSFER_MS), idle.signal]),
       });
       if (res.status === 413) return "too_large";
       if (!res.ok || !res.body) return false;
-      await pipeline(Readable.fromWeb(res.body as ReadableStream), createWriteStream(part));
+      // Each chunk that arrives restarts the idle clock.
+      const tick = new Transform({
+        transform(chunk, _enc, done) {
+          alive();
+          done(null, chunk);
+        },
+      });
+      await pipeline(Readable.fromWeb(res.body as ReadableStream), tick, createWriteStream(part), { signal: idle.signal });
       // A body cut short (the relay or Slack dropped partway) isn't the file.
       const length = Number(res.headers.get("content-length") ?? NaN);
       if (Number.isFinite(length) && statSync(part).size !== length) throw new Error("short download");
@@ -496,6 +515,8 @@ export class RelayClient implements SlackTransport {
       console.warn(`${brand.tag} downloading ${logSafe(file.id)} failed`, err instanceof Error ? err.message : err);
       rmSync(part, { force: true });
       return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

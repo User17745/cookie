@@ -435,7 +435,8 @@ export class SlackAdapter implements SlackPort {
  * Links in a copy of `file` downloaded for an earlier request: the same name (Slack id first) in
  * a sibling batch folder, with the size Slack gives. Without a size there's nothing to check it
  * against, so it's fetched again. A hard link costs no disk and survives the old folder's cleanup;
- * where linking fails (another disk), it's copied.
+ * where linking fails (another disk), it's copied. Linked copies are one file: an agent that edits
+ * an inbox file in place changes it in the earlier batch too (inbox files are inputs, not scratch).
  */
 function reuse(file: string, size: number | undefined): boolean {
   if (!size) return false;

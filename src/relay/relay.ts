@@ -2722,7 +2722,9 @@ export class Relay {
       const body = redactFileBody(raw);
       return void res.writeHead(200, { "Content-Type": type, "Content-Length": body.length }).end(body);
     }
-    const length = up.headers.get("content-length");
+    // fetch hands over a compressed body decompressed but keeps the compressed length: passed on,
+    // it would make a cut-off file look whole. Only an uncompressed body's length is the file's.
+    const length = up.headers.get("content-encoding") ? null : up.headers.get("content-length");
     res.writeHead(200, { "Content-Type": type, ...(length && /^\d+$/.test(length) ? { "Content-Length": length } : {}) });
     if (!up.body) return void res.end();
     // A failure partway (Slack or the worker dropped) just ends the response: the worker sees a

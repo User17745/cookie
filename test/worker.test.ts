@@ -2328,6 +2328,11 @@ describe("SlackAdapter: whose post is it", () => {
         return void setTimeout(() => res.destroy(), 20);
       }
       if (req.url === "/files/F0000043") return void res.writeHead(413).end("too large");
+      if (req.url === "/files/F0000045") {
+        // Sends a little, then nothing, with the connection left open: a stalled transfer.
+        res.writeHead(200);
+        return void res.write(full.subarray(0, 1024));
+      }
       res.writeHead(404).end();
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -2338,6 +2343,7 @@ describe("SlackAdapter: whose post is it", () => {
       onPairCode: () => {},
       onRequest: () => {},
       log: () => {},
+      fileIdleMs: 300,
     });
     const dir = mkdtempSync(path.join(os.tmpdir(), "slacko-stream-"));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -2347,10 +2353,15 @@ describe("SlackAdapter: whose post is it", () => {
       expect(await client.download({ id: "F0000042" }, path.join(dir, "b.mp4"))).toBe(false);
       expect(await client.download({ id: "F0000043" }, path.join(dir, "c.log"))).toBe("too_large");
       expect(await client.download({ id: "F0000044" }, path.join(dir, "d.png"))).toBe(false);
+      // Before: a stalled one held the request for the full 30 minutes.
+      const started = Date.now();
+      expect(await client.download({ id: "F0000045" }, path.join(dir, "e.mp4"))).toBe(false);
+      expect(Date.now() - started).toBeLessThan(5000);
       // Only the whole file, under its real name: no short copy, no leftover .part.
       expect(readdirSync(dir)).toEqual(["a.mp4"]);
     } finally {
       warn.mockRestore();
+      server.closeAllConnections();
       await new Promise((r) => server.close(r));
     }
   });

@@ -11,6 +11,8 @@ export type Trigger = "dm" | "mention" | "solo";
  * size cap but Slack's own (about 1 GB), so this is generous; a stalled one still ends.
  */
 export const FILE_TRANSFER_MS = 30 * 60_000;
+/** A Slack file transfer with no new bytes for this long has stalled, and is given up. */
+export const FILE_IDLE_MS = 60_000;
 
 export interface SlackFileRef {
   id: string;
