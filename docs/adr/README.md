@@ -13,3 +13,4 @@ Each record has these sections: Status, Context, Decision, Options considered, C
 | [0003](0003-review-layout-and-line-comments.md) | Reviews open with a verdict and risk line, and put findings on the lines they're about | Accepted (0.61.0) |
 | [0004](0004-issue-notes-on-merge.md) | Every issue an agent closes gets a note: from the PR skill, and from Cookie when its PR merges | Accepted (0.62.0) |
 | [0005](0005-one-review-item.md) | A review with line comments is one item on the PR: the summary is the review body, the "working on it" comment goes | Accepted (0.64.0) |
+| [0006](0006-branch-prefix.md) | The branch prefix is the one place the bot's name reaches the agent | Accepted (0.66.0) |

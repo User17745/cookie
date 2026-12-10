@@ -1,6 +1,6 @@
 // Words for GitHub: the /cook trigger, the prompts for automatic turns, the PR card, and turning
 // a Slack-formatted reply into something safe to post on GitHub. Pure functions.
-import { footerLines, requestMarker, type PromptContext } from "../agent/prompt.ts";
+import { branchPrefixLine, footerLines, requestMarker, type PromptContext } from "../agent/prompt.ts";
 import { redactText } from "../relay/redact.ts";
 import { looksSecret } from "../shared/secrets.ts";
 import { brand, DEFAULT_TRIGGER, SHORT_TRIGGER } from "../brand.ts";
@@ -274,6 +274,7 @@ function footer(p: PromptBase): string[] {
   return [
     "",
     `${requestMarker(p.requestId)} Started automatically from GitHub. Outputs folder: ${p.outputsDir}`,
+    branchPrefixLine(),
     "Use the 'github-pr-support' and 'slack-reply' skills.",
   ];
 }

@@ -114,12 +114,18 @@ Attached files:                                                     (the owner's
 I'm <name> (<owner's Slack ID>) in Slack.
 Request: <id> · In: <DM | #channel | group DM>
 Slack thread: <permalink> · Outputs folder: <absolute path>
+Branch prefix: <prefix>/
 
 Use the 'slack-reply' skill to come up with the final response.
 ```
 
 - The line with request, place, permalink and outputs folder is needed: the agent can't work these
   out by itself.
+- **Branch prefix.** Every prompt that can start work (Slack, Jira and GitHub; not the btw side
+  agent) says which folder new branches go under, read by the skills: `<prefix>/<type>/<ticket>-<slug>`.
+  It's `BRANCH_PREFIX`, or the bot's name in lower case (`cookie/`). It's the one line where the
+  bot's name reaches the agent, by the owner's choice, so a branch shows it came through the bot
+  ([ADR 0006](adr/0006-branch-prefix.md)).
 - **Other people's text can't pass for the request.** Every message from the conversation (and in
   follow-ups and btw prompts) is quoted with `> ` on each line, so none of it can start a line of
   its own, such as a fake `Name (U…):` line or a second `For you:`. Names are kept to one line.
@@ -1190,6 +1196,7 @@ The relay reads its settings from its `.env` (they win over the shell). Required
 | `RELAY_BACKUP_DIR` | `~/.cookiebot-relay/backups` | Where backups go |
 | `RELAY_BACKUP_KEEP` | 14 | How many backups are kept |
 | `BOT_NAME`, `BOT_HANDLE`, `BOT_DISPLAY_NAME`, `BOT_ICON_URL`, `BOT_EMOJI` | see `.env.example` | How the bot names itself in messages (the handle defaults to the Slack app's bot username) |
+| `BRANCH_PREFIX` | the bot's name in lower case (`cookie`) | The folder relayed runs put new branches under (`<prefix>/<type>/<ticket>-<slug>`), given to the agent as `Branch prefix: <prefix>/`. Set it on the worker: the worker writes the prompts |
 | `BURST_QUIET_MS` | 15000 | Base wait for more messages before a batch closes |
 
 `RELAY_ENV_FILE` names the `.env` to read (default: the checkout's `.env`; the installer's relay

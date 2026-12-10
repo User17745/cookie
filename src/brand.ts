@@ -46,6 +46,20 @@ export const brand = {
   get handle(): string {
     return process.env.BOT_HANDLE?.trim().replace(/^@/, "") || brand.name.toLowerCase();
   },
+  /**
+   * The folder new branches go under in relayed runs (`<prefix>/<type>/<ticket>-<slug>`), so a branch
+   * shows it came through the bot. BRANCH_PREFIX overrides it; slashes at either end are dropped.
+   * Without it, the name in lower case with spaces as dashes and only [a-z0-9-] kept.
+   */
+  get branchPrefix(): string {
+    const own = process.env.BRANCH_PREFIX?.trim().replace(/^\/+|\/+$/g, "");
+    if (own) return own;
+    const slug = brand.name
+      .toLowerCase()
+      .replace(/\s+/g, "-")
+      .replace(/[^a-z0-9-]/g, "");
+    return slug || DEFAULT_TRIGGER;
+  },
   /** Log line prefix. */
   get tag(): string {
     return `[${SLUG}]`;

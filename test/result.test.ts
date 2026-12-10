@@ -138,6 +138,7 @@ describe("prompts", () => {
         "I'm Priya (U1) in Slack.",
         "Request: r1 · In: #marketing",
         "Slack thread: https://slack/p1 · Outputs folder: /w/runs/r1",
+        "Branch prefix: cookie/",
         "",
         "Use the 'slack-reply' skill to come up with the final response.",
         "Tables: write a Markdown table (| a | b |). Slack shows it as a real table; spaced code blocks drift on phones.",

@@ -2,6 +2,7 @@
 // lives in the `slack-reply` skill (installed with the team skills); this only passes on what the
 // agent can't work out by itself. See docs/RELAY.md, "What the agent receives".
 
+import { brand } from "../brand.ts";
 import { missedList } from "../copy/lines.ts";
 
 export type ChannelKind = "dm" | "group_dm" | "channel" | "private_channel";
@@ -184,12 +185,22 @@ export const PII_NOTE_FORM =
 export const PII_NOTE =
   "Personal details in Slack text (email addresses, phone numbers, card, Aadhaar and PAN numbers) are masked, e.g. [email], before they reach you, and masked again in anything you post. If the task truly needs a real value, ask me for it with the request_secret tool (a private card in T3 Code). Never ask for it in Slack, and never post it there.";
 
+/**
+ * Where new branches go, read by the skills (`<prefix>/<type>/<ticket>-<slug>`). The one line that
+ * may carry the bot's name: the owner chose it so a branch shows it came through the bot. See
+ * docs/adr/0006-branch-prefix.md. Keep the label: skills and test/brand.test.ts look for it.
+ */
+export function branchPrefixLine(): string {
+  return `Branch prefix: ${brand.branchPrefix}/`;
+}
+
 /** The lines every prompt ends with: where it came from, the skill, and the standing notes. */
 export function footerLines(ctx: PromptContext): string[] {
   return [
     ...(ctx.notes?.length ? [...ctx.notes, ""] : []),
     `${requestMarker(ctx.requestId)} In: ${where(ctx)}`,
     `Slack thread: ${ctx.permalink ?? "(no link)"} · Outputs folder: ${ctx.outputsDir}`,
+    branchPrefixLine(),
     "",
     "Use the 'slack-reply' skill to come up with the final response.",
     // Repeated every turn: an agent thread that loaded the skill before a change keeps its old copy.

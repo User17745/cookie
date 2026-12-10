@@ -10,6 +10,8 @@ Their agent has the same skills, tools and logins it would have if they were wor
 1. **A relay, not an agent.** Cookie adds no intelligence of its own. It helps people standardise
    their skills and tools so their own setup performs well.
 2. **No identity.** The product name lives only in `src/brand.ts`, and `test/brand.test.ts` checks this.
+   The one exception the owner chose: the `Branch prefix: <name>/` line, so branches show they came
+   through the bot (`BRANCH_PREFIX` overrides it; see docs/adr/0006-branch-prefix.md).
    - Good: a prompt the user could have pasted in themselves.
    - Bad: "handed to you by Abhishek", "Abhishek's note", "From: Abhishek (U0…)", "you are Cookie".
 3. **Write prompts as the user would type them:** short, in first person, with a one-line ask, then
