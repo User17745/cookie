@@ -2,8 +2,11 @@
 // to the relay with it, pairs on first start, receives the owner's requests, and makes every
 // Slack call through the relay (which checks it). Implements SlackTransport, so the rest of the
 // worker only sees the SlackTransport interface.
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream } from "node:stream/web";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import WebSocket from "ws";
@@ -12,6 +15,7 @@ import { VERSION } from "../version.ts";
 import {
   BOT_ID,
   CLOSE,
+  FILE_TRANSFER_MS,
   peerRevision,
   PROTOCOL,
   PROTOCOL_HEADER,
@@ -468,14 +472,31 @@ export class RelayClient implements SlackTransport {
     return value;
   }
 
-  async download(file: SlackFileRef, dest: string): Promise<boolean> {
-    const res = await fetch(`${this.#addr.http}/files/${encodeURIComponent(file.id)}`, {
-      headers: { Authorization: `Bearer ${this.#o.key}` },
-      signal: AbortSignal.timeout(90_000),
-    });
-    if (!res.ok) return false;
-    writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
-    return true;
+  /**
+   * Streams the file to disk as it arrives (a video can be hundreds of MB), through a `.part` file
+   * so a broken download never leaves a short file under the real name. "too_large": the relay
+   * refused it (a text file over its cap). False: anything else that went wrong.
+   */
+  async download(file: SlackFileRef, dest: string): Promise<boolean | "too_large"> {
+    const part = `${dest}.part`;
+    try {
+      const res = await fetch(`${this.#addr.http}/files/${encodeURIComponent(file.id)}`, {
+        headers: { Authorization: `Bearer ${this.#o.key}` },
+        signal: AbortSignal.timeout(FILE_TRANSFER_MS),
+      });
+      if (res.status === 413) return "too_large";
+      if (!res.ok || !res.body) return false;
+      await pipeline(Readable.fromWeb(res.body as ReadableStream), createWriteStream(part));
+      // A body cut short (the relay or Slack dropped partway) isn't the file.
+      const length = Number(res.headers.get("content-length") ?? NaN);
+      if (Number.isFinite(length) && statSync(part).size !== length) throw new Error("short download");
+      renameSync(part, dest);
+      return true;
+    } catch (err) {
+      console.warn(`${brand.tag} downloading ${logSafe(file.id)} failed`, err instanceof Error ? err.message : err);
+      rmSync(part, { force: true });
+      return false;
+    }
   }
 
   /**

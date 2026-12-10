@@ -261,9 +261,9 @@ the team grows:
 - **App-wide Slack read budget.** Budgets are per person (above). Reads normally run at a few
   pickups a minute, but a busy minute could pause the shared reads client. The fix would be one
   relay-wide bucket for `conversations.history` and `conversations.replies`.
-- **The file proxy buffers whole files** (up to 50 MB) and masks text on the relay's only thread,
-  so a large text file stalls everyone for about a second. Workers move files one at a time, so
-  it's rare. A lower cap on masked text, or a limit on transfers in flight, would cover it.
+- **The file proxy buffers whole text files** (up to 50 MB) to mask them on the relay's only
+  thread, so a large text file stalls everyone for about a second. Other files stream (ADR 0006).
+  It's rare. A lower cap on masked text, or a limit on transfers in flight, would cover it.
   `maskSecrets` also overflows the stack on a text file of several MB holding an unterminated
   private-key block: that upload gets a 500.
 - **The `posts` table is never pruned**, so it grows by a few thousand tiny rows a day at 50, and the

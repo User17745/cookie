@@ -1,4 +1,5 @@
-import { mkdirSync } from "node:fs";
+import { copyFileSync, linkSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
 import type { SlackPort } from "../runs/supervisor.ts";
 import { BOT_ID, type SlackFileRef } from "../shared/protocol.ts";
 import { SIGNATURE_REACTION } from "../copy/lines.ts";
@@ -17,11 +18,13 @@ export interface LinkedMessage {
   replies: Array<{ who: string; text: string; files: FileFrom[] }>;
 }
 
-/** At most this many files are downloaded per batch, each up to MAX_DOWNLOAD bytes. */
+/**
+ * At most this many files are downloaded per batch. There's no size cap but Slack's own: the relay
+ * streams big files (ADR 0006), and refuses only a text file too big to mask ("too_large").
+ */
 export const MAX_DOWNLOADS = 10;
-export const MAX_DOWNLOAD = 50 * 1024 * 1024;
 
-/** A file that wasn't downloaded: over the size limit, past the count limit, or the download failed. */
+/** A file that wasn't downloaded: a text file too big to mask, past the count limit, or the download failed. */
 export interface MissedFile {
   name: string;
   reason: "too_large" | "limit" | "failed";
@@ -206,14 +209,15 @@ export class SlackAdapter implements SlackPort {
 
   /**
    * Downloads files into `destDir` and returns their local paths, each with the `from` (who posted
-   * it) it came with, if any. Skips anything over `maxBytes` and stops after 10 files. Each file left
+   * it) it came with, if any. Stops after 10 files. A file already downloaded for an earlier request
+   * (same Slack id, name and size, in a sibling batch folder) is linked in, not fetched again. Each file left
    * out is added to `missed`, when given, with the reason (and its `from`), so the person and the agent can be told
    * (see "attachment receipts" in docs/RELAY.md).
    * A file whose id isn't a Slack file id (in relay mode the relay sends them) is refused, logged
    * and counted as failed, never written: the id becomes part of the path, and `../` in it could
    * write anywhere this user can.
    */
-  async downloadFiles(files: Array<SlackFileRef & { from?: string }>, destDir: string, maxBytes = MAX_DOWNLOAD, missed?: MissedFile[]): Promise<PromptFile[]> {
+  async downloadFiles(files: Array<SlackFileRef & { from?: string }>, destDir: string, missed?: MissedFile[]): Promise<PromptFile[]> {
     if (!files.length) return [];
     mkdirSync(destDir, { recursive: true });
     const saved: PromptFile[] = [];
@@ -224,10 +228,6 @@ export class SlackAdapter implements SlackPort {
         skip("limit");
         continue;
       }
-      if ((f.size ?? 0) > maxBytes) {
-        skip("too_large");
-        continue;
-      }
       const safe = name.replace(/[^\w.\- ]+/g, "_").slice(0, 120);
       const file = typeof f.id === "string" && SLACK_FILE_ID.test(f.id) ? fileInside(destDir, `${f.id}-${safe}`) : null;
       if (!file) {
@@ -235,8 +235,15 @@ export class SlackAdapter implements SlackPort {
         skip("failed");
         continue;
       }
+      const keep = () => saved.push(f.from ? { path: file, from: f.from } : { path: file });
+      if (reuse(file, f.size)) {
+        keep();
+        continue;
+      }
       try {
-        if (await this.#t.download(f, file)) saved.push(f.from ? { path: file, from: f.from } : { path: file });
+        const got = await this.#t.download(f, file);
+        if (got === "too_large") skip("too_large");
+        else if (got) keep();
         else {
           console.warn(`${brand.tag} couldn't download ${name}`);
           skip("failed");
@@ -422,4 +429,39 @@ export class SlackAdapter implements SlackPort {
       return undefined;
     }
   }
+}
+
+/**
+ * Links in a copy of `file` downloaded for an earlier request: the same name (Slack id first) in
+ * a sibling batch folder, with the size Slack gives. Without a size there's nothing to check it
+ * against, so it's fetched again. A hard link costs no disk and survives the old folder's cleanup;
+ * where linking fails (another disk), it's copied.
+ */
+function reuse(file: string, size: number | undefined): boolean {
+  if (!size) return false;
+  const name = path.basename(file);
+  const batch = path.dirname(file);
+  const inbox = path.dirname(batch);
+  let batches: string[];
+  try {
+    batches = readdirSync(inbox);
+  } catch {
+    return false;
+  }
+  for (const b of batches) {
+    const earlier = path.join(inbox, b, name);
+    if (earlier === file) continue;
+    try {
+      if (statSync(earlier).size !== size) continue;
+      try {
+        linkSync(earlier, file);
+      } catch {
+        copyFileSync(earlier, file);
+      }
+      return true;
+    } catch {
+      // Not there, or it went while we looked: try the next folder.
+    }
+  }
+  return false;
 }

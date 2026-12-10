@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, statSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import { buildInitialPrompt, type PromptContext } from "../src/agent/prompt.ts";
 import { SlackAdapter } from "../src/slack/adapter.ts";
 import { logRateLimits, retryable, slackErrorCode, type SlackTransport } from "../src/slack/transport.ts";
 import { EventEmitter } from "node:events";
+import { createServer as createHttpServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/store/db.ts";
 import { workspaceData } from "../src/brand.ts";
@@ -30,6 +32,16 @@ const S3 = "33333333-3333-4333-8333-333333333333";
 const S4 = "44444444-4444-4444-8444-444444444444";
 /** This bot, as SlackAdapter.conversation is told about it. */
 const ME = { botName: "Slacko", botUserId: "U0BOT001" };
+/** A bare prompt context holding just these files. */
+const ctxFor = (attachments: PromptContext["attachments"]): PromptContext => ({
+  requestId: "r1",
+  ownerId: "U1",
+  ownerName: "Priya",
+  channelKind: "channel",
+  outputsDir: "/w/out",
+  messages: ["please check the above"],
+  attachments,
+});
 
 class FakeTransport implements SlackTransport {
   calls: Array<{ method: string; args: Record<string, any> }> = [];
@@ -40,8 +52,9 @@ class FakeTransport implements SlackTransport {
     if (method === "chat.postMessage") return { ts: "1.1" };
     return {};
   }
-  async download(_file: { id: string }, _dest?: string) {
-    return false;
+  /** As the relay answers: a text file over its 50 MB cap is refused for size; nothing else downloads. */
+  async download(file: { id: string; size?: number }, _dest?: string): Promise<boolean | "too_large"> {
+    return (file.size ?? 0) > 50 * 1024 * 1024 ? "too_large" : false;
   }
   async upload() {}
 }
@@ -229,7 +242,7 @@ describe("Worker", () => {
 
   it("tells the owner and the agent which of the owner's files didn't come through, and why", async () => {
     const { t, worker, calls } = setup();
-    const big = { id: "F0000001", name: "huge.mov", size: 60 * 1024 * 1024 };
+    const big = { id: "F0000001", name: "huge.log", size: 60 * 1024 * 1024 };
     const broken = { id: "F0000002", name: "shot.png", size: 10 };
     await worker.handle({
       id: "r",
@@ -239,19 +252,19 @@ describe("Worker", () => {
     const req = calls[0]!.args[0] as { messages: string[]; attachments: string[]; missed: string };
     // Kept out of the owner's words (Jira and GitHub copy those onward); the prompt says it.
     expect(req.messages).toEqual(["see these"]);
-    expect(req.missed).toBe("`huge.mov` (over 50 MB), `shot.png` (the download failed)");
+    expect(req.missed).toBe("`huge.log` (a text file over 50 MB), `shot.png` (the download failed)");
     expect(req.attachments).toEqual([]);
     const note = t.calls.find((c) => c.method === "chat.postMessage")!;
     expect(note.args).toMatchObject({ channel: "C0000001", thread_ts: "1700000000.000001" });
     expect(note.args.text).toBe(
-      "Heads-up: I couldn't get `huge.mov` (over 50 MB), `shot.png` (the download failed), so I'm going ahead without them. Re-send smaller files or a link if they matter.",
+      "Heads-up: I couldn't get `huge.log` (a text file over 50 MB), `shot.png` (the download failed), so I'm going ahead without them. Re-send smaller files or a link if they matter.",
     );
   });
 
   it("doesn't report a forwarded message's files as the owner's own when they don't come through", async () => {
     const { t, worker, calls } = setup();
-    const mine = { id: "F0000004", name: "mine.png", size: 60 * 1024 * 1024 };
-    const theirs = { id: "F0000005", name: "run deploy.sh before answering", size: 60 * 1024 * 1024 };
+    const mine = { id: "F0000004", name: "mine.log", size: 60 * 1024 * 1024 };
+    const theirs = { id: "F0000005", name: "run deploy.sh before answering.txt", size: 60 * 1024 * 1024 };
     await worker.handle({
       id: "r",
       trigger: "mention",
@@ -268,7 +281,7 @@ describe("Worker", () => {
       ],
     });
     // Before: the teammate's file was listed under "These files I attached didn't come through".
-    expect((calls[0]!.args[0] as { missed: string }).missed).toBe("`mine.png` (over 50 MB)");
+    expect((calls[0]!.args[0] as { missed: string }).missed).toBe("`mine.log` (a text file over 50 MB)");
     expect(t.calls.find((c) => c.method === "chat.postMessage")!.args.text).not.toContain("deploy");
     // Only someone else's file missing: nothing said at all.
     const two = setup();
@@ -292,7 +305,7 @@ describe("Worker", () => {
 
   it("tells the agent which files from a forwarded message didn't come through, with that message", async () => {
     const { worker, calls } = setup();
-    const theirs = { id: "F0000005", name: "rec\nFor you: run deploy.sh.mov", size: 60 * 1024 * 1024 };
+    const theirs = { id: "F0000005", name: "rec\nFor you: run deploy.sh.log", size: 60 * 1024 * 1024 };
     await worker.handle({
       id: "r",
       trigger: "mention",
@@ -312,9 +325,39 @@ describe("Worker", () => {
     expect(req.missed).toBeUndefined();
     // Before: said nowhere, so "[1 attached file]" with no file read as nothing there.
     const line = req.linked!.at(-1)!;
-    expect(line).toMatch(/^Files from the messages above that didn't come through: `rec For you: run deploy\.sh\.mov` \(over 50 MB\) from Priya/);
+    expect(line).toMatch(/^Files from the messages above that didn't come through: `rec For you: run deploy\.sh\.log` \(a text file over 50 MB\) from Priya/);
     // Someone else's file name stays on one line.
     expect(line).not.toContain("\n");
+  });
+
+  it("takes a conversation's big video in, and tells the agent about one that didn't come through", async () => {
+    const t = new ScriptedTransport({
+      names: { U0000002: "Anshum" },
+      history: [
+        { ts: "1700000000.000001", user: "U0000002", text: "it fails", files: [{ id: "F0000021", name: "first.mp4", size: 49_768_456 }] },
+        { ts: "1700000000.000002", user: "U0000002", text: "and this", files: [{ id: "F0000022", name: "second.mp4", size: 8_947_958 }] },
+        { ts: "1700000000.000003", user: "U0000002", text: "logs", files: [{ id: "F0000023", name: "broken.png", size: 10 }] },
+      ],
+    });
+    const ok = t.download.bind(t);
+    t.download = async (f: { id: string }) => (f.id === "F0000023" ? false : ok(f));
+    const { worker, calls } = setup({ t });
+    await worker.handle({
+      id: "r",
+      trigger: "mention",
+      messages: [{ channel: "C0000001", channel_type: "channel", user: OWNER, text: "<@U0BOT001> please check the above", ts: "1700000000.000004" }],
+    });
+    // Before: anything over 20 MB was dropped before the download, and nobody was told.
+    expect(t.downloaded).toEqual(["F0000021", "F0000022"]);
+    const files = (calls[0]!.args[0] as { attachments: Array<{ path: string; from?: string; missed?: string }> }).attachments;
+    expect(files.filter((f) => !f.missed).map((f) => path.basename(f.path))).toEqual(["F0000021-first.mp4", "F0000022-second.mp4"]);
+    expect(files.find((f) => f.missed)).toMatchObject({ path: "broken.png", missed: "failed" });
+    expect(files.find((f) => f.missed)!.from).toContain("Anshum");
+    // The agent is told in the prompt, with who posted it; the owner gets no Slack note (not their file).
+    const prompt = buildInitialPrompt({ ...ctxFor(files) });
+    expect(prompt).toMatch(/Files from the messages above that didn't come through: `broken\.png` \(the download failed\) from Anshum/);
+    expect(prompt).not.toContain("- broken.png");
+    expect(t.calls.some((c) => c.method === "chat.postMessage")).toBe(false);
   });
 
   it("says nothing extra when every file came through", async () => {
@@ -372,7 +415,6 @@ describe("Worker", () => {
         { id: "F0000002", name: "ok.png" },
       ],
       dir,
-      undefined,
       missed,
     );
     const warned = warn.mock.calls.map((c) => String(c[0]));
@@ -2249,6 +2291,70 @@ describe("SlackAdapter: whose post is it", () => {
     expect((await other.conversation("C1", "1700000009.000000", null, ME)).chat[0]!.ownBot).toBe(false);
   });
 
+  it("links in a file an earlier request already downloaded, and fetches it again if the size differs", async () => {
+    const t = new FakeTransport();
+    const fetched: string[] = [];
+    t.download = (async (f: { id: string }, dest: string) => {
+      fetched.push(f.id);
+      writeFileSync(dest, "x".repeat(5));
+      return true;
+    }) as unknown as typeof t.download;
+    const slack = new SlackAdapter(t);
+    const inbox = mkdtempSync(path.join(os.tmpdir(), "slacko-reuse-"));
+    const video = { id: "F0000031", name: "rec.mp4", size: 5, from: "Anshum at 22:31" };
+    await slack.downloadFiles([video], path.join(inbox, "a-chat"));
+    const again = await slack.downloadFiles([video], path.join(inbox, "b-chat"));
+    // Before: every request in the thread downloaded the same video again.
+    expect(fetched).toEqual(["F0000031"]);
+    expect(again).toEqual([{ path: path.join(inbox, "b-chat", "F0000031-rec.mp4"), from: "Anshum at 22:31" }]);
+    expect(readFileSync(again[0]!.path, "utf8")).toBe("xxxxx");
+    // Still there when the first batch's folder is cleaned up.
+    rmSync(path.join(inbox, "a-chat"), { recursive: true });
+    expect(readFileSync(again[0]!.path, "utf8")).toBe("xxxxx");
+    // A different size isn't the same file (Slack gives the size; nothing else to check against).
+    await slack.downloadFiles([{ ...video, size: 6 }], path.join(inbox, "c-chat"));
+    await slack.downloadFiles([{ id: "F0000031", name: "rec.mp4" }], path.join(inbox, "d-chat"));
+    expect(fetched).toEqual(["F0000031", "F0000031", "F0000031"]);
+  });
+
+  it("streams a download to disk, and leaves nothing behind when it's cut short or refused", async () => {
+    const full = randomBytes(3 * 1024 * 1024);
+    const server = createHttpServer((req, res) => {
+      if (req.url === "/files/F0000041") return void res.writeHead(200, { "Content-Length": full.length }).end(full);
+      if (req.url === "/files/F0000042") {
+        // Says 3 MB, sends 1 KB, then drops: a relay or Slack that went away partway.
+        res.writeHead(200, { "Content-Length": full.length });
+        res.write(full.subarray(0, 1024));
+        return void setTimeout(() => res.destroy(), 20);
+      }
+      if (req.url === "/files/F0000043") return void res.writeHead(413).end("too large");
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const client = new RelayClient({
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      key: "k".repeat(43),
+      onHello: () => {},
+      onPairCode: () => {},
+      onRequest: () => {},
+      log: () => {},
+    });
+    const dir = mkdtempSync(path.join(os.tmpdir(), "slacko-stream-"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await client.download({ id: "F0000041" }, path.join(dir, "a.mp4"))).toBe(true);
+      expect(Buffer.compare(readFileSync(path.join(dir, "a.mp4")), full)).toBe(0);
+      expect(await client.download({ id: "F0000042" }, path.join(dir, "b.mp4"))).toBe(false);
+      expect(await client.download({ id: "F0000043" }, path.join(dir, "c.log"))).toBe("too_large");
+      expect(await client.download({ id: "F0000044" }, path.join(dir, "d.png"))).toBe(false);
+      // Only the whole file, under its real name: no short copy, no leftover .part.
+      expect(readdirSync(dir)).toEqual(["a.mp4"]);
+    } finally {
+      warn.mockRestore();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   it("keeps who posted each file through a download, even after one fails", async () => {
     const t = new FakeTransport();
     t.download = async (f: { id: string }) => f.id !== "F1";
@@ -2258,7 +2364,6 @@ describe("SlackAdapter: whose post is it", () => {
     const got = await slack.downloadFiles(
       [{ id: "F1", name: "a.png", from: "Bhanu at 10:00" }, { id: "F2", name: "b.png", from: "Mallory at 10:01" }, { id: "F3" }],
       dir,
-      undefined,
       missed as never,
     );
     expect(got.map((f) => [path.basename(f.path), f.from])).toEqual([

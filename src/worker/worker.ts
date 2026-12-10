@@ -13,13 +13,12 @@ import type { JiraBridge } from "../jira/bridge.ts";
 import type { SlackFileRef, SlackMessage, WorkerRequest } from "../shared/protocol.ts";
 import type { WidgetEvent } from "../slack/widgets.ts";
 import { stripMention } from "../shared/router.ts";
-import { buildFollowUpPrompt, channelKindOf, oneLine, othersMissedLine } from "../agent/prompt.ts";
+import { buildFollowUpPrompt, channelKindOf, oneLine, othersMissedLine, type PromptFile } from "../agent/prompt.ts";
 import { extractForwarded, formatLinked, parseMessageLinks, type FileFrom } from "../slack/forwarded.ts";
 import { lines, missedList, usageReport } from "../copy/lines.ts";
 import { brand, workspaceData } from "../brand.ts";
 import { SECRET_ID, fileInside, logSafe } from "../shared/safe-path.ts";
 
-const MAX_CONTEXT_FILE = 20 * 1024 * 1024;
 /** Private values are deleted from disk after a day. */
 const SECRET_FILE_TTL_MS = 24 * 3600_000;
 const RETRY = /^(retry|try again|again|please retry)\W*$/i;
@@ -241,11 +240,11 @@ export class Worker {
     const inbox = (suffix = "") =>
       path.join(workspaceData(this.#d.workspace), "inbox", `${Date.now().toString(36)}-${randomBytes(3).toString("hex")}${suffix}`);
     // The owner's own files: any that don't come through are named to them and to the agent, so an
-    // answer without them isn't mistaken for one that looked at them. (Context files from the
-    // conversation are capped on purpose and aren't reported.)
+    // answer without them isn't mistaken for one that looked at them. (Conversation files that don't
+    // come through are told to the agent only: see contextFiles.)
     const missed: MissedFile[] = [];
     // Files from linked or forwarded messages keep who posted them, so the prompt lists them apart.
-    const attachments = await slack.downloadFiles([...expanded.flatMap((e) => e.files), ...expanded.flatMap((e) => e.linkedFiles)], inbox(), undefined, missed);
+    const attachments = await slack.downloadFiles([...expanded.flatMap((e) => e.files), ...expanded.flatMap((e) => e.linkedFiles)], inbox(), missed);
     // Only the owner's own (no `from`): the prompt says these in the owner's voice ("files I
     // attached"), so a teammate's file name mustn't be among them. Said in the prompt
     // (PromptContext.missed), not added to the owner's words, which Jira and GitHub copy onward.
@@ -308,8 +307,8 @@ export class Worker {
       const convo = await slack.conversation(first.channel, first.ts, anchor, this.#me());
       const since = this.#sinceMyReply(first.channel, convo.chat, requester);
       const sinceTs = new Set(since.map((c) => c.ts));
-      const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs) && (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
-      attachments.push(...(await slack.downloadFiles(sinceFiles, inbox("-thread"))));
+      const sinceFiles = convo.files.filter((f) => sinceTs.has(f.msgTs)).slice(-10);
+      attachments.push(...(await contextFiles(slack, sinceFiles, inbox("-thread"))));
       // A plain reply reaches the agent but stays in Slack, even while a Jira or GitHub job waits on
       // its questions: only the ✍️ Answer form copies an answer to the ticket, issue or PR.
       await supervisor.submitFollowUp(existing, requester, texts, attachments, since, "slack", undefined, missedText, linked);
@@ -372,11 +371,10 @@ export class Worker {
 
     // The agent reads the conversation it was called into and decides what's relevant: the whole
     // thread when called in one, otherwise the channel's recent history, with files downloaded
-    // (newest first, up to 10, skipping anything over 20 MB).
+    // (the newest 10, whatever their size).
     const kind = channelKindOf(first.channel_type);
     const convo = await slack.conversation(first.channel, first.ts, inThread ? anchor : null, this.#me());
-    const recentFiles = convo.files.filter((f) => (f.size ?? 0) <= MAX_CONTEXT_FILE).slice(-10);
-    attachments.push(...(await slack.downloadFiles(recentFiles, inbox("-chat"))));
+    attachments.push(...(await contextFiles(slack, convo.files.slice(-10), inbox("-chat"))));
     await supervisor.submitNew({
       channel: first.channel,
       threadTs,
@@ -598,4 +596,15 @@ export class Worker {
     }
     return { msg: m, text: own, files: m.files ?? [], linked, linkedFiles };
   }
+}
+
+/**
+ * Downloads files from the conversation (not the request itself), each with who posted it. One
+ * that doesn't come through is still listed, with why, so the agent knows it exists and can say
+ * so (the transcript names it either way). Not posted to Slack: the person didn't attach these.
+ */
+async function contextFiles(slack: SlackAdapter, files: Array<SlackFileRef & { from?: string }>, dir: string): Promise<PromptFile[]> {
+  const missed: MissedFile[] = [];
+  const saved = await slack.downloadFiles(files, dir, missed);
+  return [...saved, ...missed.map((m) => ({ path: m.name, from: m.from ?? "someone", missed: m.reason }))];
 }
