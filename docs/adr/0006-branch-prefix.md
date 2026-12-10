@@ -20,8 +20,9 @@ GitHub prompt) ends its pointer lines with exactly:
 
 `<prefix>` is `BRANCH_PREFIX` (trimmed, slashes at either end dropped) when set, else the bot's
 name (`BOT_NAME`, default in `src/brand.ts`) in lower case, spaces as dashes, only `[a-z0-9-]` kept.
-It's read when used, like the other brand getters. The btw side agent's prompt doesn't get it: it
-answers questions and doesn't create branches.
+It's read when used, like the other brand getters. The btw side agent's prompt doesn't add a line of
+its own: it answers questions and doesn't create branches (the main agent's earlier prompts it
+quotes as history may still show theirs).
 
 This is the owner's choice, for traceability: a branch shows it came through the bot. It's the only
 line allowed to carry the name; the identity test strips that one line and checks everything else

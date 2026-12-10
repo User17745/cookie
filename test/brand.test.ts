@@ -97,7 +97,7 @@ describe("prompts", () => {
     expect(build().match(/^Branch prefix: .*$/gm)).toEqual(["Branch prefix: team-bot/"]);
   });
 
-  it("leaves the branch prefix out of the side agent's prompt: it doesn't start work", () => {
+  it("doesn't add a branch prefix line to the side agent's prompt: it doesn't start work", () => {
     expect(buildBtwPrompt({ history: [], messages: ["hi"] })).not.toContain("Branch prefix:");
   });
 });
