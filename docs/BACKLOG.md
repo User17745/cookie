@@ -34,6 +34,8 @@ From the install work (v0.37.0), on the back burner:
   always carrying `--relay` (set `RELAY_PUBLIC_URL`).
 - **Automatic updates** (of the app; for the team skills, the worker DMs the owner about a new
   release daily and installs it when they press Install update, `src/worker/skills-update.ts`).
+  Since 0.67.0 the relay DMs anyone whose worker is behind its release, weekly, with the one-line
+  update to copy ([ADR 0007](adr/0007-weekly-newer-version-dm.md)); the button is what's left.
   Releases exist now (`v0.36.0` on). What's missing is an updater the restart doesn't kill: on Linux `systemctl restart` ends every process in the worker's cgroup, so
   it needs its own unit (`systemd-run --user`), and an equivalent on macOS and Windows.
 

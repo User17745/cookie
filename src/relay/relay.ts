@@ -49,7 +49,7 @@ import { slackErrorCode } from "../slack/transport.ts";
 import { SIGNATURE_REACTION, pickOpening, reactionDelayMs, relayLines } from "../copy/lines.ts";
 import { SCRIPT_BASE, brand } from "../brand.ts";
 import { SlackQuota, StatusEdits, clientFor, type QuotaView, type SlackClientName } from "./quota.ts";
-import { VERSION } from "../version.ts";
+import { compareVersions, VERSION } from "../version.ts";
 import type { ConnectionsStatus } from "./connections.ts";
 
 /** The relay's Slack connection (Bolt's client in production, a fake in tests). */
@@ -305,10 +305,13 @@ interface Conn {
   protocol: number;
 }
 
-/** What a worker said about itself when it connected (headers), for the admin's roster. */
+/** At most this often, a person whose worker is behind the relay's release is told a newer one is out. */
+export const VERSION_NUDGE_GAP_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** Where invites point the one-line install by default. */
 export const DEFAULT_SCRIPT_BASE = SCRIPT_BASE;
 
+/** What a worker said about itself when it connected (headers), for the admin's roster. */
 interface PeerInfo {
   ip: string;
   protocol: number;
@@ -1106,7 +1109,23 @@ export class Relay {
     // (Slack throttled, say), so they're told on a later connect.
     if (conn.protocol < PROTOCOL.speaks && this.#o.db.firstUpdateNudge(owner, PROTOCOL.speaks))
       void this.#dm(owner, relayLines.updateWorker(this.#o.guideUrl)).then((told) => told || this.#keep(() => this.#o.db.forgetUpdateNudge(owner)));
+    else this.#versionNudge(owner, peer?.version);
     this.#flushQueue(owner);
+  }
+
+  /**
+   * A worker older than this relay's release still works, but misses the fixes since. Its owner is
+   * told at most once a week (releases come too often to tell them about each one), with the
+   * one-line update. Only when the worker said its version and it's older: a relay that hasn't been
+   * updated yet never tells anyone. Same mark-before-send, unmark-if-it-didn't-go as the protocol nudge.
+   */
+  #versionNudge(owner: string, workerVersion: string | undefined): void {
+    const latest = this.#o.build.version;
+    if (!workerVersion || !/^v?\d+\.\d+\.\d+(?:[-+][\w.]+)?$/.test(workerVersion) || compareVersions(workerVersion, latest) >= 0) return;
+    const claim = this.#o.db.claimVersionNudge(owner, VERSION_NUDGE_GAP_MS);
+    if (!claim.claimed) return;
+    const text = relayLines.newerVersion({ current: workerVersion.replace(/^v/, ""), latest, scriptBase: this.#o.invite.scriptBase, guide: this.#o.guideUrl });
+    void this.#dm(owner, text).then((told) => told || this.#keep(() => this.#o.db.forgetVersionNudge(owner, claim.before)));
   }
 
   #onWorkerClose(conn: Conn, code = 1006): void {

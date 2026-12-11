@@ -365,6 +365,17 @@ export const relayLines = {
   /** The worker speaks an older protocol than the relay: it still works, for now (sent once per revision). */
   updateWorker: (guide: string) =>
     `Your ${brand.name} is older than its relay. It still works, but it's missing newer features and will stop connecting after a later relay update. To update it, run the install command from your invite again (or see ${guide}).`,
+  /**
+   * The worker's release is older than the relay's (same protocol, so it works): what's newer and
+   * how to update, for each OS. At most once a week. `--yes` keeps the settings and the pairing.
+   */
+  newerVersion: (o: { current: string; latest: string; scriptBase: string; guide: string }) =>
+    [
+      `A newer ${brand.name} is out: you're on v${o.current}, and v${o.latest} is available. Yours still works, but it's missing the fixes since. To update, run this in a terminal on that machine. It keeps your settings and pairing.`,
+      `*macOS / Linux:*\n\`\`\`curl -fsSL ${o.scriptBase}/install.sh | sh -s -- --yes\`\`\``,
+      `*Windows (PowerShell):*\n\`\`\`$env:INSTALL_ARGS="--yes"; irm ${o.scriptBase}/install.ps1 | iex\`\`\``,
+      `More in ${o.guide}. I'll remind you at most once a week while it's behind.`,
+    ].join("\n\n"),
   /** The person was removed from the list while their worker was connected (4003). */
   closedRevoked: (admin: string) => `Your ${brand.name} was disconnected: you were removed from its list. Ask <@${admin}> if that's a mistake.`,
   /** The person was removed from the list while their worker was offline (a revoke from the admin page). */

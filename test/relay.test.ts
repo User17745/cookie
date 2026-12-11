@@ -357,6 +357,91 @@ describe("relay", () => {
       expect(db.firstUpdateNudge(PRIYA, PROTOCOL.speaks + 1)).toBe(true);
     });
 
+    describe("a worker on an older release", () => {
+      const nudges = () => slack.of("chat.postMessage").filter((c) => c.args.channel === PRIYA && String(c.args.text).includes("A newer"));
+      const connectAs = async (headers: Record<string, string>) => {
+        const w = rawWorker(KEY_A, headers);
+        await waitFor(() => w.got.messages.some((m) => m.type === "hello"));
+        w.ws.close();
+        await waitFor(() => w.got.closed);
+        // The DM goes after the hello; give it a moment.
+        await new Promise((r) => setTimeout(r, 20));
+      };
+      const pair = async () => {
+        const w = await pairPriya();
+        w.client.stop();
+      };
+
+      it("is told what's newer and how to update, at most once a week, across restarts", async () => {
+        await pair();
+        await connectAs({ [VERSION_HEADER]: "0.1.0" });
+        expect(nudges()).toHaveLength(1);
+        const text = String(nudges()[0]!.args.text);
+        expect(text).toContain("you're on v0.1.0");
+        expect(text).toContain(`v${VERSION} is available`);
+        expect(text).toContain("install.sh | sh -s -- --yes");
+        expect(text).toContain(`$env:INSTALL_ARGS="--yes"`);
+        expect(text).toContain("https://guide");
+        // Reconnects within the week: nothing more.
+        now += 6 * 24 * 60 * 60 * 1000;
+        await connectAs({ [VERSION_HEADER]: "0.1.0" });
+        expect(nudges()).toHaveLength(1);
+        // A week after the last DM: told again.
+        now += 24 * 60 * 60 * 1000;
+        await connectAs({ [VERSION_HEADER]: "0.1.0" });
+        expect(nudges()).toHaveLength(2);
+        // Recorded in relay.db, so a restarted relay doesn't tell them sooner.
+        expect(db.claimVersionNudge(PRIYA, 7 * 24 * 60 * 60 * 1000)).toEqual({ claimed: false });
+      });
+
+      it("isn't told when on the relay's release or newer, or when the version is missing or unreadable", async () => {
+        await pair();
+        await connectAs({ [VERSION_HEADER]: VERSION });
+        await connectAs({ [VERSION_HEADER]: "999.0.0" });
+        await connectAs({});
+        await connectAs({ [VERSION_HEADER]: "dev-build" });
+        await connectAs({ [VERSION_HEADER]: "0.1.0garbage" });
+        expect(nudges()).toHaveLength(0);
+      });
+
+      it("keeps when it last told someone in relay.db, so reopening it doesn't tell them sooner", () => {
+        const file = path.join(mkdtempSync(path.join(os.tmpdir(), "relay-db-")), "relay.db");
+        let t = 1_000_000;
+        const first = new RelayDb(file, () => t);
+        first.workerConnected(PRIYA, { version: "0.1.0" });
+        expect(first.claimVersionNudge(PRIYA, 1000)).toEqual({ claimed: true, before: null });
+        first.close();
+        const reopened = new RelayDb(file, () => t);
+        t += 999;
+        expect(reopened.claimVersionNudge(PRIYA, 1000)).toEqual({ claimed: false });
+        t += 1;
+        expect(reopened.claimVersionNudge(PRIYA, 1000)).toEqual({ claimed: true, before: 1_000_000 });
+        reopened.close();
+      });
+
+      it("gets only the protocol DM when its protocol is old too", async () => {
+        await pair();
+        await connectAs({ [VERSION_HEADER]: "0.1.0", [PROTOCOL_HEADER]: String(PROTOCOL.speaks - 1) });
+        expect(slack.of("chat.postMessage").filter((c) => String(c.args.text).includes("older than its relay"))).toHaveLength(1);
+        expect(nudges()).toHaveLength(0);
+      });
+
+      it("is told on the next connect when the DM didn't go", async () => {
+        await pair();
+        const realCall = slack.call.bind(slack);
+        slack.call = async (method, args) => {
+          if (method === "chat.postMessage" && String(args.text).includes("A newer"))
+            throw Object.assign(new Error("ratelimited"), { data: { error: "ratelimited" } });
+          return realCall(method, args);
+        };
+        await connectAs({ [VERSION_HEADER]: "0.1.0" });
+        await waitFor(() => relayLog.some((l) => l.startsWith("DM failed")));
+        slack.call = realCall;
+        await connectAs({ [VERSION_HEADER]: "0.1.0" });
+        await waitFor(() => nudges().length === 1);
+      });
+    });
+
     it("ignores valid JSON that isn't a message, and keeps that worker connected", async () => {
       const w = await pairPriya();
       w.client.stop();
