@@ -345,6 +345,8 @@ your key, with its IP address and when. If that wasn't you, tell the admin and D
 `unpair`. When the relay disconnects your worker for good (it's too old for the relay, or your
 pairing was removed), the bot DMs you why and what to do, at most once a day. When your worker is
 older than the relay but still works, it DMs you once to update it (once per protocol revision).
+When your worker is on an older release than the relay, it DMs you the version that's out and the
+one-line update to run, at most once a week until you update.
 
 An invite that's expired, was already used or was cancelled by the admin falls back to a code. If pairing fails, check the
 admin has allowed you, then re-pair:

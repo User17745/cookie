@@ -162,6 +162,9 @@ export class RelayDb {
     // The `since` of the stop the person was DMed about (see Relay's stopped-worker alert, #110), so
     // they're told once per stop, across relay restarts.
     if (!workerColumns.has("stoppedTold")) this.#db.exec(`ALTER TABLE workers ADD COLUMN stoppedTold INTEGER;`);
+    // When the person was last told a newer release is out (see Relay's version nudge), so it's at
+    // most once a week, across restarts.
+    if (!workerColumns.has("versionTold")) this.#db.exec(`ALTER TABLE workers ADD COLUMN versionTold INTEGER;`);
     // Admin changes: who was allowed, revoked, paired, unpaired or paused, when, and by whom.
     this.#db.exec(
       `CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT);`,
@@ -480,6 +483,24 @@ export class RelayDb {
   /** Undoes firstUpdateNudge when its DM didn't go, so the next connect tries again. */
   forgetUpdateNudge(user: string): void {
     this.#db.prepare(`UPDATE workers SET updateTold = NULL WHERE user = ?`).run(user);
+  }
+
+  /**
+   * True, and recorded, when the person hasn't been told about a newer release in the last `gapMs`
+   * (or ever); false otherwise. For the "a newer version is out" DM. Needs the person's workers row.
+   * Returns what was recorded before, so `forgetVersionNudge` can put it back when the DM didn't go.
+   */
+  claimVersionNudge(user: string, gapMs: number): { claimed: false } | { claimed: true; before: number | null } {
+    const now = this.#now();
+    const row = this.#db.prepare(`SELECT versionTold FROM workers WHERE user = ?`).get(user) as { versionTold: number | null } | undefined;
+    if (!row) return { claimed: false };
+    const r = this.#db.prepare(`UPDATE workers SET versionTold = ? WHERE user = ? AND (versionTold IS NULL OR versionTold <= ?)`).run(now, user, now - gapMs);
+    return Number(r.changes) > 0 ? { claimed: true, before: row.versionTold } : { claimed: false };
+  }
+
+  /** Undoes claimVersionNudge when its DM didn't go, so the next connect tries again. */
+  forgetVersionNudge(user: string, before: number | null): void {
+    this.#db.prepare(`UPDATE workers SET versionTold = ? WHERE user = ?`).run(before, user);
   }
 
   /**
