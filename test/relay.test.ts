@@ -400,7 +400,23 @@ describe("relay", () => {
         await connectAs({ [VERSION_HEADER]: "999.0.0" });
         await connectAs({});
         await connectAs({ [VERSION_HEADER]: "dev-build" });
+        await connectAs({ [VERSION_HEADER]: "0.1.0garbage" });
         expect(nudges()).toHaveLength(0);
+      });
+
+      it("keeps when it last told someone in relay.db, so reopening it doesn't tell them sooner", () => {
+        const file = path.join(mkdtempSync(path.join(os.tmpdir(), "relay-db-")), "relay.db");
+        let t = 1_000_000;
+        const first = new RelayDb(file, () => t);
+        first.workerConnected(PRIYA, { version: "0.1.0" });
+        expect(first.claimVersionNudge(PRIYA, 1000)).toEqual({ claimed: true, before: null });
+        first.close();
+        const reopened = new RelayDb(file, () => t);
+        t += 999;
+        expect(reopened.claimVersionNudge(PRIYA, 1000)).toEqual({ claimed: false });
+        t += 1;
+        expect(reopened.claimVersionNudge(PRIYA, 1000)).toEqual({ claimed: true, before: 1_000_000 });
+        reopened.close();
       });
 
       it("gets only the protocol DM when its protocol is old too", async () => {

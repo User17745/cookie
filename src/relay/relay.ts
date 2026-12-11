@@ -1121,7 +1121,7 @@ export class Relay {
    */
   #versionNudge(owner: string, workerVersion: string | undefined): void {
     const latest = this.#o.build.version;
-    if (!workerVersion || !/^v?\d+\.\d+\.\d+/.test(workerVersion) || compareVersions(workerVersion, latest) >= 0) return;
+    if (!workerVersion || !/^v?\d+\.\d+\.\d+(?:[-+][\w.]+)?$/.test(workerVersion) || compareVersions(workerVersion, latest) >= 0) return;
     const claim = this.#o.db.claimVersionNudge(owner, VERSION_NUDGE_GAP_MS);
     if (!claim.claimed) return;
     const text = relayLines.newerVersion({ current: workerVersion.replace(/^v/, ""), latest, scriptBase: this.#o.invite.scriptBase, guide: this.#o.guideUrl });
