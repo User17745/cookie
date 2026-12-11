@@ -305,13 +305,13 @@ interface Conn {
   protocol: number;
 }
 
-/** What a worker said about itself when it connected (headers), for the admin's roster. */
 /** At most this often, a person whose worker is behind the relay's release is told a newer one is out. */
 export const VERSION_NUDGE_GAP_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Where invites point the one-line install by default. */
 export const DEFAULT_SCRIPT_BASE = SCRIPT_BASE;
 
+/** What a worker said about itself when it connected (headers), for the admin's roster. */
 interface PeerInfo {
   ip: string;
   protocol: number;
