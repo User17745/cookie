@@ -1864,11 +1864,9 @@ details.fold[open] > summary {
     border-radius: var(--r-md) var(--r-md) 0 0;
     border-bottom: 0;
   }
-  form.inline {
-    width: 100%;
-  }
   /* The field takes the row's width, and the button stays beside it rather than below. */
   form.inline {
+    width: 100%;
     flex-wrap: nowrap;
   }
   form.inline .field {
