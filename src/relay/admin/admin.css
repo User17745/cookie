@@ -642,6 +642,11 @@ form.inline {
   align-items: flex-end;
   gap: var(--sp-2);
 }
+/* The field is as tall as the button beside it, so their top and bottom edges line up. */
+form.inline input {
+  height: var(--control-h);
+  padding-block: 0;
+}
 form.stack {
   display: grid;
   gap: var(--sp-2);
@@ -1862,8 +1867,12 @@ details.fold[open] > summary {
   form.inline {
     width: 100%;
   }
+  /* The field takes the row's width, and the button stays beside it rather than below. */
+  form.inline {
+    flex-wrap: nowrap;
+  }
   form.inline .field {
-    flex: 1 1 100%;
+    flex: 1 1 0;
   }
   .lane-detail,
   .act-row {
@@ -2155,8 +2164,4 @@ details.fold[open] > summary {
   color: var(--muted);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
-}
-.login-foot {
-  margin: var(--sp-4) 0 0;
-  font-size: 12px;
 }
