@@ -2201,10 +2201,11 @@ function requestRow(s, r, prefix = "") {
     {
       class: `req ${row.level}`.trim(),
       id: prefix + row.rowKey,
-      // The whole row opens its route, as its ID does (the ID stays the keyboard's way in);
+      // In the lane sheet the whole row opens its route, as its ID does (the ID stays the keyboard's way in);
       // a click on another control in it (Drop, a channel link) is that control's, and one that
       // ends a text selection in it (copying a channel name, say) only selects.
       onclick: (/** @type {MouseEvent} */ e) => {
+        if (prefix !== SHEET) return;
         const t = /** @type {HTMLElement} */ (e.target);
         if (t.closest("button, a")) return;
         const sel = window.getSelection();

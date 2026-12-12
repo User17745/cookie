@@ -253,6 +253,11 @@ describe("the admin page in a browser", () => {
     row.querySelector<HTMLButtonElement>('[data-key^="drop:"]')!.click();
     await vi.waitFor(() => expect(said()).toBe("Dropped."));
     expect(panel.open).toBe(false);
+    // On the page's lane a click on a row's text is just a click: only its ID opens it.
+    sheet().close();
+    $(`person-${OTHER}`).querySelector<HTMLElement>(".req .where")!.click();
+    expect(panel.open).toBe(false);
+    await openLane(OTHER);
     const unpair = button(`unpair:${OTHER}`);
     expect(unpair.classList.contains("icon-only")).toBe(true);
     expect(unpair.getAttribute("aria-label")).toMatch(/^Unpair .+'s machine$/);
