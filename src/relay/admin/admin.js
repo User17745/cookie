@@ -1049,6 +1049,8 @@ const historyShown = { requests: true, admin: true, security: true };
 let sheetOwner = /** @type {string | null} */ (null);
 /** The lane sheet's content as last drawn (see drawLaneSheet). */
 let sheetDrawn = "";
+/** Whether the lane sheet's "More" (their machine, what was recorded, their buttons) is open on a phone. */
+let sheetMoreOpen = false;
 /** What a row in the lane sheet is called: its page id with this in front, so no id is on the page twice. */
 const SHEET = "sheet-";
 /** Queue items whose evidence (the log's tail, the settings they name) is open, by item key. */
@@ -2063,7 +2065,7 @@ function lane(s, owner, notes, inSheet = false) {
     return el(
       "div",
       { class: `lane lane-sheet-lane ${level}`.trim() },
-      el("div", { class: "sheet-side" }, who, p ? laneDetail(s, p, isAdmin) : null),
+      el("div", { class: "sheet-side" }, who, p ? sheetMore(s, p, isAdmin) : null),
       el("div", { class: "sheet-list" }, requests),
     );
   return el(
@@ -2072,6 +2074,30 @@ function lane(s, owner, notes, inSheet = false) {
     who,
     requests,
     el("div", { class: "lane-foot" }, laneOpener(s, owner, reqs.length)),
+  );
+}
+
+/**
+ * The lane sheet's details (their machine, what was recorded, their buttons) under a "More" that
+ * opens them. On a computer they're always open (there's room beside the requests, so "More" is
+ * hidden); on a phone they start shut, so the requests start near the top, and stay as they were
+ * left across redraws until the sheet closes.
+ * @param {AdminState} s
+ * @param {Person} p
+ * @param {boolean} isAdmin
+ */
+function sheetMore(s, p, isAdmin) {
+  return el(
+    "details",
+    {
+      class: "sheet-more",
+      open: sheetMoreOpen || !onPhone(),
+      ontoggle: (/** @type {Event} */ e) => {
+        if (onPhone()) sheetMoreOpen = /** @type {HTMLDetailsElement} */ (e.currentTarget).open;
+      },
+    },
+    el("summary", { "data-show": "", text: "More" }),
+    laneDetail(s, p, isAdmin),
   );
 }
 
@@ -3504,6 +3530,7 @@ function openLaneSheet(owner) {
   const d = /** @type {HTMLDialogElement} */ ($("lane-sheet"));
   sheetOwner = owner;
   sheetDrawn = "";
+  sheetMoreOpen = false;
   $("lane-sheet-body").replaceChildren();
   drawLaneSheet();
   $("lane-sheet-body").scrollTop = 0;

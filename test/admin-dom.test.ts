@@ -264,6 +264,35 @@ describe("the admin page in a browser", () => {
     expect(unpair.dataset.tip).toBe("Unpair");
   });
 
+  it("the lane sheet's details are open on a computer; on a phone they're under More, shut, and stay as left across a poll", async () => {
+    await open(states.degraded);
+    await openLane(OTHER);
+    const more = () => $("lane-sheet-body").querySelector<HTMLDetailsElement>(".sheet-more")!;
+    expect(more().open).toBe(true);
+    expect(more().querySelector(".lane-detail")).not.toBeNull();
+    sheet().close();
+    // A phone.
+    const phone = vi
+      .spyOn(window, "matchMedia")
+      .mockImplementation(
+        (q: string) => ({ matches: q.includes("max-width: 640px"), media: q, addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList,
+      );
+    await openLane(OTHER);
+    expect(more().open).toBe(false);
+    more().open = true;
+    more().dispatchEvent(new Event("toggle"));
+    // A poll that changes what the sheet says draws it again, with More still open.
+    serving.state = { ...states.degraded, held: states.degraded.held.filter((h) => h.id !== "q-2") };
+    await nextPoll();
+    await vi.waitFor(() => expect($("lane-sheet-body").textContent).not.toContain("q-2"));
+    expect(more().open).toBe(true);
+    // Opened again, it starts shut.
+    sheet().close();
+    await openLane(OTHER);
+    expect(more().open).toBe(false);
+    phone.mockRestore();
+  });
+
   it("a Drop in the request panel opened from the lane sheet is answered in the sheet, not behind it", async () => {
     await open(states.degraded);
     await openLane(OTHER);

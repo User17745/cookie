@@ -582,6 +582,22 @@ dialog.lane-sheet .sheet-head {
 .sheet-list {
   padding: var(--sp-3) var(--sp-4) var(--sp-4);
 }
+/* "More" only shows on a phone (on a computer the details are always open, beside the requests). */
+.sheet-more > summary {
+  display: none;
+}
+@media (max-width: 640px) {
+  .sheet-more > summary {
+    display: list-item;
+    cursor: pointer;
+    color: var(--accent);
+    font-size: var(--fs-sm);
+    font-weight: 600;
+  }
+  .sheet-more[open] > summary {
+    margin-bottom: var(--sp-3);
+  }
+}
 /* On the left the details stack: machine, what was recorded, then the buttons. */
 .sheet-side .lane-detail {
   grid-template-columns: minmax(0, 1fr);
@@ -1956,20 +1972,15 @@ details.fold[open] > summary {
       }
     }
   }
-  /* The lane sheet is one column that scrolls as a whole: the details block on top, then the list. */
-  #lane-sheet-body {
-    display: block;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
+  /* The lane sheet is one column: who they are stays at the top (with "More" for their machine,
+     what was recorded and their buttons), and their requests scroll under it. Opened, "More"
+     scrolls in its own block, which never takes more than about half the sheet. */
   .lane.lane-sheet-lane {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .sheet-side,
-  .sheet-list {
-    overflow: visible;
+    grid-template-rows: auto minmax(0, 1fr);
   }
   .sheet-side {
+    max-height: 55vh;
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }

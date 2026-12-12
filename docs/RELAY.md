@@ -768,7 +768,8 @@ never where they were).
   lane shows what's live or failed in the last hour; the button at its foot opens the person's
   sheet (a modal on a computer, a sheet from the bottom on a phone; its head stays put; on a
   computer their details are on the left and their requests on the right, each scrolling on its own,
-  and a click anywhere on a request opens it), which adds the rest of the last day's requests and those the relay gave up on, when each stage was reached, their
+  and a click anywhere on a request opens it; on a phone who they are stays at the top, their
+  details are under **More**, and their requests scroll under it), which adds the rest of the last day's requests and those the relay gave up on, when each stage was reached, their
   machine (connection, version, drops, Slack calls and budget left), what the audit log recorded
   about them, and **Unpair** (removes their machine, keeps them on the list) and **Revoke** (removes
   them and closes their worker at once), each saying what it would stop. A request's ID opens its
