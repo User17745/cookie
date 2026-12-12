@@ -2057,7 +2057,15 @@ function lane(s, owner, notes, inSheet = false) {
         }),
     shutButtons.length ? el("div", { class: "row" }, shutButtons) : null,
   );
-  if (inSheet) return el("div", { class: `lane lane-sheet-lane ${level}`.trim() }, who, requests, p ? laneDetail(s, p, isAdmin) : null);
+  // In the sheet: who they are, their machine, what was recorded and their buttons on the left;
+  // their requests on the right. Each side scrolls on its own (one column on a phone).
+  if (inSheet)
+    return el(
+      "div",
+      { class: `lane lane-sheet-lane ${level}`.trim() },
+      el("div", { class: "sheet-side" }, who, p ? laneDetail(s, p, isAdmin) : null),
+      el("div", { class: "sheet-list" }, requests),
+    );
   return el(
     "article",
     { class: `lane ${level}`.trim(), id: rowId("person", owner), "aria-labelledby": rowId("name", owner) },
@@ -2161,6 +2169,7 @@ const unpairButton = (p) =>
     key: `unpair:${p.user}`,
     text: "Unpair",
     icon: "unlink",
+    iconOnly: true,
     label: `Unpair ${nameOf(p.user)}'s machine`,
     danger: true,
     onclick: (e) => unpair(p, /** @type {HTMLElement} */ (e.currentTarget)),
@@ -2171,6 +2180,7 @@ const revokeButton = (p) =>
     key: `revoke:${p.user}`,
     text: "Revoke",
     icon: "revoke",
+    iconOnly: true,
     label: `Revoke ${nameOf(p.user)}`,
     danger: true,
     onclick: (e) => revoke(p, /** @type {HTMLElement} */ (e.currentTarget)),
@@ -2188,7 +2198,17 @@ function requestRow(s, r, prefix = "") {
   const key = `route:${prefix}${row.rowKey}`;
   return el(
     "li",
-    { class: `req ${row.level}`.trim(), id: prefix + row.rowKey },
+    {
+      class: `req ${row.level}`.trim(),
+      id: prefix + row.rowKey,
+      // The whole row opens its route, as its ID does (the ID stays the keyboard's way in);
+      // a click on another control in it (Drop, a channel link) is that control's.
+      onclick: (/** @type {MouseEvent} */ e) => {
+        const t = /** @type {HTMLElement} */ (e.target);
+        if (t.closest("button, a")) return;
+        /** @type {HTMLButtonElement | null} */ (/** @type {HTMLElement} */ (e.currentTarget).querySelector(".idlink"))?.click();
+      },
+    },
     el(
       "div",
       { class: "req-row" },
@@ -3480,6 +3500,7 @@ function openLaneSheet(owner) {
   const d = /** @type {HTMLDialogElement} */ ($("lane-sheet"));
   sheetOwner = owner;
   sheetDrawn = "";
+  $("lane-sheet-body").replaceChildren();
   drawLaneSheet();
   $("lane-sheet-body").scrollTop = 0;
   if (!d.open) d.showModal();
@@ -3519,8 +3540,14 @@ function drawLaneSheet() {
   const box = $("lane-sheet-body");
   const active = document.activeElement;
   const key = active instanceof HTMLElement && box.contains(active) ? active.dataset.key : undefined;
+  // Each side scrolls on its own and is drawn again here: where each was scrolled to is kept.
+  const scrolled = [".sheet-side", ".sheet-list"].map((sel) => find(box, sel)?.scrollTop ?? 0);
   $("lane-sheet-who").replaceChildren(...head.childNodes);
   box.replaceChildren(...body);
+  [".sheet-side", ".sheet-list"].forEach((sel, i) => {
+    const side = find(box, sel);
+    if (side) side.scrollTop = scrolled[i] ?? 0;
+  });
   if (key) find(box, `[data-key="${CSS.escape(key)}"]`)?.focus();
 }
 
