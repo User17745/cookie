@@ -41,4 +41,4 @@ as before, and a separate test checks the line is there once, with the right val
 
 - The label `Branch prefix:` is a contract with the skills: renaming it breaks them.
 - The worker writes the prompts, so `BRANCH_PREFIX` is a worker setting (`.env.example`, docs/RELAY.md).
-- Agent threads opened before 0.66.0 get the line from their next turn on.
+- Agent threads opened before 0.71.0 get the line from their next turn on.

@@ -78,7 +78,7 @@ describe("prompts", () => {
   // The agent gets the transcript and the request, as if pasted by its owner: no bot name, persona
   // or identity. That keeps its context clean and looks like what it is, a copy-paste relay. The one
   // exception is the `Branch prefix:` line: the owner chose to name branches after the bot, so a
-  // branch shows it came through it (docs/adr/0006-branch-prefix.md).
+  // branch shows it came through it (docs/adr/0008-branch-prefix.md).
   it.each([...working, ["btw", () => buildBtwPrompt({ history: [{ role: "user", text: "hi" }], messages: ["how's it going?"] })]] as Array<
     [string, () => string]
   >)("the %s prompt never names the bot or gives the agent an identity", (_kind, build) => {
@@ -115,6 +115,11 @@ describe("branchPrefix", () => {
     expect(brand.branchPrefix).toBe("bots/ours");
     process.env.BRANCH_PREFIX = "  /  "; // only slashes: as if unset
     expect(brand.branchPrefix).toBe(DEFAULT_TRIGGER);
+    // Made safe for a git branch the same way as the name, inner slashes kept.
+    process.env.BRANCH_PREFIX = "My Bots";
+    expect(brand.branchPrefix).toBe("my-bots");
+    process.env.BRANCH_PREFIX = "team..x/Our Bot!";
+    expect(brand.branchPrefix).toBe("teamx/our-bot");
   });
 });
 

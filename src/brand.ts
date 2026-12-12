@@ -48,17 +48,19 @@ export const brand = {
   },
   /**
    * The folder new branches go under in relayed runs (`<prefix>/<type>/<ticket>-<slug>`), so a branch
-   * shows it came through the bot. BRANCH_PREFIX overrides it; slashes at either end are dropped.
-   * Without it, the name in lower case with spaces as dashes and only [a-z0-9-] kept.
+   * shows it came through the bot. BRANCH_PREFIX overrides it, made safe for a git branch the same
+   * way (inner slashes kept, so "team/bot" works); without it, the bot's name. Either way: lower
+   * case, spaces as dashes, only [a-z0-9-] in each part, no empty parts.
    */
   get branchPrefix(): string {
-    const own = process.env.BRANCH_PREFIX?.trim().replace(/^\/+|\/+$/g, "");
-    if (own) return own;
-    const slug = brand.name
-      .toLowerCase()
-      .replace(/\s+/g, "-")
-      .replace(/[^a-z0-9-]/g, "");
-    return slug || DEFAULT_TRIGGER;
+    const slug = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/\s+/g, "-")
+        .replace(/[^a-z0-9-]/g, "")
+        .replace(/^-+|-+$/g, "");
+    const own = (process.env.BRANCH_PREFIX ?? "").split("/").map(slug).filter(Boolean).join("/");
+    return own || slug(brand.name) || DEFAULT_TRIGGER;
   },
   /** Log line prefix. */
   get tag(): string {

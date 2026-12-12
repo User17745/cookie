@@ -1201,7 +1201,7 @@ The relay reads its settings from its `.env` (they win over the shell). Required
 | `RELAY_BACKUP_DIR` | `~/.cookiebot-relay/backups` | Where backups go |
 | `RELAY_BACKUP_KEEP` | 14 | How many backups are kept |
 | `BOT_NAME`, `BOT_HANDLE`, `BOT_DISPLAY_NAME`, `BOT_ICON_URL`, `BOT_EMOJI` | see `.env.example` | How the bot names itself in messages (the handle defaults to the Slack app's bot username) |
-| `BRANCH_PREFIX` | the bot's name in lower case (`cookie`) | The folder relayed runs put new branches under (`<prefix>/<type>/<ticket>-<slug>`), given to the agent as `Branch prefix: <prefix>/`. Set it on the worker: the worker writes the prompts |
+| `BRANCH_PREFIX` | the bot's name in lower case (`cookie`) | The folder relayed runs put new branches under (`<prefix>/<type>/<ticket>-<slug>`), given to the agent as `Branch prefix: <prefix>/`; made branch-safe (lower case, spaces as dashes, only `[a-z0-9-]` in each `/` part). Set it on the worker: the worker writes the prompts |
 | `BURST_QUIET_MS` | 15000 | Base wait for more messages before a batch closes |
 
 `RELAY_ENV_FILE` names the `.env` to read (default: the checkout's `.env`; the installer's relay
