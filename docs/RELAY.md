@@ -722,7 +722,7 @@ seconds after the last read finished), at once when the tab is shown again, and 
 it's hidden, so the tab's title can show how many things need you (`(3) Relay admin`). It's one
 scroll in the order an admin asks: what needs me, who it affects, what happened, how the relay is.
 The bar at the top has the relay's version (and git commit, when its folder is a git clone),
-protocol and uptime, links to Now, People, History and Relay, and, with other admin page sessions
+protocol and uptime, links to Now, People, Activity and Relay, and, with other admin page sessions
 signed in, how many, with **Sign out other sessions** (audited as `logout_others` with the count,
 never where they were).
 
@@ -765,8 +765,9 @@ never where they were).
   for a week after they paired a new machine in place of the old one; never its address), and their
   requests: those waiting for their worker (with Drop: the sender is told, and the drop is audited),
   and what their worker reports (protocol 4, below; workers on protocol 3 or older don't report). A
-  shut lane shows what's live or failed in the last hour; a name opens the lane, which adds the rest
-  of the last day's requests and those the relay gave up on, when each stage was reached, their
+  lane shows what's live or failed in the last hour; the button at its foot opens the person's
+  sheet (a modal on a computer, a sheet from the bottom on a phone; its head stays put and the rest
+  scrolls), which adds the rest of the last day's requests and those the relay gave up on, when each stage was reached, their
   machine (connection, version, drops, Slack calls and budget left), what the audit log recorded
   about them, and **Unpair** (removes their machine, keeps them on the list) and **Revoke** (removes
   them and closes their worker at once), each saying what it would stop. A request's ID opens its
@@ -780,7 +781,7 @@ never where they were).
   invited isn't DMed. The relay's own admin can't be revoked. A worker still connected after a
   revoke from the command line shows until the relay closes it (at its next ping, within 30 s), and
   someone off the list whose requests are still reported keeps a lane for them.
-- **History:** request outcomes, admin changes (the audit log, the latest 100), security lines,
+- **Activity:** request outcomes, admin changes (the audit log, the latest 100), security lines,
   Slack 429s and the relay's own starts and Slack socket drops in one list, newest first, with chips
   to show or hide Requests, Admin and Security and limits, and how far back each goes. A request
   opens into every step the relay took for it, and the worker's run when the worker named one (a
@@ -797,7 +798,7 @@ never where they were).
     read`, or Full); calls in the last minute per method, with a bar against Slack's documented limit
     for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar); and how
     many status-line edits were merged (Slack calls saved), sent after waiting, or are waiting now.
-    It's in memory: a restart starts it again. The 429s themselves are in History.
+    It's in memory: a restart starts it again. The 429s themselves are in Activity.
   - **Settings** (folded), from `.env`, read by one parser (`src/relay/settings.ts`) that the relay
     itself runs with, so each row is the value in effect, where it came from (the `.env` or the
     default) and, for a value that couldn't be used, what's wrong and what's used instead (it's
@@ -818,7 +819,7 @@ can't be reached, the page keeps the last data with a banner saying how old it i
 in the past (`6 things needed you at 09:59:20`), greys the queue's colours, turns the buttons that
 change something off (those that only open something keep working), drops the count from the tab's
 title and shows `Offline 2 min` in the bar. A page that never got an answer says `Can't reach the
-relay yet`. On a phone it's one column (the queue, the rail, People, History, Relay), with tables as
+relay yet`. On a phone it's one column (the queue, the rail, People, Activity, Relay), with tables as
 labelled cards.
 
 The log lines, audit notes and event details the page is sent have no network addresses. A security

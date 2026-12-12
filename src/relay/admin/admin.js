@@ -1045,8 +1045,12 @@ let lastHealth = null;
 const noticeTimers = {};
 /** Which History groups show (the chips' state). */
 const historyShown = { requests: true, admin: true, security: true };
-/** People whose lane is open (member IDs). */
-const openLanes = new Set();
+/** Whose lane is open in the lane sheet (admin.html #lane-sheet), a member ID; null while it's shut. */
+let sheetOwner = /** @type {string | null} */ (null);
+/** The lane sheet's content as last drawn (see drawLaneSheet). */
+let sheetDrawn = "";
+/** What a row in the lane sheet is called: its page id with this in front, so no id is on the page twice. */
+const SHEET = "sheet-";
 /** Queue items whose evidence (the log's tail, the settings they name) is open, by item key. */
 const openEvidence = new Set();
 
@@ -1438,8 +1442,9 @@ const heading = (root) => find(root, "h2, h3");
 function reveal(id) {
   let target = id ? document.getElementById(id) : null;
   if (!target && openLaneFor(id)) {
-    target = document.getElementById(id);
-    target?.scrollIntoView?.();
+    target = document.getElementById(SHEET + id);
+    target?.scrollIntoView?.({ block: "nearest" });
+    return;
   }
   if (!target) return;
   const around = target.closest("details");
@@ -1450,17 +1455,16 @@ function reveal(id) {
 }
 
 /**
- * A link to a run's row (History's "Worker run") whose lane is shut, which shows only live and
- * just-failed requests: opens that person's lane so the row is there. False when `id` isn't a run
- * the last state has, or its lane is already open.
+ * A link to a run's row (History's "Worker run") that the page's lane leaves out (it shows only
+ * live and just-failed requests): opens that person's lane sheet, where every request is. False
+ * when `id` isn't a run the last state has.
  * @param {string} id
  */
 function openLaneFor(id) {
   if (!last || !id.startsWith("run-")) return false;
   const run = last.runs.find((x) => rowId("run", x.owner, x.id) === id);
-  if (!run || openLanes.has(run.owner)) return false;
-  openLanes.add(run.owner);
-  drawPeople(last, smallerNotes(last));
+  if (!run) return false;
+  openLaneSheet(run.owner);
   return true;
 }
 
@@ -1987,7 +1991,6 @@ function drawPeople(s, notes) {
     callers: s.quota.topOwners,
     limits: [s.limits.queueTtlMs, s.limits.ownerWindowMs],
     notes: mine,
-    open: [...openLanes],
   };
   section("people", data, () => {
     const w = workerCounts(s.people);
@@ -2007,17 +2010,19 @@ function drawPeople(s, notes) {
 }
 
 /**
- * One person's lane. Shut, it shows their stages, a sentence about their machine, what's marked on
- * them and their live or just-failed requests; open, every request the state has for them, their
- * machine, what was recorded about them, and the buttons that take them off or bring them on.
+ * One person's lane. On the page it shows their stages, a sentence about their machine, what's
+ * marked on them and their live or just-failed requests, with a button at its foot that opens the
+ * lane sheet. In the sheet (`inSheet`) it's everything: every request the state has for them,
+ * their machine, what was recorded about them, and the buttons that take them off or bring them
+ * on. The sheet's head carries their name, so the sheet's lane has none of its own.
  * @param {AdminState} s
  * @param {string} owner
  * @param {ReturnType<typeof smallerNotes>} notes
+ * @param {boolean} [inSheet]
  */
-function lane(s, owner, notes) {
+function lane(s, owner, notes, inSheet = false) {
   const p = s.people.find((x) => x.user === owner) ?? null;
   const name = nameOf(owner);
-  const isOpen = openLanes.has(owner);
   const isAdmin = normalizeSlackId(owner) === normalizeSlackId(s.relay.adminId);
   const marks = notes.filter((x) => x.owner === owner);
   const flags = [...marks.filter((x) => !x.key.startsWith("failed:")).map((x) => x.text), ...(p ? versionFlags(s, p) : [])];
@@ -2026,65 +2031,81 @@ function lane(s, owner, notes) {
   const offline = Boolean(p?.paired && !p.connected && p.lastSeen !== null);
   const count = marks.length + held + (p?.staleRuns ?? 0) + (urgent ? 1 : 0) + (p ? versionFlags(s, p).length : 0);
   const level = urgent ? "bad" : count || offline ? "warn" : "";
-  const reqs = laneRequests(s, owner, isOpen);
-  const shutButtons = !isOpen && p ? shutLaneButtons(s, p) : [];
+  const reqs = laneRequests(s, owner, inSheet);
+  const shutButtons = !inSheet && p ? shutLaneButtons(s, p) : [];
+  const who = el(
+    "div",
+    { class: "lane-who" },
+    inSheet ? null : laneHeading(owner, name, isAdmin, count),
+    p ? track(personStages(s, p, inSheet), `${name}'s stages`, { brief: !inSheet }) : null,
+    el("p", { class: "sentence" }, parts(personSentence(s, p))),
+    flags.map((f) => el("p", { class: "flag" }, el("span", { class: "vh", text: "Warning: " }), parts(f))),
+  );
+  const requests = el(
+    "div",
+    { class: "lane-reqs" },
+    reqs.length
+      ? el(
+          "ol",
+          { class: "reqs" },
+          reqs.map((r) => requestRow(s, r, inSheet ? SHEET : "")),
+        )
+      : el("p", {
+          class: "muted",
+          text:
+            !p || p.paired || p.revokedButConnected ? (inSheet ? "No requests in the last day." : "Nothing running.") : "No machine yet, so nothing to run.",
+        }),
+    shutButtons.length ? el("div", { class: "row" }, shutButtons) : null,
+  );
+  if (inSheet) return el("div", { class: `lane lane-sheet-lane ${level}`.trim() }, who, requests, p ? laneDetail(s, p, isAdmin) : null);
   return el(
     "article",
     { class: `lane ${level}`.trim(), id: rowId("person", owner), "aria-labelledby": rowId("name", owner) },
-    el(
-      "div",
-      { class: "lane-who" },
-      el(
-        "h3",
-        { id: rowId("name", owner) },
-        el("span", { class: "lane-name", text: name }),
-        name !== owner ? el("code", { class: "id", text: owner }) : null,
-        isAdmin ? el("span", { class: "tag", text: "Relay admin" }) : null,
-        count ? el("span", { class: "count" }, String(count), el("span", { class: "vh", text: count === 1 ? " thing marked" : " things marked" })) : null,
-      ),
-      p ? track(personStages(s, p, isOpen), `${name}'s stages`, { brief: !isOpen }) : null,
-      el("p", { class: "sentence" }, parts(personSentence(s, p))),
-      flags.map((f) => el("p", { class: "flag" }, el("span", { class: "vh", text: "Warning: " }), parts(f))),
-    ),
-    el(
-      "div",
-      { class: "lane-reqs" },
-      reqs.length
-        ? el(
-            "ol",
-            { class: "reqs" },
-            reqs.map((r) => requestRow(s, r)),
-          )
-        : el("p", {
-            class: "muted",
-            text:
-              !p || p.paired || p.revokedButConnected ? (isOpen ? "No requests in the last day." : "Nothing running.") : "No machine yet, so nothing to run.",
-          }),
-      shutButtons.length ? el("div", { class: "row" }, shutButtons) : null,
-    ),
-    isOpen && p ? laneDetail(s, p, isAdmin) : null,
-    el("div", { class: "lane-foot" }, laneToggle(s, owner, reqs.length, isOpen)),
+    who,
+    requests,
+    el("div", { class: "lane-foot" }, laneOpener(s, owner, reqs.length)),
   );
 }
 
 /**
- * The lane's own open/shut button, at its foot: what opening adds (the requests a shut lane leaves
- * out, and the person's details and buttons), or "Show less".
+ * A lane's heading: the person's name, their member ID when the name isn't it, "Relay admin", and
+ * how many things are marked on them.
+ * @param {string} owner
+ * @param {string} name
+ * @param {boolean} isAdmin
+ * @param {number} count
+ * @param {string} [id] the heading's id (the page's lane is labelled by it)
+ */
+function laneHeading(owner, name, isAdmin, count, id = rowId("name", owner)) {
+  return el(
+    "h3",
+    { id },
+    el("span", { class: "lane-name", text: name }),
+    name !== owner ? el("code", { class: "id", text: owner }) : null,
+    isAdmin ? el("span", { class: "tag", text: "Relay admin" }) : null,
+    count ? el("span", { class: "count" }, String(count), el("span", { class: "vh", text: count === 1 ? " thing marked" : " things marked" })) : null,
+  );
+}
+
+/**
+ * The button at a lane's foot that opens its sheet, saying what the sheet adds: the requests the
+ * page's lane leaves out, and the person's details and buttons.
  * @param {AdminState} s
  * @param {string} owner
- * @param {number} shown requests the lane shows now
- * @param {boolean} isOpen
+ * @param {number} shown requests the page's lane shows
  */
-function laneToggle(s, owner, shown, isOpen) {
-  const more = isOpen ? 0 : laneRequests(s, owner, true).length - shown;
-  const text = isOpen ? "Show less" : more > 0 ? `Show ${more} more and details` : "Show details";
-  return toggleButton({
-    key: `lane:${owner}`,
+function laneOpener(s, owner, shown) {
+  const more = laneRequests(s, owner, true).length - shown;
+  const text = more > 0 ? `Show ${more} more and details` : "Show details";
+  return el("button", {
+    type: "button",
+    class: "lane-more",
+    "data-key": `lane:${owner}`,
+    "data-show": "",
+    "aria-haspopup": "dialog",
+    "aria-label": `${text}: ${nameOf(owner)}`,
     text,
-    open: isOpen,
-    cls: "show lane-more",
-    label: `${text}: ${nameOf(owner)}`,
-    onclick: () => flip(openLanes, owner),
+    onclick: () => openLaneSheet(owner),
   });
 }
 
@@ -2160,13 +2181,14 @@ const revokeButton = (p) =>
  * Drop for one waiting for its worker or sent to it and not acknowledged.
  * @param {AdminState} s
  * @param {ReturnType<typeof laneRequests>[number]} r
+ * @param {string} [prefix] put in front of the row's id and key (the lane sheet's rows: SHEET)
  */
-function requestRow(s, r) {
+function requestRow(s, r, prefix = "") {
   const row = requestFacts(s, r);
-  const key = `route:${row.rowKey}`;
+  const key = `route:${prefix}${row.rowKey}`;
   return el(
     "li",
-    { class: `req ${row.level}`.trim(), id: row.rowKey },
+    { class: `req ${row.level}`.trim(), id: prefix + row.rowKey },
     el(
       "div",
       { class: "req-row" },
@@ -2664,6 +2686,7 @@ function draw(s) {
   drawQuota(s);
   drawSettings(s);
   drawLog(s);
+  drawLaneSheet();
   drawPanel();
   drawTickCard();
   $("updated").textContent = `Updated ${new Date(lastOkAt).toLocaleTimeString()}`;
@@ -2789,8 +2812,11 @@ function schedule() {
  * when it's clicked, and a successful action clears the last error.
  */
 function notice(text, kind = "ok") {
-  const target = kind === "error" ? $("action-error") : $("status");
-  if (kind !== "error" && kind !== "info") clearNotice("action-error");
+  // An action taken in the lane sheet is answered in the sheet: the page's own spot is behind it.
+  const inSheet = /** @type {HTMLDialogElement} */ ($("lane-sheet")).open && !(/** @type {HTMLDialogElement} */ ($("panel")).open);
+  const errorId = inSheet ? "lane-sheet-error" : "action-error";
+  const target = kind === "error" ? $(errorId) : $(inSheet ? "lane-sheet-status" : "status");
+  if (kind !== "error" && kind !== "info") clearNotice(errorId);
   target.textContent = text;
   target.className = `banner notice ${kind === "error" ? "bad" : kind}`;
   clearTimeout(noticeTimers[target.id]);
@@ -2843,13 +2869,15 @@ function setFormBusy(form, busy) {
 }
 
 /**
- * Turns the page's buttons (rows' and forms') off while the data is stale, and back on after,
+ * Turns the page's buttons (rows', forms' and the lane sheet's) off while the data is stale, and back on after,
  * except those whose action is still in flight. The one place that decides it with setBusy,
  * setFormBusy and rowButton, so a change finishing while stale doesn't turn its button back on.
  * Buttons that only open or shut something (data-show) stay usable.
  */
 function syncDisabled() {
-  for (const b of /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll("main button[data-key]:not([data-show])")))
+  for (const b of /** @type {NodeListOf<HTMLButtonElement>} */ (
+    document.querySelectorAll("main button[data-key]:not([data-show]), #lane-sheet button[data-key]:not([data-show])")
+  ))
     b.disabled = inFlight.has(b.dataset.key) || dataStale;
   for (const form of /** @type {NodeListOf<HTMLFormElement>} */ (document.querySelectorAll("main form"))) {
     const submit = /** @type {HTMLButtonElement | null} */ (form.querySelector("button[type=submit]"));
@@ -3330,7 +3358,7 @@ function drawFilterButton() {
   count.hidden = all;
   count.textContent = all ? "" : String(on.length);
   button.classList.toggle("active", !all);
-  const says = all ? "Filter History: showing everything" : `Filter History: showing ${on.map(([, l]) => l).join(", ") || "nothing"}`;
+  const says = all ? "Filter Activity: showing everything" : `Filter Activity: showing ${on.map(([, l]) => l).join(", ") || "nothing"}`;
   button.setAttribute("aria-label", says);
   button.dataset.tip = all ? "Filter" : `Showing ${on.map(([, l]) => l.toLowerCase()).join(", ") || "nothing"}`;
 }
@@ -3341,7 +3369,7 @@ function filterBody() {
     el(
       "fieldset",
       { class: "checks" },
-      el("legend", { class: "vh", text: "Show in History" }),
+      el("legend", { class: "vh", text: "Show in Activity" }),
       HISTORY_GROUPS.map(([g, label]) =>
         el(
           "label",
@@ -3439,6 +3467,86 @@ function drawPanel() {
   const key = active instanceof HTMLElement && body.contains(active) ? active.dataset.key : undefined;
   body.replaceChildren(...holder.childNodes);
   if (key) find(body, `[data-key="${CSS.escape(key)}"]`)?.focus();
+}
+
+/**
+ * Opens the lane sheet (admin.html #lane-sheet) on `owner`: a modal on a computer, a sheet from the
+ * bottom on a phone. Its head (name, ID, close) stays put and the lane under it scrolls, so a short
+ * lane and a long one both fit. A request's ID inside it opens the panel on top of it.
+ * @param {string} owner
+ */
+function openLaneSheet(owner) {
+  const d = /** @type {HTMLDialogElement} */ ($("lane-sheet"));
+  sheetOwner = owner;
+  sheetDrawn = "";
+  drawLaneSheet();
+  $("lane-sheet-body").scrollTop = 0;
+  if (!d.open) d.showModal();
+}
+
+/**
+ * Draws the lane sheet from the last state, when it's open: again on every state, so it keeps up,
+ * but only when what it says changed (times aside: they keep themselves up to date), so a poll
+ * never moves its scroll or takes focus off a button. Someone who's gone from the list keeps their
+ * sheet until it's closed, saying so.
+ */
+function drawLaneSheet() {
+  if (!sheetOwner || !last) return;
+  const s = last;
+  const owner = sheetOwner;
+  const listed = laneOwners(s).includes(owner);
+  const isAdmin = normalizeSlackId(owner) === normalizeSlackId(s.relay.adminId);
+  const name = nameOf(owner);
+  const head = el(
+    "div",
+    {},
+    el("h2", { id: "lane-sheet-title", tabindex: "-1" }, el("span", { class: "lane-name", text: name })),
+    el(
+      "p",
+      { class: "lane-sheet-sub" },
+      name !== owner ? el("code", { class: "id", text: owner }) : null,
+      isAdmin ? el("span", { class: "tag", text: "Relay admin" }) : null,
+    ),
+  );
+  const body = listed ? [lane(s, owner, smallerNotes(s), true)] : [el("p", { class: "muted", text: `${name} is no longer on the list.` })];
+  const holder = el("div", {}, head, el("div", {}, body));
+  const copy = /** @type {HTMLElement} */ (holder.cloneNode(true));
+  for (const t of copy.querySelectorAll("time")) t.textContent = "";
+  const says = copy.textContent ?? "";
+  if (says === sheetDrawn) return;
+  sheetDrawn = says;
+  const box = $("lane-sheet-body");
+  const active = document.activeElement;
+  const key = active instanceof HTMLElement && box.contains(active) ? active.dataset.key : undefined;
+  $("lane-sheet-who").replaceChildren(...head.childNodes);
+  box.replaceChildren(...body);
+  if (key) find(box, `[data-key="${CSS.escape(key)}"]`)?.focus();
+}
+
+/** Wires up the lane sheet: closes on its close button, a click beside it, Esc, a link inside it. */
+function setupLaneSheet() {
+  const d = /** @type {HTMLDialogElement} */ ($("lane-sheet"));
+  /** @type {HTMLElement | null} */
+  let linkTarget = null;
+  d.addEventListener("close", () => {
+    const owner = sheetOwner;
+    sheetOwner = null;
+    sheetDrawn = "";
+    $("lane-sheet-body").replaceChildren();
+    if (linkTarget) {
+      const target = linkTarget;
+      linkTarget = null;
+      if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+      return target.focus({ preventScroll: true });
+    }
+    if (owner) find(document, `[data-key="${CSS.escape(`lane:${owner}`)}"]`)?.focus({ preventScroll: true });
+  });
+  d.addEventListener("click", (e) => {
+    const t = /** @type {HTMLElement} */ (e.target);
+    const link = t.closest("a[href^='#']");
+    if (link) linkTarget = document.getElementById((link.getAttribute("href") ?? "").slice(1));
+    if (t === d || t.closest("[data-close]") || link) d.close();
+  });
 }
 
 /** Wires up the panel: closes on its close button, a click beside it, Esc, a link inside it. */
@@ -3621,6 +3729,7 @@ function start() {
   setupTips();
   setupTicks();
   setupPanel();
+  setupLaneSheet();
   trackBarHeight();
   showTheme(savedTheme());
   // A theme picked in another tab of this page shows here too.
@@ -3658,7 +3767,7 @@ function start() {
   $("pause-scope").addEventListener("input", (e) => fieldError(/** @type {HTMLInputElement} */ (e.currentTarget), $("pause-error"), ""));
   // A tap on an action's message dismisses it (on a phone it covers the bottom of the screen), but
   // not when it ends a text selection, so its text can still be copied.
-  for (const id of ["action-error", "status"])
+  for (const id of ["action-error", "status", "lane-sheet-error", "lane-sheet-status"])
     $(id).addEventListener("click", () => {
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.anchorNode && $(id).contains(sel.anchorNode)) return;
@@ -3681,7 +3790,7 @@ function start() {
   $("history-filter").addEventListener("click", (e) => {
     const d = /** @type {HTMLDialogElement} */ ($("panel"));
     if (d.open && panel?.key === "history-filter") return d.close();
-    openPanel({ key: "history-filter", title: "Show in History", anchor: true, body: filterBody }, /** @type {HTMLElement} */ (e.currentTarget));
+    openPanel({ key: "history-filter", title: "Show in Activity", anchor: true, body: filterBody }, /** @type {HTMLElement} */ (e.currentTarget));
     $("history-filter").setAttribute("aria-expanded", "true");
   });
   // A link into a folded section (a "Show" link, a nav link) opens the fold first.

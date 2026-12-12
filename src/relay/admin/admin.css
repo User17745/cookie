@@ -512,6 +512,55 @@ dialog.sheet.menu {
 #panel-body .hint {
   margin: 0;
 }
+/* The lane sheet: wider than the panel (a lane has two columns on a computer), its head fixed and
+   the lane under it scrolling, so a short lane and a long one both fit. */
+dialog.lane-sheet {
+  width: min(880px, calc(100vw - 2 * var(--sp-4)));
+  --sheet-max: min(85vh, 860px);
+}
+dialog.lane-sheet[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: var(--sheet-max);
+}
+dialog.lane-sheet .sheet-head {
+  flex: none;
+  align-items: flex-start;
+  border-bottom: 1px solid var(--line);
+}
+#lane-sheet-who {
+  display: grid;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.lane-sheet-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+}
+.lane-sheet-sub:empty {
+  display: none;
+}
+.lane-sheet-sub .id {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+#lane-sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* An action's result, under the head (the page's own spot is behind the sheet). */
+.sheet-toasts {
+  flex: none;
+  padding: 0 var(--sp-4);
+}
+.sheet-toasts .banner:not(:empty) {
+  margin-top: var(--sp-2);
+  cursor: pointer;
+}
 dialog.menu .sheet-head {
   padding: var(--sp-2) var(--sp-2) 0 var(--sp-3);
 }
