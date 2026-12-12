@@ -17,7 +17,9 @@ In practice it replaces copying a Slack conversation into T3 Code, running the a
 its answer back, on a loop, with a few conveniences. Slack is the first source. GitHub is the second
 ([docs/GITHUB.md](docs/GITHUB.md)). Jira works too: label a ticket or comment `@cook` on it, and your
 agent builds or tests it and reports on the ticket and in Slack ([docs/JIRA.md](docs/JIRA.md)).
-The agent gets no identity or persona: it's your own coding agent, reached from Slack.
+The agent gets no identity or persona: it's your own coding agent, reached from Slack. (The one
+place the bot's name reaches it is the branch prefix, `cookie/` by default: see
+[ADR 0008](docs/adr/0008-branch-prefix.md).)
 
 One Slack app for the whole team. People tag it by the app's bot name (`@<bot>` below). Each
 person's requests run on **their own machine, their own Claude seat and their own logins** (GitHub,

@@ -7,11 +7,14 @@ import fs from "node:fs";
 import os from "node:os";
 import { loadConfig, loadSettings } from "../src/config.ts";
 import { buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, type PromptContext } from "../src/agent/prompt.ts";
+import { buildJiraFollowUp, buildRetest, buildTicketPrompt } from "../src/jira/prompt.ts";
+import { ciPrompt, reviewPrompt, rereviewPrompt, triggerFollowUp, triggerPrompt } from "../src/github/text.ts";
+import type { PrSnapshot } from "../src/github/snapshot.ts";
 import { failureMessage } from "../src/copy/failures.ts";
 import { lines, relayLines } from "../src/copy/lines.ts";
 
 // Restored key by key: replacing process.env with a plain object cuts it off from the real environment.
-const KEYS = ["BOT_NAME", "BOT_HANDLE"] as const;
+const KEYS = ["BOT_NAME", "BOT_HANDLE", "BRANCH_PREFIX"] as const;
 const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
 afterEach(() => {
   for (const k of KEYS) saved[k] === undefined ? delete process.env[k] : (process.env[k] = saved[k]);
@@ -53,17 +56,70 @@ describe("prompts", () => {
     secretForm: true,
   };
 
-  // The agent gets the transcript and the request, as if pasted by its owner: no bot name, persona
-  // or identity. That keeps its context clean and looks like what it is, a copy-paste relay.
-  it.each([
+  const snap = { url: "https://github.com/o/r/pull/1", number: 1, branch: "fix/x", headSha: "abcdef1234", checks: [] } as unknown as PrSnapshot;
+  const trigger = { url: "https://github.com/o/r/pull/1#issuecomment-1", onPr: true, text: "please look" };
+  const base = { requestId: "r1", outputsDir: "/tmp/out" };
+  /** Every prompt that can start work on code: each carries the branch prefix line. */
+  const working: Array<[string, () => string]> = [
     ["initial", () => buildInitialPrompt(ctx)],
     ["follow-up", () => buildFollowUpPrompt(ctx)],
-    ["btw", () => buildBtwPrompt({ history: [{ role: "user", text: "hi" }], messages: ["how's it going?"] })],
-  ])("the %s prompt never names the bot or gives the agent an identity", (_kind, build) => {
+    ["Jira ticket", () => buildTicketPrompt({ key: "BUG-1", profile: "p", url: "https://x/browse/BUG-1", instruction: "" }, ctx)],
+    ["Jira follow-up", () => buildJiraFollowUp("BUG-1", [{ text: "ok" }], ctx, { from: "Jira", answer: false })],
+    ["Jira re-test", () => buildRetest("BUG-1", "p", undefined, ctx)],
+    ["GitHub trigger", () => triggerPrompt(trigger, ctx)],
+    ["GitHub follow-up", () => triggerFollowUp(trigger, ctx)],
+    ["GitHub re-review", () => rereviewPrompt({ url: snap.url, from: "a", to: "b" }, ctx)],
+    ["GitHub AI review", () => reviewPrompt({ ...base, snap, findings: [], reviewIds: [] })],
+    ["GitHub CI", () => ciPrompt({ ...base, snap })],
+  ];
+  /** The prompt without its `Branch prefix:` line, the one line allowed to carry the bot's name. */
+  const withoutBranchPrefix = (p: string): string => p.replace(/^Branch prefix: .*$/m, "");
+
+  // The agent gets the transcript and the request, as if pasted by its owner: no bot name, persona
+  // or identity. That keeps its context clean and looks like what it is, a copy-paste relay. The one
+  // exception is the `Branch prefix:` line: the owner chose to name branches after the bot, so a
+  // branch shows it came through it (docs/adr/0008-branch-prefix.md).
+  it.each([...working, ["btw", () => buildBtwPrompt({ history: [{ role: "user", text: "hi" }], messages: ["how's it going?"] })]] as Array<
+    [string, () => string]
+  >)("the %s prompt never names the bot or gives the agent an identity", (_kind, build) => {
     process.env.BOT_NAME = "Zebra";
-    const p = build();
+    delete process.env.BRANCH_PREFIX;
+    const p = withoutBranchPrefix(build());
     expect(p).not.toMatch(/Zebra|Cookie|Slacko/i);
     expect(p).not.toMatch(/\byou are\b|\byour name\b|\bpersonality\b|\bpersona\b/i);
+  });
+
+  it.each(working)("the %s prompt says which branch prefix to use, once", (_kind, build) => {
+    process.env.BOT_NAME = "Zebra";
+    delete process.env.BRANCH_PREFIX;
+    expect(build().match(/^Branch prefix: .*$/gm)).toEqual(["Branch prefix: zebra/"]);
+    process.env.BRANCH_PREFIX = " /team-bot/ ";
+    expect(build().match(/^Branch prefix: .*$/gm)).toEqual(["Branch prefix: team-bot/"]);
+  });
+
+  it("doesn't add a branch prefix line to the side agent's prompt: it doesn't start work", () => {
+    expect(buildBtwPrompt({ history: [], messages: ["hi"] })).not.toContain("Branch prefix:");
+  });
+});
+
+describe("branchPrefix", () => {
+  it("is the name as a branch-safe slug, unless BRANCH_PREFIX says otherwise", () => {
+    delete process.env.BRANCH_PREFIX;
+    delete process.env.BOT_NAME;
+    expect(brand.branchPrefix).toBe("cookie");
+    process.env.BOT_NAME = "Choco Chip!";
+    expect(brand.branchPrefix).toBe("choco-chip");
+    process.env.BOT_NAME = "!!!"; // nothing branch-safe left: the default trigger word
+    expect(brand.branchPrefix).toBe(DEFAULT_TRIGGER);
+    process.env.BRANCH_PREFIX = "//bots/ours//";
+    expect(brand.branchPrefix).toBe("bots/ours");
+    process.env.BRANCH_PREFIX = "  /  "; // only slashes: as if unset
+    expect(brand.branchPrefix).toBe(DEFAULT_TRIGGER);
+    // Made safe for a git branch the same way as the name, inner slashes kept.
+    process.env.BRANCH_PREFIX = "My Bots";
+    expect(brand.branchPrefix).toBe("my-bots");
+    process.env.BRANCH_PREFIX = "team..x/Our Bot!";
+    expect(brand.branchPrefix).toBe("teamx/our-bot");
   });
 });
 

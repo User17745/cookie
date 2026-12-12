@@ -135,7 +135,9 @@ right `BUG-123` when the owner has more than one site. It's repeated on every tu
 
 It reads the ticket, comments and attachments itself with the `jira` CLI. How to work and reply is
 in the `jira-build-support` and `jira-test-support` skills (in agent-skills), on top of
-`slack-reply`. The prompt never names the bot or the owner, or gives the agent an identity.
+`slack-reply`. The prompt never names the bot or the owner, or gives the agent an identity; the
+one exception is the `Branch prefix: cookie/` line new branches go under
+([ADR 0008](adr/0008-branch-prefix.md)).
 
 **Personal details:** text Cookie copies (your notes, answers, comments copied into Slack) is masked
 in relay mode. The ticket text the agent reads itself through the `jira` CLI is not. This is

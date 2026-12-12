@@ -18,6 +18,9 @@ import { forgetSecrets, rememberSecret } from "../src/shared/secrets.ts";
 import { FakeJira, FakeSlack, FakeT3, OTHER, OWNER, REPORTER, T0, iso, result } from "./fixtures/jira.ts";
 import type { Widget } from "../src/slack/widgets.ts";
 
+/** The prompt without its `Branch prefix:` line, the one line allowed to carry the bot's name. */
+const withoutBranchPrefix = (p: string): string => p.replace(/^Branch prefix: .*$/m, "");
+
 // ---- Pure parts ------------------------------------------------------------------------------
 
 describe("adf", () => {
@@ -358,7 +361,9 @@ describe("ticket prompt", () => {
   it("never names the bot or the owner", () => {
     for (const mode of ["build", "test", undefined] as const) {
       const p = buildTicketPrompt({ ...base, mode, instruction: "please re-test" }, ctx);
-      expect(p.toLowerCase()).not.toContain(brand.name.toLowerCase());
+      // The branch prefix line is the one place the name may appear (docs/adr/0008-branch-prefix.md).
+      expect(p).toContain(`Branch prefix: ${brand.branchPrefix}/`);
+      expect(withoutBranchPrefix(p).toLowerCase()).not.toContain(brand.name.toLowerCase());
       expect(p).not.toContain("Abhishek");
       expect(p).not.toContain("U1");
       expect(p).toContain("Request: r1");
