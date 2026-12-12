@@ -24,7 +24,7 @@
         <nav class="tabs" aria-label="Sections">
           <a href="#now">Now</a>
           <a href="#people">People</a>
-          <a href="#history">History</a>
+          <a href="#history">Activity</a>
           <a href="#relay">Relay</a>
         </nav>
         <div class="session">
@@ -93,12 +93,12 @@
 
       <section id="history" class="block" aria-labelledby="history-title">
         <div class="head">
-          <div class="title"><h2 id="history-title" tabindex="-1">History</h2><button type="button" class="help" aria-label="About History" aria-describedby="history-hint" data-tip-from="history-hint">?</button></div>
+          <div class="title"><h2 id="history-title" tabindex="-1">Activity</h2><button type="button" class="help" aria-label="About Activity" aria-describedby="history-hint" data-tip-from="history-hint">?</button></div>
           <p id="history-hint" class="vh">Request outcomes, admin changes, security events, Slack 429s and the relay's own starts, newest first, for everyone. A request's ID opens each step the relay took, and the worker's run when it named one.</p>
           <button type="button" id="history-filter" class="ghost icon-only" data-icon="filter" aria-haspopup="dialog" aria-expanded="false" data-key="history-filter"><span class="label">Filter</span><span id="history-filter-count" class="badge" hidden></span></button>
         </div>
         <p id="history-since" class="hint"></p>
-        <div class="panel scroll capped" data-region="History list"><table id="history-table" class="cards"></table></div>
+        <div class="panel scroll capped" data-region="Activity list"><table id="history-table" class="cards"></table></div>
       </section>
 
       <section id="relay" class="block" aria-labelledby="relay-title">
@@ -107,7 +107,7 @@
           <section id="quota" class="part" aria-labelledby="quota-title">
             <details class="fold">
               <summary><h3 id="quota-title">Slack quota</h3></summary>
-              <p class="hint">Every worker shares this app's Slack limits. On a 429, Slack pauses one of the relay's two clients (reads or posts) for a while. Each 429 is in <a href="#history">History</a>.</p>
+              <p class="hint">Every worker shares this app's Slack limits. On a 429, Slack pauses one of the relay's two clients (reads or posts) for a while. Each 429 is in <a href="#history">Activity</a>.</p>
               <p id="quota-pause" class="muted"></p>
               <h4>Top callers</h4>
               <p class="hint">Anyone whose worker went over its own call budget is listed too. Those calls were refused, and the worker tries them again later. Budget left is their emptiest budget now.</p>
@@ -153,7 +153,7 @@
   <nav id="ticks" class="ticks" aria-label="Sections of the page">
     <a href="#now" aria-describedby="tick-desc-now">Now</a>
     <a href="#people" aria-describedby="tick-desc-people">People</a>
-    <a href="#history" aria-describedby="tick-desc-history">History</a>
+    <a href="#history" aria-describedby="tick-desc-history">Activity</a>
     <a href="#quota" aria-describedby="tick-desc-quota">Slack quota</a>
     <a href="#settings" aria-describedby="tick-desc-settings">Settings</a>
     <a href="#log-section" aria-describedby="tick-desc-log-section">Relay log</a>
@@ -205,7 +205,22 @@
     </form>
   </dialog>
 
-  <!-- One panel for what opens from a control: a request's route, History's filter. admin.js draws
+  <!-- A person's whole lane (its foot's button opens it): every request, their machine, what was
+       recorded and their buttons. admin.js draws it (openLaneSheet) and keeps it up to date; a modal
+       on a computer, a sheet from the bottom on a phone. The head stays put; the lane scrolls. -->
+  <dialog id="lane-sheet" class="sheet lane-sheet" aria-labelledby="lane-sheet-title">
+    <div class="sheet-head">
+      <div id="lane-sheet-who"><h2 id="lane-sheet-title" tabindex="-1">Details</h2></div>
+      <button type="button" class="ghost icon-only" data-icon="x" data-close aria-label="Close" data-tip="Close"><span class="label">Close</span></button>
+    </div>
+    <div class="sheet-toasts">
+      <p id="lane-sheet-error" class="banner notice bad" role="alert"></p>
+      <p id="lane-sheet-status" class="banner notice" role="status" aria-live="polite"></p>
+    </div>
+    <div id="lane-sheet-body"></div>
+  </dialog>
+
+  <!-- One panel for what opens from a control: a request's route, Activity's filter. admin.js draws
        it (openPanel) and keeps it up to date; a modal or a menu on a computer, a sheet on a phone. -->
   <dialog id="panel" class="sheet" aria-labelledby="panel-title">
     <div class="sheet-head">
