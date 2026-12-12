@@ -597,6 +597,10 @@ dialog.lane-sheet .sheet-head {
   .sheet-more[open] > summary {
     margin-bottom: var(--sp-3);
   }
+  /* Under More, the buttons come first: the block is capped, and they're what's acted on. */
+  .sheet-more .lane-acts {
+    order: -1;
+  }
 }
 /* On the left the details stack: machine, what was recorded, then the buttons. */
 .sheet-side .lane-detail {

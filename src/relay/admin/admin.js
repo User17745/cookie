@@ -2096,7 +2096,7 @@ function sheetMore(s, p, isAdmin) {
         if (onPhone()) sheetMoreOpen = /** @type {HTMLDetailsElement} */ (e.currentTarget).open;
       },
     },
-    el("summary", { "data-show": "", text: "More" }),
+    el("summary", { text: "More" }),
     laneDetail(s, p, isAdmin),
   );
 }
@@ -2454,7 +2454,7 @@ function laneDetail(s, p, isAdmin) {
     ),
     el(
       "div",
-      {},
+      { class: "lane-acts" },
       el("h4", { text: p.paired || p.revokedButConnected ? `Take ${name} off` : `Bring ${name} on` }),
       acts,
       el("p", { class: "hint", text: "Each asks first, and says afterwards whether they were told in a DM." }),
@@ -3585,6 +3585,13 @@ function drawLaneSheet() {
 /** Wires up the lane sheet: closes on its close button, a click beside it, Esc, a link inside it. */
 function setupLaneSheet() {
   const d = /** @type {HTMLDialogElement} */ ($("lane-sheet"));
+  // "More" is hidden on a computer, so a shut one would hide the details there: turning a phone
+  // sideways (or widening the window) past the phone width opens it, and narrowing it again puts
+  // back what was chosen on the phone.
+  window.matchMedia?.("(max-width: 640px)").addEventListener?.("change", () => {
+    const more = /** @type {HTMLDetailsElement | null} */ (find($("lane-sheet-body"), ".sheet-more"));
+    if (more) more.open = sheetMoreOpen || !onPhone();
+  });
   /** @type {HTMLElement | null} */
   let linkTarget = null;
   d.addEventListener("close", () => {
