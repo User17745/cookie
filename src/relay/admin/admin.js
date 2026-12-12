@@ -2812,8 +2812,9 @@ function schedule() {
  * when it's clicked, and a successful action clears the last error.
  */
 function notice(text, kind = "ok") {
-  // An action taken in the lane sheet is answered in the sheet: the page's own spot is behind it.
-  const inSheet = /** @type {HTMLDialogElement} */ ($("lane-sheet")).open && !(/** @type {HTMLDialogElement} */ ($("panel")).open);
+  // An action taken in the lane sheet, or in the panel opened over it, is answered in the sheet:
+  // the page's own spot is behind it, and stays behind it once the panel closes.
+  const inSheet = /** @type {HTMLDialogElement} */ ($("lane-sheet")).open;
   const errorId = inSheet ? "lane-sheet-error" : "action-error";
   const target = kind === "error" ? $(errorId) : $(inSheet ? "lane-sheet-status" : "status");
   if (kind !== "error" && kind !== "info") clearNotice(errorId);

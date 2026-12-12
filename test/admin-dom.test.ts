@@ -229,6 +229,18 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`));
   });
 
+  it("a Drop in the request panel opened from the lane sheet is answered in the sheet, not behind it", async () => {
+    await open(states.degraded);
+    await openLane(OTHER);
+    $("lane-sheet-body").querySelector<HTMLButtonElement>(`[data-key="route:sheet-held-${OTHER}-q-1"], .req .idlink`)!.click();
+    const panel = $("panel") as HTMLDialogElement;
+    await vi.waitFor(() => expect(panel.open).toBe(true));
+    serving.action = () => json({ ok: true, told: true });
+    panel.querySelector<HTMLButtonElement>(`[data-key^="drop:"]`)!.click();
+    await vi.waitFor(() => expect($("lane-sheet-status").textContent).toBe("Dropped."));
+    expect($("status").textContent).toBe("");
+  });
+
   it("drops a request the worker hasn't acknowledged, saying it may already have reached the worker; one acknowledged meanwhile is a 404 and goes", async () => {
     await open(states.degraded);
     // Priya's worker has had s-1 for 7 min: both its unacknowledged requests are listed, each with Drop.
