@@ -1,6 +1,6 @@
-# 0006: The branch prefix is the one place the bot's name reaches the agent
+# 0008: The branch prefix is the one place the bot's name reaches the agent
 
-- **Status:** Accepted, 2026-12-10, shipped in 0.66.0. A narrow exception to AGENTS.md rule 2 ("No identity").
+- **Status:** Accepted, 2026-12-10, shipped in 0.71.0. A narrow exception to AGENTS.md rule 2 ("No identity").
 - **Where:** `src/brand.ts` (`brand.branchPrefix`), `src/agent/prompt.ts` (`branchPrefixLine`, `footerLines`),
   `src/github/text.ts` (`footer`), `test/brand.test.ts`.
 

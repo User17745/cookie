@@ -125,7 +125,7 @@ Use the 'slack-reply' skill to come up with the final response.
   agent) says which folder new branches go under, read by the skills: `<prefix>/<type>/<ticket>-<slug>`.
   It's `BRANCH_PREFIX`, or the bot's name in lower case (`cookie/`). It's the one line where the
   bot's name reaches the agent, by the owner's choice, so a branch shows it came through the bot
-  ([ADR 0006](adr/0006-branch-prefix.md)).
+  ([ADR 0008](adr/0008-branch-prefix.md)).
 - **Other people's text can't pass for the request.** Every message from the conversation (and in
   follow-ups and btw prompts) is quoted with `> ` on each line, so none of it can start a line of
   its own, such as a fake `Name (U…):` line or a second `For you:`. Names are kept to one line.
@@ -156,11 +156,13 @@ Use the 'slack-reply' skill to come up with the final response.
   were read (over 50 in the channel's last 24 hours, or over 1000 in a thread), it says only the
   latest are shown. Either way the agent is told to ask if the rest matters. Follow-ups don't say
   this yet: when the thread can't be read, the "posted since" part is just left out.
-- **Attachment receipts.** A file the owner attached that didn't come through (over 50 MB, past
-  10 per message, or the download failed) is named in a short note in the thread, and as a
-  first-person line under "For you" (kept apart from the person's own words, which Jira and GitHub
-  copy onward), so the agent knows it's answering without it. Files from the
-  surrounding conversation are capped on purpose and aren't reported. The same goes the other way:
+- **Attachment receipts.** Files have no size cap but Slack's own: the relay streams them to the
+  worker, except text files, which it masks whole and caps at 50 MB ([ADR 0006](adr/0006-slack-files-without-a-size-cap.md)).
+  A file the owner attached that didn't come through (a text file over 50 MB, past 10 per message,
+  or the download failed) is named in a short note in the thread, and as a first-person line under
+  "For you" (kept apart from the person's own words, which Jira and GitHub copy onward), so the
+  agent knows it's answering without it. A file from the surrounding conversation that didn't come
+  through is told to the agent only, with who posted it. The same goes the other way:
   files the agent lists in `media` that can't be posted (missing, outside the outputs folder, past
   10, or the upload failed) are named in the thread.
 - Follow-ups in the same Slack thread go to the same T3 thread, with only the new messages.
@@ -726,7 +728,7 @@ seconds after the last read finished), at once when the tab is shown again, and 
 it's hidden, so the tab's title can show how many things need you (`(3) Relay admin`). It's one
 scroll in the order an admin asks: what needs me, who it affects, what happened, how the relay is.
 The bar at the top has the relay's version (and git commit, when its folder is a git clone),
-protocol and uptime, links to Now, People, History and Relay, and, with other admin page sessions
+protocol and uptime, links to Now, People, Activity and Relay, and, with other admin page sessions
 signed in, how many, with **Sign out other sessions** (audited as `logout_others` with the count,
 never where they were).
 
@@ -769,8 +771,11 @@ never where they were).
   for a week after they paired a new machine in place of the old one; never its address), and their
   requests: those waiting for their worker (with Drop: the sender is told, and the drop is audited),
   and what their worker reports (protocol 4, below; workers on protocol 3 or older don't report). A
-  shut lane shows what's live or failed in the last hour; a name opens the lane, which adds the rest
-  of the last day's requests and those the relay gave up on, when each stage was reached, their
+  lane shows what's live or failed in the last hour; the button at its foot opens the person's
+  sheet (a modal on a computer, a sheet from the bottom on a phone; its head stays put; on a
+  computer their details are on the left and their requests on the right, each scrolling on its own,
+  and a click anywhere on a request opens it; on a phone who they are stays at the top, their
+  details are under **More**, and their requests scroll under it), which adds the rest of the last day's requests and those the relay gave up on, when each stage was reached, their
   machine (connection, version, drops, Slack calls and budget left), what the audit log recorded
   about them, and **Unpair** (removes their machine, keeps them on the list) and **Revoke** (removes
   them and closes their worker at once), each saying what it would stop. A request's ID opens its
@@ -784,7 +789,7 @@ never where they were).
   invited isn't DMed. The relay's own admin can't be revoked. A worker still connected after a
   revoke from the command line shows until the relay closes it (at its next ping, within 30 s), and
   someone off the list whose requests are still reported keeps a lane for them.
-- **History:** request outcomes, admin changes (the audit log, the latest 100), security lines,
+- **Activity:** request outcomes, admin changes (the audit log, the latest 100), security lines,
   Slack 429s and the relay's own starts and Slack socket drops in one list, newest first, with chips
   to show or hide Requests, Admin and Security and limits, and how far back each goes. A request
   opens into every step the relay took for it, and the worker's run when the worker named one (a
@@ -801,7 +806,7 @@ never where they were).
     read`, or Full); calls in the last minute per method, with a bar against Slack's documented limit
     for its tier (approximate; a method with no tier, like `chat.postMessage`, gets no bar); and how
     many status-line edits were merged (Slack calls saved), sent after waiting, or are waiting now.
-    It's in memory: a restart starts it again. The 429s themselves are in History.
+    It's in memory: a restart starts it again. The 429s themselves are in Activity.
   - **Settings** (folded), from `.env`, read by one parser (`src/relay/settings.ts`) that the relay
     itself runs with, so each row is the value in effect, where it came from (the `.env` or the
     default) and, for a value that couldn't be used, what's wrong and what's used instead (it's
@@ -822,7 +827,7 @@ can't be reached, the page keeps the last data with a banner saying how old it i
 in the past (`6 things needed you at 09:59:20`), greys the queue's colours, turns the buttons that
 change something off (those that only open something keep working), drops the count from the tab's
 title and shows `Offline 2 min` in the bar. A page that never got an answer says `Can't reach the
-relay yet`. On a phone it's one column (the queue, the rail, People, History, Relay), with tables as
+relay yet`. On a phone it's one column (the queue, the rail, People, Activity, Relay), with tables as
 labelled cards.
 
 The log lines, audit notes and event details the page is sent have no network addresses. A security

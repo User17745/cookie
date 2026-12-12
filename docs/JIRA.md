@@ -137,7 +137,7 @@ It reads the ticket, comments and attachments itself with the `jira` CLI. How to
 in the `jira-build-support` and `jira-test-support` skills (in agent-skills), on top of
 `slack-reply`. The prompt never names the bot or the owner, or gives the agent an identity; the
 one exception is the `Branch prefix: cookie/` line new branches go under
-([ADR 0006](adr/0006-branch-prefix.md)).
+([ADR 0008](adr/0008-branch-prefix.md)).
 
 **Personal details:** text Cookie copies (your notes, answers, comments copied into Slack) is masked
 in relay mode. The ticket text the agent reads itself through the `jira` CLI is not. This is

@@ -238,6 +238,22 @@ describe("prompts", () => {
     expect(p).not.toContain("Attached files");
   });
 
+  it("names a conversation file that didn't come through, apart from the ones that did", () => {
+    const p = buildInitialPrompt({
+      ...ctx,
+      attachments: [
+        { path: "/w/t/F3.mp4", from: "Bhanu (U2) at 10:05" },
+        { path: "first.mp4", from: "Bhanu (U2) at 10:01", missed: "failed" },
+      ],
+    });
+    expect(p).toContain(
+      "Files from the messages above:\n- /w/t/F3.mp4 (Bhanu (U2) at 10:05)\nFiles from the messages above that didn't come through: `first.mp4` (the download failed) from Bhanu (U2) at 10:01. Ask me if you need them.\n",
+    );
+    // Not the owner's own: never under "Attached files" or "These files I attached".
+    expect(p).not.toContain("Attached files");
+    expect(p).not.toContain("I attached");
+  });
+
   it("doesn't call unreadable or cut-short history an empty conversation", () => {
     const unread = buildInitialPrompt({ ...ctx, transcript: [], history: "unavailable" });
     expect(unread).toContain("Here's my slack chat transcript:\n(I couldn't load the earlier messages from Slack. If they matter, ask me.)");

@@ -14,6 +14,12 @@ export type ChannelKind = "dm" | "group_dm" | "channel" | "private_channel";
 export interface PromptFile {
   path: string;
   from?: string;
+  /**
+   * Set when a conversation file didn't come through: why (a MissedFile reason), with `path`
+   * holding the file's name instead of a path. The agent is told, so a file named in the transcript
+   * with nothing to open isn't taken for one it can ignore.
+   */
+  missed?: string;
 }
 
 export interface PromptContext {
@@ -137,8 +143,14 @@ function transcriptLines(ctx: PromptContext): string[] {
  * own request only.
  */
 function contextLines(ctx: PromptContext): string[] {
-  const files = (ctx.attachments ?? []).filter((f) => f.from);
-  return [...linkedLines(ctx), ...(files.length ? ["Files from the messages above:", ...files.map((f) => `- ${f.path} (${flatLine(f.from!)})`), ""] : [])];
+  const files = (ctx.attachments ?? []).filter((f) => f.from && !f.missed);
+  const missed = (ctx.attachments ?? []).filter((f) => f.from && f.missed);
+  return [
+    ...linkedLines(ctx),
+    ...(files.length ? ["Files from the messages above:", ...files.map((f) => `- ${f.path} (${flatLine(f.from!)})`)] : []),
+    ...(missed.length ? [othersMissedLine(missed.map((f) => ({ name: f.path, reason: f.missed!, from: f.from })))] : []),
+    ...(files.length || missed.length ? [""] : []),
+  ];
 }
 
 /**
@@ -159,7 +171,7 @@ export function linkedLines(ctx: PromptContext): string[] {
 }
 
 function forYouLines(ctx: PromptContext): string[] {
-  const own = (ctx.attachments ?? []).filter((f) => !f.from);
+  const own = (ctx.attachments ?? []).filter((f) => !f.from && !f.missed);
   const text = ctx.messages.length ? ctx.messages.join("\n\n") : "(see the attached files)";
   return [
     text,
@@ -188,7 +200,7 @@ export const PII_NOTE =
 /**
  * Where new branches go, read by the skills (`<prefix>/<type>/<ticket>-<slug>`). The one line that
  * may carry the bot's name: the owner chose it so a branch shows it came through the bot. See
- * docs/adr/0006-branch-prefix.md. Keep the label: skills and test/brand.test.ts look for it.
+ * docs/adr/0008-branch-prefix.md. Keep the label: skills and test/brand.test.ts look for it.
  */
 export function branchPrefixLine(): string {
   return `Branch prefix: ${brand.branchPrefix}/`;

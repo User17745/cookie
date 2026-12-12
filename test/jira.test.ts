@@ -361,7 +361,7 @@ describe("ticket prompt", () => {
   it("never names the bot or the owner", () => {
     for (const mode of ["build", "test", undefined] as const) {
       const p = buildTicketPrompt({ ...base, mode, instruction: "please re-test" }, ctx);
-      // The branch prefix line is the one place the name may appear (docs/adr/0006-branch-prefix.md).
+      // The branch prefix line is the one place the name may appear (docs/adr/0008-branch-prefix.md).
       expect(p).toContain(`Branch prefix: ${brand.branchPrefix}/`);
       expect(withoutBranchPrefix(p).toLowerCase()).not.toContain(brand.name.toLowerCase());
       expect(p).not.toContain("Abhishek");

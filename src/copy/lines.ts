@@ -249,9 +249,9 @@ export function usageReport(periods: Array<{ label: string; rows: UsageRow[] }>)
   return out.join("\n");
 }
 
-const MISSED_REASON = { too_large: "over 50 MB", limit: "only 10 files per message", failed: "the download failed" } as const;
+const MISSED_REASON = { too_large: "a text file over 50 MB", limit: "only 10 files per message", failed: "the download failed" } as const;
 
-/** "`a.pdf` (over 50 MB), `b.png` (the download failed)", at most 8 named. The relay masks it like any post. */
+/** "`a.log` (a text file over 50 MB), `b.png` (the download failed)", at most 8 named. The relay masks it like any post. */
 export function missedList(missed: ReadonlyArray<{ name: string; reason: keyof typeof MISSED_REASON | string }>): string {
   const shown = missed
     .slice(0, 8)
@@ -365,6 +365,17 @@ export const relayLines = {
   /** The worker speaks an older protocol than the relay: it still works, for now (sent once per revision). */
   updateWorker: (guide: string) =>
     `Your ${brand.name} is older than its relay. It still works, but it's missing newer features and will stop connecting after a later relay update. To update it, run the install command from your invite again (or see ${guide}).`,
+  /**
+   * The worker's release is older than the relay's (same protocol, so it works): what's newer and
+   * how to update, for each OS. At most once a week. `--yes` keeps the settings and the pairing.
+   */
+  newerVersion: (o: { current: string; latest: string; scriptBase: string; guide: string }) =>
+    [
+      `A newer ${brand.name} is out: you're on v${o.current}, and v${o.latest} is available. Yours still works, but it's missing the fixes since. To update, run this in a terminal on that machine. It keeps your settings and pairing.`,
+      `*macOS / Linux:*\n\`\`\`curl -fsSL ${o.scriptBase}/install.sh | sh -s -- --yes\`\`\``,
+      `*Windows (PowerShell):*\n\`\`\`$env:INSTALL_ARGS="--yes"; irm ${o.scriptBase}/install.ps1 | iex\`\`\``,
+      `More in ${o.guide}. I'll remind you at most once a week while it's behind.`,
+    ].join("\n\n"),
   /** The person was removed from the list while their worker was connected (4003). */
   closedRevoked: (admin: string) => `Your ${brand.name} was disconnected: you were removed from its list. Ask <@${admin}> if that's a mistake.`,
   /** The person was removed from the list while their worker was offline (a revoke from the admin page). */

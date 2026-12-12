@@ -34,6 +34,8 @@ From the install work (v0.37.0), on the back burner:
   always carrying `--relay` (set `RELAY_PUBLIC_URL`).
 - **Automatic updates** (of the app; for the team skills, the worker DMs the owner about a new
   release daily and installs it when they press Install update, `src/worker/skills-update.ts`).
+  Since 0.67.0 the relay DMs anyone whose worker is behind its release, weekly, with the one-line
+  update to copy ([ADR 0007](adr/0007-weekly-newer-version-dm.md)); the button is what's left.
   Releases exist now (`v0.36.0` on). What's missing is an updater the restart doesn't kill: on Linux `systemctl restart` ends every process in the worker's cgroup, so
   it needs its own unit (`systemd-run --user`), and an equivalent on macOS and Windows.
 
@@ -261,9 +263,9 @@ the team grows:
 - **App-wide Slack read budget.** Budgets are per person (above). Reads normally run at a few
   pickups a minute, but a busy minute could pause the shared reads client. The fix would be one
   relay-wide bucket for `conversations.history` and `conversations.replies`.
-- **The file proxy buffers whole files** (up to 50 MB) and masks text on the relay's only thread,
-  so a large text file stalls everyone for about a second. Workers move files one at a time, so
-  it's rare. A lower cap on masked text, or a limit on transfers in flight, would cover it.
+- **The file proxy buffers whole text files** (up to 50 MB) to mask them on the relay's only
+  thread, so a large text file stalls everyone for about a second. Other files stream (ADR 0006).
+  It's rare. A lower cap on masked text, or a limit on transfers in flight, would cover it.
   `maskSecrets` also overflows the stack on a text file of several MB holding an unterminated
   private-key block: that upload gets a 500.
 - **The `posts` table is never pruned**, so it grows by a few thousand tiny rows a day at 50, and the

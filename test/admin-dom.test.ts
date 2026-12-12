@@ -44,10 +44,17 @@ const lanes = () => [...$("lanes").querySelectorAll("article.lane")];
 const queueItems = () => [...$("queue").querySelectorAll(":scope > li")];
 /** The request IDs on a person's lane, in order. */
 const laneIds = (user: string) => [...$(`person-${user}`).querySelectorAll(".req .idlink")].map((b) => b.textContent);
-/** Opens a person's lane, as a click on their name does. */
+/** The lane sheet (a person's whole lane, opened from their lane's foot). */
+const sheet = () => $("lane-sheet") as HTMLDialogElement;
+/** The request IDs in the open lane sheet, in order. */
+const sheetIds = () => [...$("lane-sheet-body").querySelectorAll(".req .idlink")].map((b) => b.textContent);
+/** What an action said: in the lane sheet while it's open (the page's own spot is behind it), else on the page. */
+const said = () => (sheet().open ? $("lane-sheet-status") : $("status")).textContent;
+/** Opens a person's lane sheet, as the button at their lane's foot does. */
 async function openLane(user: string): Promise<void> {
-  button(`toggle-lane:${user}`).click();
-  await vi.waitFor(() => expect(button(`toggle-lane:${user}`).getAttribute("aria-expanded")).toBe("true"));
+  button(`lane:${user}`).click();
+  await vi.waitFor(() => expect(sheet().open).toBe(true));
+  await vi.waitFor(() => expect($("lane-sheet-body").children.length).toBeGreaterThan(0));
 }
 
 /** Loads the page with `s` as the relay's state and waits until it's drawn. */
@@ -116,7 +123,10 @@ describe("the admin page in a browser", () => {
     expect(button(`revoke:${PERSON}`)).toBeNull();
     await openLane(PERSON);
     expect(button(`revoke:${PERSON}`).getAttribute("aria-label")).toBe("Revoke Priya");
-    expect(laneIds(PERSON)).toEqual(["r-run-1", "r-done-1"]);
+    expect(sheetIds()).toEqual(["r-run-1", "r-done-1"]);
+    // Every ID is on the page once: the sheet's rows have their own.
+    expect(document.querySelectorAll(`[id="run-${PERSON}-r-run-1"]`)).toHaveLength(1);
+    sheet().close();
     await openLane("U0ADMIN01");
     expect(button("revoke:U0ADMIN01")).toBeNull();
     expect($("in-effect-list").textContent).toContain("release freeze");
@@ -219,6 +229,95 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`));
   });
 
+  it("the lane sheet: details on the left, requests on the right; a click anywhere on a row opens it; Unpair and Revoke are icons", async () => {
+    await open(states.degraded);
+    await openLane(OTHER);
+    const body = $("lane-sheet-body");
+    expect(body.querySelector(".sheet-side .lane-detail")).not.toBeNull();
+    expect(body.querySelector(".sheet-list .reqs")).not.toBeNull();
+    expect(body.querySelector(".sheet-list .lane-detail")).toBeNull();
+    // A click on the row's text (not its ID) opens the request's panel.
+    const row = body.querySelector<HTMLElement>(".sheet-list .req")!;
+    row.querySelector<HTMLElement>(".where")!.click();
+    const panel = $("panel") as HTMLDialogElement;
+    await vi.waitFor(() => expect(panel.open).toBe(true));
+    panel.close();
+    // A click that ends selecting the row's text only selects.
+    const where = row.querySelector<HTMLElement>(".where")!;
+    window.getSelection()!.selectAllChildren(where);
+    where.click();
+    expect(panel.open).toBe(false);
+    window.getSelection()!.removeAllRanges();
+    // A click on the row's Drop is Drop's, not the row's.
+    serving.action = () => json({ ok: true, told: true });
+    row.querySelector<HTMLButtonElement>('[data-key^="drop:"]')!.click();
+    await vi.waitFor(() => expect(said()).toBe("Dropped."));
+    expect(panel.open).toBe(false);
+    // On the page's lane a click on a row's text is just a click: only its ID opens it.
+    sheet().close();
+    $(`person-${OTHER}`).querySelector<HTMLElement>(".req .where")!.click();
+    expect(panel.open).toBe(false);
+    await openLane(OTHER);
+    const unpair = button(`unpair:${OTHER}`);
+    expect(unpair.classList.contains("icon-only")).toBe(true);
+    expect(unpair.getAttribute("aria-label")).toMatch(/^Unpair .+'s machine$/);
+    expect(unpair.dataset.tip).toBe("Unpair");
+  });
+
+  it("the lane sheet's details are open on a computer; on a phone they're under More, shut, and stay as left across a poll", async () => {
+    // A screen whose width can change: a phone at first, turned sideways later.
+    let phoneWide = false;
+    const changes: Array<() => void> = [];
+    const media = vi.spyOn(window, "matchMedia").mockImplementation(
+      (q: string) =>
+        ({
+          get matches() {
+            return q.includes("max-width: 640px") && !phoneWide;
+          },
+          media: q,
+          addEventListener: (_: string, f: () => void) => changes.push(f),
+          removeEventListener() {},
+        }) as unknown as MediaQueryList,
+    );
+    await open(states.degraded);
+    await openLane(OTHER);
+    const more = () => $("lane-sheet-body").querySelector<HTMLDetailsElement>(".sheet-more")!;
+    expect(more().open).toBe(false);
+    // Under More, the buttons come first.
+    expect(more().querySelector(".lane-detail .lane-acts")).not.toBeNull();
+    more().open = true;
+    more().dispatchEvent(new Event("toggle"));
+    // A poll that changes what the sheet says draws it again, with More still open.
+    serving.state = { ...states.degraded, held: states.degraded.held.filter((h) => h.id !== "q-2") };
+    await nextPoll();
+    await vi.waitFor(() => expect($("lane-sheet-body").textContent).not.toContain("q-2"));
+    expect(more().open).toBe(true);
+    // Opened again, it starts shut; turned sideways past the phone width, it opens (More is hidden there).
+    sheet().close();
+    await openLane(OTHER);
+    expect(more().open).toBe(false);
+    phoneWide = true;
+    for (const f of changes) f();
+    expect(more().open).toBe(true);
+    // A computer opens it open.
+    sheet().close();
+    await openLane(OTHER);
+    expect(more().open).toBe(true);
+    media.mockRestore();
+  });
+
+  it("a Drop in the request panel opened from the lane sheet is answered in the sheet, not behind it", async () => {
+    await open(states.degraded);
+    await openLane(OTHER);
+    $("lane-sheet-body").querySelector<HTMLButtonElement>(`[data-key="route:sheet-held-${OTHER}-q-1"], .req .idlink`)!.click();
+    const panel = $("panel") as HTMLDialogElement;
+    await vi.waitFor(() => expect(panel.open).toBe(true));
+    serving.action = () => json({ ok: true, told: true });
+    panel.querySelector<HTMLButtonElement>(`[data-key^="drop:"]`)!.click();
+    await vi.waitFor(() => expect($("lane-sheet-status").textContent).toBe("Dropped."));
+    expect($("status").textContent).toBe("");
+  });
+
   it("drops a request the worker hasn't acknowledged, saying it may already have reached the worker; one acknowledged meanwhile is a 404 and goes", async () => {
     await open(states.degraded);
     // Priya's worker has had s-1 for 7 min: both its unacknowledged requests are listed, each with Drop.
@@ -283,7 +382,7 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`invite:${PERSON}`));
   });
 
-  it("a link to a run in a shut lane opens that lane, so its row is there to land on", async () => {
+  it("a link to a run the page's lane leaves out opens that person's sheet, so its row is there to land on", async () => {
     await open(states.healthy);
     const id = `run-${PERSON}-r-done-1`;
     expect(document.getElementById(id)).toBeNull();
@@ -291,12 +390,14 @@ describe("the admin page in a browser", () => {
     link.href = `#${id}`;
     document.body.append(link);
     link.click();
-    expect(document.getElementById(id)).not.toBeNull();
-    expect(button(`toggle-lane:${PERSON}`).getAttribute("aria-expanded")).toBe("true");
+    expect(sheet().open).toBe(true);
+    expect($("lane-sheet-title").textContent).toBe("Priya");
+    expect(document.getElementById(`sheet-${id}`)).not.toBeNull();
     // A link to no run at all opens nothing.
+    sheet().close();
     window.location.hash = "#run-nobody-x";
     window.dispatchEvent(new Event("hashchange"));
-    expect(button(`toggle-lane:${OTHER}`).getAttribute("aria-expanded")).toBe("false");
+    expect(sheet().open).toBe(false);
   });
 
   it("when the last queue item goes while its button has focus, focus goes to the verdict", async () => {
@@ -313,7 +414,7 @@ describe("the admin page in a browser", () => {
     await open(states.healthy);
     await openLane(PERSON);
     button(`revoke:${PERSON}`).click();
-    await vi.waitFor(() => expect($("status").textContent).toBe("Revoked Priya."));
+    await vi.waitFor(() => expect(said()).toBe("Revoked Priya."));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`Revoke Priya (${PERSON})?`));
     const post = requests.find((r) => r.method === "POST")!;
     expect(post).toEqual({
@@ -328,9 +429,9 @@ describe("the admin page in a browser", () => {
     await open(states.healthy);
     await openLane(PERSON);
     button(`revoke:${PERSON}`).click();
-    await vi.waitFor(() => expect($("status").textContent).toBe("Revoked Priya."));
-    $("status").click();
-    expect($("status").textContent).toBe("");
+    await vi.waitFor(() => expect(said()).toBe("Revoked Priya."));
+    $("lane-sheet-status").click();
+    expect(said()).toBe("");
   });
 
   it("an invite that didn't go: says why and shows the message to send by hand, with focus on it", async () => {
@@ -373,7 +474,7 @@ describe("the admin page in a browser", () => {
     expect(document.body.textContent).not.toContain("waiting for Confirm");
   });
 
-  it("an empty History says nothing is recorded yet (not since the relay started)", async () => {
+  it("an empty Activity list says nothing is recorded yet (not since the relay started)", async () => {
     await open(states.empty);
     expect(rows("history-table").map((r) => r.textContent)).toEqual(["Nothing recorded yet."]);
   });
@@ -439,7 +540,6 @@ describe("the admin page in a browser", () => {
   it("while the data is stale, its buttons are off, and a change finishing then doesn't turn its button back on", async () => {
     await open(states.healthy);
     await openLane(PERSON);
-    await openLane(OTHER);
     const submit = () => $("allow-form").querySelector<HTMLButtonElement>("button[type=submit]")!;
     let answer!: (r: Response) => void;
     serving.action = () => new Promise<Response>((r) => (answer = r)) as unknown as Response;
@@ -450,11 +550,11 @@ describe("the admin page in a browser", () => {
     };
     await nextPoll();
     await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(true));
-    expect(button(`revoke:${OTHER}`).disabled).toBe(true);
+    expect(button(`unpair:${PERSON}`).disabled).toBe(true);
     expect(submit().disabled).toBe(true);
     expect(button("backup:line").disabled).toBe(true);
     // Buttons that only open or shut something still work.
-    expect(button(`toggle-lane:${OTHER}`).disabled).toBe(false);
+    expect(button(`lane:${OTHER}`).disabled).toBe(false);
     // The bar's chip says it too.
     expect($("conn-chip").hidden).toBe(false);
     expect($("conn-chip").textContent).toMatch(/^Offline \d+ s$/);
@@ -470,7 +570,8 @@ describe("the admin page in a browser", () => {
     await nextPoll();
     await vi.waitFor(() => expect(document.body.classList.contains("stale")).toBe(false));
     expect(button(`revoke:${PERSON}`).disabled).toBe(false);
-    expect(button(`revoke:${OTHER}`).disabled).toBe(false);
+    expect(button(`unpair:${PERSON}`).disabled).toBe(false);
+    expect(button("backup:line").disabled).toBe(false);
     expect(submit().disabled).toBe(false);
   });
 
@@ -561,11 +662,13 @@ describe("the admin page in a browser", () => {
     const stages = (user: string) => [...$(`person-${user}`).querySelectorAll(".track .stop")].map((x) => `${x.className}|${x.textContent}`);
     expect(stages(PERSON)).toEqual(["stop done|Allowed", "stop done|Invited", "stop done|Paired", "stop ok|Online"]);
     await openLane(PERSON);
-    expect(stages(PERSON)).toEqual(["stop done|Allowed29 days ago", "stop done|Invited", "stop done|Paired29 days ago", "stop ok|Onlinefor 3 h"]);
-    expect($(`person-${PERSON}`).querySelector(".track")!.getAttribute("aria-label")).toBe("Priya's stages");
+    const sheetStages = () => [...$("lane-sheet-body").querySelectorAll(".track .stop")].map((x) => `${x.className}|${x.textContent}`);
+    expect(sheetStages()).toEqual(["stop done|Allowed29 days ago", "stop done|Invited", "stop done|Paired29 days ago", "stop ok|Onlinefor 3 h"]);
+    expect($("lane-sheet-body").querySelector(".track")!.getAttribute("aria-label")).toBe("Priya's stages");
     expect(button(`unpair:${PERSON}`).getAttribute("aria-label")).toBe("Unpair Priya's machine");
     expect(button(`invite:${PERSON}`)).toBeNull();
-    expect($(`person-${PERSON}`).textContent).toContain("Take Priya off");
+    expect($("lane-sheet-body").textContent).toContain("Take Priya off");
+    sheet().close();
     // Alex was invited and hasn't paired: the invite is open, with a new-invite and a cancel button on the shut lane.
     expect(stages(NEWCOMER)[1]).toBe("stop open|Invited");
     expect($(`person-${NEWCOMER}`).textContent).toContain("Their invite isn't used yet. It expires in");
@@ -578,7 +681,7 @@ describe("the admin page in a browser", () => {
     // The relay's admin can unpair but not be revoked.
     await openLane("U0ADMIN01");
     expect(button("unpair:U0ADMIN01")).not.toBeNull();
-    expect($("person-U0ADMIN01").textContent).toContain("can't be revoked here");
+    expect($("lane-sheet-body").textContent).toContain("can't be revoked here");
   });
 
   it("Send new invite on a row sends the same invite as the form, and asks first while invites only work here", async () => {
@@ -602,9 +705,10 @@ describe("the admin page in a browser", () => {
     await openLane(PERSON);
     serving.action = (name) => (name === "unpair" ? json({ ok: true, told: false }) : json({ ok: true, cancelled: 2 }));
     button(`unpair:${PERSON}`).click();
-    await vi.waitFor(() => expect($("status").textContent).toBe("Unpaired Priya's machine, but they couldn't be told: Slack refused the DM."));
+    await vi.waitFor(() => expect(said()).toBe("Unpaired Priya's machine, but they couldn't be told: Slack refused the DM."));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("They stay on the list"));
     expect(requests.find((r) => r.path === "/api/unpair")).toMatchObject({ method: "POST", body: { user: PERSON } });
+    sheet().close();
     button(`cancel:${NEWCOMER}`).click();
     await vi.waitFor(() => expect($("status").textContent).toBe("Cancelled 2 open invites for Alex."));
     expect(requests.find((r) => r.path === "/api/cancel_invites")).toMatchObject({ body: { user: NEWCOMER } });
@@ -618,7 +722,7 @@ describe("the admin page in a browser", () => {
     await openLane(PERSON);
     serving.action = () => json({ ok: true, told });
     button(`revoke:${PERSON}`).click();
-    await vi.waitFor(() => expect($("status").textContent).toBe(text));
+    await vi.waitFor(() => expect(said()).toBe(text));
   });
 
   it("a wrong member ID or channel shows on its field, not in a toast, until it's edited", async () => {
@@ -692,7 +796,7 @@ describe("the admin page in a browser", () => {
     expect(document.activeElement).toBe($("pause-toggle"));
   });
 
-  it("History: one list with a filter per kind, how far back each goes, and the relay's own events in words", async () => {
+  it("Activity: one list with a filter per kind, how far back each goes, and the relay's own events in words", async () => {
     await open(states.degraded);
     const text = () => rows("history-table").map((r) => r.textContent!);
     expect(text().some((t) => t.includes("Relay started") && t.includes("v0.47.0"))).toBe(true);
@@ -708,7 +812,7 @@ describe("the admin page in a browser", () => {
     filter.click();
     const panel = $("panel") as HTMLDialogElement;
     expect(panel.open).toBe(true);
-    expect($("panel-title").textContent).toBe("Show in History");
+    expect($("panel-title").textContent).toBe("Show in Activity");
     const admin = panel.querySelector<HTMLInputElement>('[data-key="filter:admin"]')!;
     expect(admin.checked).toBe(true);
     admin.click();
@@ -716,7 +820,7 @@ describe("the admin page in a browser", () => {
     expect($("history-since").textContent).not.toContain("admin changes");
     expect($("history-filter-count").textContent).toBe("2");
     expect(filter.classList.contains("active")).toBe(true);
-    expect(filter.getAttribute("aria-label")).toBe("Filter History: showing Requests, Security and limits");
+    expect(filter.getAttribute("aria-label")).toBe("Filter Activity: showing Requests, Security and limits");
     // It isn't a row button: going stale doesn't turn it off.
     expect(filter.hasAttribute("data-show") || !filter.hasAttribute("disabled")).toBe(true);
     panel.close();
@@ -878,20 +982,29 @@ describe("the admin page in a browser", () => {
     expect([...robin.querySelectorAll(".stop-label")].map((x) => x.textContent)).toEqual(["Allowed", "Invited", "Paired", "Online"]);
     expect(robin.querySelector(".stop")!.getAttribute("title")).toBe("Allowed");
     robin.querySelector<HTMLButtonElement>(".lane-more")!.click();
-    expect(shown(lanes()[0]!)).toEqual(["Allowed", "Invited", "Paired", "Online"]);
+    expect(shown($("lane-sheet-body"))).toEqual(["Allowed", "Invited", "Paired", "Online"]);
   });
 
-  it("a lane opens from its foot, which says what opening adds", async () => {
+  it("a lane's foot opens its sheet, which says what it adds, keeps its head and keeps up with each poll", async () => {
     await open(states.degraded);
     const foot = (id: string) => $(`person-${id}`).querySelector<HTMLButtonElement>(".lane-more")!;
-    // Sam's shut lane shows some requests and leaves the finished ones out.
+    // Sam's lane shows some requests and leaves the finished ones out.
     expect(foot(PERSON).textContent).toMatch(/^Show (\d+ more and details|details)$/);
-    expect(foot(PERSON).getAttribute("aria-expanded")).toBe("false");
+    expect(foot(PERSON).getAttribute("aria-haspopup")).toBe("dialog");
     foot(PERSON).click();
-    expect(foot(PERSON).textContent).toBe("Show less");
-    expect($(`person-${PERSON}`).querySelector(".lane-detail")).not.toBeNull();
-    // The name is just a name now.
-    expect($(`person-${PERSON}`).querySelector("h3 button")).toBeNull();
+    expect(sheet().open).toBe(true);
+    expect($("lane-sheet-title").textContent).toBe(states.degraded.names[PERSON] ?? PERSON);
+    expect($("lane-sheet-body").querySelector(".lane-detail")).not.toBeNull();
+    // The page's lane is unchanged behind it: no details of its own.
+    expect($(`person-${PERSON}`).querySelector(".lane-detail")).toBeNull();
+    // A poll that changes nothing leaves the sheet as it was, focus included.
+    const unpair = button(`unpair:${PERSON}`);
+    unpair.focus();
+    await nextPoll();
+    expect(document.activeElement).toBe(unpair);
+    // Closing it puts focus back on the button that opened it.
+    sheet().close();
+    expect(document.activeElement).toBe(foot(PERSON));
   });
 
   it("an icon-only button's word is its name and its tooltip; a ? pins its explanation open", async () => {
