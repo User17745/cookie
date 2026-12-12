@@ -242,6 +242,12 @@ describe("the admin page in a browser", () => {
     const panel = $("panel") as HTMLDialogElement;
     await vi.waitFor(() => expect(panel.open).toBe(true));
     panel.close();
+    // A click that ends selecting the row's text only selects.
+    const where = row.querySelector<HTMLElement>(".where")!;
+    window.getSelection()!.selectAllChildren(where);
+    where.click();
+    expect(panel.open).toBe(false);
+    window.getSelection()!.removeAllRanges();
     // A click on the row's Drop is Drop's, not the row's.
     serving.action = () => json({ ok: true, told: true });
     row.querySelector<HTMLButtonElement>('[data-key^="drop:"]')!.click();
