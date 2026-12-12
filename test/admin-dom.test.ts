@@ -229,6 +229,41 @@ describe("the admin page in a browser", () => {
     await vi.waitFor(() => expect((document.activeElement as HTMLElement).dataset.key).toBe(`drop:${OTHER}:q-2`));
   });
 
+  it("the lane sheet: details on the left, requests on the right; a click anywhere on a row opens it; Unpair and Revoke are icons", async () => {
+    await open(states.degraded);
+    await openLane(OTHER);
+    const body = $("lane-sheet-body");
+    expect(body.querySelector(".sheet-side .lane-detail")).not.toBeNull();
+    expect(body.querySelector(".sheet-list .reqs")).not.toBeNull();
+    expect(body.querySelector(".sheet-list .lane-detail")).toBeNull();
+    // A click on the row's text (not its ID) opens the request's panel.
+    const row = body.querySelector<HTMLElement>(".sheet-list .req")!;
+    row.querySelector<HTMLElement>(".where")!.click();
+    const panel = $("panel") as HTMLDialogElement;
+    await vi.waitFor(() => expect(panel.open).toBe(true));
+    panel.close();
+    // A click that ends selecting the row's text only selects.
+    const where = row.querySelector<HTMLElement>(".where")!;
+    window.getSelection()!.selectAllChildren(where);
+    where.click();
+    expect(panel.open).toBe(false);
+    window.getSelection()!.removeAllRanges();
+    // A click on the row's Drop is Drop's, not the row's.
+    serving.action = () => json({ ok: true, told: true });
+    row.querySelector<HTMLButtonElement>('[data-key^="drop:"]')!.click();
+    await vi.waitFor(() => expect(said()).toBe("Dropped."));
+    expect(panel.open).toBe(false);
+    // On the page's lane a click on a row's text is just a click: only its ID opens it.
+    sheet().close();
+    $(`person-${OTHER}`).querySelector<HTMLElement>(".req .where")!.click();
+    expect(panel.open).toBe(false);
+    await openLane(OTHER);
+    const unpair = button(`unpair:${OTHER}`);
+    expect(unpair.classList.contains("icon-only")).toBe(true);
+    expect(unpair.getAttribute("aria-label")).toMatch(/^Unpair .+'s machine$/);
+    expect(unpair.dataset.tip).toBe("Unpair");
+  });
+
   it("a Drop in the request panel opened from the lane sheet is answered in the sheet, not behind it", async () => {
     await open(states.degraded);
     await openLane(OTHER);
