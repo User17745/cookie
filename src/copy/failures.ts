@@ -1,6 +1,8 @@
 import { brand } from "../brand.ts";
 
-export type FailureKind = "quota" | "auth" | "network" | "timeout" | "restart" | "agent" | "unknown";
+/** Every kind of failure, in one list: the type is made from it. */
+export const FAILURE_KINDS = ["quota", "auth", "network", "timeout", "restart", "agent", "unknown"] as const;
+export type FailureKind = (typeof FAILURE_KINDS)[number];
 
 // Checked in order; the first match wins. Network comes before timeout so ETIMEDOUT reads as network.
 const RULES: Array<[RegExp, FailureKind]> = [

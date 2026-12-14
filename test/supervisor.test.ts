@@ -759,7 +759,7 @@ describe("Supervisor", () => {
       t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
       const row = await sup.submitNew(input());
       const failure = slack.posts.at(-1)!;
-      expect(failure.widget).toEqual({ buttons: [{ action: "run_retry", label: "🔁 Retry", ref: `retry:${row.id}:0` }] });
+      expect(failure.widget).toEqual({ buttons: [{ action: "run_retry", label: "🔁 Retry", ref: `retry:${row.id}:0:network` }] });
       t3.startError = null;
       await sup.onTurnButton(store.get(row.id)!, "retry", 0);
       expect(store.get(row.id)!.status).toBe("running");
@@ -768,6 +768,19 @@ describe("Supervisor", () => {
       await sup.onTurnButton(store.get(row.id)!, "retry", 0);
       expect(slack.last()).toContain("That Retry button was for an earlier turn");
       expect(t3.started).toHaveLength(1);
+    });
+
+    it("a pressed Retry takes its button off at once, keeping the failure it reported", async () => {
+      make(5, true);
+      t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+      const row = await sup.submitNew(input());
+      t3.startError = null;
+      await sup.onTurnButton(store.get(row.id)!, "retry", 0, { channel: "C1", ts: "9.9", failure: "network" });
+      expect(slack.updates[0]).toEqual({ ts: "9.9", text: expect.stringMatching(/^⚠️ I couldn't reach T3 Code.*\n→ 🔁 Retry pressed\.$/s) });
+      expect(store.get(row.id)!.status).toBe("running");
+      // A button from before failure kinds were in its ref: the button still goes.
+      await sup.onTurnButton(store.get(row.id)!, "retry", 0, { channel: "C1", ts: "9.8" });
+      expect(slack.updates.at(-1)).toEqual({ ts: "9.8", text: "🔁 Retry pressed." });
     });
 
     it("no Retry button for a relay too old to know it (it would refuse the whole post)", async () => {

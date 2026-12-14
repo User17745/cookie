@@ -9,7 +9,7 @@ import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, typ
 import { RESULT_TAG, parseAgentReply, unfold, withVerdict, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
 import { SIGNATURE_REACTION, addStep, clipStep, lines, missedList, renderTimeline } from "../copy/lines.ts";
-import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
+import { FAILURE_KINDS, classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 import { chunkText, footerOf } from "../slack/blocks.ts";
@@ -1225,14 +1225,15 @@ export class Supervisor {
       error: failed ? (result?.summary ?? `T3 run ${view.status}`) : null,
     });
     // Tags the owner: a failure needs them to act, and Slack only notifies on a mention.
-    if (failed)
+    if (failed) {
+      const kind = t3Failed ? turnFailureKind(reply) : "agent";
       await this.#d.slack.post(
         row.channel,
         anchorOf(row),
-        `<@${row.requesterId}> ${failureMessage(t3Failed ? turnFailureKind(reply) : "agent")}`,
-        this.#retryWidget(this.#d.store.get(row.id)!),
+        `<@${row.requesterId}> ${failureMessage(kind)}`,
+        this.#retryWidget(this.#d.store.get(row.id)!, kind),
       );
-    else await this.#afterTurn(this.#d.store.get(row.id)!, result, quiet);
+    } else await this.#afterTurn(this.#d.store.get(row.id)!, result, quiet);
   }
 
   /**
@@ -1510,16 +1511,23 @@ export class Supervisor {
   }
 
   /** A Retry button on a failure message, bound to the turn that failed (none without buttons). */
-  #retryWidget(row: RequestRow): { widget: Widget } | {} {
+  #retryWidget(row: RequestRow, kind: FailureKind): { widget: Widget } | {} {
     if (!this.#d.widgets() || !this.#d.retryButton()) return {};
-    return { widget: { buttons: [{ action: "run_retry", label: lines.retryButton, ref: turnRef("retry", row) }] } };
+    return { widget: { buttons: [{ action: "run_retry", label: lines.retryButton, ref: turnRef("retry", row, kind) }] } };
   }
 
   /**
    * A Stop or Retry button was pressed. It acts only if the conversation is still on the turn the
    * button was made for; otherwise it says so, rather than stopping or replaying newer work.
+   * `pressed`: the message a Retry sits on, and the failure it reported. That message is rewritten
+   * first, which takes the button off at once: the press shows, and it can't be pressed twice.
    */
-  async onTurnButton(row: RequestRow, kind: "run" | "retry", turn: number): Promise<void> {
+  async onTurnButton(row: RequestRow, kind: "run" | "retry", turn: number, pressed?: { channel?: string; ts?: string; failure?: FailureKind }): Promise<void> {
+    if (kind === "retry" && pressed?.channel && pressed.ts) {
+      await this.#d.slack
+        .update(pressed.channel, pressed.ts, lines.retryPressed(pressed.failure ? failureMessage(pressed.failure) : null))
+        .catch((err) => this.#d.log(`couldn't mark the Retry on ${row.id} as pressed`, err));
+    }
     const current = this.#d.store.get(row.id) ?? row;
     if (current.turns !== turn) {
       await this.#d.slack.post(current.channel, anchorOf(current), kind === "run" ? lines.staleStop : lines.staleRetry);
@@ -1530,8 +1538,7 @@ export class Supervisor {
   }
 
   async #fail(row: RequestRow, errOrKind: unknown, detail?: string): Promise<void> {
-    const kinds = ["quota", "auth", "network", "timeout", "restart", "agent", "unknown"];
-    const isKind = typeof errOrKind === "string" && kinds.includes(errOrKind);
+    const isKind = typeof errOrKind === "string" && (FAILURE_KINDS as readonly string[]).includes(errOrKind);
     const raw = isKind ? (detail ?? String(errOrKind)) : errOrKind instanceof Error ? errOrKind.message : String(errOrKind);
     const kind: FailureKind = isKind ? (errOrKind as FailureKind) : classifyFailure(raw);
     // The turn already ended another way while this failure was on its way (the owner stopped it
@@ -1548,7 +1555,7 @@ export class Supervisor {
       // a failure needs them to act. The status line has done its job, so it goes.
       if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
       await this.#d.slack
-        .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`, this.#retryWidget(this.#d.store.get(row.id)!))
+        .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`, this.#retryWidget(this.#d.store.get(row.id)!, kind))
         .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
       this.#d.log(`request ${row.id} failed (${kind})`, raw);
       await this.#hook("ended", row, () => this.#d.hooks.ended?.(this.#d.store.get(row.id)!, "failed"));
@@ -1581,9 +1588,12 @@ export class Supervisor {
   }
 }
 
-/** A button's ref, bound to a request's current turn: `run:<id>:<finished turns>`. */
-export function turnRef(kind: "run" | "retry", row: Pick<RequestRow, "id" | "turns">): string {
-  return `${kind}:${row.id}:${row.turns}`;
+/**
+ * A button's ref, bound to a request's current turn: `run:<id>:<finished turns>`. A failure's Retry
+ * also names the failure (`retry:<id>:<turns>:<kind>`), so its message can be rewritten when pressed.
+ */
+export function turnRef(kind: "run" | "retry", row: Pick<RequestRow, "id" | "turns">, failure?: FailureKind): string {
+  return `${kind}:${row.id}:${row.turns}${failure ? `:${failure}` : ""}`;
 }
 
 /** A waiting request's Answer or Done button: `answer:<id>:<turn>` / `done:<id>:<turn>`. */
@@ -1609,9 +1619,15 @@ export function parseWaitRef(
 }
 
 /** Reads a ref made by turnRef. Older buttons (`run:<id>`, no turn) count as the current turn. */
-export function parseTurnRef(ref: string): { kind: "run" | "retry"; id: string; turn?: number } | null {
-  const m = /^(run|retry):([\w-]{1,64})(?::(\d{1,6}))?$/.exec(ref);
-  return m ? { kind: m[1] as "run" | "retry", id: m[2]!, ...(m[3] !== undefined ? { turn: Number(m[3]) } : {}) } : null;
+export function parseTurnRef(ref: string): { kind: "run" | "retry"; id: string; turn?: number; failure?: FailureKind } | null {
+  const m = /^(run|retry):([\w-]{1,64})(?::(\d{1,6})(?::([a-z]{1,16}))?)?$/.exec(ref);
+  if (!m || (m[4] !== undefined && (m[1] !== "retry" || !(FAILURE_KINDS as readonly string[]).includes(m[4])))) return null;
+  return {
+    kind: m[1] as "run" | "retry",
+    id: m[2]!,
+    ...(m[3] !== undefined ? { turn: Number(m[3]) } : {}),
+    ...(m[4] !== undefined ? { failure: m[4] as FailureKind } : {}),
+  };
 }
 
 /**

@@ -180,6 +180,8 @@ export const lines = {
   stopConfirm: { title: "Stop this request?", text: "I'll stop following it and post nothing more. You can reply `retry` to pick it up again.", yes: "Stop" },
   openInT3: "Open in T3 ↗",
   retryButton: "🔁 Retry",
+  /** What a failure message becomes once its Retry is pressed (its button goes). */
+  retryPressed: (failure: string | null) => (failure ? `${failure}\n→ 🔁 Retry pressed.` : "🔁 Retry pressed."),
   /** A request ended its turn with a question for its owner. */
   waitingForYou: (who: string) => `${who} waiting for your answer. Press ✍️ Answer, or reply in this thread. ✅ Done if there's nothing more to do.`,
   answerButton: "✍️ Answer",
