@@ -1791,7 +1791,7 @@ describe("Worker.onTurnButton", () => {
     });
     await worker.onTurnButton({ action: "run_stop", ref: `run:${row.id}:0`, channel: "C0000001", ts: "1.5" });
     expect(stopped).toEqual(["r1"]);
-    expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 0] }]);
+    expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 0, { channel: "C0000001", ts: "1.5" }] }]);
   });
 
   it("doesn't pause GitHub's fixes for a Stop from an earlier turn, and still lets the supervisor say so", async () => {
@@ -1810,7 +1810,7 @@ describe("Worker.onTurnButton", () => {
     });
     await worker.onTurnButton({ action: "run_stop", ref: "run:r1:1", channel: "C0000001" });
     expect(stopped).toEqual([]);
-    expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 1] }]);
+    expect(calls).toEqual([{ kind: "turn", args: [expect.objectContaining({ id: "r1" }), "run", 1, { channel: "C0000001" }] }]);
   });
 
   it("treats a Stop made before turns were tracked (run:<id>) as the current turn, and routes Retry", async () => {
@@ -1828,9 +1828,11 @@ describe("Worker.onTurnButton", () => {
     });
     await worker.onTurnButton({ action: "run_stop", ref: "run:r1" });
     await worker.onTurnButton({ action: "run_retry", ref: "retry:r1:3" });
+    await worker.onTurnButton({ action: "run_retry", ref: "retry:r1:3:timeout", channel: "C0000001", ts: "1.7" });
     expect(calls.map((c) => c.args.slice(1))).toEqual([
-      ["run", 3],
-      ["retry", 3],
+      ["run", 3, {}],
+      ["retry", 3, {}],
+      ["retry", 3, { channel: "C0000001", ts: "1.7", failure: "timeout" }],
     ]);
   });
 

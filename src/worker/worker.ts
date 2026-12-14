@@ -412,7 +412,11 @@ export class Worker {
       return;
     }
     if (kind === "run" && (ref.turn === undefined || ref.turn === row.turns)) this.#d.onStop(row);
-    await this.#d.supervisor.onTurnButton(row, kind, ref.turn ?? row.turns);
+    await this.#d.supervisor.onTurnButton(row, kind, ref.turn ?? row.turns, {
+      ...(ev.channel ? { channel: ev.channel } : {}),
+      ...(ev.ts ? { ts: ev.ts } : {}),
+      ...(ref.failure ? { failure: ref.failure } : {}),
+    });
   }
 
   /**
