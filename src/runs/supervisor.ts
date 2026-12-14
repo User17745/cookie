@@ -473,6 +473,9 @@ export class Supervisor {
       return;
     }
 
+    // A message instead of a retry after a failure: that failure's Retry goes, so it can't later
+    // replay a turn that's long past.
+    if (row.failureTs) await this.#retryPressed(row, undefined, undefined, "followUp");
     const next = unsent ? `${unsent}\n\n${prompt}` : prompt;
     const updated = store.update(row.id, {
       status: "queued",
@@ -1530,18 +1533,18 @@ export class Supervisor {
   }
 
   /**
-   * A retry is under way: the failure message it answers loses its Retry button, keeping the reason,
-   * so it shows at once and can't be pressed again. `ts`: the message to rewrite (a pressed button's
+   * A retry is under way (or, `why: "followUp"`, the owner wrote instead): the failure message loses
+   * its Retry button, keeping the reason, so it shows at once and can't be pressed again. `ts`: the message to rewrite (a pressed button's
    * own), else the one noted when the failure was posted.
    */
-  async #retryPressed(row: RequestRow, ts?: string, failure?: string | null): Promise<void> {
+  async #retryPressed(row: RequestRow, ts?: string, failure?: string | null, why: "retry" | "followUp" = "retry"): Promise<void> {
     const target = ts ?? row.failureTs;
     if (!target) return;
     if (target === row.failureTs) this.#d.store.update(row.id, { failureTs: null, failureKind: null });
     const kind = failure ?? (target === row.failureTs ? row.failureKind : null);
     const reason = kind && (FAILURE_KINDS as readonly string[]).includes(kind) ? failureMessage(kind as FailureKind) : null;
     await this.#d.slack
-      .update(row.channel, target, lines.retryPressed(reason))
+      .update(row.channel, target, why === "retry" ? lines.retryPressed(reason) : lines.retryPassed(reason))
       .catch((err) => this.#d.log(`couldn't mark the Retry on ${row.id} as pressed`, err));
   }
 

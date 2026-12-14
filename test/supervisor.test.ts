@@ -796,6 +796,19 @@ describe("Supervisor", () => {
       expect(store.get(row.id)).toMatchObject({ status: "running", failureTs: null, failureKind: null });
     });
 
+    it("a message instead of a retry after a failure takes the Retry off, so it can't replay that turn later", async () => {
+      make(5, true);
+      t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+      const row = await sup.submitNew(input());
+      const failure = slack.posts.at(-1)!;
+      t3.startError = null;
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["try it another way"]);
+      expect(slack.updates).toEqual([
+        { ts: failure.ts, text: expect.stringMatching(/^⚠️ I couldn't reach T3 Code.*\n→ Carried on with your next message\.$/s) },
+      ]);
+      expect(store.get(row.id)).toMatchObject({ failureTs: null, failureKind: null });
+    });
+
     it("the failure message's own Retry rewrites it once", async () => {
       make(5, true);
       t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
