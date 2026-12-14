@@ -215,7 +215,7 @@ announced or watched again.
 | Job starts | "📋 BUG-123 · summary · build job" (🧪 for test), then "📌 Picked up BUG-123: noted on the ticket" | Receipt comment ("Picked up…"), deleted once the questions or the result are posted, or once the job ends without them (a stopped or failed turn, the label taken off) |
 | Progress | ⏳ status line, as today | — |
 | Agent asks questions (`needs_input`) | The reply | Comment with the questions, @mentioning the reporter |
-| Agent finishes or fails (`done` / `failed`) | The reply, media attached, then "📝 Copied to BUG-123 · moved to …" | Comment with the reply and PR link; media attached; the PR move |
+| Agent finishes or fails (`done` / `failed`) | The reply, media attached, then "📝 Copied to BUG-123 · moved to …" | Comment with the reply and PR link, its media shown inside it (images as pictures, other files as file cards; Jira also lists them in the ticket's attachments); the PR move |
 | Ordinary chat in the Slack thread (`answered`, started in Slack) | The reply | — |
 | Test result | The reply, then "Reply `approve` … or `send back` …" | Comment with the results and media |
 | PR merged / closed | As today, plus "Reply `test` once it's deployed" | Comment; the merge move |

@@ -14,7 +14,7 @@ import { retryable } from "../slack/transport.ts";
 import { DEFAULT_TRIGGER, SHORT_TRIGGER, brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
 import { fileHoldsOwnSecret, looksSecret, maskSecrets } from "../shared/secrets.ts";
-import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, withAdfNotice, type AdfDoc } from "./adf.ts";
+import { adfToText, mapAdfText, mediaNodes, mentionParagraph, toAdf, withAdfFooter, withAdfNotice, type AdfDoc, type AdfNode } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, otherLiveJob, type JiraEvent, type JobMode } from "./events.ts";
 import { buildJiraFollowUp, buildJiraLinked, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
@@ -1062,18 +1062,31 @@ export class JiraBridge {
         const reporter = (await jira.issue(key)).reporter;
         if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };
       }
-      await this.#comment(key, doc, row.requesterName, row.prUrl);
+      // The agent's files go up first, so the comment can show them inline (they're on the ticket's
+      // attachments too: Jira keeps every file there). Never a file holding this machine's relay key:
+      // whoever has it can connect as the owner.
+      const media = info.media.filter((f) => !fileHoldsOwnSecret(f));
+      if (media.length < info.media.length) extra.push(jiraLines.keyFileLeftOut(info.media.length - media.length));
+      let inline: AdfNode[] = [];
+      if (media.length) {
+        const uploaded = await jira.upload(key, media).catch((err) => {
+          extra.push(`couldn't attach the files: ${errText(err)}`);
+          return null;
+        });
+        if (uploaded) {
+          inline = mediaNodes(uploaded);
+          const shown = uploaded.filter((f) => f.mediaId).length;
+          extra.push(
+            shown === media.length
+              ? `${media.length} file${media.length === 1 ? "" : "s"} attached, shown in the comment`
+              : `${media.length} file${media.length === 1 ? "" : "s"} attached${shown ? ` (${shown} shown in the comment)` : ""}`,
+          );
+        }
+      }
+      await this.#comment(key, doc, row.requesterName, row.prUrl, inline);
       // Questions on the ticket wait for answers until the next reply (see #closeQuestions).
       this.#j.setJiraState(`questions:${row.id}`, status === "needs_input" ? "1" : "");
       await this.#dropReceipt(row, key);
-      // Never a file holding this machine's relay key: whoever has it can connect as the owner.
-      const media = info.media.filter((f) => !fileHoldsOwnSecret(f));
-      if (media.length < info.media.length) extra.push(jiraLines.keyFileLeftOut(info.media.length - media.length));
-      if (media.length) {
-        const before = extra.length;
-        await jira.upload(key, media).catch((err) => extra.push(`couldn't attach the files: ${errText(err)}`));
-        if (extra.length === before) extra.push(`${media.length} file${media.length === 1 ? "" : "s"} attached`);
-      }
       // Work began (it didn't stop to ask first): the start move, then the PR move.
       if (status !== "needs_input") {
         const started = await this.#startMove(row, false, job);
@@ -1559,8 +1572,11 @@ export class JiraBridge {
 
   // ---- Jira writes -------------------------------------------------------------------------
 
-  /** Posts a comment with the footer, and remembers it so it's never read back as an event. Returns its id. */
-  async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null): Promise<string> {
+  /**
+   * Posts a comment with the footer (and `media`, attached files shown inline, before it), and
+   * remembers it so it's never read back as an event. Returns its id.
+   */
+  async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null, media: AdfNode[] = []): Promise<string> {
     // The last line of defence: nothing is posted on a ticket the owner stopped following.
     if (this.#unwatched(key)) throw new Error("you stopped following this ticket");
     // Tokens and keys (this machine's relay key among them) are masked: everyone who can see the
@@ -1570,7 +1586,8 @@ export class JiraBridge {
     const text = adfToText(doc);
     const masked = mapAdfText(doc, (t) => maskSecrets(t));
     const safe = looksSecret(adfToText(masked)) || PRIVATE_KEY.test(text) ? toAdf(maskSecrets(text)) : masked;
-    const id = await this.#d.jira.comment(key, withAdfFooter(safe, jiraLines.footer(owner, prUrl)));
+    // Attached files shown inline go after the masking: they're references, with no text to mask.
+    const id = await this.#d.jira.comment(key, withAdfFooter({ ...safe, content: [...safe.content, ...media] }, jiraLines.footer(owner, prUrl)));
     this.#j.markJiraSeen(`comment:${id}`);
     return id;
   }

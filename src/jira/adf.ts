@@ -190,6 +190,21 @@ export function withAdfNotice(doc: AdfDoc, lead: string, text: string): AdfDoc {
   return { ...doc, content: [panel, ...doc.content] };
 }
 
+/**
+ * Media nodes that show attached files inside a comment: each image on its own (as Jira shows a
+ * pasted one), the other files together as one row of file cards. Files without a media id are left out.
+ */
+export function mediaNodes(files: Array<{ mimeType?: string; mediaId?: string }>): AdfNode[] {
+  const media = (id: string): AdfNode => ({ type: "media", attrs: { type: "file", id, collection: "" } });
+  const shown = files.filter((f): f is { mimeType?: string; mediaId: string } => !!f.mediaId);
+  const images = shown.filter((f) => f.mimeType?.startsWith("image/"));
+  const others = shown.filter((f) => !f.mimeType?.startsWith("image/"));
+  return [
+    ...images.map((f): AdfNode => ({ type: "mediaSingle", attrs: { layout: "center" }, content: [media(f.mediaId)] })),
+    ...(others.length ? [{ type: "mediaGroup", content: others.map((f) => media(f.mediaId)) }] : []),
+  ];
+}
+
 /** Adds a small italic footer line (who posted it, links) at the end. */
 export function withAdfFooter(doc: AdfDoc, footer: string): AdfDoc {
   return { ...doc, content: [...doc.content, { type: "rule" }, { type: "paragraph", content: inline(footer, [{ type: "em" }]) }] };

@@ -124,8 +124,21 @@ export class FakeJira implements JiraPort {
       (this.commentsBy.get(key) ?? []).filter((c) => c.id !== id),
     );
   }
+  /** Media ids the fake hands out; set `noMediaId` to stand for Jira not saying one. */
+  noMediaId = false;
   async upload(key: string, files: string[]) {
+    if (this.down) throw this.down;
     this.uploads.push({ key, files });
+    return files.map((f, i) => {
+      const filename = f.split("/").at(-1)!;
+      const mimeType = /\.(png|jpe?g|gif|webp)$/i.test(filename) ? `image/${filename.split(".").at(-1)!.toLowerCase().replace("jpg", "jpeg")}` : "text/plain";
+      return {
+        id: `att-${this.uploads.length}-${i}`,
+        filename,
+        mimeType,
+        mediaId: this.noMediaId ? undefined : `00000000-0000-4000-8000-${String(this.uploads.length * 100 + i).padStart(12, "0")}`,
+      };
+    });
   }
   projectKeys = ["BUG"];
   async projects() {
