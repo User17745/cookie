@@ -1227,7 +1227,12 @@ export class Supervisor {
     // Tags the owner: a failure needs them to act, and Slack only notifies on a mention.
     if (failed) {
       const kind = t3Failed ? turnFailureKind(reply) : "agent";
-      await this.#d.slack.post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`, this.#retryWidget(this.#d.store.get(row.id)!, kind));
+      await this.#d.slack.post(
+        row.channel,
+        anchorOf(row),
+        `<@${row.requesterId}> ${failureMessage(kind)}`,
+        this.#retryWidget(this.#d.store.get(row.id)!, kind),
+      );
     } else await this.#afterTurn(this.#d.store.get(row.id)!, result, quiet);
   }
 
@@ -1517,12 +1522,7 @@ export class Supervisor {
    * `pressed`: the message a Retry sits on, and the failure it reported. That message is rewritten
    * first, which takes the button off at once: the press shows, and it can't be pressed twice.
    */
-  async onTurnButton(
-    row: RequestRow,
-    kind: "run" | "retry",
-    turn: number,
-    pressed?: { channel?: string; ts?: string; failure?: FailureKind },
-  ): Promise<void> {
+  async onTurnButton(row: RequestRow, kind: "run" | "retry", turn: number, pressed?: { channel?: string; ts?: string; failure?: FailureKind }): Promise<void> {
     if (kind === "retry" && pressed?.channel && pressed.ts) {
       await this.#d.slack
         .update(pressed.channel, pressed.ts, lines.retryPressed(pressed.failure ? failureMessage(pressed.failure) : null))
