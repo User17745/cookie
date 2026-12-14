@@ -171,7 +171,7 @@ export const jiraLines = {
     pass ? `QA approved by ${who}.` : `QA: sent back by ${who}.${reason ? `\n\nReason: ${reason}` : ""}`,
   /** The panel that opens every reply the agent writes on a ticket: bold lead, then the rest. */
   aiNoteLead: AI_NOTE_LEAD,
-  aiNote: (owner: string) => `written by ${owner}'s ${footerMark()}, not by ${owner}. AI can make mistakes: check it before taking it as a go-ahead.`,
+  aiNote: (owner: string) => `written by ${owner}'s ${footerMark()}, not by ${owner}. AI can make mistakes: check it before acting on it.`,
   footer: (owner: string, prUrl?: string | null) => `Posted by ${owner}'s ${footerMark()}${prUrl ? ` · PR: ${prUrl}` : ""}`,
 };
 
