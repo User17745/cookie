@@ -553,11 +553,17 @@ export class Supervisor {
   }
 
   /** `retry` in a failed thread. */
-  async retry(row: RequestRow): Promise<void> {
+  async retry(given: RequestRow): Promise<void> {
     const { store, slack } = this.#d;
+    let row = store.get(given.id) ?? given;
     if (row.status !== "failed") {
       await slack.post(row.channel, anchorOf(row), lines.nothingToRetry);
       return;
+    }
+    // A typed `retry` or the Home tab's Retry: the failure message's own button goes too.
+    if (row.failureTs) {
+      await this.#retryPressed(row);
+      row = store.get(row.id) ?? row;
     }
     if (await this.#pickUp(row)) return;
     // A prompt that never reached T3 (it couldn't be sent, or the worker restarted first) is sent
@@ -1225,15 +1231,8 @@ export class Supervisor {
       error: failed ? (result?.summary ?? `T3 run ${view.status}`) : null,
     });
     // Tags the owner: a failure needs them to act, and Slack only notifies on a mention.
-    if (failed) {
-      const kind = t3Failed ? turnFailureKind(reply) : "agent";
-      await this.#d.slack.post(
-        row.channel,
-        anchorOf(row),
-        `<@${row.requesterId}> ${failureMessage(kind)}`,
-        this.#retryWidget(this.#d.store.get(row.id)!, kind),
-      );
-    } else await this.#afterTurn(this.#d.store.get(row.id)!, result, quiet);
+    if (failed) await this.#postFailure(row, t3Failed ? turnFailureKind(reply) : "agent");
+    else await this.#afterTurn(this.#d.store.get(row.id)!, result, quiet);
   }
 
   /**
@@ -1517,17 +1516,43 @@ export class Supervisor {
   }
 
   /**
+   * Posts a failure with its Retry, tagging the owner (an edit wouldn't notify them), and notes the
+   * message so a retry from anywhere can take its button off (#retryPressed).
+   */
+  async #postFailure(row: RequestRow, kind: FailureKind): Promise<void> {
+    const ts = await this.#d.slack.post(
+      row.channel,
+      anchorOf(row),
+      `<@${row.requesterId}> ${failureMessage(kind)}`,
+      this.#retryWidget(this.#d.store.get(row.id)!, kind),
+    );
+    if (ts) this.#d.store.update(row.id, { failureTs: ts, failureKind: kind });
+  }
+
+  /**
+   * A retry is under way: the failure message it answers loses its Retry button, keeping the reason,
+   * so it shows at once and can't be pressed again. `ts`: the message to rewrite (a pressed button's
+   * own), else the one noted when the failure was posted.
+   */
+  async #retryPressed(row: RequestRow, ts?: string, failure?: string | null): Promise<void> {
+    const target = ts ?? row.failureTs;
+    if (!target) return;
+    if (target === row.failureTs) this.#d.store.update(row.id, { failureTs: null, failureKind: null });
+    const kind = failure ?? (target === row.failureTs ? row.failureKind : null);
+    const reason = kind && (FAILURE_KINDS as readonly string[]).includes(kind) ? failureMessage(kind as FailureKind) : null;
+    await this.#d.slack
+      .update(row.channel, target, lines.retryPressed(reason))
+      .catch((err) => this.#d.log(`couldn't mark the Retry on ${row.id} as pressed`, err));
+  }
+
+  /**
    * A Stop or Retry button was pressed. It acts only if the conversation is still on the turn the
    * button was made for; otherwise it says so, rather than stopping or replaying newer work.
    * `pressed`: the message a Retry sits on, and the failure it reported. That message is rewritten
    * first, which takes the button off at once: the press shows, and it can't be pressed twice.
    */
   async onTurnButton(row: RequestRow, kind: "run" | "retry", turn: number, pressed?: { channel?: string; ts?: string; failure?: FailureKind }): Promise<void> {
-    if (kind === "retry" && pressed?.channel && pressed.ts) {
-      await this.#d.slack
-        .update(pressed.channel, pressed.ts, lines.retryPressed(pressed.failure ? failureMessage(pressed.failure) : null))
-        .catch((err) => this.#d.log(`couldn't mark the Retry on ${row.id} as pressed`, err));
-    }
+    if (kind === "retry" && pressed?.channel && pressed.ts) await this.#retryPressed(this.#d.store.get(row.id) ?? row, pressed.ts, pressed.failure);
     const current = this.#d.store.get(row.id) ?? row;
     if (current.turns !== turn) {
       await this.#d.slack.post(current.channel, anchorOf(current), kind === "run" ? lines.staleStop : lines.staleRetry);
@@ -1554,9 +1579,7 @@ export class Supervisor {
       // A new message that tags the owner, not an edit of the status line: edits don't notify, and
       // a failure needs them to act. The status line has done its job, so it goes.
       if (row.statusMsgTs) await this.#d.slack.remove(row.channel, row.statusMsgTs).catch(() => {});
-      await this.#d.slack
-        .post(row.channel, anchorOf(row), `<@${row.requesterId}> ${failureMessage(kind)}`, this.#retryWidget(this.#d.store.get(row.id)!, kind))
-        .catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
+      await this.#postFailure(row, kind).catch((err) => this.#d.log(`failure notice failed for ${row.id}`, err));
       this.#d.log(`request ${row.id} failed (${kind})`, raw);
       await this.#hook("ended", row, () => this.#d.hooks.ended?.(this.#d.store.get(row.id)!, "failed"));
       // A turn that failed before it produced a reply (it couldn't start, or the worker restarted):
