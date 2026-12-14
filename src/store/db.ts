@@ -57,6 +57,12 @@ export interface RequestRow {
    * turn go there.
    */
   chatTs: string | null;
+  /**
+   * The failure message whose 🔁 Retry is still on screen, and the failure it reported, so a retry
+   * from anywhere (the button, the Home tab, a typed `retry`) can take that button off.
+   */
+  failureTs: string | null;
+  failureKind: string | null;
   /** When the bot last said "still on this, reply stop to stop it" (once per turn). */
   longNoticeAt: number | null;
   /** This turn's progress notes for the status timeline, as JSON: { turn: turnStartedAt, items: string[] }. */
@@ -123,6 +129,8 @@ const COLUMNS: Array<[keyof RequestRow, string]> = [
   ["turns", "INTEGER NOT NULL DEFAULT 0"],
   ["aliasTs", "TEXT"],
   ["chatTs", "TEXT"],
+  ["failureTs", "TEXT"],
+  ["failureKind", "TEXT"],
   ["longNoticeAt", "INTEGER"],
   ["steps", "TEXT"],
   ["prUrl", "TEXT"],
@@ -389,6 +397,8 @@ export class Store {
       turns: 0,
       aliasTs: null,
       chatTs: null,
+      failureTs: null,
+      failureKind: null,
       longNoticeAt: null,
       steps: null,
       prUrl: null,

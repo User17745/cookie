@@ -182,6 +182,8 @@ export const lines = {
   retryButton: "🔁 Retry",
   /** What a failure message becomes once its Retry is pressed (its button goes). */
   retryPressed: (failure: string | null) => (failure ? `${failure}\n→ 🔁 Retry pressed.` : "🔁 Retry pressed."),
+  /** What it becomes when the owner replies with something else instead of retrying. */
+  retryPassed: (failure: string | null) => (failure ? `${failure}\n→ Carried on with your next message.` : "→ Carried on with your next message."),
   /** A request ended its turn with a question for its owner. */
   waitingForYou: (who: string) => `${who} waiting for your answer. Press ✍️ Answer, or reply in this thread. ✅ Done if there's nothing more to do.`,
   answerButton: "✍️ Answer",

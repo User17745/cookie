@@ -783,6 +783,55 @@ describe("Supervisor", () => {
       expect(slack.updates.at(-1)).toEqual({ ts: "9.8", text: "🔁 Retry pressed." });
     });
 
+    it("a typed `retry`, or the Home tab's Retry, takes the failure message's button off too", async () => {
+      make(5, true);
+      t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+      const row = await sup.submitNew(input());
+      const failure = slack.posts.at(-1)!;
+      expect(store.get(row.id)).toMatchObject({ failureTs: failure.ts, failureKind: "network" });
+      t3.startError = null;
+      // No message to go by (a typed reply, or the Home tab): the one noted at the failure.
+      await sup.retry(store.get(row.id)!);
+      expect(slack.updates).toEqual([{ ts: failure.ts, text: expect.stringMatching(/^⚠️ I couldn't reach T3 Code.*\n→ 🔁 Retry pressed\.$/s) }]);
+      expect(store.get(row.id)).toMatchObject({ status: "running", failureTs: null, failureKind: null });
+    });
+
+    it("a message instead of a retry after a failure takes the Retry off, so it can't replay that turn later", async () => {
+      make(5, true);
+      t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+      const row = await sup.submitNew(input());
+      const failure = slack.posts.at(-1)!;
+      t3.startError = null;
+      await sup.submitFollowUp(store.get(row.id)!, { id: "U1", name: "Priya" }, ["try it another way"]);
+      expect(slack.updates).toEqual([
+        { ts: failure.ts, text: expect.stringMatching(/^⚠️ I couldn't reach T3 Code.*\n→ Carried on with your next message\.$/s) },
+      ]);
+      expect(store.get(row.id)).toMatchObject({ failureTs: null, failureKind: null });
+    });
+
+    it("the failure message's own Retry rewrites it once", async () => {
+      make(5, true);
+      t3.startError = new Error("connect ECONNREFUSED 127.0.0.1:3773");
+      const row = await sup.submitNew(input());
+      const failure = slack.posts.at(-1)!;
+      t3.startError = null;
+      await sup.onTurnButton(store.get(row.id)!, "retry", 0, { channel: failure.channel, ts: failure.ts!, failure: "network" });
+      expect(slack.updates.map((u) => u.ts)).toEqual([failure.ts]);
+      expect(store.get(row.id)).toMatchObject({ status: "running", failureTs: null });
+    });
+
+    it("a failure from the agent's own run notes its message too", async () => {
+      make(5, true);
+      const row = await sup.submitNew(input());
+      t3.finish("run:1", "Couldn't.", "failed");
+      await sup.tick();
+      const failure = slack.posts.at(-1)!;
+      expect(failure.widget?.buttons?.[0]?.action).toBe("run_retry");
+      expect(store.get(row.id)).toMatchObject({ status: "failed", failureTs: failure.ts });
+      await sup.retry(store.get(row.id)!);
+      expect(slack.updates.at(-1)!.ts).toBe(failure.ts);
+    });
+
     it("no Retry button for a relay too old to know it (it would refuse the whole post)", async () => {
       sup = new Supervisor({
         config: {
