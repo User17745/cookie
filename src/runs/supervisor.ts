@@ -9,7 +9,7 @@ import { BTW_QUEUE, buildBtwPrompt, buildFollowUpPrompt, buildInitialPrompt, typ
 import { RESULT_TAG, parseAgentReply, unfold, withVerdict, type AgentResult } from "../agent/result.ts";
 import { DONE_STATUSES, FAILED_STATUSES, type T3Port, type ThreadView } from "../agent/t3.ts";
 import { SIGNATURE_REACTION, addStep, clipStep, lines, missedList, renderTimeline } from "../copy/lines.ts";
-import { classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
+import { FAILURE_KINDS, classifyFailure, failureMessage, type FailureKind } from "../copy/failures.ts";
 import type { RequestRow, Store } from "../store/db.ts";
 import { latestTurnUsage, type TurnUsage } from "../agent/usage.ts";
 import { chunkText, footerOf } from "../slack/blocks.ts";
@@ -1538,8 +1538,7 @@ export class Supervisor {
   }
 
   async #fail(row: RequestRow, errOrKind: unknown, detail?: string): Promise<void> {
-    const kinds = ["quota", "auth", "network", "timeout", "restart", "agent", "unknown"];
-    const isKind = typeof errOrKind === "string" && kinds.includes(errOrKind);
+    const isKind = typeof errOrKind === "string" && (FAILURE_KINDS as readonly string[]).includes(errOrKind);
     const raw = isKind ? (detail ?? String(errOrKind)) : errOrKind instanceof Error ? errOrKind.message : String(errOrKind);
     const kind: FailureKind = isKind ? (errOrKind as FailureKind) : classifyFailure(raw);
     // The turn already ended another way while this failure was on its way (the owner stopped it
@@ -1619,12 +1618,10 @@ export function parseWaitRef(
   return null;
 }
 
-const FAILURE_KINDS = new Set<string>(["quota", "auth", "network", "timeout", "restart", "agent", "unknown"]);
-
 /** Reads a ref made by turnRef. Older buttons (`run:<id>`, no turn) count as the current turn. */
 export function parseTurnRef(ref: string): { kind: "run" | "retry"; id: string; turn?: number; failure?: FailureKind } | null {
   const m = /^(run|retry):([\w-]{1,64})(?::(\d{1,6})(?::([a-z]{1,16}))?)?$/.exec(ref);
-  if (!m || (m[4] !== undefined && (m[1] !== "retry" || !FAILURE_KINDS.has(m[4])))) return null;
+  if (!m || (m[4] !== undefined && (m[1] !== "retry" || !(FAILURE_KINDS as readonly string[]).includes(m[4])))) return null;
   return {
     kind: m[1] as "run" | "retry",
     id: m[2]!,
