@@ -357,6 +357,19 @@ describe("JiraCli", () => {
     expect(calls[0]).toEqual(["issue", "attachment", "upload", "BUG-1", "/tmp/after.png", "/tmp/log.txt", "--json"]);
     expect(calls[1]!.slice(0, 3)).toEqual(["api", "/rest/api/3/attachment/content/155463", "--include"]);
     expect(await cli.upload("BUG-1", [])).toEqual([]);
+    // An answer that can't be read after a good upload: no ids, no error (the files are on the ticket).
+    const odd = new JiraCli({ bin: "jira", profile: "site-a", run: async () => "uploaded 2 files" });
+    expect(await odd.upload("BUG-1", ["/tmp/a.png"])).toEqual([]);
+    // Another cloud's media host is read the same way.
+    const gov = new JiraCli({
+      bin: "jira",
+      profile: "site-a",
+      run: async (args) =>
+        args[0] === "issue"
+          ? JSON.stringify([{ id: "7", filename: "a.png", mimeType: "image/png" }])
+          : "HTTP 303 See Other\nLocation: https://api.media.atlassian-us-gov-mod.com/file/11111111-2222-4333-8444-555555555555/binary?token=x\n",
+    });
+    expect((await gov.upload("BUG-1", ["/tmp/a.png"]))[0]!.mediaId).toBe("11111111-2222-4333-8444-555555555555");
   });
 });
 

@@ -109,17 +109,23 @@ export class JiraCli implements JiraPort {
   readonly #runWithHeaders: Run;
 
   constructor(opts: { bin: string; profile: string; run?: Run }) {
+    // The media-id lookup (withStderr) gives up sooner: a miss only means a file isn't shown inline.
     const exec =
       (withStderr: boolean): Run =>
       (args) =>
         new Promise((resolve, reject) =>
-          execFile(opts.bin, [...args, "--profile", opts.profile, "--no-input"], { timeout: 60_000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
-            // With headers, the answer is read whatever the exit code: the CLI exits non-zero on a
-            // redirect, which is the response wanted here.
-            if (withStderr) resolve(`${stdout}\n${stderr}`);
-            else if (err) reject(new JiraCliError(`jira ${args.slice(0, 3).join(" ")} failed: ${(stderr || err.message).trim().slice(0, 500)}`));
-            else resolve(stdout);
-          }),
+          execFile(
+            opts.bin,
+            [...args, "--profile", opts.profile, "--no-input"],
+            { timeout: withStderr ? 15_000 : 60_000, maxBuffer: 32 * 1024 * 1024 },
+            (err, stdout, stderr) => {
+              // With headers, the answer is read whatever the exit code: the CLI exits non-zero on a
+              // redirect, which is the response wanted here.
+              if (withStderr) resolve(`${stdout}\n${stderr}`);
+              else if (err) reject(new JiraCliError(`jira ${args.slice(0, 3).join(" ")} failed: ${(stderr || err.message).trim().slice(0, 500)}`));
+              else resolve(stdout);
+            },
+          ),
         );
     this.#run = opts.run ?? exec(false);
     this.#runWithHeaders = opts.run ?? exec(true);
@@ -240,14 +246,22 @@ export class JiraCli implements JiraPort {
 
   async upload(key: string, files: string[]): Promise<JiraUploaded[]> {
     if (!files.length) return [];
-    const res = await this.#json(["issue", "attachment", "upload", key, ...files, "--json"]);
+    // A failed upload throws (the caller says so); an answer that can't be read after a good one
+    // just means no ids: the files are on the ticket, shown as attached rather than inline.
+    const raw = await this.#run(["issue", "attachment", "upload", key, ...files, "--json"]);
+    let res: unknown = null;
+    try {
+      res = raw.trim() ? JSON.parse(raw) : null;
+    } catch {}
     const list = (Array.isArray(res) ? res : []) as any[];
     const out: JiraUploaded[] = list.map((a) => ({
       id: String(a.id),
       filename: String(a.filename ?? ""),
       mimeType: a.mimeType ? String(a.mimeType) : undefined,
     }));
-    for (const a of out) a.mediaId = await this.#mediaId(a.id);
+    // Independent lookups, side by side, each quick to give up: the comment waits for them.
+    const ids = await Promise.all(out.map((a) => this.#mediaId(a.id)));
+    out.forEach((a, i) => (a.mediaId = ids[i]));
     return out;
   }
 
@@ -266,7 +280,8 @@ export class JiraCli implements JiraPort {
         "--output",
         path.join(dir, "file"),
       ]);
-      return /api\.media\.atlassian\.com\/file\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//i.exec(out)?.[1];
+      // The media host differs by cloud (commercial, government); the path is the same.
+      return /^location:\s*https:\/\/[^\s/]+\/file\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//im.exec(out)?.[1];
     } catch {
       return undefined;
     } finally {
