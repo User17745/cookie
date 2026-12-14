@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { adfToText, toAdf } from "../src/jira/adf.ts";
+import { adfToText, mediaNodes, toAdf } from "../src/jira/adf.ts";
 import { afterTrigger, eventsFor, isQaStatus, jobComment, otherLiveJob, parseInstruction } from "../src/jira/events.ts";
 import { JiraBridge } from "../src/jira/bridge.ts";
 import { buildJiraFollowUp, buildTicketPrompt, jiraRules } from "../src/jira/prompt.ts";
@@ -333,6 +333,66 @@ describe("JiraCli", () => {
     const cli = new JiraCli({ bin: "jira", profile: "site-a", run: async (args) => (calls.push(args), "") });
     await cli.deleteComment("BUG-1", "10042");
     expect(calls).toEqual([["api", "/rest/api/3/issue/BUG-1/comment/10042", "-X", "DELETE"]]);
+  });
+
+  it("uploads files and reads each one's media id from where its content redirects; none when it can't", async () => {
+    const calls: string[][] = [];
+    const run = async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "issue")
+        return JSON.stringify([
+          { id: "155463", filename: "after.png", mimeType: "image/png" },
+          { id: "155464", filename: "log.txt", mimeType: "text/plain" },
+        ]);
+      // What `jira api --include` prints for the content URL: the 303, its Location, then a JSON note.
+      if (args[1]!.endsWith("/155463"))
+        return 'HTTP 303 See Other\nLocation: https://api.media.atlassian.com/file/46870cfc-2b83-45a9-8faf-b087808735fd/binary?token=x\n\n{"location":"..."}';
+      throw new Error("refused");
+    };
+    const cli = new JiraCli({ bin: "jira", profile: "site-a", run });
+    expect(await cli.upload("BUG-1", ["/tmp/after.png", "/tmp/log.txt"])).toEqual([
+      { id: "155463", filename: "after.png", mimeType: "image/png", mediaId: "46870cfc-2b83-45a9-8faf-b087808735fd" },
+      { id: "155464", filename: "log.txt", mimeType: "text/plain", mediaId: undefined },
+    ]);
+    expect(calls[0]).toEqual(["issue", "attachment", "upload", "BUG-1", "/tmp/after.png", "/tmp/log.txt", "--json"]);
+    expect(calls[1]!.slice(0, 3)).toEqual(["api", "/rest/api/3/attachment/content/155463", "--include"]);
+    expect(await cli.upload("BUG-1", [])).toEqual([]);
+    // An answer that can't be read after a good upload: no ids, no error (the files are on the ticket).
+    const odd = new JiraCli({ bin: "jira", profile: "site-a", run: async () => "uploaded 2 files" });
+    expect(await odd.upload("BUG-1", ["/tmp/a.png"])).toEqual([]);
+    // Another cloud's media host is read the same way.
+    const gov = new JiraCli({
+      bin: "jira",
+      profile: "site-a",
+      run: async (args) =>
+        args[0] === "issue"
+          ? JSON.stringify([{ id: "7", filename: "a.png", mimeType: "image/png" }])
+          : "HTTP 303 See Other\nLocation: https://api.media.atlassian-us-gov-mod.com/file/11111111-2222-4333-8444-555555555555/binary?token=x\n",
+    });
+    expect((await gov.upload("BUG-1", ["/tmp/a.png"]))[0]!.mediaId).toBe("11111111-2222-4333-8444-555555555555");
+  });
+});
+
+describe("mediaNodes", () => {
+  it("shows each image on its own and the other files as one row; leaves out files with no media id", () => {
+    expect(
+      mediaNodes([
+        { mimeType: "image/png", mediaId: "a" },
+        { mimeType: "text/plain", mediaId: "b" },
+        { mimeType: "application/pdf", mediaId: "c" },
+        { mimeType: "image/png" },
+      ]),
+    ).toEqual([
+      { type: "mediaSingle", attrs: { layout: "center" }, content: [{ type: "media", attrs: { type: "file", id: "a", collection: "" } }] },
+      {
+        type: "mediaGroup",
+        content: [
+          { type: "media", attrs: { type: "file", id: "b", collection: "" } },
+          { type: "media", attrs: { type: "file", id: "c", collection: "" } },
+        ],
+      },
+    ]);
+    expect(mediaNodes([{ mimeType: "image/png" }])).toEqual([]);
   });
 });
 
@@ -924,6 +984,23 @@ describe("JiraBridge", () => {
       expect(jira.text()).toContain("The key is [token].");
       expect(jira.text()).not.toContain(token);
       expect(jira.uploads).toHaveLength(1);
+      // The file is shown inside the comment, after the reply and before the footer, and the token
+      // masking left it alone.
+      const body = jira.posted.at(-1)!.body.content;
+      const at = body.findIndex((n) => n.type === "mediaSingle");
+      expect(at).toBeGreaterThan(0);
+      expect(body[at]!.content![0]).toMatchObject({ type: "media", attrs: { type: "file", collection: "" } });
+      expect(body[at + 1]!.type).toBe("rule");
+    });
+
+    it("files Jira gave no media id for stay attached to the ticket, and the comment posts without them", async () => {
+      await handOver();
+      jira.noMediaId = true;
+      output("after.png", "png");
+      await agentSays("t1", "run:1", `Done.${result({ status: "done", job: "build", media: [{ kind: "after", path: "after.png" }] })}`);
+      expect(jira.uploads).toHaveLength(1);
+      expect(jira.posted.at(-1)!.body.content.some((n) => n.type === "mediaSingle" || n.type === "mediaGroup")).toBe(false);
+      expect(jira.text()).toContain("Done.");
     });
 
     it("a token inside a code block or a link is masked too", async () => {
