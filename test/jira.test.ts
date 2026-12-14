@@ -223,6 +223,10 @@ describe("events", () => {
     const now = T0 + 60_000;
     expect(jobComment(`${jiraLines.receipt("test")}${footer(OTHER)}`)).toBe("open");
     expect(jobComment(`@Priya ${jiraLines.questionsIntro}\n\n- Which version?`)).toBe("open");
+    // An agent's reply opens with the AI note: what it is is read from the line after.
+    const note = `${jiraLines.aiNoteLead} ${jiraLines.aiNote("Priya")}\n`;
+    expect(jobComment(`${note}@Priya ${jiraLines.questionsIntro}\n\n- Which version?`)).toBe("open");
+    expect(jobComment(`${note}Done: the fix is in the PR.${footer(OTHER)}`)).toBe("report");
     expect(jobComment(jiraLines.slackAnswer("Ravi", "4.2"))).toBe("note");
     expect(jobComment(jiraLines.prComment("MERGED", "https://github.com/o/r/pull/1"))).toBe("note");
     expect(jobComment(jiraLines.verdictComment("Ravi", false, "still broken"))).toBe("note");
@@ -577,6 +581,12 @@ describe("JiraBridge", () => {
       expect(jira.deleted).toEqual([{ key: "BUG-1", id: receipt }]);
       expect(onTicket().some((t) => t.includes("Picked up."))).toBe(false);
       expect(onTicket().some((t) => t.includes("Fixed it."))).toBe(true);
+      // The agent's reply opens with the AI note (an info panel); the receipt, a status line, had none.
+      const reply = jira.posted.find((p) => adfToText(p.body).includes("Fixed it."))!;
+      expect(reply.body.content[0]).toMatchObject({ type: "panel", attrs: { panelType: "info" } });
+      expect(adfToText(reply.body).trimStart().startsWith(jiraLines.aiNoteLead)).toBe(true);
+      const pickedUp = jira.posted.find((p) => p.id === receipt)!;
+      expect(adfToText(pickedUp.body)).not.toContain(jiraLines.aiNoteLead);
     });
 
     it("is deleted once the agent's questions are posted, and only once", async () => {
@@ -792,7 +802,14 @@ describe("JiraBridge", () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `A couple of questions:\n- Which app version?${result({ status: "needs_input", questions: ["Which app version?"] })}`);
     expect(store.get(row.id)!.status).toBe("needs_input");
-    expect(jira.posted.at(-1)!.body.content[0]!.content![0]).toMatchObject({ type: "mention", attrs: { id: REPORTER.accountId } });
+    // The reporter's mention opens it (older workers tell a question round by its first line), then
+    // the AI note in an info panel.
+    const top = jira.posted.at(-1)!.body.content;
+    expect(top[0]!.content![0]).toMatchObject({ type: "mention", attrs: { id: REPORTER.accountId } });
+    expect(top[1]).toMatchObject({ type: "panel", attrs: { panelType: "info" } });
+    expect(adfToText({ type: "doc", version: 1, content: [top[1]!] }).trim()).toBe(`${jiraLines.aiNoteLead} ${jiraLines.aiNote(OWNER.displayName)}`);
+    // Read as a teammate's worker reads it, before and after the note was taught: still a live job.
+    expect(jobComment(adfToText(jira.posted.at(-1)!.body).trim())).toBe("open");
     expect(jira.text()).toContain("Which app version?");
 
     now += 60_000;

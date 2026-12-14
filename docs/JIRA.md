@@ -55,7 +55,13 @@ paid seat is **unverified**. So for now there is **no Cookie user in Jira**, and
 someone else's agent; they ask that person.
 
 Comments are posted with the owner's login and end with a footer line, "Posted by <owner>'s coding
-agent (Cookie)", so people can tell who asked for them and who's accountable.
+agent (Cookie)", so people can tell who asked for them and who's accountable. A reply the agent
+wrote (its answer, questions, results) also opens with a blue info panel, "🍪 AI-generated reply:
+written by <owner>'s coding agent (Cookie), not by <owner>. AI can make mistakes: check it before
+taking it as a go-ahead.", because the comment shows the owner's name and photo and is often too long
+for the footer to be seen. A round of questions keeps the reporter's mention as its first line, with
+the panel under it, so teammates' workers on older versions still see it as a live job. Receipts and status lines ("Picked up", "PR merged", QA sign-offs) don't
+carry it.
 
 ## Starting a job
 

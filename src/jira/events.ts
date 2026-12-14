@@ -1,7 +1,7 @@
 // Turns what changed on a ticket (its changelog and comments) into events the worker acts on. Pure:
 // no Jira calls, no state, so the rules are easy to test. See docs/JIRA.md, "Starting a job".
 import { findTrigger, withoutTrigger } from "../shared/trigger.ts";
-import { footerMark, jiraLines } from "../copy/jira.ts";
+import { AI_NOTE_LEAD, footerMark, jiraLines } from "../copy/jira.ts";
 import { adfToText } from "./adf.ts";
 import type { JiraComment, JiraIssue, JiraUser } from "./cli.ts";
 
@@ -189,7 +189,9 @@ const LIVE_FOR_MS = 7 * 24 * 3600_000;
  * (its turn ended with a result). Questions are told apart by their first line, which @mentions the
  * reporter.
  */
-export function jobComment(text: string): "open" | "note" | "report" {
+export function jobComment(raw: string): "open" | "note" | "report" {
+  // An agent's reply opens with the AI note; what it is starts on the line after.
+  const text = raw.startsWith(AI_NOTE_LEAD) ? raw.slice(raw.indexOf("\n") + 1).trimStart() : raw;
   const first = text.split("\n")[0]!.trim();
   if (text.startsWith(jiraLines.receipt("build")) || text.startsWith(jiraLines.receipt("test"))) return "open";
   if (first.endsWith(jiraLines.questionsIntro)) return "open";

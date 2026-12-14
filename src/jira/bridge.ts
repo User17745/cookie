@@ -14,7 +14,7 @@ import { retryable } from "../slack/transport.ts";
 import { DEFAULT_TRIGGER, SHORT_TRIGGER, brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
 import { fileHoldsOwnSecret, looksSecret, maskSecrets } from "../shared/secrets.ts";
-import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
+import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, withAdfNotice, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, otherLiveJob, type JiraEvent, type JobMode } from "./events.ts";
 import { buildJiraFollowUp, buildJiraLinked, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
@@ -1054,7 +1054,10 @@ export class JiraBridge {
     await this.#whoami();
     const extra: string[] = [];
     try {
-      let doc = toAdf(unfold(this.#clean(info.reply)));
+      // The comment shows the owner's name and photo, and it's long: say up front that it's AI-written.
+      let doc = withAdfNotice(toAdf(unfold(this.#clean(info.reply))), jiraLines.aiNoteLead, jiraLines.aiNote(row.requesterName));
+      // Questions open with the reporter's mention, above the note: a teammate's worker tells a round
+      // of questions (a live job) by its first line, and workers before 0.72.0 don't read past a note.
       if (status === "needs_input") {
         const reporter = (await jira.issue(key)).reporter;
         if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };
