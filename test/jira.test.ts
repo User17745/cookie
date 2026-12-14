@@ -802,11 +802,14 @@ describe("JiraBridge", () => {
     const row = await handOver();
     await agentSays("t1", "run:1", `A couple of questions:\n- Which app version?${result({ status: "needs_input", questions: ["Which app version?"] })}`);
     expect(store.get(row.id)!.status).toBe("needs_input");
-    // The AI note opens it, in an info panel, before the reporter's mention.
+    // The reporter's mention opens it (older workers tell a question round by its first line), then
+    // the AI note in an info panel.
     const top = jira.posted.at(-1)!.body.content;
-    expect(top[0]).toMatchObject({ type: "panel", attrs: { panelType: "info" } });
-    expect(adfToText({ type: "doc", version: 1, content: [top[0]!] }).trim()).toBe(`${jiraLines.aiNoteLead} ${jiraLines.aiNote(OWNER.displayName)}`);
-    expect(top[1]!.content![0]).toMatchObject({ type: "mention", attrs: { id: REPORTER.accountId } });
+    expect(top[0]!.content![0]).toMatchObject({ type: "mention", attrs: { id: REPORTER.accountId } });
+    expect(top[1]).toMatchObject({ type: "panel", attrs: { panelType: "info" } });
+    expect(adfToText({ type: "doc", version: 1, content: [top[1]!] }).trim()).toBe(`${jiraLines.aiNoteLead} ${jiraLines.aiNote(OWNER.displayName)}`);
+    // Read as a teammate's worker reads it, before and after the note was taught: still a live job.
+    expect(jobComment(adfToText(jira.posted.at(-1)!.body).trim())).toBe("open");
     expect(jira.text()).toContain("Which app version?");
 
     now += 60_000;

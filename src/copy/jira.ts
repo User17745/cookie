@@ -4,9 +4,9 @@ import { brand } from "../brand.ts";
 const link = (url: string, key: string) => `<${url}|${key}>`;
 const mode = (m: string) => (m === "test" ? "test" : "build");
 
-/** Every comment the worker posts on a ticket ends with this; comments that carry it are never treated as events. */
 /** How the AI note at the top of an agent's reply starts (see jiraLines.aiNote and jobComment). */
 export const AI_NOTE_LEAD = "🍪 AI-generated reply:";
+/** Every comment the worker posts on a ticket ends with this; comments that carry it are never treated as events. */
 export const footerMark = () => `coding agent (${brand.name})`;
 
 export const jiraLines = {

@@ -1054,13 +1054,14 @@ export class JiraBridge {
     await this.#whoami();
     const extra: string[] = [];
     try {
-      let doc = toAdf(unfold(this.#clean(info.reply)));
+      // The comment shows the owner's name and photo, and it's long: say up front that it's AI-written.
+      let doc = withAdfNotice(toAdf(unfold(this.#clean(info.reply))), jiraLines.aiNoteLead, jiraLines.aiNote(row.requesterName));
+      // Questions open with the reporter's mention, above the note: a teammate's worker tells a round
+      // of questions (a live job) by its first line, and workers before 0.72.0 don't read past a note.
       if (status === "needs_input") {
         const reporter = (await jira.issue(key)).reporter;
         if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };
       }
-      // The comment shows the owner's name and photo, and it's long: say up front that it's AI-written.
-      doc = withAdfNotice(doc, jiraLines.aiNoteLead, jiraLines.aiNote(row.requesterName));
       await this.#comment(key, doc, row.requesterName, row.prUrl);
       // Questions on the ticket wait for answers until the next reply (see #closeQuestions).
       this.#j.setJiraState(`questions:${row.id}`, status === "needs_input" ? "1" : "");
