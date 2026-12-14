@@ -14,7 +14,7 @@ import { retryable } from "../slack/transport.ts";
 import { DEFAULT_TRIGGER, SHORT_TRIGGER, brand } from "../brand.ts";
 import { footerMark, jiraLines } from "../copy/jira.ts";
 import { fileHoldsOwnSecret, looksSecret, maskSecrets } from "../shared/secrets.ts";
-import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, type AdfDoc } from "./adf.ts";
+import { adfToText, mapAdfText, mentionParagraph, toAdf, withAdfFooter, withAdfNotice, type AdfDoc } from "./adf.ts";
 import type { JiraIssue, JiraPort, JiraUser } from "./cli.ts";
 import { eventsFor, isQaStatus, otherLiveJob, type JiraEvent, type JobMode } from "./events.ts";
 import { buildJiraFollowUp, buildJiraLinked, buildRetest, buildSentBack, buildTicketPrompt, jiraRules } from "./prompt.ts";
@@ -1059,6 +1059,8 @@ export class JiraBridge {
         const reporter = (await jira.issue(key)).reporter;
         if (reporter) doc = { ...doc, content: [mentionParagraph(reporter.accountId, reporter.displayName, jiraLines.questionsIntro), ...doc.content] };
       }
+      // The comment shows the owner's name and photo, and it's long: say up front that it's AI-written.
+      doc = withAdfNotice(doc, jiraLines.aiNoteLead, jiraLines.aiNote(row.requesterName));
       await this.#comment(key, doc, row.requesterName, row.prUrl);
       // Questions on the ticket wait for answers until the next reply (see #closeQuestions).
       this.#j.setJiraState(`questions:${row.id}`, status === "needs_input" ? "1" : "");

@@ -5,6 +5,8 @@ const link = (url: string, key: string) => `<${url}|${key}>`;
 const mode = (m: string) => (m === "test" ? "test" : "build");
 
 /** Every comment the worker posts on a ticket ends with this; comments that carry it are never treated as events. */
+/** How the AI note at the top of an agent's reply starts (see jiraLines.aiNote and jobComment). */
+export const AI_NOTE_LEAD = "🍪 AI-generated reply:";
 export const footerMark = () => `coding agent (${brand.name})`;
 
 export const jiraLines = {
@@ -167,6 +169,9 @@ export const jiraLines = {
   prComment: (state: "MERGED" | "CLOSED", url: string) => (state === "MERGED" ? `PR merged: ${url}` : `PR closed without merging: ${url}`),
   verdictComment: (who: string, pass: boolean, reason?: string) =>
     pass ? `QA approved by ${who}.` : `QA: sent back by ${who}.${reason ? `\n\nReason: ${reason}` : ""}`,
+  /** The panel that opens every reply the agent writes on a ticket: bold lead, then the rest. */
+  aiNoteLead: AI_NOTE_LEAD,
+  aiNote: (owner: string) => `written by ${owner}'s ${footerMark()}, not by ${owner}. AI can make mistakes: check it before taking it as a go-ahead.`,
   footer: (owner: string, prUrl?: string | null) => `Posted by ${owner}'s ${footerMark()}${prUrl ? ` · PR: ${prUrl}` : ""}`,
 };
 

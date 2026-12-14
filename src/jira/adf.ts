@@ -177,6 +177,19 @@ export function mapAdfText<T extends AdfDoc | AdfNode>(node: T, fn: (text: strin
   };
 }
 
+/**
+ * Puts a blue info panel at the top: `lead` in bold, then `text`. For the line that says a comment
+ * is AI-written, where it's read before the rest (the comment shows the owner's name and photo).
+ */
+export function withAdfNotice(doc: AdfDoc, lead: string, text: string): AdfDoc {
+  const panel: AdfNode = {
+    type: "panel",
+    attrs: { panelType: "info" },
+    content: [{ type: "paragraph", content: [...inline(lead, [{ type: "strong" }]), ...inline(` ${text}`)] }],
+  };
+  return { ...doc, content: [panel, ...doc.content] };
+}
+
 /** Adds a small italic footer line (who posted it, links) at the end. */
 export function withAdfFooter(doc: AdfDoc, footer: string): AdfDoc {
   return { ...doc, content: [...doc.content, { type: "rule" }, { type: "paragraph", content: inline(footer, [{ type: "em" }]) }] };
