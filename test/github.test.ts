@@ -868,6 +868,9 @@ class FakeSlack implements GithubSlack {
   async userName() {
     return "Owner";
   }
+  async permalink(channel: string, ts: string) {
+    return `https://acme.slack.com/archives/${channel}/p${ts}`;
+  }
 }
 
 class FakeRuns implements GithubRuns {
@@ -921,7 +924,7 @@ class FakeRuns implements GithubRuns {
       requesterName: input.requester.name,
       channelKind: input.channelKind,
       channelName: null,
-      permalink: null,
+      permalink: input.permalink ?? null,
     });
     input.onCreated?.(row);
     return row;
@@ -2505,6 +2508,8 @@ describe("GithubWatcher", () => {
       expect(gh.reviewSince[1]).toBe(new Date(now - 2 * 60_000).toISOString());
       expect(runs.news).toHaveLength(1);
       expect(runs.news[0]!.channel).toBe("D1");
+      // The DM thread's link is kept, so the admin page's "needs input" arrow opens it in Slack.
+      expect(runs.news[0]!.permalink).toBe(`https://acme.slack.com/archives/D1/p${slack.posts.at(-1)!.ts}`);
       expect(slack.posts.at(-1)!.text).toContain("Your review was requested on <https://github.com/acme/api/pull/2|acme/api#2>");
       expect(runs.prompts[0]).toContain("Can you please check this GitHub PR? https://github.com/acme/api/pull/2");
       expect(runs.prompts[0]).toContain("For you:\nshare a triage of this PR and review it.");
@@ -3308,6 +3313,9 @@ describe("GithubWatcher", () => {
       await w.poll();
       expect(runs.news).toHaveLength(1);
       expect(runs.news[0]!.channel).toBe("D1");
+      // The DM thread's link is kept, so the admin page's "needs input" arrow opens it in Slack.
+      expect(runs.news[0]!.permalink).toBe(`https://acme.slack.com/archives/D1/p${slack.posts[0]!.ts}`);
+      expect(store.get("new1")!.permalink).toBe(`https://acme.slack.com/archives/D1/p${slack.posts[0]!.ts}`);
       expect(runs.news[0]!.messages[0]).toContain("why does login break on Safari?");
       // Written as the owner would type it: the ask and the link, their note, the skill. No title or issue text.
       expect(runs.prompts[0]).toMatch(
@@ -4632,7 +4640,13 @@ async function supWorld() {
       announcePr: (r, u) => watcher.announcePr(r, u),
     },
   });
-  const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+  const ghSlack: GithubSlack = {
+    post: (c, t, x) => slack.post(c, t, x),
+    update: async () => {},
+    openDm: async () => "D1",
+    userName: async () => "Owner",
+    permalink: async () => undefined,
+  };
   watcher = new GithubWatcher({
     gh,
     gstore,
@@ -4683,7 +4697,13 @@ function bootWorker(w: { store: Store; gstore: GithubStore; gh: FakeGh; slack: S
       ended: (r, how) => watcher.ended(r, how),
     }),
   });
-  const ghSlack: GithubSlack = { post: (c, t, x) => w.slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+  const ghSlack: GithubSlack = {
+    post: (c, t, x) => w.slack.post(c, t, x),
+    update: async () => {},
+    openDm: async () => "D1",
+    userName: async () => "Owner",
+    permalink: async () => undefined,
+  };
   watcher = new GithubWatcher({
     gh: w.gh,
     gstore: w.gstore,
@@ -4945,7 +4965,13 @@ describe("Supervisor with GitHub support", () => {
         announcePr: (r, u) => watcher.announcePr(r, u),
       },
     });
-    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    const ghSlack: GithubSlack = {
+      post: (c, t, x) => slack.post(c, t, x),
+      update: async () => {},
+      openDm: async () => "D1",
+      userName: async () => "Owner",
+      permalink: async () => undefined,
+    };
     watcher = new GithubWatcher({
       gh,
       gstore,
@@ -5012,7 +5038,13 @@ describe("Supervisor with GitHub support", () => {
         ended: (r, how) => watcher.ended(r, how),
       }),
     });
-    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    const ghSlack: GithubSlack = {
+      post: (c, t, x) => slack.post(c, t, x),
+      update: async () => {},
+      openDm: async () => "D1",
+      userName: async () => "Owner",
+      permalink: async () => undefined,
+    };
     watcher = new GithubWatcher({
       gh,
       gstore,
@@ -5098,7 +5130,13 @@ describe("Supervisor with GitHub support", () => {
         ended: (r, how) => watcher.ended(r, how),
       }),
     });
-    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    const ghSlack: GithubSlack = {
+      post: (c, t, x) => slack.post(c, t, x),
+      update: async () => {},
+      openDm: async () => "D1",
+      userName: async () => "Owner",
+      permalink: async () => undefined,
+    };
     watcher = new GithubWatcher({
       gh,
       gstore,
@@ -5245,7 +5283,13 @@ describe("Supervisor with GitHub support", () => {
         announcePr: (r, u) => watcher.announcePr(r, u),
       },
     });
-    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    const ghSlack: GithubSlack = {
+      post: (c, t, x) => slack.post(c, t, x),
+      update: async () => {},
+      openDm: async () => "D1",
+      userName: async () => "Owner",
+      permalink: async () => undefined,
+    };
     watcher = new GithubWatcher({
       gh,
       gstore,
@@ -5341,7 +5385,13 @@ describe("Supervisor with GitHub support", () => {
         announcePr: (r, u) => watcher.announcePr(r, u),
       },
     });
-    const ghSlack: GithubSlack = { post: (c, t, x) => slack.post(c, t, x), update: async () => {}, openDm: async () => "D1", userName: async () => "Owner" };
+    const ghSlack: GithubSlack = {
+      post: (c, t, x) => slack.post(c, t, x),
+      update: async () => {},
+      openDm: async () => "D1",
+      userName: async () => "Owner",
+      permalink: async () => undefined,
+    };
     watcher = new GithubWatcher({
       gh,
       gstore,
