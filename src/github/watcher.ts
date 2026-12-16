@@ -67,6 +67,8 @@ export interface GithubSlack {
   update(channel: string, ts: string, text: string, widget?: Widget, footer?: string): Promise<void>;
   openDm(userId: string): Promise<string | undefined>;
   userName(userId: string): Promise<string>;
+  /** A message's Slack link (undefined when Slack won't give one): the admin page's "Open in Slack". */
+  permalink(channel: string, ts: string): Promise<string | undefined>;
 }
 
 /** What the watcher needs from the supervisor. */
@@ -1731,6 +1733,7 @@ export class GithubWatcher implements SupervisorHooks {
     if (!channel) return "retry";
     const threadTs = await slack.post(channel, null, autoReviewHead(pr.url, r.repo, r.number, pr.title || r.title));
     if (!threadTs) return "retry";
+    const permalink = await slack.permalink(channel, threadTs);
     // Marked handled once the request is saved (onCreated), or once starting it failed (said in the DM
     // thread): never a second review. Not before, so a worker that stops in between picks the request
     // up again after a restart (its DM heading is then posted again), as for a /cook.
@@ -1746,6 +1749,7 @@ export class GithubWatcher implements SupervisorHooks {
         threadTs,
         requester,
         channelKind: "dm",
+        permalink,
         messages: [`Review requested on ${r.repo}#${r.number}`],
         prompt: (ctx) => triggerPrompt({ url: pr.url, onPr: true, text: AUTO_REVIEW_ASK }, ctx),
         transcript: [],
@@ -1955,6 +1959,7 @@ export class GithubWatcher implements SupervisorHooks {
       `🍪 \`/cook\` on <${issue.url}|${c.repo}#${c.number}> · ${issue.title}\n>${text.slice(0, 600).replace(/\n/g, "\n>")}`,
     );
     if (!threadTs) throw new Error("couldn't post in the owner's DM");
+    const permalink = await slack.permalink(channel, threadTs);
     // Marked handled once the request is saved (onCreated), or once starting it failed (said in the DM
     // thread): never a second conversation. Not before, so a worker that stops in between picks the
     // /cook up again after a restart (its DM heading is then posted again).
@@ -1967,6 +1972,7 @@ export class GithubWatcher implements SupervisorHooks {
         threadTs,
         requester,
         channelKind: "dm",
+        permalink,
         messages: [text || `/cook on ${c.repo}#${c.number}`],
         prompt: (ctx) => triggerPrompt({ url: c.url, onPr: issue.isPr, text }, ctx),
         transcript: [],
