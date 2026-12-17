@@ -31,6 +31,8 @@ export interface JiraComment {
   body: unknown;
   /** Set when the comment is restricted to a group or role: its text is never copied out. */
   restricted?: boolean;
+  /** The comment it replies to, when it's a reply in a thread (Jira's threads are one level deep). */
+  parentId?: string;
 }
 
 export interface JiraAttachment {
@@ -78,8 +80,11 @@ export interface JiraPort {
   comments(key: string, max?: number): Promise<JiraComment[]>;
   transitions(key: string): Promise<JiraTransition[]>;
   transition(key: string, transitionId: string): Promise<void>;
-  /** Posts a comment and returns its id. */
-  comment(key: string, body: AdfDoc): Promise<string>;
+  /**
+   * Posts a comment and returns its id. With `parentId`, it's a reply in that comment's thread; when
+   * Jira can't find that comment any more (deleted), it goes on the ticket as an ordinary comment.
+   */
+  comment(key: string, body: AdfDoc, parentId?: string): Promise<string>;
   /** Deletes one of the owner's comments. */
   deleteComment(key: string, id: string): Promise<void>;
   /** Attaches files to the ticket, and says what each became (with its media id, when Jira gave one). */
@@ -217,6 +222,7 @@ export class JiraCli implements JiraPort {
         ...(c.updated ? { updated: String(c.updated) } : {}),
         body: c.body,
         ...(c.visibility ? { restricted: true } : {}),
+        ...(c.parentId != null ? { parentId: String(c.parentId) } : {}),
       }))
       .reverse();
   }
@@ -234,8 +240,16 @@ export class JiraCli implements JiraPort {
     await this.#run(["issue", "transition", key, "--to", transitionId, "--json"]);
   }
 
-  async comment(key: string, body: AdfDoc): Promise<string> {
-    const res = await this.#send(`/rest/api/3/issue/${encodeURIComponent(key)}/comment`, "POST", { body });
+  async comment(key: string, body: AdfDoc, parentId?: string): Promise<string> {
+    const at = `/rest/api/3/issue/${encodeURIComponent(key)}/comment`;
+    let res: any;
+    try {
+      res = await this.#send(at, "POST", parentId ? { body, parentId } : { body });
+    } catch (err) {
+      // The thread's first comment was deleted: the reply goes on the ticket instead of failing.
+      if (!parentId || !/parent comment not found/i.test(String((err as Error)?.message ?? err))) throw err;
+      res = await this.#send(at, "POST", { body });
+    }
     if (!res?.id) throw new JiraCliError("Jira didn't return the new comment's id");
     return String(res.id);
   }

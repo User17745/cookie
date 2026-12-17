@@ -9,7 +9,11 @@ export type JobMode = "build" | "test";
 
 export type JiraEvent =
   /** The owner handed the ticket over: the label, or a comment with the trigger in it. */
-  | { kind: "trigger"; key: string; id: string; at: number; by: JiraUser; via: "label" | "comment"; text: string; raw?: string }
+  /**
+   * `thread`, for a comment: the first comment of its thread (the comment itself, unless it's a reply),
+   * where the worker's answer goes as a reply, so it sits right under what asked for it.
+   */
+  | { kind: "trigger"; key: string; id: string; at: number; by: JiraUser; via: "label" | "comment"; text: string; raw?: string; thread?: string }
   /** The owner took the label off: stop following the ticket. */
   | { kind: "untrigger"; key: string; id: string; at: number; by: JiraUser }
   /** The owner's verdict on a test job, from a comment ("cookie: approve" / "cookie: send back"). */
@@ -29,6 +33,8 @@ export type JiraEvent =
       restricted?: boolean;
       addressed?: boolean;
       editedBy?: JiraUser;
+      /** The first comment of its thread (see the trigger's). */
+      thread: string;
     }
   /** Someone moved the ticket. */
   | { kind: "status"; key: string; id: string; at: number; by: JiraUser; from: string; to: string };
@@ -119,6 +125,7 @@ export function eventsFor(
     const blanked = adfToText(c.body, true).trim();
     const addressed = afterTrigger(text, opts.trigger, blanked) !== null;
     const editedBy = editedByOther(c, opts.ownerId);
+    const thread = c.parentId ?? c.id;
     // A restricted comment is never read as a command, whoever wrote it: only a link to it goes
     // anywhere. Nor is one someone else edited: the words may not be the owner's.
     const rest = by.accountId === opts.ownerId && !c.restricted && !editedBy ? afterTrigger(text, opts.trigger, blanked) : null;
@@ -130,6 +137,7 @@ export function eventsFor(
         at,
         by,
         text,
+        thread,
         ...(c.restricted ? { restricted: true } : {}),
         ...(addressed ? { addressed: true } : {}),
         ...(editedBy ? { editedBy } : {}),
@@ -139,7 +147,7 @@ export function eventsFor(
     const parsed = parseInstruction(rest);
     if (parsed.verdict !== undefined)
       out.push({ kind: "verdict", key: issue.key, id, at, by, pass: parsed.verdict, ...(parsed.reason ? { reason: parsed.reason } : {}) });
-    else out.push({ kind: "trigger", key: issue.key, id, at, by, via: "comment", text: parsed.text, raw: text });
+    else out.push({ kind: "trigger", key: issue.key, id, at, by, via: "comment", text: parsed.text, raw: text, thread });
   }
   return out.sort((a, b) => a.at - b.at);
 }

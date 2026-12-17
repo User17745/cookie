@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -7,7 +7,7 @@ import { afterTrigger, eventsFor, isQaStatus, jobComment, otherLiveJob, parseIns
 import { JiraBridge } from "../src/jira/bridge.ts";
 import { buildJiraFollowUp, buildTicketPrompt, jiraRules } from "../src/jira/prompt.ts";
 import type { JiraComment, JiraIssue, JiraTransition, JiraUser } from "../src/jira/cli.ts";
-import { JiraCli, toIssue } from "../src/jira/cli.ts";
+import { JiraCli, JiraCliError, toIssue } from "../src/jira/cli.ts";
 import { loadConfig, parseJiraProjects, type JiraConfig } from "../src/config.ts";
 import { Supervisor } from "../src/runs/supervisor.ts";
 import { Store } from "../src/store/db.ts";
@@ -326,6 +326,37 @@ describe("JiraCli", () => {
       { id: "1", author: { accountId: "a", displayName: "A" }, created: "c1", body: null },
       { id: "2", author: { accountId: "a", displayName: "A" }, created: "c2", updated: "u2", updateAuthor: { accountId: "b", displayName: "B" }, body: null },
     ]);
+  });
+
+  it("reads which comment a reply belongs to", async () => {
+    const run = async () => JSON.stringify({ comments: [{ id: 5, parentId: 4, created: "c5", body: null }] });
+    const cli = new JiraCli({ bin: "jira", profile: "site-a", run });
+    expect((await cli.comments("BUG-1"))[0]!.parentId).toBe("4");
+  });
+
+  it("posts a reply with its parentId, and on the ticket instead when the thread's first comment is gone", async () => {
+    const bodies: any[] = [];
+    let refuse = true;
+    const run = async (args: string[]) => {
+      const data = args[args.indexOf("--data") + 1]!;
+      const body = JSON.parse(readFileSync(data.slice(1), "utf8"));
+      bodies.push(body);
+      if (body.parentId && refuse)
+        throw new JiraCliError(
+          `jira api /rest/api/3/issue/BUG-1/comment failed: {"errors":{"comment":"Parent comment not found, and no child comments exist."}}`,
+        );
+      return JSON.stringify({ id: String(100 + bodies.length) });
+    };
+    const cli = new JiraCli({ bin: "jira", profile: "site-a", run });
+    expect(await cli.comment("BUG-1", toAdf("hi"), "42")).toBe("102");
+    expect(bodies.map((b) => b.parentId)).toEqual(["42", undefined]);
+    refuse = false;
+    bodies.length = 0;
+    expect(await cli.comment("BUG-1", toAdf("hi"), "42")).toBe("101");
+    expect(bodies.map((b) => b.parentId)).toEqual(["42"]);
+    // Any other failure isn't retried.
+    const failing = new JiraCli({ bin: "jira", profile: "site-a", run: async () => Promise.reject(new JiraCliError("401 Unauthorized")) });
+    await expect(failing.comment("BUG-1", toAdf("hi"), "42")).rejects.toThrow("401");
   });
 
   it("deletes a comment with a DELETE on its path, and takes Jira's empty reply", async () => {
@@ -1369,6 +1400,50 @@ describe("JiraBridge", () => {
     expect(t3.started).toHaveLength(1);
     expect(store.get(row.id)!.status).toBe("running");
     expect(t3.sent.at(-1)!.prompt).toContain("also handle the tablet layout");
+  });
+
+  it("a job asked for in a comment replies in that comment's thread: receipt and answer", async () => {
+    const ask = jira.say("BUG-1", OWNER, "@cookie please fix this");
+    await bridge.poll();
+    // The receipt goes under the ask.
+    expect(jira.posted.at(-1)!.parentId).toBe(ask);
+    await agentSays("t1", "run:1", `Fixed it.${result({ status: "done" })}`);
+    const answer = jira.posted.find((p) => adfToText(p.body).includes("Fixed it."))!;
+    expect(answer.parentId).toBe(ask);
+  });
+
+  it("a follow-up typed as a reply in a thread is answered in that thread, not under the first ask", async () => {
+    const ask = jira.say("BUG-1", OWNER, "@cookie please fix this");
+    await bridge.poll();
+    await agentSays("t1", "run:1", `Fixed it.${result({ status: "done" })}`);
+    const first = jira.posted.find((p) => adfToText(p.body).includes("Fixed it."))!;
+    now += 60_000;
+    // Jira's threads are one level deep: a reply to the answer belongs to the answer's thread.
+    jira.say("BUG-1", OWNER, "@cookie use the Next.js app instead", false, first.id);
+    await bridge.poll();
+    await agentSays("t1", "run:2", `Moved it to Next.js.${result({ status: "done" })}`);
+    const second = jira.posted.find((p) => adfToText(p.body).includes("Moved it to Next.js."))!;
+    expect(second.parentId).toBe(first.id);
+    expect(second.parentId).not.toBe(ask);
+  });
+
+  it("a job the label started answers on the ticket, not in a thread", async () => {
+    await handOver();
+    expect(jira.posted.at(-1)!.parentId).toBeUndefined();
+    await agentSays("t1", "run:1", `Done.${result({ status: "done" })}`);
+    expect(jira.posted.find((p) => adfToText(p.body).includes("Done."))!.parentId).toBeUndefined();
+  });
+
+  it("an answer to the questions, written as a reply, gets the next answer in its thread", async () => {
+    await handOver();
+    await agentSays("t1", "run:1", `Which QA URL?${result({ status: "needs_input" })}`);
+    const questions = jira.posted.find((p) => adfToText(p.body).includes("Which QA URL?"))!;
+    expect(questions.parentId).toBeUndefined();
+    now += 60_000;
+    jira.say("BUG-1", REPORTER, "qa.example.com", false, questions.id);
+    await bridge.poll();
+    await agentSays("t1", "run:2", `Tested on qa.example.com.${result({ status: "done" })}`);
+    expect(jira.posted.find((p) => adfToText(p.body).includes("Tested on qa.example.com."))!.parentId).toBe(questions.id);
   });
 
   it("a comment carries on the latest job (a test job stays a test job)", async () => {

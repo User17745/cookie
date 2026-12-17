@@ -343,12 +343,14 @@ export class JiraBridge {
               jiraLines.comment(ev.by.displayName || requester.name, this.#clean(ev.raw ?? note), this.#commentUrl(ev.key, ev.id)),
             );
             store.update(existing.id, { jiraPost: 1 });
+            // The answer replies in this comment's thread (none for the label: it goes on the ticket).
+            this.#j.setJiraState(`thread:${existing.id}`, ev.thread ?? "");
             await this.#d.supervisor.submitFollowUp(existing, requester, [note], undefined, undefined, "jira", (ctx) =>
               buildJiraFollowUp(ev.key, [{ text: this.#clean(note) }], ctx, { from: "Jira", answer: false }),
             );
             return;
           }
-          await this.#startUnlessTaken({ issue, instruction: ev.text, via: "Jira" });
+          await this.#startUnlessTaken({ issue, instruction: ev.text, via: "Jira", ...(ev.thread ? { thread: ev.thread } : {}) });
         });
         return;
       }
@@ -422,6 +424,7 @@ export class JiraBridge {
         // The reporter's words are quoted as theirs; the owner's go as the owner's own, unnamed.
         const by = ev.by.accountId === me.accountId ? undefined : who;
         store.update(row.id, { jiraPost: 1 });
+        this.#j.setJiraState(`thread:${row.id}`, ev.thread);
         await this.#d.supervisor.submitFollowUp(row, requester, [ev.text], undefined, undefined, "jira", (ctx) =>
           buildJiraFollowUp(ev.key, [{ ...(by ? { who: by } : {}), text: this.#clean(ev.text) }], ctx, { from: "Jira", answer: true }),
         );
@@ -539,6 +542,8 @@ export class JiraBridge {
     });
     this.#d.log(`started a ${m ?? "new"} job for ${issue.key} (${row.id})`);
     this.#j.setJiraState(`via:${row.id}`, opts.via);
+    // Asked in a Jira comment: the receipt and the answer reply in its thread.
+    if (opts.thread) this.#j.setJiraState(`thread:${row.id}`, opts.thread);
     this.#j.setJiraState(`summary:${row.id}`, summary);
     this.#j.setJiraState(`status:${issue.key}`, issue.status);
     if (m === "test") {
@@ -549,7 +554,7 @@ export class JiraBridge {
     // The receipt and the start move tell people watching the ticket that it was picked up.
     const extra: string[] = [];
     try {
-      const id = await this.#comment(issue.key, toAdf(jiraLines.receipt(m)), requester.name);
+      const id = await this.#comment(issue.key, toAdf(jiraLines.receipt(m)), requester.name, null, [], opts.thread);
       // Deleted once the questions or the result are posted (see #dropReceipt).
       this.#j.setJiraState(`receipt:${row.id}`, id);
       extra.push(jiraLines.receiptPosted);
@@ -1083,7 +1088,7 @@ export class JiraBridge {
           );
         }
       }
-      await this.#comment(key, doc, row.requesterName, row.prUrl, inline);
+      await this.#comment(key, doc, row.requesterName, row.prUrl, inline, this.#j.jiraState(`thread:${row.id}`) || undefined);
       // Questions on the ticket wait for answers until the next reply (see #closeQuestions).
       this.#j.setJiraState(`questions:${row.id}`, status === "needs_input" ? "1" : "");
       await this.#dropReceipt(row, key);
@@ -1574,9 +1579,10 @@ export class JiraBridge {
 
   /**
    * Posts a comment with the footer (and `media`, attached files shown inline, before it), and
-   * remembers it so it's never read back as an event. Returns its id.
+   * remembers it so it's never read back as an event. Returns its id. With `thread` (the first
+   * comment of the thread that asked), it's a reply there, so the answer sits under the request.
    */
-  async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null, media: AdfNode[] = []): Promise<string> {
+  async #comment(key: string, doc: AdfDoc, owner: string, prUrl?: string | null, media: AdfNode[] = [], thread?: string): Promise<string> {
     // The last line of defence: nothing is posted on a ticket the owner stopped following.
     if (this.#unwatched(key)) throw new Error("you stopped following this ticket");
     // Tokens and keys (this machine's relay key among them) are masked: everyone who can see the
@@ -1587,7 +1593,7 @@ export class JiraBridge {
     const masked = mapAdfText(doc, (t) => maskSecrets(t));
     const safe = looksSecret(adfToText(masked)) || PRIVATE_KEY.test(text) ? toAdf(maskSecrets(text)) : masked;
     // Attached files shown inline go after the masking: they're references, with no text to mask.
-    const id = await this.#d.jira.comment(key, withAdfFooter({ ...safe, content: [...safe.content, ...media] }, jiraLines.footer(owner, prUrl)));
+    const id = await this.#d.jira.comment(key, withAdfFooter({ ...safe, content: [...safe.content, ...media] }, jiraLines.footer(owner, prUrl)), thread);
     this.#j.markJiraSeen(`comment:${id}`);
     return id;
   }
@@ -1661,6 +1667,8 @@ type StartOpts = {
   linked?: string[];
   via: "Jira" | "Slack";
   origin?: { channel: string; threadTs: string };
+  /** Asked in a Jira comment: the first comment of its thread, where the receipt and answer reply. */
+  thread?: string;
 };
 
 /** A job held back because a teammate's agent has the ticket, kept until Start anyway (`seq`: its offer). */

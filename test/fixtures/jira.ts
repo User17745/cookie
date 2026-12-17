@@ -16,7 +16,7 @@ export const iso = (ms: number) => new Date(ms).toISOString();
 export class FakeJira implements JiraPort {
   issues = new Map<string, JiraIssue>();
   commentsBy = new Map<string, JiraComment[]>();
-  posted: Array<{ key: string; body: AdfDoc; id: string }> = [];
+  posted: Array<{ key: string; body: AdfDoc; id: string; parentId?: string }> = [];
   moves: Array<{ key: string; to: string }> = [];
   uploads: Array<{ key: string; files: string[] }> = [];
   transitionsList: JiraTransition[] = [
@@ -73,9 +73,11 @@ export class FakeJira implements JiraPort {
     i.status = to;
     i.statusCategory = category;
   }
-  say(key: string, by: JiraUser, text: string, restricted = false): string {
+  say(key: string, by: JiraUser, text: string, restricted = false, parentId?: string): string {
     const id = String(++this.#n);
-    this.commentsBy.get(key)!.push({ id, author: by, created: iso(this.now()), body: toAdf(text), ...(restricted ? { restricted: true } : {}) });
+    this.commentsBy
+      .get(key)!
+      .push({ id, author: by, created: iso(this.now()), body: toAdf(text), ...(restricted ? { restricted: true } : {}), ...(parentId ? { parentId } : {}) });
     return id;
   }
   text(i = -1): string {
@@ -108,10 +110,10 @@ export class FakeJira implements JiraPort {
     this.moves.push({ key, to: t.to });
     this.move(key, t.to, this.owner);
   }
-  async comment(key: string, body: AdfDoc) {
+  async comment(key: string, body: AdfDoc, parentId?: string) {
     const id = String(++this.#n);
-    this.posted.push({ key, body, id });
-    this.commentsBy.get(key)!.push({ id, author: this.owner, created: iso(this.now()), body });
+    this.posted.push({ key, body, id, ...(parentId ? { parentId } : {}) });
+    this.commentsBy.get(key)!.push({ id, author: this.owner, created: iso(this.now()), body, ...(parentId ? { parentId } : {}) });
     return id;
   }
   deleted: Array<{ key: string; id: string }> = [];
