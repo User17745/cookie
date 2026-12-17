@@ -745,6 +745,7 @@ export class JiraBridge {
           await say(jiraLines.postFailed(key, errText(err)));
         }
         store.update(existing.id, { jiraPost: 1 });
+        this.#j.setJiraState(`thread:${existing.id}`, "");
         // What they linked goes to the agent with the note, but stays off the ticket.
         await this.#d.supervisor.submitFollowUp(
           existing,
@@ -860,6 +861,7 @@ export class JiraBridge {
     const requester = await this.#requester();
     const prUrl = this.#j.findByJira(key, "build")?.prUrl ?? undefined;
     this.#d.store.update(testJob.id, { jiraPost: 1, jiraQa: null, jiraSigned: 0 });
+    this.#j.setJiraState(`thread:${testJob.id}`, "");
     await this.#retire(`signoff:${testJob.id}`, jiraLines.retestVoid);
     this.#cancelReminder(key);
     await this.#retire(`testMsg:${key}`, jiraLines.testStarted);
@@ -901,6 +903,7 @@ export class JiraBridge {
       this.#j.setJiraState(copied, mark);
     }
     this.#d.store.update(row.id, { jiraPost: 1 });
+    this.#j.setJiraState(`thread:${row.id}`, "");
     // The answer is on the ticket now, so it goes to the agent whatever Slack does: a failed line
     // here is only logged (otherwise the answer would be stuck, and sending it again would post it
     // on the ticket twice).
@@ -1002,6 +1005,7 @@ export class JiraBridge {
     if (build && report) {
       if (!s.sentBack) {
         this.#d.store.update(build.id, { jiraPost: 1 });
+        this.#j.setJiraState(`thread:${build.id}`, "");
         // When its fix is done, the PR move is made again (the ticket was moved back).
         this.#j.setJiraState(`sentBack:${build.id}`, "1");
         // Merged or closed: pushing to it ships nothing, so the fix needs a new PR.
@@ -1047,6 +1051,10 @@ export class JiraBridge {
     // in the thread ("answered", started in Slack) stays in Slack.
     const post = row.jiraPost === 1 || status !== "answered" || !!info.result.qa;
     if (row.jiraPost) this.#d.store.update(row.id, { jiraPost: 0 });
+    // The thread of the Jira comment that asked for this turn, used once: a later turn asked from
+    // Slack (or the label) answers on the ticket, not under an old comment.
+    const thread = this.#j.jiraState(`thread:${row.id}`) || undefined;
+    if (thread) this.#j.setJiraState(`thread:${row.id}`, "");
     // What this turn was, as the agent judged it; failing that, the job's own mode, or what the turn
     // did (a new PR is a build, a verdict a test). A job started without a mode takes the first one.
     const job = info.result.job ?? known(row) ?? (info.result.qa ? "test" : info.prOpened ? "build" : undefined);
@@ -1088,9 +1096,11 @@ export class JiraBridge {
           );
         }
       }
-      await this.#comment(key, doc, row.requesterName, row.prUrl, inline, this.#j.jiraState(`thread:${row.id}`) || undefined);
+      await this.#comment(key, doc, row.requesterName, row.prUrl, inline, thread);
       // Questions on the ticket wait for answers until the next reply (see #closeQuestions).
       this.#j.setJiraState(`questions:${row.id}`, status === "needs_input" ? "1" : "");
+      // Where they were asked, for the line that closes them (see #closeQuestions).
+      this.#j.setJiraState(`questionsThread:${row.id}`, status === "needs_input" ? (thread ?? "") : "");
       await this.#dropReceipt(row, key);
       // Work began (it didn't stop to ask first): the start move, then the PR move.
       if (status !== "needs_input") {
@@ -1563,7 +1573,14 @@ export class JiraBridge {
     const waiting = this.#j.jiraJobs(key).find((r) => this.#j.jiraState(`questions:${r.id}`) === "1");
     if (!waiting || this.#unwatched(key)) return;
     try {
-      await this.#comment(key, toAdf(jiraLines.questionsClosed), waiting.requesterName);
+      await this.#comment(
+        key,
+        toAdf(jiraLines.questionsClosed),
+        waiting.requesterName,
+        null,
+        [],
+        this.#j.jiraState(`questionsThread:${waiting.id}`) || undefined,
+      );
       this.#j.setJiraState(`questions:${waiting.id}`, "");
     } catch (err) {
       this.#d.log(`couldn't close the questions on ${key}`, err);

@@ -1427,6 +1427,29 @@ describe("JiraBridge", () => {
     expect(second.parentId).not.toBe(ask);
   });
 
+  it("after a threaded ask, a note sent from Slack is answered on the ticket, not under the old comment", async () => {
+    jira.say("BUG-1", OWNER, "@cookie please fix this");
+    await bridge.poll();
+    await agentSays("t1", "run:1", `Fixed it.${result({ status: "done" })}`);
+    now += 60_000;
+    await bridge.startFromSlack("take BUG-1: also the tablet layout", { channel: "D0OWNER1", threadTs: "1.0" });
+    await agentSays("t1", "run:2", `Tablet done.${result({ status: "done" })}`);
+    const answer = jira.posted.find((p) => adfToText(p.body).includes("Tablet done."))!;
+    expect(answer.parentId).toBeUndefined();
+  });
+
+  it("closing a round of questions asked in a thread says so in that thread", async () => {
+    const ask = jira.say("BUG-1", OWNER, "@cookie please fix this");
+    await bridge.poll();
+    await agentSays("t1", "run:1", `Which QA URL?${result({ status: "needs_input" })}`);
+    expect(jira.posted.find((p) => adfToText(p.body).includes("Which QA URL?"))!.parentId).toBe(ask);
+    now += 60_000;
+    jira.label("BUG-1", OWNER, false);
+    await bridge.poll();
+    const closed = jira.posted.find((p) => adfToText(p.body).includes(adfToText(toAdf(jiraLines.questionsClosed)).slice(0, 20)))!;
+    expect(closed.parentId).toBe(ask);
+  });
+
   it("a job the label started answers on the ticket, not in a thread", async () => {
     await handOver();
     expect(jira.posted.at(-1)!.parentId).toBeUndefined();
