@@ -142,9 +142,9 @@ export async function biggerThan(p: string, limit: number): Promise<boolean> {
 
 /**
  * Removes the heavy folders (over `minBytes`, HEAVY_MIN_BYTES) directly inside each request's outputs
- * folder once the request has been quiet for `days` (HEAVY_KEEP_DAYS). Never a request that's queued, running or
- * waiting on an answer. Quiet means the request's last update, or the folder's own date when the
- * database has no such request. Returns the folders removed.
+ * folder once the request has been quiet (its last update) for `days` (HEAVY_KEEP_DAYS). Never a
+ * request that's queued, running, waiting on an answer or an open draft, and never a folder in
+ * runs/ the database has no request for. Returns the folders removed.
  */
 export async function pruneHeavy(
   workspace: string,
@@ -164,16 +164,13 @@ export async function pruneHeavy(
   for (const id of ids) {
     const dir = path.join(runs, id);
     const row = store.get(id);
-    if (row && (row.status === "running" || row.status === "queued" || row.status === "needs_input")) continue;
-    let at = row?.updatedAt;
-    if (at === undefined) {
-      try {
-        at = (await lstat(dir)).mtimeMs;
-      } catch {
-        continue;
-      }
-    }
-    if (at >= cutoff) continue;
+    // Only a request's own folder: anything else in runs/ (a clone or worktree an agent put there
+    // directly) is left whole, for `--cleanup`.
+    if (!row) continue;
+    if (row.status === "running" || row.status === "queued" || row.status === "needs_input") continue;
+    // An open draft (committed locally, not pushed yet, no PR): its clone may hold the only copy.
+    if (row.draftAt && !row.prUrl) continue;
+    if (row.updatedAt >= cutoff) continue;
     let entries: string[];
     try {
       entries = await readdir(dir);

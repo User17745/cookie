@@ -131,16 +131,29 @@ describe("pruneHeavy", () => {
     for (const id of ["asking", "busy", "fresh"]) expect(existsSync(path.join(runs, id, "security-review"))).toBe(true);
   });
 
-  it("goes by the folder's date for a request the database doesn't know", async () => {
+  it("leaves alone a folder in runs/ that isn't a request's, however old", async () => {
     const now = Date.now();
     const ws = mkdtempSync(path.join(os.tmpdir(), "heavy-"));
     const runs = path.join(workspaceData(ws), "runs");
-    const store = new Store(":memory:");
-    file(path.join(runs, "orphan-old", "clone", "a.bin"), 2000);
-    file(path.join(runs, "orphan-new", "clone", "a.bin"), 2000);
-    aged(path.join(runs, "orphan-old"), 5, now);
-    expect(await pruneHeavy(ws, store, now, opts)).toEqual([path.join(runs, "orphan-old", "clone")]);
-    expect(existsSync(path.join(runs, "orphan-new", "clone"))).toBe(true);
+    // An agent's clone straight in runs/: removing its .git would leave a broken checkout.
+    file(path.join(runs, "some-repo-clone", ".git", "objects.bin"), 2000);
+    aged(path.join(runs, "some-repo-clone"), 30, now);
+    expect(await pruneHeavy(ws, new Store(":memory:"), now, opts)).toEqual([]);
+    expect(existsSync(path.join(runs, "some-repo-clone", ".git"))).toBe(true);
+  });
+
+  it("keeps an open draft's clone (committed locally, not pushed), and trims it once there's a PR", async () => {
+    const now = Date.now();
+    const ws = mkdtempSync(path.join(os.tmpdir(), "heavy-"));
+    const runs = path.join(workspaceData(ws), "runs");
+    const clock = now - 5 * DAY;
+    const store = new Store(":memory:", () => clock);
+    req(store, "draft", "done");
+    store.update("draft", { draftAt: clock });
+    file(path.join(runs, "draft", "repo", "a.bin"), 2000);
+    expect(await pruneHeavy(ws, store, now, opts)).toEqual([]);
+    store.update("draft", { prUrl: "https://github.com/o/r/pull/1" });
+    expect(await pruneHeavy(ws, store, now, opts)).toEqual([path.join(runs, "draft", "repo")]);
   });
 
   it("does nothing when there's no runs folder yet", async () => {

@@ -472,8 +472,9 @@ The worker also trims `runs/` on its own, at start and every six hours. Agents c
 install packages in a request's outputs folder (a PR review's `security-review` clone, node_modules),
 up to a few GB each. Once a request has been quiet for 2 days, any folder over 50 MB directly inside
 its outputs folder is removed. Small files (reports, screenshots, logs) stay until `cleanup`. A
-request that's queued, running or waiting on your answer is left alone, and a later follow-up just
-clones again.
+request that's queued, running, waiting on your answer or an open draft (committed locally, no PR
+yet) is left alone, and so is anything in `runs/` that isn't a request's folder. A later follow-up
+just clones again.
 
 ## Logs
 
