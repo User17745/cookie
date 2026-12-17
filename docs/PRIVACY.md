@@ -112,7 +112,7 @@ event details it shows are masked the same way. The log file keeps everything.
 | Folder | Holds | Masked? | Kept |
 | --- | --- | --- | --- |
 | `inbox/` | Files downloaded from Slack for the agent (attachments, recent files in the conversation) | File names, snippets and text files masked; images, PDFs and other binary files **not masked** | Until `--cleanup` (see INSTALL.md) |
-| `runs/<request>/` | What the agent made: screenshots, reports | As the agent wrote them (masked only in the copy posted to Slack, see below) | Until `--cleanup` |
+| `runs/<request>/` | What the agent made: screenshots, reports, and the repo clones it works in | As the agent wrote them (masked only in the copy posted to Slack, see below) | Folders over 50 MB: 2 days after the request goes quiet. The rest: until `--cleanup` |
 | `secrets/` | Values entered in the private form, one file each, readable only by the owner | Real values, by design | Deleted after a day |
 
 **Other files** in the worker's home: `key` (the relay key, mode 600), `owner` (the owner's Slack ID,

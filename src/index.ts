@@ -36,7 +36,7 @@ import { JiraSites, migrateOldJobs } from "./jira/sites.ts";
 import { formatDoctor, runDoctor, type DoctorExec } from "./worker/doctor.ts";
 import { otherWork, plainHome } from "./worker/home.ts";
 import { SKILLS_CHECK_MS, SkillsUpdater, skillsAutoUpdateOn } from "./worker/skills-update.ts";
-import { DEFAULT_RETENTION_DAYS, applyCleanup, formatPlan, planCleanup } from "./worker/retention.ts";
+import { DEFAULT_RETENTION_DAYS, HEAVY_KEEP_DAYS, applyCleanup, formatPlan, planCleanup, pruneHeavy } from "./worker/retention.ts";
 import {
   clearPairing,
   clearRefusal,
@@ -288,10 +288,23 @@ let shutdownHooks: Array<() => Promise<void> | void> = [];
 /** Finished requests are reported to the relay (protocol revision 4) for a day after they last changed. */
 const RUN_REPORT_WINDOW_MS = 24 * 3600_000;
 
-/** The supervisor's poll, and the hourly cleanup of private values older than a day. */
-function startPolling(supervisor: Supervisor, worker: Worker, ms: number): void {
+/**
+ * The supervisor's poll, the hourly cleanup of private values older than a day, and every six hours
+ * (and at start) the heavy parts of quiet requests' outputs folders (clones, node_modules).
+ */
+function startPolling(supervisor: Supervisor, worker: Worker, ms: number, workspace: string, store: Store): void {
   polls.push(repeat(() => supervisor.tick(), ms));
   polls.push(repeat(() => worker.sweepSecrets(), 3600_000, { now: true, onError: (err) => log("cleaning up private values failed", err) }));
+  polls.push(
+    repeat(
+      async () => {
+        const gone = await pruneHeavy(workspace, store);
+        if (gone.length) log(`removed ${gone.length} clone or package folder(s) from outputs quiet for ${HEAVY_KEEP_DAYS}+ days`);
+      },
+      6 * 3600_000,
+      { now: true, onError: (err) => log("cleaning up outputs folders failed", err) },
+    ),
+  );
 }
 
 /**
@@ -431,7 +444,7 @@ async function runRelayMode(cfg: Config): Promise<void> {
       parts = buildWorker(cfg, client, () => identity, jiraOn, !!hello.features.secretForm, widgetsOn, relayProtocol);
       parts.slack.knowOwnBot(hello.botId);
       await parts.supervisor.recover();
-      startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs);
+      startPolling(parts.supervisor, parts.worker, cfg.pollIntervalMs, cfg.workspace, parts.store);
       startGithub(cfg, parts.github);
       startJira(parts.jira, cfg);
       // A getter: the relay may be updated (a newer protocol) while this worker runs.

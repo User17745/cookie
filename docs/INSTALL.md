@@ -468,6 +468,14 @@ what hasn't changed in 14 days (or `--days`), with sizes, and removes it only wi
 request that's still queued or running keeps its folder, and nothing in Slack, Jira, GitHub or T3 is
 touched. `doctor` suggests it once the inbox holds more than 500 batches.
 
+The worker also trims `runs/` on its own, at start and every six hours. Agents clone repos and
+install packages in a request's outputs folder (a PR review's `security-review` clone, node_modules),
+up to a few GB each. Once a request has been quiet for 2 days, any folder over 50 MB directly inside
+its outputs folder is removed. Small files (reports, screenshots, logs) stay until `cleanup`. A
+request that's queued, running, waiting on your answer or an open draft (committed locally, no PR
+yet) is left alone, and so is anything in `runs/` that isn't a request's folder. A later follow-up
+just clones again.
+
 ## Logs
 
 | OS | Where |

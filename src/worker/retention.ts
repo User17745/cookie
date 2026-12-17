@@ -3,6 +3,7 @@
 // agent, unmasked) and `runs/<request>/` (each request's outputs folder). Nothing in Slack, Jira,
 // GitHub or T3 is touched, and a request that's still queued or running keeps its folder.
 import { readdirSync, rmSync, statSync } from "node:fs";
+import { lstat, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { workspaceData } from "../brand.ts";
 import type { Store } from "../store/db.ts";
@@ -99,4 +100,93 @@ export function formatPlan(items: CleanupItem[], days: number, applied?: number)
     ...line("outputs", "request outputs folders (runs)"),
     ...(applied === undefined ? ["", "Nothing in Slack, Jira, GitHub or T3 is touched. Run again with --yes to remove them."] : []),
   ].join("\n");
+}
+
+// ---- Automatic: the heavy parts of quiet requests' outputs folders ---------------------------
+
+/**
+ * How long after a request was last active its outputs folder keeps its heavy parts. Agents clone
+ * repos and install packages there (a review's `security-review` clone, node_modules), up to a few
+ * GB a request; after this, a follow-up clones again. Small files (reports, logs) are kept.
+ */
+export const HEAVY_KEEP_DAYS = 2;
+/** A folder in an outputs folder bigger than this counts as heavy. */
+export const HEAVY_MIN_BYTES = 50 * 1024 ** 2;
+
+/**
+ * True once the files under `p` add up to more than `limit` bytes. It stops counting there, and
+ * reads the disk asynchronously, so a clone with node_modules doesn't hold up the worker. Symlinks
+ * aren't followed.
+ */
+export async function biggerThan(p: string, limit: number): Promise<boolean> {
+  let total = 0;
+  const walk = async (q: string): Promise<boolean> => {
+    let s: Awaited<ReturnType<typeof lstat>>;
+    try {
+      s = await lstat(q);
+    } catch {
+      return false;
+    }
+    if (!s.isDirectory()) return (total += s.size) > limit;
+    let names: string[];
+    try {
+      names = await readdir(q);
+    } catch {
+      return false;
+    }
+    for (const n of names) if (await walk(path.join(q, n))) return true;
+    return false;
+  };
+  return walk(p);
+}
+
+/**
+ * Removes the heavy folders (over `minBytes`, HEAVY_MIN_BYTES) directly inside each request's outputs
+ * folder once the request has been quiet (its last update) for `days` (HEAVY_KEEP_DAYS). Never a
+ * request that's queued, running, waiting on an answer or an open draft, and never a folder in
+ * runs/ the database has no request for. Returns the folders removed.
+ */
+export async function pruneHeavy(
+  workspace: string,
+  store: Pick<Store, "get">,
+  now = Date.now(),
+  opts: { days: number; minBytes: number } = { days: HEAVY_KEEP_DAYS, minBytes: HEAVY_MIN_BYTES },
+): Promise<string[]> {
+  const runs = path.join(workspaceData(workspace), "runs");
+  const cutoff = now - opts.days * 24 * 3600_000;
+  const removed: string[] = [];
+  let ids: string[];
+  try {
+    ids = await readdir(runs);
+  } catch {
+    return removed;
+  }
+  for (const id of ids) {
+    const dir = path.join(runs, id);
+    const row = store.get(id);
+    // Only a request's own folder: anything else in runs/ (a clone or worktree an agent put there
+    // directly) is left whole, for `--cleanup`.
+    if (!row) continue;
+    if (row.status === "running" || row.status === "queued" || row.status === "needs_input") continue;
+    // An open draft (committed locally, not pushed yet, no PR): its clone may hold the only copy.
+    if (row.draftAt && !row.prUrl) continue;
+    if (row.updatedAt >= cutoff) continue;
+    let entries: string[];
+    try {
+      entries = await readdir(dir);
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const p = path.join(dir, e);
+      try {
+        if (!(await lstat(p)).isDirectory() || !(await biggerThan(p, opts.minBytes))) continue;
+        await rm(p, { recursive: true, force: true });
+        removed.push(p);
+      } catch {
+        // Left for the next run.
+      }
+    }
+  }
+  return removed;
 }
