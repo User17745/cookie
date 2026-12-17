@@ -63,6 +63,12 @@ for the footer to be seen. A round of questions keeps the reporter's mention as 
 the panel under it, so teammates' workers on older versions still see it as a live job. Receipts and status lines ("Picked up", "PR merged", QA sign-offs) don't
 carry it.
 
+When a comment asked for the job (a trigger, or an answer to its questions), the receipt and the
+agent's reply go in that comment's thread, so they sit right under what asked for them. Jira's
+threads are one level deep, so a request typed as a reply is answered in the same thread, under its
+first comment. A job the label started answers on the ticket. If the thread's first comment has been
+deleted, the reply goes on the ticket instead.
+
 ## Starting a job
 
 | You do | It does |
