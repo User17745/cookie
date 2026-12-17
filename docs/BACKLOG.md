@@ -125,6 +125,20 @@ From the video tour (`site/tour.html`, v0.52.2):
   when the difference starts to mislead. The narrated admin page walkthrough (v0.47) already does,
   so the tour uses new silent clips from `pnpm admin:preview` instead.
 
+From the agent-habits review (2026-12-17), on the back burner:
+
+- **Thread watchdog.** Watch every T3 thread, not just Cookie's. When Abhi is away (no message
+  in that thread for N minutes, and the Mac idle per `ioreg -c IOHIDSystem`), and a thread
+  ended by offering a slow but safe check ("want me to run the full suite?"), reply "go ahead
+  with the safe ones", at most once or twice per thread. It never answers questions about what
+  Abhi wants. Risky actions (deploys, writes to shared systems) stay blocked by permissions, not
+  by the watchdog's judgment, so a wrong call can only speed things up, never do harm. This
+  builds on the supervisor's existing idle nudge (`MAX_NUDGES` in `src/runs/supervisor.ts`).
+  **Waiting on:** the 2026-12-17 AGENTS.md rule "do the cheap checks before replying". Re-count
+  around 2026-12-24 how many final replies still end in "my guess, not checked" plus an offer.
+  Build this only if many of those are slow safe checks. Baseline: 2.5 per 100 final replies
+  (week of 14 Dec); from 10 Dec, 6 of 28 such replies (21%) offered the check instead of doing it.
+
 ## Known gaps (low severity)
 
 These are left until one of them causes a real problem.
