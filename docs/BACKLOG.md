@@ -136,7 +136,7 @@ From the agent-habits review (2026-12-17), on the back burner:
   builds on the supervisor's existing idle nudge (`MAX_NUDGES` in `src/runs/supervisor.ts`).
   **Waiting on:** the 2026-12-17 AGENTS.md rule "do the cheap checks before replying". Re-count
   around 2026-12-24 how many final replies still end in "my guess, not checked" plus an offer.
-  Build this only if many of those are slow safe checks. Baseline: 2.5 per 100 final replies
+  (`python3 -I scripts/hedge-count.py`). Build this only if many of those are slow safe checks. Baseline: 2.5 per 100 final replies
   (week of 14 Dec); from 10 Dec, 6 of 28 such replies (21%) offered the check instead of doing it.
 
 ## Known gaps (low severity)
