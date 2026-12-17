@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync, existsSync } from "n
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { applyCleanup, formatPlan, planCleanup } from "../src/worker/retention.ts";
+import { applyCleanup, biggerThan, formatPlan, planCleanup, pruneHeavy } from "../src/worker/retention.ts";
 import { Store } from "../src/store/db.ts";
 import { workspaceData } from "../src/brand.ts";
 
@@ -82,5 +82,78 @@ describe("cleanup", () => {
   it("copes with a workspace that has no inbox or runs folder yet", () => {
     const ws = mkdtempSync(path.join(os.tmpdir(), "retention-"));
     expect(planCleanup(ws, new Store(":memory:"), 14)).toEqual([]);
+  });
+});
+
+describe("pruneHeavy", () => {
+  const opts = { days: 2, minBytes: 1000 };
+  const req = (store: Store, id: string, status: string) =>
+    store.create({
+      id,
+      channel: "C1",
+      threadTs: id,
+      requesterId: "U1",
+      requesterName: "P",
+      channelKind: "dm",
+      channelName: null,
+      permalink: null,
+      status: status as never,
+    });
+  const file = (p: string, bytes: number) => {
+    mkdirSync(path.dirname(p), { recursive: true });
+    writeFileSync(p, Buffer.alloc(bytes));
+  };
+
+  it("removes big folders from requests quiet for the set days, keeping small files and folders", async () => {
+    const now = Date.now();
+    const ws = mkdtempSync(path.join(os.tmpdir(), "heavy-"));
+    const runs = path.join(workspaceData(ws), "runs");
+    // Requests made 3 days ago: quiet past the 2 days.
+    let clock = now - 3 * DAY;
+    const store = new Store(":memory:", () => clock);
+    req(store, "old", "done");
+    req(store, "asking", "needs_input");
+    req(store, "busy", "running");
+    clock = now;
+    req(store, "fresh", "done");
+    for (const id of ["old", "asking", "busy", "fresh"]) {
+      file(path.join(runs, id, "security-review", "node_modules", "big.bin"), 2000);
+      file(path.join(runs, id, "report.pdf"), 5000);
+      file(path.join(runs, id, "assets", "shot.png"), 100);
+    }
+    const gone = await pruneHeavy(ws, store, now, opts);
+    expect(gone).toEqual([path.join(runs, "old", "security-review")]);
+    // The big clone went; a big file and a small folder at the top stay.
+    expect(existsSync(path.join(runs, "old", "security-review"))).toBe(false);
+    expect(existsSync(path.join(runs, "old", "report.pdf"))).toBe(true);
+    expect(existsSync(path.join(runs, "old", "assets", "shot.png"))).toBe(true);
+    // Waiting on an answer, running, or active lately: untouched.
+    for (const id of ["asking", "busy", "fresh"]) expect(existsSync(path.join(runs, id, "security-review"))).toBe(true);
+  });
+
+  it("goes by the folder's date for a request the database doesn't know", async () => {
+    const now = Date.now();
+    const ws = mkdtempSync(path.join(os.tmpdir(), "heavy-"));
+    const runs = path.join(workspaceData(ws), "runs");
+    const store = new Store(":memory:");
+    file(path.join(runs, "orphan-old", "clone", "a.bin"), 2000);
+    file(path.join(runs, "orphan-new", "clone", "a.bin"), 2000);
+    aged(path.join(runs, "orphan-old"), 5, now);
+    expect(await pruneHeavy(ws, store, now, opts)).toEqual([path.join(runs, "orphan-old", "clone")]);
+    expect(existsSync(path.join(runs, "orphan-new", "clone"))).toBe(true);
+  });
+
+  it("does nothing when there's no runs folder yet", async () => {
+    const ws = mkdtempSync(path.join(os.tmpdir(), "heavy-"));
+    expect(await pruneHeavy(ws, new Store(":memory:"), Date.now(), opts)).toEqual([]);
+  });
+
+  it("counts a folder's files until they pass the limit", async () => {
+    const d = mkdtempSync(path.join(os.tmpdir(), "big-"));
+    file(path.join(d, "a", "x.bin"), 600);
+    file(path.join(d, "b", "y.bin"), 600);
+    expect(await biggerThan(d, 1000)).toBe(true);
+    expect(await biggerThan(path.join(d, "a"), 1000)).toBe(false);
+    expect(await biggerThan(path.join(d, "missing"), 1)).toBe(false);
   });
 });
