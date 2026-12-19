@@ -11,6 +11,7 @@ API key, no extra AI bill and no copying back and forth.
 [Website](https://getcookie.abhishekaggarwal.com) ·
 [Tour](https://getcookie.abhishekaggarwal.com/tour.html) ·
 [Feature showcase (3:54)](https://www.youtube.com/watch?v=5wOcrFB8Bf8) ·
+[Setup guides](https://getcookie.abhishekaggarwal.com/setup.html) ·
 [Install](docs/INSTALL.md) · MIT licence
 
 In practice it replaces copying a Slack conversation into T3 Code, running the agent, and pasting

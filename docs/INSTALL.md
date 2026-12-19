@@ -6,6 +6,10 @@ macOS, Linux or Windows.
 
 In Slack you tag the bot by the app's bot name, written `@<bot>` below.
 
+New to it? The [setup guides](https://getcookie.abhishekaggarwal.com/setup.html) walk through
+running your own relay, inviting teammates and joining a team's relay, step by step, with the
+potholes people hit the first time. This page is the full reference.
+
 ## Before you start
 
 Setting Cookie up for yourself, with no team relay to join? See

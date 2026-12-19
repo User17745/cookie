@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up Cookie</title>
+<meta name="description" content="Step-by-step setup guides for Cookie: run your own relay, invite teammates to it, or join a team's relay with an invite. With what to check and the potholes first-timers hit.">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wdth,wght@12..96,75..100,200..800&family=DM+Mono:wght@400;500&display=swap">
+<style>
+/*
+  The setup guides: the landing page's colours and type, one band per guide.
+  Each guide is numbered steps (what to do, then what you'll see), then "Good to know" and
+  "Potholes": what first-timers actually hit, each with its fix.
+*/
+:root {
+  --field: #D3EFC9;
+  --ink: #3B2416;
+  --ink-soft: #66452E;
+  --rule: rgba(59, 36, 22, .18);
+  --paper: #FFFFFF;
+  --paper-ink: #1D1C1D;
+  --paper-soft: #616061;
+  --paper-rule: #E4E6E1;
+  --desk: #2A1D15;
+  --desk-raised: #37281D;
+  --desk-ink: #F2E8DC;
+  --desk-soft: #BCA690;
+  --desk-rule: rgba(242, 232, 220, .12);
+  --ok: #2F7A3E;
+  --warn: #9A5B12;
+  --mention-ink: #1264A3;
+  --mention-bg: rgba(29, 155, 209, .1);
+  --button-ink: #D3EFC9;
+  --link: #1264A3;
+  --focus: #1264A3;
+  --display: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: "DM Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --field: #10241A;
+    --ink: #DDF2D3;
+    --ink-soft: #A8C69E;
+    --rule: rgba(221, 242, 211, .16);
+    --paper: #1A1D21;
+    --paper-ink: #D1D2D3;
+    --paper-soft: #A3A4A6;
+    --paper-rule: #30333A;
+    --desk: #2C1F17;
+    --desk-raised: #3A2A1F;
+    --ok: #8FD27C;
+    --warn: #E8B45A;
+    --mention-ink: #63B6EA;
+    --mention-bg: rgba(29, 155, 209, .2);
+    --button-ink: #10241A;
+    --link: #63B6EA;
+    --focus: #8FD27C;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--field);
+  color: var(--ink);
+  font: 400 18px/1.55 var(--display);
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
+}
+img { display: block; max-width: 100%; height: auto; }
+a { color: inherit; }
+code { font-family: var(--mono); font-size: .86em; overflow-wrap: anywhere; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
+.skip { position: absolute; left: 16px; top: -100px; z-index: 10; background: var(--ink); color: var(--field); padding: 8px 14px; border-radius: 8px; }
+.skip:focus { top: 12px; }
+.wrap { width: 100%; max-width: 1080px; margin-inline: auto; padding-inline: clamp(16px, 4vw, 48px); }
+
+/* Header, as on the landing page. */
+.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-block: 20px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 22px; letter-spacing: -.01em; text-decoration: none; }
+.brand img { width: 36px; height: 36px; border-radius: 10px; }
+.top-nav { display: flex; gap: clamp(16px, 3vw, 32px); font-size: 16px; font-weight: 500; }
+.top-nav a { text-decoration: none; }
+.top-nav a:hover { text-decoration: underline; text-underline-offset: 5px; }
+
+/* Intro and the "which guide is mine?" picker. */
+.intro { padding-block: clamp(20px, 5vw, 64px) clamp(40px, 6vw, 72px); }
+h1 {
+  margin: 0; max-width: 12em;
+  font-size: clamp(42px, 7vw, 84px); line-height: 1; font-weight: 620;
+  font-variation-settings: "wdth" 92; letter-spacing: -.035em; text-wrap: balance;
+}
+.lead { margin: 22px 0 0; max-width: 36em; font-size: clamp(19px, 1.9vw, 23px); line-height: 1.42; }
+.pick { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 16px; margin: 36px 0 0; padding: 0; list-style: none; }
+.pick a {
+  display: block; height: 100%; padding: 18px 20px 20px; border: 1px solid var(--rule); border-radius: 14px;
+  text-decoration: none; transition: border-color .2s, transform .2s;
+}
+.pick a:hover { border-color: var(--ink); transform: translateY(-2px); }
+.pick .tag { font: 500 13px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-soft); }
+.pick b { display: block; margin-top: 6px; font-size: 22px; font-weight: 650; line-height: 1.2; }
+.pick span:last-child { display: block; margin-top: 8px; color: var(--ink-soft); font-size: 16px; }
+@media (prefers-reduced-motion: reduce) { .pick a { transition: none; } .pick a:hover { transform: none; } }
+
+/* One band per guide. */
+.band { padding-block: clamp(56px, 8vw, 104px); border-top: 1px solid var(--rule); scroll-margin-top: 12px; }
+.band-head { max-width: 42em; margin-bottom: clamp(28px, 4vw, 44px); }
+.kicker { margin: 0 0 10px; font: 500 14px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-soft); }
+h2 {
+  margin: 0; font-size: clamp(32px, 4.4vw, 56px); line-height: 1.04; font-weight: 620;
+  font-variation-settings: "wdth" 94; letter-spacing: -.028em; text-wrap: balance;
+}
+.band-head p { margin: 16px 0 0; font-size: 20px; color: var(--ink-soft); }
+h3 { margin: 0; font-size: 23px; line-height: 1.25; font-weight: 650; letter-spacing: -.01em; }
+h4 { margin: clamp(40px, 5vw, 56px) 0 14px; font: 500 14px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-soft); }
+
+/* What you need before you start. */
+.need { margin: 0; padding: 18px 20px; border-radius: 14px; background: color-mix(in srgb, var(--ink) 5%, transparent); max-width: 46em; }
+.need p { margin: 0 0 8px; font-weight: 650; }
+.need ul { margin: 0; padding-left: 20px; }
+.need li + li { margin-top: 4px; }
+
+/* Numbered steps. */
+.steps { list-style: none; margin: 28px 0 0; padding: 0; counter-reset: step; max-width: 52em; }
+.steps > li { counter-increment: step; display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 0 16px; padding-block: 22px; border-top: 1px solid var(--rule); }
+.steps > li::before {
+  content: counter(step); display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%;
+  background: var(--ink); color: var(--field); font: 600 16px/1 var(--mono);
+}
+.steps > li > div { min-width: 0; }
+.steps h3 { padding-top: 4px; }
+.steps p { margin: 10px 0 0; }
+.steps .muted { color: var(--ink-soft); }
+.steps ul { margin: 10px 0 0; padding-left: 20px; }
+.steps li li + li { margin-top: 4px; }
+
+/* Commands to copy, and terminal output. */
+.cmd { margin-top: 14px; background: var(--desk); color: var(--desk-ink); border-radius: 12px; overflow: hidden; }
+.cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 8px 0 16px; font: 500 13px/1.4 var(--ui); color: var(--desk-soft); min-height: 36px; }
+.cmd pre { margin: 0; padding: 10px 16px 14px; white-space: pre-wrap; word-break: break-all; }
+.cmd code { font-size: 13.5px; line-height: 1.6; }
+.cmd.out pre { word-break: normal; overflow-wrap: anywhere; }
+.cmd .dim { color: var(--desk-soft); }
+.copy {
+  font: 600 13px/1 var(--ui); color: var(--desk-ink); background: var(--desk-raised);
+  border: 1px solid var(--desk-rule); border-radius: 7px; padding: 7px 12px; cursor: pointer;
+}
+.copy:hover { background: #4A3628; }
+
+/* A message in Slack, from the bot's own text. */
+.msg { margin-top: 14px; background: var(--paper); color: var(--paper-ink); border: 1px solid var(--paper-rule); border-radius: 12px; padding: 14px 16px; font: 400 15px/1.5 var(--ui); max-width: 40em; }
+.msg-who { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.msg-who img { width: 28px; height: 28px; border-radius: 6px; }
+.msg-who b { font-weight: 800; }
+.msg-who span { font-size: 12px; color: var(--paper-soft); }
+.msg p { margin: 0; }
+.msg p + p, .msg ul + p { margin-top: 8px; }
+.msg ul { margin: 4px 0 0; padding-left: 20px; }
+.msg code { color: #C01343; background: rgba(29, 28, 29, .05); border: 1px solid var(--paper-rule); border-radius: 3px; padding: 0 3px; font-size: 12.5px; }
+.msg .mention { color: var(--mention-ink); background: var(--mention-bg); border-radius: 3px; padding: 0 2px; }
+.msg .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.msg .btns span { font-weight: 700; font-size: 14px; border: 1px solid var(--paper-rule); border-radius: 6px; padding: 5px 12px; }
+.msg .btns .primary { background: #007A5A; border-color: #007A5A; color: #fff; }
+.msg.you { margin-left: auto; margin-right: 0; max-width: 24em; }
+@media (prefers-color-scheme: dark) { .msg code { color: #E8912D; background: rgba(255, 255, 255, .06); } }
+
+/* Screenshots of real screens. */
+.shot { margin: 16px 0 0; }
+.shot img { border-radius: 12px; border: 1px solid var(--rule); background: var(--paper); }
+.shot figcaption, .note { margin-top: 8px; font-size: 15px; color: var(--ink-soft); }
+
+/* "Good to know" and "Potholes". */
+.tips { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 14px; margin: 0; padding: 0; list-style: none; }
+.tips li { padding: 16px 18px; border: 1px solid var(--rule); border-radius: 14px; font-size: 16px; }
+.tips b { display: block; margin-bottom: 4px; font-size: 17px; }
+.holes { margin: 0; padding: 0; list-style: none; max-width: 52em; }
+.holes li { padding: 16px 0 16px 18px; border-left: 3px solid var(--warn); margin-bottom: 12px; }
+.holes .sym { display: block; font-weight: 650; }
+.holes .fix { display: block; margin-top: 6px; color: var(--ink-soft); font-size: 16px; }
+.holes .fix b { color: var(--ink); font-weight: 600; }
+
+/* Stuck? */
+.stuck { max-width: 52em; }
+.stuck p { margin: 14px 0 0; }
+
+.foot { border-top: 1px solid var(--rule); padding-block: 40px 48px; font-size: 16px; color: var(--ink-soft); }
+.foot p { margin: 0; }
+.foot a { color: var(--ink); text-underline-offset: 4px; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="wrap top">
+  <a class="brand" href="./"><img src="cookie.png" alt="" width="36" height="36">Cookie</a>
+  <nav class="top-nav" aria-label="Main">
+    <a href="./">Home</a>
+    <a href="tour.html">Tour</a>
+    <a href="https://github.com/User17745/cookie" target="_blank" rel="noopener">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+
+<section class="wrap intro" aria-labelledby="setup-title">
+  <h1 id="setup-title">Set up Cookie</h1>
+  <p class="lead">Three short guides, one for each way in. Each has the steps, what you'll see at each one, and the potholes people actually hit the first time.</p>
+  <ul class="pick">
+    <li><a href="#own-relay"><span class="tag">Guide A · about 15 min</span><b>Run your own relay</b><span>You're the first on your team, or it's just for you. You make the Slack app.</span></a></li>
+    <li><a href="#invite"><span class="tag">Guide A.1 · about 20 min</span><b>Invite teammates</b><span>Your relay runs. Give it a public address, then send invites.</span></a></li>
+    <li><a href="#join"><span class="tag">Guide B · about 10 min</span><b>Join a team's relay</b><span>Someone already runs one. You need an invite, no Slack app.</span></a></li>
+  </ul>
+</section>
+
+<!-- ───────────────────────── Guide A ───────────────────────── -->
+<section id="own-relay" class="band" aria-labelledby="a-title">
+  <div class="wrap">
+    <div class="band-head">
+      <p class="kicker">Guide A</p>
+      <h2 id="a-title">Run your own relay</h2>
+      <p>One installer sets up two small programs on your machine: the <b>relay</b>, which talks to Slack through a Slack app you make, and your <b>worker</b>, which hands each request to your coding agent through T3 Code.</p>
+    </div>
+
+    <div class="need">
+      <p>Before you start</p>
+      <ul>
+        <li>A Mac, Linux or Windows machine that stays <b>on and awake</b>. The relay answers Slack for everyone, so when this machine sleeps, nobody gets replies.</li>
+        <li>At least 2 GB of memory. T3 Code and the agent don't fit in 1 GB.</li>
+        <li>Your own Claude seat (Claude Code), and a Slack workspace where you can create apps, or an admin who will approve one.</li>
+      </ul>
+    </div>
+
+    <ol class="steps">
+      <li><div>
+        <h3>Install T3 Code and sign in to Claude</h3>
+        <p>On macOS and Windows, install T3 Code from <a href="https://t3.codes">t3.codes</a> and <b>open it once</b>. On Linux the installer sets it up for you.</p>
+        <p>Then run <code>claude</code> once in a terminal and sign in with your own seat. The installer can install Claude Code, but it can't sign you in.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Run the installer</h3>
+        <div class="cmd" data-copy><div class="cmd-head">macOS and Linux<button class="copy" type="button" hidden>Copy</button></div><pre><code>curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --own-relay</code></pre></div>
+        <div class="cmd" data-copy><div class="cmd-head">Windows (PowerShell)<button class="copy" type="button" hidden>Copy</button></div><pre><code>$env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code></pre></div>
+        <p class="muted">Run it in a terminal, so it can ask for your Slack tokens without showing them. It checks your tools first, installs what's missing (git, Node 24, Claude Code) and leaves the rest alone:</p>
+        <div class="cmd out"><div class="cmd-head">What you'll see</div><pre><code>1. Checking what's installed
+  Node 24+                found       24.11.0
+  gh (GitHub)             found       signed in
+  Claude Code             found       signed in
+  T3 Code CLI             found
+  jira (Jira, optional)   missing
+<span class="dim">  …</span></code></pre></div>
+      </div></li>
+
+      <li><div>
+        <h3>Make your Slack app</h3>
+        <p>The installer prints a long link. Open it, pick your workspace and click <b>Create</b>: every setting is already filled in. Then collect three values:</p>
+        <ul>
+          <li><b>Bot token</b> (<code>xoxb-…</code>): <b>Install App → Install to Workspace → Allow</b>, then copy the Bot User OAuth Token.</li>
+          <li><b>App token</b> (<code>xapp-…</code>): <b>Basic Information → App-Level Tokens → Generate Token and Scopes</b>. Any name, add the <code>connections:write</code> scope, Generate.</li>
+          <li><b>Your member ID</b> (<code>U…</code>): in Slack, your profile → <b>⋮</b> → <b>Copy member ID</b>. This makes you the relay's admin.</li>
+        </ul>
+        <p class="muted">Optional: Basic Information → Display Information, to give the bot an icon.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Paste the three values</h3>
+        <p>The installer asks for each one without showing what you type, and checks them with Slack before it installs anything. A wrong token fails here, not later.</p>
+        <p class="muted">Ran it with <code>--yes</code> or from an agent? It writes <code>~/.cookiebot-relay/.env</code> with the three values blank and stops. Fill them in there yourself and run the installer again.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Pair with Slack</h3>
+        <p>The installer starts your relay, then shows a code:</p>
+        <div class="cmd out"><pre><code>DM @cook: pair 4829-1137</code></pre></div>
+        <p>Send exactly that as a DM to the bot. It replies with the machine that asked. Press <b>Confirm</b> only if it's the machine you're setting up:</p>
+        <div class="msg" role="img" aria-label="The bot's reply to a pairing code, with Confirm and Cancel buttons">
+          <div class="msg-who"><img src="cookie.png" alt=""><b>cook</b><span>APP</span></div>
+          <p>A machine asked to pair with your account using code <code>4829-1137</code>:</p>
+          <ul><li>IP address: 203.0.113.24</li><li>Cookie version: 0.75.0</li><li>Code made: Today at 2:14 PM</li></ul>
+          <p>Confirm only if that's the machine you just set up. If it isn't, press Cancel and tell <span class="mention">@you</span>.</p>
+          <div class="btns"><span class="primary">Confirm</span><span>Cancel</span></div>
+        </div>
+        <p class="note">The bot's own wording. Your IP address, version and time will differ.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Try it</h3>
+        <p>The installer starts your worker as a background service and prints a summary: where your settings and logs are, the admin page's address, and the admin commands. Keep it. The bot DMs you <i>"Paired. Your Cookie is connected"</i>. To check the whole loop works, DM it:</p>
+        <div class="msg you"><p>what's in my workspace?</p></div>
+        <p>A 👀 shows when your worker picks it up, then the answer lands in the thread. From here on, DM the bot or tag <code>@cook</code> anywhere.</p>
+      </div></li>
+    </ol>
+
+    <h4>Good to know</h4>
+    <ul class="tips">
+      <li><b>The admin page</b>The summary prints <code>http://127.0.0.1:8788</code>. Its password is <code>RELAY_ADMIN_PASSWORD</code> in <code>~/.cookiebot-relay/.env</code>. It opens on this machine only.</li>
+      <li><b>Updating</b>Run the same one-line install again, without <code>--own-relay</code>. It remembers, keeps your settings and pairing, and restarts both.</li>
+      <li><b>Back up the relay</b>It copies its database to <code>~/.cookiebot-relay/backups</code> daily. Copy that folder off the machine now and then: uninstalling deletes it.</li>
+      <li><b>GitHub and Jira</b>Optional. Sign in with <code>gh auth login</code> or the <code>jira</code> CLI, then run the installer again to turn them on.</li>
+    </ul>
+
+    <h4>Potholes</h4>
+    <ul class="holes" id="a-holes">
+      <li><span class="sym">Nobody gets replies at night, or after the lid closes.</span><span class="fix"><b>Cause:</b> the relay runs on a laptop that sleeps. Every request in the workspace goes through it. <b>Fix:</b> a laptop is fine to try it alone. For a team, run the relay on a machine that stays on.</span></li>
+      <li><span class="sym">Install to Workspace turns into a request, then nothing happens.</span><span class="fix"><b>Cause:</b> your workspace needs an admin to approve new apps. <b>Fix:</b> line that admin up before you start. Slack asks them, and the install continues once they approve.</span></li>
+      <li><span class="sym">The installer stops right after writing <code>~/.cookiebot-relay/.env</code>.</span><span class="fix"><b>Cause:</b> it ran with <code>--yes</code>, or from an agent's shell, so it couldn't ask for the tokens. <b>Fix:</b> fill in the three values in that file yourself and run it again. Don't paste tokens into a chat with your agent.</span></li>
+      <li><span class="sym"><code>Slack turned the app token down: missing_scope</code></span><span class="fix"><b>Cause:</b> the app-level token was made without a scope. <b>Fix:</b> generate a new one under App-Level Tokens with <code>connections:write</code> added, and paste that one.</span></li>
+      <li><span class="sym">You reused a Slack app made earlier, and some things don't work.</span><span class="fix"><b>Cause:</b> older apps can lack events and scopes the relay now uses. The installer checks that the tokens work, not every scope. <b>Fix:</b> make a fresh app from the installer's link. It takes two minutes.</span></li>
+      <li><span class="sym">Some messages get answers and some don't, at random.</span><span class="fix"><b>Cause:</b> two relays use the same Slack app (an old copy left running), and Slack hands each message to only one of them. <b>Fix:</b> stop the other one. The relay warns on the admin page and DMs you when it sees this.</span></li>
+      <li><span class="sym">The installer says port 8787 is in use.</span><span class="fix"><b>Fix:</b> set <code>RELAY_PORT</code> to a free port in <code>~/.cookiebot-relay/.env</code> and run the installer again.</span></li>
+      <li><span class="sym"><i>"That code didn't work."</i></span><span class="fix"><b>Cause:</b> pairing codes work once and expire after 10 minutes, and an agent can't send the DM for you. <b>Fix:</b> run the installer again for a new code, send it yourself, and press Confirm.</span></li>
+      <li><span class="sym">Where's the admin page's password?</span><span class="fix">In <code>~/.cookiebot-relay/.env</code>, as <code>RELAY_ADMIN_PASSWORD</code>. The installer wrote a random one. The page opens only on the relay's own machine.</span></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ───────────────────────── Guide A.1 ───────────────────────── -->
+<section id="invite" class="band" aria-labelledby="a1-title">
+  <div class="wrap">
+    <div class="band-head">
+      <p class="kicker">Guide A.1 · after Guide A</p>
+      <h2 id="a1-title">Invite teammates to your relay</h2>
+      <p>Each teammate runs their own worker, on their own machine and Claude seat. Your relay only passes their messages along. It listens on your machine only, so first it needs an address they can reach.</p>
+    </div>
+
+    <ol class="steps">
+      <li><div>
+        <h3>Give the relay a public HTTPS address</h3>
+        <p>Point a tunnel at <code>http://localhost:8787</code>. <b>Cloudflare Tunnel</b> is what Cookie's own relay uses (it needs a domain on Cloudflare). <code>tailscale funnel</code>, or nginx with a certificate, should work too, as long as it forwards WebSockets.</p>
+        <p>Run the tunnel as a service, so it survives a restart. Then check it from <b>another</b> machine, a phone on mobile data works:</p>
+        <div class="cmd" data-copy><div class="cmd-head">From another machine<button class="copy" type="button" hidden>Copy</button></div><pre><code>curl https://relay.example.com/health</code></pre></div>
+        <p class="muted">It should print <code>ok</code>. <code>/ready</code> says more: whether Slack is connected and how many workers are.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Tell the relay its address</h3>
+        <p>Add this line to <code>~/.cookiebot-relay/.env</code>, then run the installer again. That keeps your settings and restarts the relay:</p>
+        <div class="cmd" data-copy><div class="cmd-head">~/.cookiebot-relay/.env<button class="copy" type="button" hidden>Copy</button></div><pre><code>RELAY_PUBLIC_URL=https://relay.example.com</code></pre></div>
+        <p class="muted">Invites carry this address. Until it's set, they carry <code>ws://127.0.0.1:8787</code>, which only works on your own machine.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Open the admin page</h3>
+        <p>On the relay's machine, open <code>http://127.0.0.1:8788</code> and sign in with <code>RELAY_ADMIN_PASSWORD</code> from <code>~/.cookiebot-relay/.env</code>. <b>Now</b> says whether anything needs you. <b>People</b> lists everyone and where they are: allowed, invited, paired, online.</p>
+        <figure class="shot">
+          <img src="media/setup/admin-people.webp" width="1600" height="1000" loading="lazy" alt="The relay's admin page: 'Nothing needs you' at the top, then People, with three teammates online and one invited but not paired yet.">
+          <figcaption>The admin page, with made-up people (from <code>pnpm admin:preview</code>).</figcaption>
+        </figure>
+      </div></li>
+
+      <li><div>
+        <h3>Allow and invite each teammate</h3>
+        <p>Ask them for their Slack member ID (profile → <b>⋮</b> → <b>Copy member ID</b>). Paste it into <b>Slack member ID</b> and press the button next to it. The bot DMs them an invite with their install command. If that DM can't be sent, the page shows the command so you can send it yourself.</p>
+        <figure class="shot">
+          <img src="media/setup/admin-invite.webp" width="1600" height="475" loading="lazy" alt="After allowing a member ID: their invite shows as open under Pauses and invites, expiring in 1 day.">
+          <figcaption>An open invite shows on the right until it's used, with Cancel. It expires after 24 hours.</figcaption>
+        </figure>
+        <p class="muted">Prefer a terminal? The admin command's <code>invite &lt;member ID&gt;</code> prints the invite for you to send. The installer's summary printed the full command.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Watch them come online</h3>
+        <p>Their row moves from <b>Invited</b> to <b>Paired</b> to <b>Online</b> as they run the command (Guide B). If it stays at Invited, their invite may have expired: press <b>Send new invite</b>.</p>
+      </div></li>
+    </ol>
+
+    <h4>Good to know</h4>
+    <ul class="tips">
+      <li><b>Pick a lasting address</b>Each worker saves the relay's address when it installs. If the address changes later (a throwaway tunnel URL, a new domain), every teammate has to install again.</li>
+      <li><b>Unpair or revoke</b>Under a person, Show details has Unpair (remove their machine, keep them on the list) and Revoke (remove them and disconnect their worker at once).</li>
+      <li><b>Pause</b>Pause new Slack requests in one channel or everywhere, for a while or until you resume. Running work carries on.</li>
+      <li><b>Whoever runs the relay</b>can read the messages it routes, in memory, and holds the Slack tokens. Agree who that is before you invite people.</li>
+    </ul>
+
+    <h4>Potholes</h4>
+    <ul class="holes" id="a1-holes">
+      <li><span class="sym">The teammate's install can't connect, and their invite says <code>127.0.0.1</code>.</span><span class="fix"><b>Cause:</b> they were invited before <code>RELAY_PUBLIC_URL</code> was set. <b>Fix:</b> do it in order: tunnel, <code>RELAY_PUBLIC_URL</code>, run the installer again, check <code>/ready</code> from outside, then invite. Send them a new invite. The admin page warns while invites would carry this machine's own address.</span></li>
+      <li><span class="sym"><code>/health</code> says ok, but workers never connect.</span><span class="fix"><b>Cause:</b> the proxy or tunnel doesn't forward WebSockets. <b>Fix:</b> turn WebSocket forwarding on. Cloudflare Tunnel does it by default. Others (<code>tailscale funnel</code>, nginx) haven't been tried with Cookie yet.</span></li>
+      <li><span class="sym">The tunnel died after you stopped a stray <code>cloudflared</code>.</span><span class="fix"><b>Cause:</b> T3 Code runs its own <code>cloudflared</code> too. <b>Fix:</b> manage your tunnel only through its own service, never by killing <code>cloudflared</code> by name.</span></li>
+      <li><span class="sym">The admin page is reachable from the internet.</span><span class="fix"><b>Cause:</b> <code>RELAY_ADMIN_HOSTS</code> lists the relay's public address. <b>Fix:</b> take it out and restart. The relay warns about this. Open the admin page from elsewhere only through a separate, private address.</span></li>
+      <li><span class="sym">The teammate says their invite doesn't work.</span><span class="fix"><b>Cause:</b> invites work once and expire after 24 hours. Pairing by code, or Unpair, cancels open ones. <b>Fix:</b> press Send new invite on their row.</span></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ───────────────────────── Guide B ───────────────────────── -->
+<section id="join" class="band" aria-labelledby="b-title">
+  <div class="wrap">
+    <div class="band-head">
+      <p class="kicker">Guide B</p>
+      <h2 id="b-title">Join your team's relay</h2>
+      <p>Your team already runs a relay. You set up your own worker on your own machine. Your requests run there, with your own Claude seat and your own logins. You don't make a Slack app.</p>
+    </div>
+
+    <div class="need">
+      <p>Before you start</p>
+      <ul>
+        <li>The machine you'll work on, with at least 2 GB of memory. Requests reach it only while it's awake.</li>
+        <li>Your own Claude seat, and T3 Code installed and opened once (macOS and Windows: <a href="https://t3.codes">t3.codes</a>). On Linux the installer sets T3 up for you.</li>
+      </ul>
+    </div>
+
+    <ol class="steps">
+      <li><div>
+        <h3>Ask your admin for an invite</h3>
+        <p>Send them your Slack member ID: your profile → <b>⋮</b> → <b>Copy member ID</b>. The bot then DMs you an invite:</p>
+        <div class="msg" role="img" aria-label="The bot's invite DM, with install commands for macOS, Linux and Windows">
+          <div class="msg-who"><img src="cookie.png" alt=""><b>cook</b><span>APP</span></div>
+          <p>You're invited to Cookie: it runs what you ask me on your own machine, with your own Claude seat. To set it up, run this in a terminal. It pairs that machine with you, works once, and expires in 24 hours.</p>
+          <p><b>macOS / Linux:</b> <code>curl -fsSL …/install.sh | sh -s -- --invite … --relay https://relay.example.com</code></p>
+          <p><b>Windows (PowerShell):</b> <code>$env:INSTALL_ARGS="--invite …"; irm …/install.ps1 | iex</code></p>
+          <p>Don't share this message: anyone who runs it gets paired as you.</p>
+        </div>
+        <p class="note">The bot's own wording, with the token and addresses cut short.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Sign in to Claude</h3>
+        <p>Run <code>claude</code> once in a terminal and sign in with your own seat. The installer stops if Claude Code says it's signed out.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Run the command from your invite</h3>
+        <p>Copy it from the DM as it is and run it in a terminal on the machine you'll use. It installs what's missing, the worker and the team's skills, asks for your workspace folder (where your repos are), and checks that your agent answers through T3. That check leaves a "Setup check" thread in T3 Code.</p>
+        <p>The invite pairs you on its own. There's no code to send. The bot DMs you <i>"Paired. Your Cookie is connected"</i>.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Try it</h3>
+        <div class="msg you"><p>what's in my workspace?</p></div>
+        <p>DM that to the bot. A 👀 shows when your worker picks it up, then the answer lands. From here on, DM the bot or tag <code>@cook</code> in any channel or thread.</p>
+      </div></li>
+
+      <li><div>
+        <h3>Optional: GitHub and Jira</h3>
+        <p>Sign in with <code>gh auth login</code> for GitHub issues and PRs, and with the <a href="https://github.com/User17745/jira-cli-toolkit"><code>jira</code> CLI</a> for Jira. Then run the plain one-line install from the <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#install">install guide</a> to turn them on. It keeps your settings, sees you're already paired, and restarts your worker. You don't need a new invite.</p>
+      </div></li>
+    </ol>
+
+    <h4>Good to know</h4>
+    <ul class="tips">
+      <li><b>Updates</b>The bot DMs you when there's a new version, with an <b>Install update</b> button. Nothing installs by itself.</li>
+      <li><b>Your skills stay yours</b>The installer adds the team's skills, but never replaces a skill you already have with the same name. It says which ones it skipped.</li>
+      <li><b>Sleep is fine</b>If your machine is asleep, a request waits 2 minutes for it to come back, then you're told. Jira and GitHub requests wait until your worker is back.</li>
+      <li><b>Moving machines</b>Ask for a new invite and install on the new one. Don't copy <code>~/.cookiebot</code> across: two machines with one key keep knocking each other off.</li>
+    </ul>
+
+    <h4>Potholes</h4>
+    <ul class="holes" id="b-holes">
+      <li><span class="sym">The installer stops: Claude Code is signed out.</span><span class="fix"><b>Fix:</b> run <code>claude</code> once, sign in with your own seat, then run the invite command again.</span></li>
+      <li><span class="sym">The installer stops at T3 Code.</span><span class="fix"><b>Cause:</b> on macOS and Windows, T3 Code has to be installed and opened once. With <code>--yes</code>, or run by an agent, it stops instead of waiting. <b>Fix:</b> install it from t3.codes, open it, and run the command again.</span></li>
+      <li><span class="sym">The agent check fails, or the agent gets killed.</span><span class="fix"><b>Cause:</b> less than 2 GB of memory. T3 Code and the agent together don't fit in 1 GB, and the installer says so. <b>Fix:</b> use a machine, or VM, with at least 2 GB.</span></li>
+      <li><span class="sym">Windows: <i>"Open a new PowerShell window and run this again."</i></span><span class="fix"><b>Cause:</b> git or Node was just installed, and this window can't see it yet. <b>Fix:</b> do exactly that. Use an ordinary PowerShell window, not Run as administrator.</span></li>
+      <li><span class="sym">Mac: a Command Line Tools window pops up and the install stops.</span><span class="fix"><b>Cause:</b> git was missing. <b>Fix:</b> click Install, wait, then run the command again. No admin rights and Homebrew refuses ("Command Line Tools are too outdated")? Put the <code>jira</code> release binary in <code>~/.local/bin</code> instead (<a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#before-you-start">install guide</a>).</span></li>
+      <li><span class="sym">Your agent works on GitHub as the wrong account.</span><span class="fix"><b>Cause:</b> the installer saves whichever <code>gh</code> account was active when you installed. <b>Fix:</b> <code>gh auth switch</code> to the right one, then run the installer again. <code>doctor</code> warns about a mismatch.</span></li>
+      <li><span class="sym">Linux: GitHub stayed off after an unattended install.</span><span class="fix"><b>Cause:</b> with <code>--yes</code>, or no terminal, it only tries <code>sudo</code> without a password, so it skips <code>gh</code> if sudo needs one. <b>Fix:</b> install <code>gh</code> yourself, <code>gh auth login</code>, and run the installer again.</span></li>
+      <li><span class="sym"><code>doctor</code> shows ❌ Pairing right after installing on Windows.</span><span class="fix"><b>Cause:</b> the worker is still reconnecting. <b>Fix:</b> wait about 30 seconds and run it again.</span></li>
+      <li><span class="sym">You DMed the bot before installing and it said you're not set up.</span><span class="fix">That's expected. It answers that way until your worker is paired.</span></li>
+      <li><span class="sym">Installing through your coding agent?</span><span class="fix">That works (the <a href="./#install">landing page</a> has a prompt for it), but the invite's token then goes to your agent's provider. Run the command yourself if that matters to you.</span></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ───────────────────────── Stuck ───────────────────────── -->
+<section id="stuck" class="band" aria-labelledby="stuck-title">
+  <div class="wrap stuck">
+    <div class="band-head">
+      <p class="kicker">Any guide</p>
+      <h2 id="stuck-title">Something's not working?</h2>
+      <p>Start with <code>doctor</code>. It checks this machine's worker, changes nothing, and gives the one thing to do next for anything that isn't right.</p>
+    </div>
+    <div class="cmd" data-copy><div class="cmd-head">macOS and Linux<button class="copy" type="button" hidden>Copy</button></div><pre><code>node ~/.cookiebot/app/src/index.ts --doctor</code></pre></div>
+    <div class="cmd out"><div class="cmd-head">What a problem looks like</div><pre><code>✅ Relay: https://relay.example.com is up and connected to Slack
+❌ Pairing: paired, but no worker is connected with this key right now
+   → Start the background service (see Service below), or run `pnpm start`</code></pre></div>
+    <p>No <code>node</code> of your own? The installer put one in <code>~/.cookiebot/node/bin</code>: run <code>PATH="$HOME/.cookiebot/node/bin:$PATH" node ~/.cookiebot/app/src/index.ts --doctor</code>.</p>
+    <p>Logs: <code>~/Library/Logs/cookiebot.log</code> on macOS, <code>journalctl --user -u cookiebot -f</code> on Linux. The full <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md">install guide</a> has Windows, re-pairing, uninstalling and every option. Running the relay for a team long-term is in <a href="https://github.com/User17745/cookie/blob/main/docs/HOSTING.md">hosting a relay</a>.</p>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <p><a href="./">Back to Cookie</a> · <a href="tour.html">Tour</a> · <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md">Install guide</a> · <a href="https://www.flaticon.com/free-icons/cookie" title="cookie icons">Cookie icons created by Rohim - Flaticon</a></p>
+  </div>
+</footer>
+
+<script>
+/** Copy buttons: each copies the command in its own box. Falls back to selecting the text. */
+document.querySelectorAll(".copy").forEach((button) => {
+  button.hidden = false;
+  button.addEventListener("click", async () => {
+    const code = button.closest("[data-copy]").querySelector("code");
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      button.textContent = "Copied";
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      button.textContent = "Selected";
+    }
+    setTimeout(() => { button.textContent = "Copy"; }, 2000);
+  });
+});
+</script>
+</body>
+</html>
