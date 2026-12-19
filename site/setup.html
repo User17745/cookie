@@ -616,10 +616,12 @@ function showGuide() {
     else link.removeAttribute('aria-current');
   });
   if (wasHidden) {
-    const heading = target.querySelector('h2, h3') || target;
+    // No fragment (Back to the bare page): land on the guide itself.
+    const destination = target || active;
+    const heading = destination.querySelector('h2, h3') || destination;
     heading.tabIndex = -1;
     heading.focus({ preventScroll: true });
-    target.scrollIntoView();
+    destination.scrollIntoView();
   }
   trackStep();
 }
