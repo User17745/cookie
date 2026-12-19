@@ -304,7 +304,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
       <li id="relay-sign-in" data-label="T3 Code and Claude"><div>
         <h3>Install T3 Code and sign in to Claude</h3>
         <p>On macOS and Windows, install T3 Code from <a href="https://t3.codes">t3.codes</a> and <b>open it once</b>. On Linux the installer sets it up for you.</p>
-        <p>Then run <code>claude</code> once in a terminal and sign in with your own seat. The installer can install Claude Code, but it can't sign you in.</p>
+        <p>Then run <code>claude</code> once in a terminal and sign in with your own seat. The installer can install Claude Code, but it can't sign you in. If <code>claude</code> isn't found yet, run the installer first: it installs Claude Code and stops, then you sign in and run it again.</p>
       </div></li>
 
       <li id="relay-install"><div>
@@ -312,12 +312,12 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
         <div class="cmd" data-copy><div class="cmd-head">macOS and Linux<button class="copy" type="button" hidden>Copy</button></div><pre><code>curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --own-relay</code></pre></div>
         <div class="cmd" data-copy><div class="cmd-head">Windows (PowerShell)<button class="copy" type="button" hidden>Copy</button></div><pre><code>$env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code></pre></div>
         <p class="muted">Run it in a terminal, so it can ask for your Slack tokens without showing them. It checks your tools first, installs what's missing (git, Node 24, Claude Code) and leaves the rest alone:</p>
-        <div class="cmd out"><div class="cmd-head">What you'll see (here, T3 Code isn't installed yet)</div><pre><code>1. Checking what's installed
+        <div class="cmd out"><div class="cmd-head">What you'll see (here, gh isn't signed in)</div><pre><code>1. Checking what's installed
   Node 24+                found       26.9.0
   gh (GitHub)             signed out  run: gh auth login
   Claude Code             found       signed in
-  T3 Code CLI             missing     install T3 Code from https://t3.codes and open it once
 <span class="dim">  …</span></code></pre></div>
+        <p class="muted">If T3 Code is missing on macOS or Windows, it opens t3.codes and waits while you install it.</p>
       </div></li>
 
       <li id="slack-app"><div>
@@ -333,7 +333,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
 
       <li id="slack-tokens"><div>
         <h3>Paste the three values</h3>
-        <p>The installer asks for each one without showing what you type, and checks them with Slack before it installs anything. A wrong token fails here, not later.</p>
+        <p>The installer asks for each one without showing what you type, and checks them with Slack before it installs Cookie's dependencies or starts the relay. A wrong token fails here, not later.</p>
         <p class="muted">Ran it with <code>--yes</code> or from an agent? It writes <code>~/.cookiebot-relay/.env</code> with the three values blank and stops. Fill them in there yourself and run the installer again.</p>
       </div></li>
 
@@ -341,7 +341,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
         <h3>Pair with Slack</h3>
         <p>The installer starts your relay, then shows a code:</p>
         <div class="cmd out"><pre><code>DM @cook: pair 4829-1137</code></pre></div>
-        <p>Send exactly that as a DM to the bot. It replies with the machine that asked. Press <b>Confirm</b> only if it's the machine you're setting up:</p>
+        <p>Open a DM with the bot and send only <code>pair 4829-1137</code> (your own code). It replies with the machine that asked. Press <b>Confirm</b> only if it's the machine you're setting up:</p>
         <div class="msg" role="img" aria-label="The bot's reply to a pairing code, with Confirm and Cancel buttons">
           <div class="msg-who"><img src="cookie.png" alt=""><b>cook</b><span>APP</span></div>
           <p>A machine asked to pair with your account using code <code>4829-1137</code>:</p>
@@ -357,7 +357,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
         <p>The installer starts your worker as a background service and prints a summary: where your settings and logs are, the admin page's address, and the admin commands. Keep it. The bot DMs you <i>"Paired. Your Cookie is connected"</i>. To check the whole loop works, DM it:</p>
         <div class="msg you"><p>what's in my workspace?</p></div>
         <p class="note">Illustration of your DM to the bot.</p>
-        <p>A 👀 shows when your worker picks it up, then the answer lands in the thread. From here on, DM the bot or tag <code>@cook</code> anywhere.</p>
+        <p>The bot reacts with an emoji when it gets your request, then the answer lands in the thread. From here on, DM the bot or tag <code>@cook</code> anywhere.</p>
         <a class="next" href="#invite">Ready to invite teammates?</a>
       </div></li>
     </ol>
@@ -379,7 +379,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
       <li><details open><summary class="sym">You reused a Slack app made earlier, and some things don't work.</summary><span class="fix"><b>Cause:</b> older apps can lack events and scopes the relay now uses. The installer checks that the tokens work, not every scope. <b>Fix:</b> make a fresh app from the installer's link. It takes two minutes.</span></details></li>
       <li><details open><summary class="sym">Some messages get answers and some don't, at random.</summary><span class="fix"><b>Cause:</b> two relays use the same Slack app (an old copy left running), and Slack hands each message to only one of them. <b>Fix:</b> stop the other one. The relay warns on the admin page and DMs you when it sees this.</span></details></li>
       <li><details open><summary class="sym">The installer says port 8787 is in use.</summary><span class="fix"><b>Fix:</b> set <code>RELAY_PORT</code> to a free port in <code>~/.cookiebot-relay/.env</code> and run the installer again.</span></details></li>
-      <li><details open><summary class="sym"><i>"That code didn't work."</i></summary><span class="fix"><b>Cause:</b> pairing codes work once and expire after 10 minutes, and an agent can't send the DM for you. <b>Fix:</b> run the installer again for a new code, send it yourself, and press Confirm.</span></details></li>
+      <li><details open><summary class="sym"><i>"That code didn't work."</i></summary><span class="fix"><b>Cause:</b> pairing codes work once and expire after 10 minutes, and an agent can't send the DM for you. <b>Fix:</b> run the <code>Re-pair</code> command from the installer's summary (or the installer again) for a new code, send it yourself, and press Confirm.</span></details></li>
       <li><details open><summary class="sym">Where's the admin page's password?</summary><span class="fix">In <code>~/.cookiebot-relay/.env</code>, as <code>RELAY_ADMIN_PASSWORD</code>. The installer wrote a random one. The page opens only on the relay's own machine.</span></details></li>
     </ul>
     <a class="next" href="#stuck">Still stuck? Check your worker</a>
@@ -427,7 +427,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
         <p>Ask them for their Slack member ID (profile → <b>⋮</b> → <b>Copy member ID</b>). Paste it into <b>Slack member ID</b> and press the button next to it. The bot DMs them an invite with their install command. If that DM can't be sent, the page shows the command so you can send it yourself.</p>
         <figure class="shot">
           <a href="media/setup/admin-invite.webp"><img src="media/setup/admin-invite.webp" width="1600" height="475" loading="lazy" alt="After allowing a member ID: their invite shows as open under Pauses and invites, expiring in 1 day."></a>
-          <figcaption>An open invite shows on the right until it's used, with Cancel. It expires after 24 hours.</figcaption>
+          <figcaption>An open invite shows on the right until it's used, with <b>Cancel invite</b>. It expires after 24 hours.</figcaption>
         </figure>
         <p class="muted">Prefer a terminal? The admin command's <code>invite &lt;member ID&gt;</code> prints the invite for you to send. The installer's summary printed the full command.</p>
       </div></li>
@@ -484,7 +484,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
           <div class="msg-who"><img src="cookie.png" alt=""><b>cook</b><span>APP</span></div>
           <p>You're invited to Cookie: it runs what you ask me on your own machine, with your own Claude seat. To set it up, run this in a terminal. It pairs that machine with you, works once, and expires in 24 hours.</p>
           <p><b>macOS / Linux:</b> <code>curl -fsSL …/install.sh | sh -s -- --invite … --relay https://relay.example.com</code></p>
-          <p><b>Windows (PowerShell):</b> <code>$env:INSTALL_ARGS="--invite …"; irm …/install.ps1 | iex</code></p>
+          <p><b>Windows (PowerShell):</b> <code>$env:INSTALL_ARGS="--invite … --relay https://relay.example.com"; irm …/install.ps1 | iex</code></p>
           <p>Don't share this message: anyone who runs it gets paired as you.</p>
         </div>
         <p class="note">An illustration with the bot's own wording, not a screenshot. The token and addresses are cut short.</p>
@@ -505,7 +505,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
         <h3>Try it</h3>
         <div class="msg you"><p>what's in my workspace?</p></div>
         <p class="note">Illustration of your DM to the bot.</p>
-        <p>DM that to the bot. A 👀 shows when your worker picks it up, then the answer lands. From here on, DM the bot or tag <code>@cook</code> in any channel or thread.</p>
+        <p>DM that to the bot. The bot reacts with an emoji when it gets your request, then the answer lands. From here on, DM the bot or tag <code>@cook</code> in any channel or thread.</p>
       </div></li>
 
       <li id="join-integrations"><div>
@@ -516,7 +516,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
 
     <h3 class="reference" id="join-tips">Good to know</h3>
     <ul class="tips">
-      <li><b>Updates</b>The bot DMs you when there's a new version, with an <b>Install update</b> button. Nothing installs by itself.</li>
+      <li><b>Updates</b>When a newer Cookie is out, the bot DMs you the one-line command to update, at most once a week. New team skills come with an <b>Install update</b> button. Nothing installs by itself.</li>
       <li><b>Your skills stay yours</b>The installer adds the team's skills, but never replaces a skill you already have with the same name. It says which ones it skipped.</li>
       <li><b>Sleep is fine</b>If your machine is asleep, a request waits 2 minutes for it to come back, then you're told. Jira and GitHub requests wait until your worker is back.</li>
       <li><b>Moving machines</b>Ask for a new invite and install on the new one. Don't copy <code>~/.cookiebot</code> across: two machines with one key keep knocking each other off.</li>
@@ -526,10 +526,10 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
     <ul class="holes" id="b-holes">
       <li><details open><summary class="sym">The installer stops: Claude Code is signed out.</summary><span class="fix"><b>Fix:</b> run <code>claude</code> once, sign in with your own seat, then run the invite command again.</span></details></li>
       <li><details open><summary class="sym">The installer stops at T3 Code.</summary><span class="fix"><b>Cause:</b> on macOS and Windows, T3 Code has to be installed and opened once. With <code>--yes</code>, or run by an agent, it stops instead of waiting. <b>Fix:</b> install it from t3.codes, open it, and run the command again.</span></details></li>
-      <li><details open><summary class="sym">The agent check fails, or the agent gets killed.</summary><span class="fix"><b>Cause:</b> less than 2 GB of memory. T3 Code and the agent together don't fit in 1 GB, and the installer says so. <b>Fix:</b> use a machine, or VM, with at least 2 GB.</span></details></li>
+      <li><details open><summary class="sym">The agent check fails, or the agent gets killed.</summary><span class="fix"><b>Fix:</b> check Claude Code is signed in (run <code>claude</code> once), quit and reopen T3 Code so it sees Claude Code, then run the installer again. If the installer says it's memory: T3 Code and the agent together don't fit in 1 GB, so use a machine, or VM, with at least 2 GB.</span></details></li>
       <li><details open><summary class="sym">Windows: <i>"Open a new PowerShell window and run this again."</i></summary><span class="fix"><b>Cause:</b> git or Node was just installed, and this window can't see it yet. <b>Fix:</b> do exactly that. Use an ordinary PowerShell window, not Run as administrator.</span></details></li>
       <li><details open><summary class="sym">Mac: a Command Line Tools window pops up and the install stops.</summary><span class="fix"><b>Cause:</b> git was missing. <b>Fix:</b> click Install, wait, then run the command again. No admin rights and Homebrew refuses ("Command Line Tools are too outdated")? Put the <code>jira</code> release binary in <code>~/.local/bin</code> instead (<a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#before-you-start">install guide</a>).</span></details></li>
-      <li><details open><summary class="sym">Your agent works on GitHub as the wrong account.</summary><span class="fix"><b>Cause:</b> the installer saves whichever <code>gh</code> account was active when you installed. <b>Fix:</b> <code>gh auth switch</code> to the right one, then run the installer again. <code>doctor</code> warns about a mismatch.</span></details></li>
+      <li><details open><summary class="sym">Your agent works on GitHub as the wrong account.</summary><span class="fix"><b>Cause:</b> the first install saves whichever <code>gh</code> account was active as <code>GITHUB_ACCOUNT</code>, and later runs keep it. <b>Fix:</b> make sure <code>gh</code> is signed in to the right account, set <code>GITHUB_ACCOUNT</code> to it in <code>~/.cookiebot/.env</code>, then run the installer again. <code>doctor</code> shows which account the worker uses.</span></details></li>
       <li><details open><summary class="sym">Linux: GitHub stayed off after an unattended install.</summary><span class="fix"><b>Cause:</b> with <code>--yes</code>, or no terminal, it only tries <code>sudo</code> without a password, so it skips <code>gh</code> if sudo needs one. <b>Fix:</b> install <code>gh</code> yourself, <code>gh auth login</code>, and run the installer again.</span></details></li>
       <li><details open><summary class="sym"><code>doctor</code> shows ❌ Pairing right after installing on Windows.</summary><span class="fix"><b>Cause:</b> the worker is still reconnecting. <b>Fix:</b> wait about 30 seconds and run it again.</span></details></li>
       <li><details open><summary class="sym">You DMed the bot before installing and it said you're not set up.</summary><span class="fix">That's expected. It answers that way until your worker is paired.</span></details></li>
