@@ -83,6 +83,8 @@ ul { padding-left: var(--sp-5); }
 li + li { margin-top: var(--sp-2); }
 code { font-family: var(--mono); font-size: .86em; overflow-wrap: anywhere; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; border-radius: var(--r-sm); }
+/* Headings the script focuses after a guide link: focus moves for screen readers, without a ring. */
+:is(h2, h3)[tabindex="-1"]:focus { outline: none; }
 .skip { position: absolute; left: var(--gutter); top: -100%; z-index: 10; background: var(--ink); color: var(--field); padding: var(--sp-2) var(--sp-4); border-radius: var(--r-md); }
 .skip:focus { top: var(--sp-3); }
 .wrap { width: 100%; max-width: 1200px; margin-inline: auto; padding-inline: var(--gutter); }
