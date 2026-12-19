@@ -39,6 +39,31 @@ describe("video tour", () => {
   });
 });
 
+describe("setup guides", () => {
+  const setup = fs.readFileSync(path.join(root, "site", "setup.html"), "utf8");
+
+  it("has every image it points to", () => {
+    const files = [...setup.matchAll(/src="(media\/[^"]+)"/g)].map((m) => m[1]!);
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) expect(fs.existsSync(path.join(root, "site", file)), file).toBe(true);
+  });
+
+  it("is linked from the landing page, and its section links land", () => {
+    expect(site).toContain('href="setup.html"');
+    const ids = new Set([...setup.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]));
+    for (const [, id] of setup.matchAll(/href="#([^"]+)"/g)) expect(ids.has(id), id).toBe(true);
+    for (const [, id] of site.matchAll(/href="setup\.html#([\w-]+)"/g)) expect(ids.has(id), id).toBe(true);
+  });
+
+  it("gives the same own-relay commands as the install guide", () => {
+    for (const cmd of [
+      "curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --own-relay",
+      '$env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex',
+    ])
+      expect(fromHtml(setup)).toContain(cmd);
+  });
+});
+
 describe("landing page", () => {
   it("has the same agent prompt as the install guide", () => {
     const page = site.match(/<div class="term prompt" data-copy><pre><code>([\s\S]*?)<\/code>/)?.[1];

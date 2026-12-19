@@ -293,7 +293,7 @@ picked by what the relay offers (it says so in `hello`):
   doesn't count these cards as pending requests, so the worker spots them in the activity log.
 
 **Who sees a value typed into the Slack form:** Slack (it's Slack's form), and the relay host's
-memory for a moment, in plain text. The tunnel (Cloudflare) and anything after the relay see only
+memory for a moment, in plain text. The tunnel (Cloudflare, for example) and anything after the relay see only
 ciphertext. Prefer the T3 card for anything that must never leave the owner's own machine.
 
 ## Widgets

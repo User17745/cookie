@@ -9,7 +9,7 @@ Just for yourself? You don't need this page: the installer's `--own-relay` sets 
 worker on one machine ([INSTALL.md](INSTALL.md#your-own-relay)). This page is for making that relay
 reachable by teammates, and for running it well over time.
 
-What's been tried, and what hasn't, is said at each step.
+Each step says whether it's been tested yet.
 
 ## 1. Pick the machine
 
@@ -21,12 +21,12 @@ little: Node 24, and memory to spare (on a test VM the relay peaked at about 100
 - **An always-on Mac or Linux machine that also runs your own worker:** use the installer's
   `--own-relay` ([INSTALL.md](INSTALL.md#your-own-relay)). It makes the Slack app link, checks the
   tokens with Slack, runs the relay as a service from a release, and pairs your worker with it.
-  Tried end to end on Linux; macOS and Windows are covered by tests only.
+  Tested end to end on Linux; on macOS and Windows, by automated tests only.
 - **A server that should only run the relay** (no worker, no agent): the installer always sets up a
   worker too, so skip it. Clone a release tag, run `pnpm install --prod --frozen-lockfile` in the
   clone, put the relay's settings in `~/.cookiebot-relay/.env` (see step 2), and run
   `RELAY_ENV_FILE=~/.cookiebot-relay/.env node <clone>/src/relay/main.ts start` under the host's
-  service manager (a systemd unit or a LaunchAgent). Not tried yet.
+  service manager (a systemd unit or a LaunchAgent). Not tested yet.
 
 Don't run the relay from a checkout you work in: a branch switch or a half-done edit goes live at
 its next restart. See [Move a hand-run relay to a release](#move-a-hand-run-relay-to-a-release).
@@ -54,18 +54,18 @@ the admin once per run. No `slackConnections` means unknown, not one. Fix: stop 
 The relay listens on `127.0.0.1:8787` only. Workers on other machines connect to it over
 WebSockets, so it needs a public HTTPS address that forwards to `http://localhost:8787`:
 
-- **Cloudflare Tunnel** (what this project's own relay uses). Needs a domain on Cloudflare. What
-  was done for it, and works:
+- **Cloudflare Tunnel**: free, and known to work well with the relay. Needs a domain on Cloudflare.
+  The steps:
   1. Create a tunnel in the Cloudflare dashboard, and route a hostname such as
-     `relay.example.com` to `http://localhost:8787` (its DNS record was made with
+     `relay.example.com` to `http://localhost:8787` (or make its DNS record with
      `cloudflared tunnel route dns <tunnel> relay.example.com`). Where these are in the dashboard
      changes over time; Cloudflare's own tunnel docs have the current steps.
   2. Save the tunnel's run token in a file only you can read: `~/.cloudflared/<tunnel>.token`,
      mode 600. It's a secret: anyone with it can run your tunnel.
   3. Run `cloudflared tunnel run --token-file ~/.cloudflared/<tunnel>.token`, as a service so it
-     survives restarts (a LaunchAgent on macOS; a systemd user unit on Linux, not tried).
+     survives restarts (a LaunchAgent on macOS; a systemd user unit on Linux, not tested yet).
 - **Another tunnel or reverse proxy** (for example `tailscale funnel`, or nginx with a certificate on
-  a server with a public IP) should work the same way, as long as it forwards WebSockets. Not tried.
+  a server with a public IP) should work the same way, as long as it forwards WebSockets. Not tested yet.
 
 Then set the address in the relay's `.env` and restart it (with `--own-relay`, run the installer
 again: it keeps your settings and restarts the relay):
@@ -120,7 +120,7 @@ settings in `~/.cookiebot-relay/.env`.
 
 The installer refuses `--own-relay` next to a relay it didn't set up (a `relay.db` or relay service
 already there), so it never takes one over by accident. To move a hand-run relay on macOS over,
-keeping every pairing (not yet tried end to end; pick a quiet time, since nothing answers in Slack
+keeping every pairing (not tested end to end yet; pick a quiet time, since nothing answers in Slack
 between steps 2 and 4):
 
 1. **Back up**, from the checkout (safe while it runs): `pnpm relay backup`.
@@ -166,7 +166,7 @@ and delete `~/.cookiebot-relay/set-up-by-installer` (or a later `--uninstall` de
 
 ## Move the relay to another host
 
-Not yet tried end to end. Plan a quiet time: while no relay runs, messages to the bot get no reply,
+Not tested end to end yet. Plan a quiet time: while no relay runs, messages to the bot get no reply,
 and requests waiting for an offline worker are lost. Moving to a host run by someone new also sends
 unmasked Slack text and the Slack tokens there, so settle that first ([PRIVACY.md](PRIVACY.md)).
 

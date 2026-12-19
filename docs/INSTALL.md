@@ -6,6 +6,10 @@ macOS, Linux or Windows.
 
 In Slack you tag the bot by the app's bot name, written `@<bot>` below.
 
+New to it? The [setup guides](https://getcookie.abhishekaggarwal.com/setup.html) walk through
+running your own relay, inviting teammates and joining a team's relay, step by step, with
+heads-ups where first-timers usually trip. This page is the full reference.
+
 ## Before you start
 
 Setting Cookie up for yourself, with no team relay to join? See
@@ -208,9 +212,9 @@ outside; [RELAY.md](RELAY.md) says how the relay works.
 
 ## Installing with a coding agent
 
-You can ask your coding agent (Claude Code, Codex, …) to do the install. It's been tried end to
-end once, with Claude Code and an invite on a fresh Linux machine; on macOS and Windows the agent
-needs you to install T3 Code first. The install goes on the machine where the agent runs its
+You can ask your coding agent (Claude Code, Codex, …) to do the install. It's tested end to end
+with Claude Code and an invite on a fresh Linux machine; on macOS and Windows the agent needs you
+to install T3 Code first. The install goes on the machine where the agent runs its
 commands, which for a remote session isn't your laptop.
 
 Paste this to your agent, with your invite command (if you have one) and folder filled in:
