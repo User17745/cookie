@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Set up Cookie</title>
-<meta name="description" content="Step-by-step setup guides for Cookie: run your own relay, invite teammates to it, or join a team's relay with an invite. With what to check and the potholes first-timers hit.">
+<meta name="description" content="Step-by-step setup guides for Cookie: run your own relay, invite teammates to it, or join a team's relay with an invite. With what you'll see at each step and heads-ups where first-timers usually trip.">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -198,23 +198,15 @@ h3 { font-size: clamp(23px, 2.2vw, 29px); line-height: 1.2; font-weight: 650; le
 .shot img { border-radius: var(--r-lg); border: 1px solid var(--rule); background: var(--paper); }
 .shot figcaption, .steps .note { margin-top: var(--sp-2); font-size: 15px; color: var(--ink-soft); }
 
-/* "Good to know" and "Potholes". */
-.tips, .holes { margin-top: var(--sp-5); list-style: none; padding: 0; }
-.tips { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: var(--sp-5) var(--sp-8); }
-.tips li, .holes li { margin: 0; }
-.tips li, .fix { color: var(--ink-soft); font-size: 17px; }
+/* "Good to know", and heads-ups inside steps: advice on what usually trips people at that step. */
+.tips { margin-top: var(--sp-5); list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: var(--sp-5) var(--sp-8); }
+.tips li { margin: 0; color: var(--ink-soft); font-size: 17px; }
 .tips li > b:first-child { display: block; margin-bottom: var(--sp-1); font-size: 18px; color: var(--ink); }
-.holes li + li { border-top: 1px solid var(--rule); }
-.sym { display: block; font-weight: 600; padding: var(--sp-4) var(--sp-8) var(--sp-4) 0; list-style: none; cursor: pointer; position: relative; }
-summary::-webkit-details-marker { display: none; }
-summary::after { content: "+"; position: absolute; right: var(--sp-1); top: var(--sp-4); font: 400 22px/1.2 var(--mono); }
-details[open] summary::after { content: "−"; }
-summary:hover { text-decoration: underline; text-underline-offset: .2em; }
-.fix { display: block; padding-bottom: var(--sp-5); }
-.fix b { color: var(--ink); font-weight: 600; }
-.fix b:not(:first-child)::before { content: ""; display: block; margin-top: var(--sp-2); }
+.heads-up { margin-top: var(--sp-5); padding: var(--sp-4) var(--sp-5); border-left: 3px solid var(--ink-soft); border-radius: 0 var(--r-md) var(--r-md) 0; background: color-mix(in srgb, var(--ink) 5%, transparent); font-size: 17px; }
+.heads-up-title { margin: 0 0 var(--sp-2) !important; font: 500 13px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-soft); }
+.heads-up ul { margin: 0; padding-left: var(--sp-5); }
+.heads-up li + li { margin-top: var(--sp-2); }
 .next { display: block; margin-top: var(--sp-6); font-weight: 600; }
-.fix-links { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5); margin-block: var(--sp-5) var(--sp-8); }
 .foot { border-top: 1px solid var(--rule); padding-block: var(--sp-10) var(--sp-12); font-size: 16px; color: var(--ink-soft); }
 .foot a { color: var(--ink); }
 
@@ -298,7 +290,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
       <ul>
         <li>A Mac, Linux or Windows machine that stays <b>on and awake</b>. The relay answers Slack for everyone, so when this machine sleeps, nobody gets replies.</li>
         <li>At least 2 GB of memory. T3 Code and the agent don't fit in 1 GB.</li>
-        <li>Your own Claude seat (Claude Code), and a Slack workspace where you can create apps, or an admin who will approve one.</li>
+        <li>Your own Claude seat (Claude Code), and a Slack workspace where you can create apps. If your workspace makes admins approve new apps, ask that admin before you start, or the install waits on Slack's approval request until they answer.</li>
       </ul>
     </div>
 
@@ -320,6 +312,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
   Claude Code             found       signed in
 <span class="dim">  …</span></code></pre></div>
         <p class="muted">If T3 Code is missing on macOS or Windows, it opens t3.codes and waits while you install it.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Run it yourself, in a terminal. Run through your coding agent, or with <code>--yes</code>, it can't ask for the Slack tokens: it writes <code>~/.cookiebot-relay/.env</code> with them blank and stops, and you fill them in by hand and run it again. Don't paste tokens into a chat.</li><li>The relay uses port 8787. If something else on the machine already does, the installer stops: set <code>RELAY_PORT</code> to a free port in <code>~/.cookiebot-relay/.env</code> and run it again.</li></ul></aside>
       </div></li>
 
       <li id="slack-app"><div>
@@ -331,12 +324,12 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
           <li><b>Your member ID</b> (<code>U…</code>): in Slack, your profile → <b>⋮</b> → <b>Copy member ID</b>. This makes you the relay's admin.</li>
         </ul>
         <p class="muted">Optional: Basic Information → Display Information, to give the bot an icon.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Make a new app from the installer's link, even if you made one for Cookie before. Older apps can lack events and scopes the relay now needs, and the installer only checks that the tokens work.</li><li>Don't skip the <code>connections:write</code> scope on the app token. Without it Slack turns the token down (<code>missing_scope</code>), and you have to generate a new one.</li><li>One Slack app, one relay. If another relay still runs on the same app (a test copy, or an old machine), Slack hands each message to only one of them and some go unanswered. Stop the old one first. The relay warns you on the admin page and in a DM if it sees two.</li></ul></aside>
       </div></li>
 
       <li id="slack-tokens"><div>
         <h3>Paste the three values</h3>
         <p>The installer asks for each one without showing what you type, and checks them with Slack before it installs Cookie's dependencies or starts the relay. A wrong token fails here, not later.</p>
-        <p class="muted">Ran it with <code>--yes</code> or from an agent? It writes <code>~/.cookiebot-relay/.env</code> with the three values blank and stops. Fill them in there yourself and run the installer again.</p>
       </div></li>
 
       <li id="slack-pair"><div>
@@ -352,6 +345,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
           <div class="btns"><span class="primary">Confirm</span><span>Cancel</span></div>
         </div>
         <p class="note">An illustration with the bot's own wording, not a screenshot. Your IP address, version and time will differ.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Send the code yourself: your coding agent can't do it for you. It works once and expires after 10 minutes. If it runs out, the bot says the code didn't work: run the <code>Re-pair</code> command from the installer's summary for a new one.</li></ul></aside>
       </div></li>
 
       <li id="relay-test"><div>
@@ -372,18 +366,6 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
       <li><b>GitHub and Jira</b>Optional. Sign in with <code>gh auth login</code> or the <code>jira</code> CLI, then run the installer again to turn them on.</li>
     </ul>
 
-    <h3 class="reference" id="relay-fixes">Potholes and fixes</h3>
-    <ul class="holes" id="a-holes">
-      <li><details open><summary class="sym">Nobody gets replies at night, or after the lid closes.</summary><span class="fix"><b>Cause:</b> the relay runs on a laptop that sleeps. Every request in the workspace goes through it. <b>Fix:</b> a laptop is fine to try it alone. For a team, run the relay on a machine that stays on.</span></details></li>
-      <li><details open><summary class="sym">Install to Workspace turns into a request, then nothing happens.</summary><span class="fix"><b>Cause:</b> your workspace needs an admin to approve new apps. <b>Fix:</b> line that admin up before you start. Slack asks them, and the install continues once they approve.</span></details></li>
-      <li><details open><summary class="sym">The installer stops right after writing <code>~/.cookiebot-relay/.env</code>.</summary><span class="fix"><b>Cause:</b> it ran with <code>--yes</code>, or from an agent's shell, so it couldn't ask for the tokens. <b>Fix:</b> fill in the three values in that file yourself and run it again. Don't paste tokens into a chat with your agent.</span></details></li>
-      <li><details open><summary class="sym"><code>Slack turned the app token down: missing_scope</code></summary><span class="fix"><b>Cause:</b> the app-level token was made without a scope. <b>Fix:</b> generate a new one under App-Level Tokens with <code>connections:write</code> added, and paste that one.</span></details></li>
-      <li><details open><summary class="sym">You reused a Slack app made earlier, and some things don't work.</summary><span class="fix"><b>Cause:</b> older apps can lack events and scopes the relay now uses. The installer checks that the tokens work, not every scope. <b>Fix:</b> make a fresh app from the installer's link. It takes two minutes.</span></details></li>
-      <li><details open><summary class="sym">Some messages get answers and some don't, at random.</summary><span class="fix"><b>Cause:</b> two relays use the same Slack app (an old copy left running), and Slack hands each message to only one of them. <b>Fix:</b> stop the other one. The relay warns on the admin page and DMs you when it sees this.</span></details></li>
-      <li><details open><summary class="sym">The installer says port 8787 is in use.</summary><span class="fix"><b>Fix:</b> set <code>RELAY_PORT</code> to a free port in <code>~/.cookiebot-relay/.env</code> and run the installer again.</span></details></li>
-      <li><details open><summary class="sym"><i>"That code didn't work."</i></summary><span class="fix"><b>Cause:</b> pairing codes work once and expire after 10 minutes, and an agent can't send the DM for you. <b>Fix:</b> run the <code>Re-pair</code> command from the installer's summary (or the installer again) for a new code, send it yourself, and press Confirm.</span></details></li>
-      <li><details open><summary class="sym">Where's the admin page's password?</summary><span class="fix">In <code>~/.cookiebot-relay/.env</code>, as <code>RELAY_ADMIN_PASSWORD</code>. The installer wrote a random one. The page opens only on the relay's own machine.</span></details></li>
-    </ul>
     <a class="next" href="#stuck">Still stuck? Check your worker</a>
    </div>
   </div>
@@ -402,17 +384,18 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
     <ol class="steps">
       <li id="public-address" data-label="Public HTTPS address"><div>
         <h3>Give the relay a public HTTPS address</h3>
-        <p>Point a tunnel at <code>http://localhost:8787</code>. <b>Cloudflare Tunnel</b> is what Cookie's own relay uses (it needs a domain on Cloudflare). <code>tailscale funnel</code>, or nginx with a certificate, should work too, as long as it forwards WebSockets.</p>
+        <p>Point a tunnel at <code>http://localhost:8787</code>. <b>Cloudflare Tunnel</b> is free and works well with the Cookie relay (you need a domain on Cloudflare). <code>tailscale funnel</code>, or nginx with a certificate, should work too, as long as it forwards WebSockets.</p>
         <p>Run the tunnel as a service, so it survives a restart. Then check it from <b>another</b> machine, a phone on mobile data works:</p>
         <div class="cmd" data-copy><div class="cmd-head">From another machine<button class="copy" type="button" hidden>Copy</button></div><pre><code>curl https://relay.example.com/health</code></pre></div>
         <p class="muted">It should print <code>ok</code>. <code>/ready</code> says more: whether Slack is connected and how many workers are.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Pick an address that will last: a named tunnel on your own domain, not a throwaway URL. Each teammate's worker saves the address, so changing it later means everyone runs the installer again with <code>--relay &lt;new address&gt;</code>.</li><li>Make sure the tunnel forwards WebSockets (Cloudflare Tunnel does by default). <code>/health</code> can say <code>ok</code> while workers still can't connect.</li><li>T3 Code runs a <code>cloudflared</code> of its own. Start and stop your tunnel through its own service, never by killing <code>cloudflared</code> by name, or you may stop the wrong one.</li></ul></aside>
       </div></li>
 
       <li id="relay-address"><div>
         <h3>Tell the relay its address</h3>
         <p>In <code>~/.cookiebot-relay/.env</code>, change the <code>RELAY_PUBLIC_URL</code> line (the installer wrote it pointing at this machine) to your address. Then run the installer again. That keeps your settings and restarts the relay:</p>
         <div class="cmd" data-copy><div class="cmd-head">~/.cookiebot-relay/.env<button class="copy" type="button" hidden>Copy</button></div><pre><code>RELAY_PUBLIC_URL=https://relay.example.com</code></pre></div>
-        <p class="muted">Invites carry this address. Until it's set, they carry <code>ws://127.0.0.1:8787</code>, which only works on your own machine.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Do this before you invite anyone. Invites carry the address set when they're made, so earlier ones carry <code>ws://127.0.0.1:8787</code>, which only works on your own machine, and you'd have to send new ones. The admin page warns you while that's the case.</li></ul></aside>
       </div></li>
 
       <li id="admin-page"><div>
@@ -422,6 +405,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
           <a href="media/setup/admin-people.webp"><img src="media/setup/admin-people.webp" width="1600" height="1000" loading="lazy" alt="The relay's admin page: 'Nothing needs you' at the top, then People, with three teammates online and one invited but not paired yet."></a>
           <figcaption>The admin page, with made-up people (from <code>pnpm admin:preview</code>).</figcaption>
         </figure>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Want to open it from another device? Add a separate, private address to <code>RELAY_ADMIN_HOSTS</code>, never the relay's public one, or the admin page is open to the internet. The relay warns if they match.</li></ul></aside>
       </div></li>
 
       <li id="send-invite" data-label="Allow and invite teammates"><div>
@@ -432,6 +416,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
           <figcaption>An open invite shows on the right until it's used, with <b>Cancel invite</b>. It expires after 24 hours.</figcaption>
         </figure>
         <p class="muted">Prefer a terminal? The admin command's <code>invite &lt;member ID&gt;</code> prints the invite for you to send. The installer's summary printed the full command.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Invites work once and expire after 24 hours, and pairing by code or Unpair cancels open ones. If a teammate gets to theirs late, press <b>Send new invite</b> on their row.</li></ul></aside>
       </div></li>
 
       <li id="online"><div>
@@ -442,20 +427,11 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
 
     <h3 class="reference" id="invite-tips">Good to know</h3>
     <ul class="tips">
-      <li><b>Pick a lasting address</b>Each worker saves the relay's address when it installs. If the address changes later (a throwaway tunnel URL, a new domain), every teammate has to run the installer again with <code>--relay &lt;new address&gt;</code>.</li>
       <li><b>Unpair or revoke</b>Under a person, Show details has Unpair (remove their machine, keep them on the list) and Revoke (remove them and disconnect their worker at once).</li>
       <li><b>Pause</b>Pause new Slack requests in one channel or everywhere, for a while or until you resume. Running work carries on.</li>
       <li><b>Whoever runs the relay</b>can read the messages it routes, in memory, and holds the Slack tokens. Agree who that is before you invite people.</li>
     </ul>
 
-    <h3 class="reference" id="invite-fixes">Potholes and fixes</h3>
-    <ul class="holes" id="a1-holes">
-      <li><details open><summary class="sym">The teammate's install can't connect, and their invite says <code>127.0.0.1</code>.</summary><span class="fix"><b>Cause:</b> they were invited before <code>RELAY_PUBLIC_URL</code> was set. <b>Fix:</b> do it in order: tunnel, <code>RELAY_PUBLIC_URL</code>, run the installer again, check <code>/ready</code> from outside, then invite. Send them a new invite. The admin page warns while invites would carry this machine's own address.</span></details></li>
-      <li><details open><summary class="sym"><code>/health</code> says ok, but workers never connect.</summary><span class="fix"><b>Cause:</b> the proxy or tunnel doesn't forward WebSockets. <b>Fix:</b> turn WebSocket forwarding on. Cloudflare Tunnel does it by default. Others (<code>tailscale funnel</code>, nginx) haven't been tried with Cookie yet.</span></details></li>
-      <li><details open><summary class="sym">The tunnel died after you stopped a stray <code>cloudflared</code>.</summary><span class="fix"><b>Cause:</b> T3 Code runs its own <code>cloudflared</code> too. <b>Fix:</b> manage your tunnel only through its own service, never by killing <code>cloudflared</code> by name.</span></details></li>
-      <li><details open><summary class="sym">The admin page is reachable from the internet.</summary><span class="fix"><b>Cause:</b> <code>RELAY_ADMIN_HOSTS</code> lists the relay's public address. <b>Fix:</b> take it out and restart. The relay warns about this. Open the admin page from elsewhere only through a separate, private address.</span></details></li>
-      <li><details open><summary class="sym">The teammate says their invite doesn't work.</summary><span class="fix"><b>Cause:</b> invites work once and expire after 24 hours. Pairing by code, or Unpair, cancels open ones. <b>Fix:</b> press Send new invite on their row.</span></details></li>
-    </ul>
     <a class="next" href="#stuck">Still stuck? Check your worker</a>
    </div>
   </div>
@@ -475,6 +451,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
       <ul>
         <li>The machine you'll work on, with at least 2 GB of memory. Requests reach it only while it's awake.</li>
         <li>Your own Claude seat, and T3 Code installed and opened once (macOS and Windows: <a href="https://t3.codes">t3.codes</a>). On Linux the installer sets T3 up for you.</li>
+        <li>On Windows, an ordinary PowerShell window, not Run as administrator.</li>
       </ul>
     </div>
 
@@ -490,17 +467,20 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
           <p>Don't share this message: anyone who runs it gets paired as you.</p>
         </div>
         <p class="note">An illustration with the bot's own wording, not a screenshot. The token and addresses are cut short.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Until you've installed, the bot answers your DMs that you're not set up yet. That's expected.</li></ul></aside>
       </div></li>
 
       <li id="join-sign-in"><div>
         <h3>Sign in to Claude</h3>
         <p>Run <code>claude</code> once in a terminal and sign in with your own seat. The installer stops if Claude Code says it's signed out.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>If <code>claude</code> isn't found yet, run the invite command first: it installs Claude Code and stops. Then sign in and run it again.</li></ul></aside>
       </div></li>
 
       <li id="join-install" data-label="Run the invite command"><div>
         <h3>Run the command from your invite</h3>
         <p>Copy it from the DM as it is and run it in a terminal on the machine you'll use. It installs what's missing, the worker and the team's skills, asks for your workspace folder (where your repos are), and checks that your agent answers through T3. That check leaves a "Setup check" thread in T3 Code.</p>
         <p>The invite pairs you on its own. There's no code to send. The bot DMs you <i>"Paired. Your Cookie is connected"</i>.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Used more than one GitHub account with <code>gh</code>? Switch to the one your agent should use before you run it. The first install saves it as <code>GITHUB_ACCOUNT</code> and later runs keep it (you can change it in <code>~/.cookiebot/.env</code>).</li><li>On a fresh machine it may stop partway: on Windows with <i>"Open a new PowerShell window and run this again"</i>, on a Mac with a Command Line Tools window if git was missing. Do what it says, then run the same command again. Running it again is always safe.</li><li>If the agent check fails, check <code>claude</code> is signed in, quit and reopen T3 Code, and run it again. If the installer says it's memory, the machine needs at least 2 GB.</li><li>You can paste the command to your coding agent to run, but the invite's token then goes to your agent's provider. Run it yourself if that matters to you.</li></ul></aside>
       </div></li>
 
       <li id="join-test"><div>
@@ -513,6 +493,7 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
       <li id="join-integrations"><div>
         <h3>Optional: GitHub and Jira</h3>
         <p>Sign in with <code>gh auth login</code> for GitHub issues and PRs, and with the <a href="https://github.com/User17745/jira-cli-toolkit"><code>jira</code> CLI</a> for Jira. Then run the plain one-line install from the <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#install">install guide</a> to turn them on. It keeps your settings, sees you're already paired, and restarts your worker. You don't need a new invite.</p>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>On Linux, an install with no terminal (or with <code>--yes</code>) skips <code>gh</code> when sudo needs a password. Install <code>gh</code> yourself, sign in, and run the installer again.</li><li>On a Mac without admin rights, Homebrew may refuse to install the <code>jira</code> CLI (<i>"Command Line Tools are too outdated"</i>). Put its release binary in <code>~/.local/bin</code> instead, as the <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#before-you-start">install guide</a> says.</li></ul></aside>
       </div></li>
     </ol>
 
@@ -524,19 +505,6 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
       <li><b>Moving machines</b>Ask for a new invite and install on the new one. Don't copy <code>~/.cookiebot</code> across: two machines with one key keep knocking each other off.</li>
     </ul>
 
-    <h3 class="reference" id="join-fixes">Potholes and fixes</h3>
-    <ul class="holes" id="b-holes">
-      <li><details open><summary class="sym">The installer stops: Claude Code is signed out.</summary><span class="fix"><b>Fix:</b> run <code>claude</code> once, sign in with your own seat, then run the invite command again.</span></details></li>
-      <li><details open><summary class="sym">The installer stops at T3 Code.</summary><span class="fix"><b>Cause:</b> on macOS and Windows, T3 Code has to be installed and opened once. With <code>--yes</code>, or run by an agent, it stops instead of waiting. <b>Fix:</b> install it from t3.codes, open it, and run the command again.</span></details></li>
-      <li><details open><summary class="sym">The agent check fails, or the agent gets killed.</summary><span class="fix"><b>Fix:</b> check Claude Code is signed in (run <code>claude</code> once), quit and reopen T3 Code so it sees Claude Code, then run the installer again. If the installer says it's memory: T3 Code and the agent together don't fit in 1 GB, so use a machine, or VM, with at least 2 GB.</span></details></li>
-      <li><details open><summary class="sym">Windows: <i>"Open a new PowerShell window and run this again."</i></summary><span class="fix"><b>Cause:</b> git or Node was just installed, and this window can't see it yet. <b>Fix:</b> do exactly that. Use an ordinary PowerShell window, not Run as administrator.</span></details></li>
-      <li><details open><summary class="sym">Mac: a Command Line Tools window pops up and the install stops.</summary><span class="fix"><b>Cause:</b> git was missing. <b>Fix:</b> click Install, wait, then run the command again. No admin rights and Homebrew refuses ("Command Line Tools are too outdated")? Put the <code>jira</code> release binary in <code>~/.local/bin</code> instead (<a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md#before-you-start">install guide</a>).</span></details></li>
-      <li><details open><summary class="sym">Your agent works on GitHub as the wrong account.</summary><span class="fix"><b>Cause:</b> the first install saves whichever <code>gh</code> account was active as <code>GITHUB_ACCOUNT</code>, and later runs keep it. <b>Fix:</b> make sure <code>gh</code> is signed in to the right account, set <code>GITHUB_ACCOUNT</code> to it in <code>~/.cookiebot/.env</code>, then run the installer again. <code>doctor</code> shows which account the worker uses.</span></details></li>
-      <li><details open><summary class="sym">Linux: GitHub stayed off after an unattended install.</summary><span class="fix"><b>Cause:</b> with <code>--yes</code>, or no terminal, it only tries <code>sudo</code> without a password, so it skips <code>gh</code> if sudo needs one. <b>Fix:</b> install <code>gh</code> yourself, <code>gh auth login</code>, and run the installer again.</span></details></li>
-      <li><details open><summary class="sym"><code>doctor</code> shows ❌ Pairing right after installing on Windows.</summary><span class="fix"><b>Cause:</b> the worker is still reconnecting. <b>Fix:</b> wait about 30 seconds and run it again.</span></details></li>
-      <li><details open><summary class="sym">You DMed the bot before installing and it said you're not set up.</summary><span class="fix">That's expected. It answers that way until your worker is paired.</span></details></li>
-      <li><details open><summary class="sym">Installing through your coding agent?</summary><span class="fix">That works (the <a href="./#install">landing page</a> has a prompt for it), but the invite's token then goes to your agent's provider. Run the command yourself if that matters to you.</span></details></li>
-    </ul>
     <a class="next" href="#stuck">Still stuck? Check your worker</a>
    </div>
   </div>
@@ -547,17 +515,13 @@ summary:hover { text-decoration: underline; text-underline-offset: .2em; }
   <div class="wrap stuck">
     <div class="band-head">
       <h2 id="stuck-title">Something's not working?</h2>
-      <nav class="fix-links" aria-label="Find a fix by guide">
-        <a href="#relay-fixes">Running a relay</a>
-        <a href="#join-fixes">Joining a team</a>
-        <a href="#invite-fixes">Inviting teammates</a>
-      </nav>
       <p>Start with <code>doctor</code>. It checks this machine's worker, changes nothing, and gives the one thing to do next for anything that isn't right.</p>
     </div>
     <div class="cmd" data-copy><div class="cmd-head">macOS and Linux<button class="copy" type="button" hidden>Copy</button></div><pre><code>node ~/.cookiebot/app/src/index.ts --doctor</code></pre></div>
     <div class="cmd out"><div class="cmd-head">What a problem looks like</div><pre><code>✅ Relay: https://relay.example.com is up and connected to Slack
 ❌ Pairing: paired, but no worker is connected with this key right now
    → Start the background service (see Service below), or run `pnpm start`</code></pre></div>
+    <p>On Windows, right after installing, <code>doctor</code> may show ❌ Pairing while the worker reconnects. Wait about 30 seconds and run it again.</p>
     <p>No <code>node</code> of your own? The installer put one in <code>~/.cookiebot/node/bin</code>:</p>
     <div class="cmd" data-copy><div class="cmd-head">With the installer's Node<button class="copy" type="button" hidden>Copy</button></div><pre><code>PATH="$HOME/.cookiebot/node/bin:$PATH" node ~/.cookiebot/app/src/index.ts --doctor</code></pre></div>
     <p>Logs: <code>~/Library/Logs/cookiebot.log</code> on macOS, <code>journalctl --user -u cookiebot -f</code> on Linux. The full <a href="https://github.com/User17745/cookie/blob/main/docs/INSTALL.md">install guide</a> has Windows, re-pairing, uninstalling and every option. Running the relay for a team long-term is in <a href="https://github.com/User17745/cookie/blob/main/docs/HOSTING.md">hosting a relay</a>.</p>
@@ -618,8 +582,7 @@ function outlineFor(guide) {
   });
   addLink(extras, 'stuck', 'Check your worker', '');
   outline.append(extras, menu);
-  const fixes = links.at(-1);
-  const shortcut = addLink(outline, fixes.hash.slice(1), 'Fixes', 'quick-fix', null);
+  addLink(outline, 'stuck', 'Stuck?', 'quick-fix', null);
   guide.querySelector('.wrap').prepend(outline);
   menu.addEventListener('change', () => {
     if (menu.value === location.hash) document.querySelector(menu.value).scrollIntoView();
@@ -637,8 +600,6 @@ function outlineFor(guide) {
     if (link === previous) return;
     previous?.removeAttribute('aria-current');
     link.setAttribute('aria-current', 'location');
-    shortcut.href = link === fixes ? '#stuck' : fixes.hash;
-    shortcut.textContent = link === fixes ? 'Doctor' : 'Fixes';
     previous = link;
   };
 }
@@ -662,7 +623,6 @@ function showGuide() {
   }
   trackStep();
 }
-document.querySelectorAll('.holes details').forEach(details => { details.open = false; });
 showGuide();
 window.addEventListener('hashchange', showGuide);
 window.addEventListener('scroll', trackStep, { passive: true });
