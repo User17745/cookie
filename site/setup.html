@@ -211,9 +211,9 @@ h4 { margin: clamp(40px, 5vw, 56px) 0 14px; font: 500 14px/1.4 var(--mono); lett
   <h1 id="setup-title">Set up Cookie</h1>
   <p class="lead">Three short guides, one for each way in. Each has the steps, what you'll see at each one, and the potholes people actually hit the first time.</p>
   <ul class="pick">
-    <li><a href="#own-relay"><span class="tag">Guide A · about 15 min</span><b>Run your own relay</b><span>You're the first on your team, or it's just for you. You make the Slack app.</span></a></li>
-    <li><a href="#invite"><span class="tag">Guide A.1 · about 20 min</span><b>Invite teammates</b><span>Your relay runs. Give it a public address, then send invites.</span></a></li>
-    <li><a href="#join"><span class="tag">Guide B · about 10 min</span><b>Join a team's relay</b><span>Someone already runs one. You need an invite, no Slack app.</span></a></li>
+    <li><a href="#own-relay"><span class="tag">Guide A</span><b>Run your own relay</b><span>You're the first on your team, or it's just for you. You make the Slack app.</span></a></li>
+    <li><a href="#invite"><span class="tag">Guide A.1</span><b>Invite teammates</b><span>Your relay runs. Give it a public address, then send invites.</span></a></li>
+    <li><a href="#join"><span class="tag">Guide B</span><b>Join a team's relay</b><span>Someone already runs one. You need an invite, no Slack app.</span></a></li>
   </ul>
 </section>
 
@@ -247,12 +247,11 @@ h4 { margin: clamp(40px, 5vw, 56px) 0 14px; font: 500 14px/1.4 var(--mono); lett
         <div class="cmd" data-copy><div class="cmd-head">macOS and Linux<button class="copy" type="button" hidden>Copy</button></div><pre><code>curl -fsSL https://raw.githubusercontent.com/User17745/cookie/main/install.sh | sh -s -- --own-relay</code></pre></div>
         <div class="cmd" data-copy><div class="cmd-head">Windows (PowerShell)<button class="copy" type="button" hidden>Copy</button></div><pre><code>$env:INSTALL_ARGS="--own-relay"; irm https://raw.githubusercontent.com/User17745/cookie/main/install.ps1 | iex</code></pre></div>
         <p class="muted">Run it in a terminal, so it can ask for your Slack tokens without showing them. It checks your tools first, installs what's missing (git, Node 24, Claude Code) and leaves the rest alone:</p>
-        <div class="cmd out"><div class="cmd-head">What you'll see</div><pre><code>1. Checking what's installed
-  Node 24+                found       24.11.0
-  gh (GitHub)             found       signed in
+        <div class="cmd out"><div class="cmd-head">What you'll see (here, T3 Code isn't installed yet)</div><pre><code>1. Checking what's installed
+  Node 24+                found       26.9.0
+  gh (GitHub)             signed out  run: gh auth login
   Claude Code             found       signed in
-  T3 Code CLI             found
-  jira (Jira, optional)   missing
+  T3 Code CLI             missing     install T3 Code from https://t3.codes and open it once
 <span class="dim">  …</span></code></pre></div>
       </div></li>
 
@@ -285,7 +284,7 @@ h4 { margin: clamp(40px, 5vw, 56px) 0 14px; font: 500 14px/1.4 var(--mono); lett
           <p>Confirm only if that's the machine you just set up. If it isn't, press Cancel and tell <span class="mention">@you</span>.</p>
           <div class="btns"><span class="primary">Confirm</span><span>Cancel</span></div>
         </div>
-        <p class="note">The bot's own wording. Your IP address, version and time will differ.</p>
+        <p class="note">An illustration with the bot's own wording, not a screenshot. Your IP address, version and time will differ.</p>
       </div></li>
 
       <li><div>
@@ -339,7 +338,7 @@ h4 { margin: clamp(40px, 5vw, 56px) 0 14px; font: 500 14px/1.4 var(--mono); lett
 
       <li><div>
         <h3>Tell the relay its address</h3>
-        <p>Add this line to <code>~/.cookiebot-relay/.env</code>, then run the installer again. That keeps your settings and restarts the relay:</p>
+        <p>In <code>~/.cookiebot-relay/.env</code>, change the <code>RELAY_PUBLIC_URL</code> line (the installer wrote it pointing at this machine) to your address. Then run the installer again. That keeps your settings and restarts the relay:</p>
         <div class="cmd" data-copy><div class="cmd-head">~/.cookiebot-relay/.env<button class="copy" type="button" hidden>Copy</button></div><pre><code>RELAY_PUBLIC_URL=https://relay.example.com</code></pre></div>
         <p class="muted">Invites carry this address. Until it's set, they carry <code>ws://127.0.0.1:8787</code>, which only works on your own machine.</p>
       </div></li>
@@ -371,7 +370,7 @@ h4 { margin: clamp(40px, 5vw, 56px) 0 14px; font: 500 14px/1.4 var(--mono); lett
 
     <h4>Good to know</h4>
     <ul class="tips">
-      <li><b>Pick a lasting address</b>Each worker saves the relay's address when it installs. If the address changes later (a throwaway tunnel URL, a new domain), every teammate has to install again.</li>
+      <li><b>Pick a lasting address</b>Each worker saves the relay's address when it installs. If the address changes later (a throwaway tunnel URL, a new domain), every teammate has to run the installer again with <code>--relay &lt;new address&gt;</code>.</li>
       <li><b>Unpair or revoke</b>Under a person, Show details has Unpair (remove their machine, keep them on the list) and Revoke (remove them and disconnect their worker at once).</li>
       <li><b>Pause</b>Pause new Slack requests in one channel or everywhere, for a while or until you resume. Running work carries on.</li>
       <li><b>Whoever runs the relay</b>can read the messages it routes, in memory, and holds the Slack tokens. Agree who that is before you invite people.</li>
@@ -416,7 +415,7 @@ h4 { margin: clamp(40px, 5vw, 56px) 0 14px; font: 500 14px/1.4 var(--mono); lett
           <p><b>Windows (PowerShell):</b> <code>$env:INSTALL_ARGS="--invite …"; irm …/install.ps1 | iex</code></p>
           <p>Don't share this message: anyone who runs it gets paired as you.</p>
         </div>
-        <p class="note">The bot's own wording, with the token and addresses cut short.</p>
+        <p class="note">An illustration with the bot's own wording, not a screenshot. The token and addresses are cut short.</p>
       </div></li>
 
       <li><div>
