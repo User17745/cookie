@@ -15,6 +15,11 @@ features:
   bot_user:
     display_name: cook
     always_online: true
+  # Slack's agent experience: a top-bar entry point and a side-by-side view, with DMs in the usual
+  # Messages tab. Cookie uses none of the agent APIs (no suggested prompts, no assistant status);
+  # it reads plain message.im events either way. Switching from assistant_view can't be undone.
+  agent_view:
+    agent_description: Passes your requests to your own coding agent and posts back its answer, PRs and screenshots.
 oauth_config:
   scopes:
     bot:
@@ -33,6 +38,8 @@ oauth_config:
       - im:history
       - im:write
       - mpim:history
+      # The agent experience (agent_view): its top-bar entry point and agent label need this.
+      - assistant:write
 settings:
   event_subscriptions:
     bot_events:
