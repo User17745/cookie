@@ -38,6 +38,8 @@ oauth_config:
       - im:history
       - im:write
       - mpim:history
+      # The agent experience (agent_view): its top-bar entry point and agent label need this.
+      - assistant:write
 settings:
   event_subscriptions:
     bot_events:

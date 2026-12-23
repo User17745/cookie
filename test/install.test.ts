@@ -1714,7 +1714,7 @@ describe("--own-relay: your own relay and worker on one machine", () => {
     expect(yaml).not.toMatch(/^\s*#/m);
     expect(yaml).toContain("socket_mode_enabled: true");
     expect(yaml).toContain('background_color: "#8b5a2b"'); // a # inside a value isn't a comment
-    for (const scope of ["chat:write", "im:history", "files:write"]) expect(yaml).toContain(`- ${scope}`);
+    for (const scope of ["chat:write", "im:history", "files:write", "assistant:write"]) expect(yaml).toContain(`- ${scope}`);
     // Slack's current agent experience, not the older assistant_view it's retiring.
     expect(yaml).toMatch(/^ {2}agent_view:\n {4}agent_description: \S/m);
     expect(yaml).not.toContain("assistant_view");
