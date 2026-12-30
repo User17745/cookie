@@ -967,7 +967,7 @@ export async function install(opts) {
     localBinDone = true;
   };
   if (platform === "darwin" && ownMacGit(home, workerDir)) useLocalBin();
-  const fetchFile = /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch);
+  const fetchFile = retryFetch(/** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch), sleep);
   const arch = opts.arch ?? process.arch;
   if (!(await onPath("gh"))) {
     const has = new Set();
@@ -1928,11 +1928,33 @@ function ownMacGit(home, workerDir) {
  * @param {{ url: string, file: string, algorithm: "sha256" | "sha512", encoding: "hex" | "base64", sum: string, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult> }} o
  */
 async function downloadChecked(o) {
-  const got = await o.act("curl", ["-fL", "--progress-bar", "-o", o.file, o.url], { stdio: "inherit" });
+  const got = await o.act("curl", ["-fL", "--connect-timeout", "20", "--retry", "2", "--retry-all-errors", "--progress-bar", "-o", o.file, o.url], {
+    stdio: "inherit",
+  });
   if (got.code !== 0) throw new Error(`the download failed (curl exit ${got.code})`);
   const hash = createHash(o.algorithm);
   for await (const chunk of fs.createReadStream(o.file)) hash.update(chunk);
   if (hash.digest(o.encoding) !== o.sum) throw new Error("the download didn't match its checksum");
+}
+
+/**
+ * `fetch`, tried up to 3 times when the connection fails (an HTTP error is an answer, so it isn't
+ * retried): one dropped connection shouldn't cost someone gh or T3 Code.
+ * @param {typeof globalThis.fetch} fetch
+ * @param {(ms: number) => Promise<unknown>} sleep
+ * @returns {typeof globalThis.fetch}
+ */
+export function retryFetch(fetch, sleep) {
+  return async (url, init) => {
+    for (let tries = 1; ; tries++) {
+      try {
+        return await fetch(url, init);
+      } catch (err) {
+        if (tries >= 3) throw err;
+        await sleep(2000);
+      }
+    }
+  };
 }
 
 /**

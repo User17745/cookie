@@ -31,6 +31,20 @@ RELEASES_URL="${RELEASES_URL:-https://github.com/User17745/cookie/releases/lates
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
+# Runs a download, up to 3 times: one dropped connection shouldn't end the install. curl's 22 means
+# the server answered with an error (e.g. 404), which trying again won't change.
+retry() {
+  tries=1
+  while :; do
+    "$@" && return 0
+    code=$?
+    if [ "$code" -eq 22 ] || [ "$tries" -ge 3 ]; then return "$code"; fi
+    tries=$((tries + 1))
+    echo "The connection failed: trying again ($tries of 3)" >&2
+    sleep 2
+  done
+}
+
 # Checks a downloaded file's SHA-256: check_sha256 <file> <expected sum>.
 check_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$1"); else got=$(shasum -a 256 "$1"); fi
@@ -74,7 +88,7 @@ install_mac_git() {
   dist="${GIT_DIST:-https://github.com/desktop/dugite-native/releases/download/$MAC_GIT_VERSION}"
   tmp=$(mktemp -d)
   echo "Downloading $file"
-  curl -fsSL "$dist/$file" -o "$tmp/$file" || fail "Downloading git failed. Check your internet connection, then run this again."
+  retry curl --connect-timeout 20 -fsSL "$dist/$file" -o "$tmp/$file" || fail "Downloading git failed. Check your internet connection, then run this again."
   check_sha256 "$tmp/$file" "$sum" || fail "The git download didn't match its checksum; nothing was installed. Try again."
   mkdir -p "$tmp/git"
   tar -xzf "$tmp/$file" -C "$tmp/git"
@@ -127,13 +141,13 @@ install_node() {
   case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) fail "Unsupported system $(uname -s); install Node 24 from https://nodejs.org" ;; esac
   case "$(uname -m)" in x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) fail "Unsupported CPU $(uname -m); install Node 24 from https://nodejs.org" ;; esac
   tmp=$(mktemp -d)
-  curl -fsSL "$NODE_DIST/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt" || fail "Couldn't reach $NODE_DIST to download Node. Install Node 24 from https://nodejs.org, then run this again."
+  retry curl --connect-timeout 20 -fsSL "$NODE_DIST/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt" || fail "Couldn't reach $NODE_DIST to download Node. Install Node 24 from https://nodejs.org, then run this again."
   line=$(grep " node-v24[0-9.]*-$os-$arch.tar.gz\$" "$tmp/SHASUMS256.txt" | head -1)
   [ -n "$line" ] || fail "No Node 24 download for $os-$arch. Install it from https://nodejs.org, then run this again."
   sum=${line%% *}
   file=${line##* }
   echo "Downloading $file"
-  curl -fsSL "$NODE_DIST/$file" -o "$tmp/$file" || fail "Downloading Node failed. Install Node 24 from https://nodejs.org, then run this again."
+  retry curl --connect-timeout 20 -fsSL "$NODE_DIST/$file" -o "$tmp/$file" || fail "Downloading Node failed. Install Node 24 from https://nodejs.org, then run this again."
   check_sha256 "$tmp/$file" "$sum" || fail "The Node download didn't match its checksum; nothing was installed. Try again."
   mkdir -p "$tmp/node"
   tar -xzf "$tmp/$file" -C "$tmp/node" --strip-components=1
@@ -157,19 +171,19 @@ fi
 if [ -n "${INSTALL_REF:-}" ]; then
   REF="$INSTALL_REF"
 else
-  REF=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$RELEASES_URL" 2>/dev/null | grep -o '/tag/v[0-9][0-9.]*$' | grep -o 'v[0-9][0-9.]*') || REF=""
+  REF=$(retry curl --connect-timeout 20 -fsSLI -o /dev/null -w '%{url_effective}' "$RELEASES_URL" 2>/dev/null | grep -o '/tag/v[0-9][0-9.]*$' | grep -o 'v[0-9][0-9.]*') || REF=""
   [ -n "$REF" ] || REF=main
 fi
 
 if [ -d "$APP_DIR/.git" ]; then
   echo "Updating $APP_DIR ($REF)"
   # A branch or a tag alike: fetch it, then check out exactly that commit.
-  git -C "$APP_DIR" fetch --quiet origin "$REF"
+  retry git -C "$APP_DIR" fetch --quiet origin "$REF"
   git -C "$APP_DIR" checkout --quiet --detach FETCH_HEAD
 else
   echo "Downloading into $APP_DIR ($REF)"
   mkdir -p "$(dirname "$APP_DIR")"
-  git clone --quiet --branch "$REF" "$REPO_URL" "$APP_DIR"
+  retry git clone --quiet --branch "$REF" "$REPO_URL" "$APP_DIR"
 fi
 
 # Piped from curl, this script's stdin is the script itself: give the installer the terminal so

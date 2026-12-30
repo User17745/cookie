@@ -2469,3 +2469,25 @@ describe("--own-relay: guards", () => {
     expect(stop).toBeLessThan(order.indexOf("portFree"));
   });
 });
+
+describe("retryFetch", () => {
+  it("tries a dropped connection again, up to three times, and passes HTTP errors straight on", async () => {
+    let calls = 0;
+    const failing = (drops: number, status = 200) =>
+      installer.retryFetch(
+        async () => {
+          if (++calls <= drops) throw new TypeError("fetch failed");
+          return new Response("ok", { status });
+        },
+        async () => {},
+      );
+    expect((await failing(2)("https://example.com")).status).toBe(200);
+    expect(calls).toBe(3);
+    calls = 0;
+    await expect(failing(99)("https://example.com")).rejects.toThrow("fetch failed");
+    expect(calls).toBe(3);
+    calls = 0;
+    expect((await failing(0, 404)("https://example.com")).status).toBe(404);
+    expect(calls).toBe(1);
+  });
+});

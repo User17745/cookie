@@ -30,7 +30,7 @@ function runSh(fakes: Record<string, string>, opts: { args?: string[]; env?: Rec
   const bin = path.join(home, "bin");
   fs.mkdirSync(bin);
   const sha = fs.existsSync("/usr/bin/sha256sum") ? '/usr/bin/sha256sum "$@"' : '/usr/bin/shasum -a 256 "$@"';
-  const all = { uname: 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac', sha256sum: sha, ...fakes };
+  const all = { uname: 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac', sha256sum: sha, sleep: "exit 0", ...fakes };
   for (const [name, body] of Object.entries(all)) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   for (const tool of REAL_TOOLS) {
     const real = execFileSync("/bin/sh", ["-c", `command -v ${tool}`])
@@ -169,7 +169,7 @@ describe("one-line installers", () => {
     fs.writeFileSync(path.join(r.home, ".cookiebot", "git", "VERSION"), "v1.0.0\n");
     expect(again()).toMatch(/Updating the git in[\s\S]*Downloading dugite/);
     expect(again()).not.toMatch(/Downloading dugite/);
-  });
+  }, 20_000); // three installs in a row
 
   itSh("macOS: a broken git of the person's own in ~/.local/bin is never overwritten", () => {
     const first = runSh(macFakes(false), { env: fakeMacGit() });
@@ -247,5 +247,27 @@ describe("one-line installers", () => {
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/git clone --quiet --branch main https:\/\/github\.com\/User17745\/cookie\.git .*\/\.cookiebot\/app/);
     expect(r.out).toMatch(/node .*\/\.cookiebot\/app\/scripts\/install\.mjs --yes/);
+  });
+
+  // Fails the first `drops` downloads the way a dropped connection does (or with `code`), then works.
+  const flakyCurl = (drops: number, code = 35) =>
+    `n=$(cat "$HOME/tries" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"$HOME/tries"; [ $n -le ${drops} ] && exit ${code}; exec /usr/bin/curl "$@"`;
+
+  itSh("try a download again when the connection drops", () => {
+    const r = runSh({ git: GIT_CLONE, curl: flakyCurl(2) }, { env: { NODE_DIST: fakeNodeDist() } });
+    expect(r.code).toBe(0);
+  });
+
+  itSh("give up after three dropped connections, saying what to do", () => {
+    const r = runSh({ git: GIT_CLONE, curl: flakyCurl(99) }, { env: { NODE_DIST: fakeNodeDist() } });
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/Couldn't reach .* to download Node/);
+    expect(fs.readFileSync(path.join(r.home, "tries"), "utf8").trim()).toBe("3");
+  });
+
+  itSh("don't try again when the server answered with an error", () => {
+    const r = runSh({ git: GIT_CLONE, curl: flakyCurl(99, 22) }, { env: { NODE_DIST: fakeNodeDist() } });
+    expect(r.code).toBe(1);
+    expect(fs.readFileSync(path.join(r.home, "tries"), "utf8").trim()).toBe("1");
   });
 });
