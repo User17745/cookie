@@ -610,9 +610,9 @@ describe("install() dry run", () => {
     });
   }
 
-  it("keeps showing the plan when T3 is missing, but says a real run would stop", async () => {
+  it("macOS without T3: shows it would be downloaded and opened, and changes nothing", async () => {
     const home = tempHome(null);
-    const { code, output } = await runInstall("darwin", home, ["--dry-run"]);
+    const { code, output } = await runInstall("darwin", home, ["--dry-run"], fakeRunner(), undefined, undefined, undefined, { shell: "/bin/zsh" });
     expect(code).toBe(0);
     expect(output).toContain(`[dry-run] would download the latest T3 Code from ${T3_RELEASES}`);
     expect(output).toContain(`[dry-run] would run: open ${path.join(home, "Applications", "T3 Code.app")}`);
