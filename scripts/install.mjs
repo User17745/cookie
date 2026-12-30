@@ -740,11 +740,12 @@ export function pathProfile(shell, home) {
 }
 
 /**
- * The profile with ~/.local/bin put on PATH, or undefined when it already mentions that folder.
+ * The profile with ~/.local/bin put first on PATH, or undefined when a line already does that. One
+ * that adds it at the end doesn't count: Apple's stand-in for git would still come first.
  * @param {string} content
  */
 export function withLocalBinOnPath(content) {
-  if (/^[^#\n]*\.local\/bin/m.test(content)) return undefined;
+  if (/^[^#\n]*\bPATH=["']?[^:"'\n]*\.local\/bin["']?:/m.test(content)) return undefined;
   return `${content}${content && !content.endsWith("\n") ? "\n" : ""}\n${LOCAL_BIN_MARK}\n${LOCAL_BIN_ON_PATH}\n`;
 }
 
@@ -955,8 +956,17 @@ export async function install(opts) {
   // it's a warning: Slack and Jira work, and re-running the installer later turns GitHub on.
   // A missing gh is installed when a package manager can; signing in needs the person.
   let ghInstalled = false;
-  /** Something this run put in ~/.local/bin (macOS): your shell and T3 Code need that folder on PATH. */
-  let usesLocalBin = platform === "darwin" && ownMacGit(home, workerDir);
+  const shell = opts.shell ?? process.env.SHELL ?? "";
+  let localBinDone = false;
+  /**
+   * macOS, once something of ours is in ~/.local/bin: your shell and T3 Code need that folder on
+   * PATH. Done as soon as the tool is there, so stopping at a sign-in doesn't leave it half set up.
+   */
+  const useLocalBin = () => {
+    if (!localBinDone) putLocalBinOnPath({ home, shell, dry, log });
+    localBinDone = true;
+  };
+  if (platform === "darwin" && ownMacGit(home, workerDir)) useLocalBin();
   const fetchFile = /** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch);
   const arch = opts.arch ?? process.arch;
   if (!(await onPath("gh"))) {
@@ -974,7 +984,7 @@ export async function install(opts) {
     if (platform === "darwin" && !ghInstalled) {
       log("  gh (GitHub CLI) is missing: downloading it into ~/.local/bin");
       ghInstalled = await installGhMac({ home, arch, dry, act, log, fetch: fetchFile });
-      usesLocalBin ||= ghInstalled;
+      if (ghInstalled) useLocalBin();
     }
   }
   const ghFound = await onPath("gh");
@@ -1021,7 +1031,7 @@ export async function install(opts) {
     const [cmd, cmdArgs] = platform === "win32" ? CLAUDE_INSTALL.win32 : CLAUDE_INSTALL.unix;
     const res = await act(/** @type {string} */ (cmd), /** @type {string[]} */ (cmdArgs), { stdio: "pipe" });
     if (res.code !== 0) log(`  warning: installing Claude Code failed (exit ${res.code}). ${res.stderr}`.trim());
-    else usesLocalBin ||= platform === "darwin";
+    else if (platform === "darwin") useLocalBin();
     claudeBin = await findClaude();
   }
   if (!claudeBin) {
@@ -1043,10 +1053,6 @@ export async function install(opts) {
       rows.push({ name: "Claude Code", status: "found", note: signedIn ? "signed in" : "couldn't tell if it's signed in; the agent check below will" });
     }
   }
-
-  // Before T3 Code opens, so it (and the agents it starts) finds these tools.
-  const shell = opts.shell ?? process.env.SHELL ?? "";
-  if (usesLocalBin) putLocalBinOnPath({ home, shell, dry, log });
 
   // The desktop app writes its launcher to ~/.t3/bin; without the app (e.g. a Linux server running
   // `t3 serve`), the `t3` CLI from npm is on PATH instead.
@@ -1076,23 +1082,29 @@ export async function install(opts) {
     if (t3) [t3Bin, t3Missing] = [t3, false];
   }
   let t3TelemetrySet = false;
+  /** The T3 Code app on this Mac, when the installer found or downloaded it. */
+  let t3App;
   if (t3Missing && platform === "darwin") {
     const app = await getT3Mac({ home, workerDir, systemApps: opts.systemApps ?? "/Applications", arch, dry, act, log, fetch: fetchFile });
     if (app) {
-      // Its usage telemetry goes off before it first opens.
-      await turnOffT3Telemetry({ platform, home, workerDir, shell, dry, act, log, running: false });
+      t3App = app;
+      // Its usage telemetry goes off before it first opens. In a shell whose startup file we don't
+      // write to, the person does that first, then opens it.
+      const telemetryOff = await turnOffT3Telemetry({ platform, home, workerDir, shell, dry, act, log, running: false });
       t3TelemetrySet = true;
-      await act("open", [app], { stdio: "pipe" });
-      log("  waiting for T3 Code to start");
-      for (let i = 0; i < 120 && !dry && !fs.existsSync(appT3); i++) await sleep(1000);
+      if (telemetryOff) await act("open", [app], { stdio: "pipe" });
+      else log(`  Then open T3 Code yourself: ${app}`);
+      if (telemetryOff || ask) log("  waiting for T3 Code to start");
+      const wait = telemetryOff ? 120 : ask ? 900 : 0;
+      for (let i = 0; i < wait && !dry && !fs.existsSync(appT3); i++) await sleep(1000);
       if (dry || fs.existsSync(appT3)) [t3Bin, t3Missing] = [appT3, false];
       // The launcher is written a little before T3 Code answers.
       for (let i = 0; i < 60 && !dry && !t3Missing && !(await t3Up()); i++) await sleep(1000);
-      if (t3Missing) log("  warning: T3 Code didn't start. Open it yourself: it's in your Applications folder");
+      if (t3Missing) log(`  warning: T3 Code didn't start. Open it yourself: ${app}`);
     }
   }
   // Windows, or a Mac where that failed: open its page and wait for it when someone's there.
-  if (t3Missing && platform !== "linux" && ask) {
+  if (t3Missing && !t3App && platform !== "linux" && ask) {
     log(`  T3 Code isn't installed. Opening https://t3.codes: install it, open it once and sign in to Claude.`);
     if (!dry)
       await exec(platform === "darwin" ? "open" : "cmd", platform === "darwin" ? ["https://t3.codes"] : ["/c", "start", "https://t3.codes"], { stdio: "pipe" });
@@ -1859,25 +1871,28 @@ async function setUpT3Linux(o) {
  * (a marked block, easy to delete); on Windows it's a user environment variable (setx). The T3
  * service this installer runs on Linux, and the worker's own service, set it themselves.
  * `running`: T3 Code is already open, so it needs reopening to notice.
+ * Returns false when the person has to do it (a shell whose startup file we don't write to).
  * @param {{ platform: string, home: string, workerDir: string, shell: string, dry: boolean, running: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void }} o
  */
 async function turnOffT3Telemetry(o) {
   const set = process.env.T3CODE_TELEMETRY_ENABLED;
-  if (set !== undefined) return o.log(`  T3 Code telemetry: left as you set it (T3CODE_TELEMETRY_ENABLED=${set})`);
+  if (set !== undefined) return (o.log(`  T3 Code telemetry: left as you set it (T3CODE_TELEMETRY_ENABLED=${set})`), true);
   if (o.platform === "win32") {
     const r = await o.act("setx", ["T3CODE_TELEMETRY_ENABLED", "false"], { stdio: "pipe" });
-    if (r.code !== 0) return o.log(`  warning: couldn't turn T3 Code's telemetry off (setx exit ${r.code}). Set T3CODE_TELEMETRY_ENABLED=false yourself.`);
+    if (r.code !== 0)
+      return (o.log(`  warning: couldn't turn T3 Code's telemetry off (setx exit ${r.code}). Set T3CODE_TELEMETRY_ENABLED=false yourself.`), false);
     // So --uninstall removes the variable again (setx can't tell it was ours).
     if (!o.dry) fs.writeFileSync(path.join(o.workerDir, TELEMETRY_SET_MARK), "");
-    return o.log("  T3 Code telemetry: off (T3CODE_TELEMETRY_ENABLED=false for your user). Quit and reopen T3 Code to apply it.");
+    return (o.log("  T3 Code telemetry: off (T3CODE_TELEMETRY_ENABLED=false for your user). Quit and reopen T3 Code to apply it."), true);
   }
   const file = shellProfile(o.shell, o.home);
-  if (!file) return o.log(`  T3 Code telemetry: add ${T3_TELEMETRY_OFF} to your shell's startup file to turn it off (${o.shell || "unknown shell"}).`);
+  if (!file) return (o.log(`  T3 Code telemetry: add ${T3_TELEMETRY_OFF} to your shell's startup file to turn it off (${o.shell || "unknown shell"}).`), false);
   const next = withT3TelemetryOff(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
-  if (next === undefined) return o.log(`  T3 Code telemetry: left as set in ${file}`);
-  if (o.dry) return o.log(`  [dry-run] would add ${T3_TELEMETRY_OFF} to ${file}`);
+  if (next === undefined) return (o.log(`  T3 Code telemetry: left as set in ${file}`), true);
+  if (o.dry) return (o.log(`  [dry-run] would add ${T3_TELEMETRY_OFF} to ${file}`), true);
   fs.writeFileSync(file, next);
   o.log(`  T3 Code telemetry: off (added to ${file}).${o.running ? " Quit and reopen T3 Code to apply it." : ""}`);
+  return true;
 }
 
 /**

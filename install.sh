@@ -62,7 +62,8 @@ git_ok() {
 own_git() { [ -f "$MAC_GIT_BIN" ] && grep -q "$MAC_GIT_DIR/" "$MAC_GIT_BIN"; }
 
 install_mac_git() {
-  if [ -e "$MAC_GIT_BIN" ] && ! own_git; then fail "$MAC_GIT_BIN is there but doesn't work. Fix or remove it, then run this again."; fi
+  # -L too: a link to nothing isn't -e, and writing through it would create a file elsewhere.
+  if { [ -e "$MAC_GIT_BIN" ] || [ -L "$MAC_GIT_BIN" ]; } && ! own_git; then fail "$MAC_GIT_BIN is there but doesn't work. Fix or remove it, then run this again."; fi
   case "$(uname -m)" in
     arm64) arch=arm64; sum=$MAC_GIT_SHA256_ARM64 ;;
     x86_64) arch=x64; sum=$MAC_GIT_SHA256_X64 ;;

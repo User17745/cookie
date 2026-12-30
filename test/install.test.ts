@@ -1293,6 +1293,41 @@ describe("macOS: everything in the person's own folders, no admin rights", () =>
     expect(update.calls.some((c) => c.args[1] === "login")).toBe(false);
   });
 
+  it("PATH is set before the sign-in prompt, so stopping there doesn't leave gh unfindable", async () => {
+    const home = tempHome("darwin");
+    let atPrompt = "";
+    const prompt = async (q: string, d: string) => {
+      if (q.startsWith("Sign in to GitHub")) atPrompt = readIf(path.join(home, ".zprofile"));
+      return d;
+    };
+    await go(home, mac(home, { onPath: ["claude"], ghAuthCode: 1 }), [], releases(), { interactive: true, prompt });
+    expect(atPrompt).toContain("/.local/bin");
+  });
+
+  it("with a shell it can't write to, leaves opening T3 Code to the person, so telemetry can go off first", async () => {
+    const saved = process.env.T3CODE_TELEMETRY_ENABLED;
+    delete process.env.T3CODE_TELEMETRY_ENABLED;
+    try {
+      const unattended = tempHome(null);
+      const fake = mac(unattended);
+      const res = await go(unattended, fake, ["--yes"], releases(), { shell: "/opt/homebrew/bin/fish" });
+      expect(res.code).toBe(1);
+      expect(res.output).toContain(`Then open T3 Code yourself: ${path.join(unattended, "Applications", "T3 Code (Beta).app")}`);
+      expect(fake.calls.some((c) => c.cmd === "open")).toBe(false);
+      // At a terminal it waits for them to open it, and doesn't send them to the download page.
+      const home = tempHome(null);
+      const waiting = mac(home);
+      let waits = 0;
+      const sleep = async () => {
+        if (++waits === 3) fs.mkdirSync(path.dirname(t3Path("darwin", home)), { recursive: true }), fs.writeFileSync(t3Path("darwin", home), "");
+      };
+      expect((await go(home, waiting, [], releases(), { ...atTerminal, shell: "/opt/homebrew/bin/fish", sleep })).code).toBe(0);
+      expect(waiting.calls.some((c) => c.cmd === "open")).toBe(false);
+    } finally {
+      if (saved !== undefined) process.env.T3CODE_TELEMETRY_ENABLED = saved;
+    }
+  });
+
   it("unattended, starts no sign-in: a signed-out Claude Code stops the install", async () => {
     const home = tempHome("darwin");
     const fake = mac(home, { claudeSignedIn: false, ghAuthCode: 1 });
@@ -1324,6 +1359,10 @@ describe("macOS: everything in the person's own folders, no admin rights", () =>
     expect(pathProfile("/bin/zsh", "/h")).toBe(path.join("/h", ".zprofile"));
     expect(pathProfile("/usr/bin/fish", "/h")).toBeUndefined();
     expect(withLocalBinOnPath("# add ~/.local/bin later\n")).toContain("export PATH=");
+    // Only a line that puts it first is enough: at the end, Apple's stand-in for git still wins.
+    expect(withLocalBinOnPath('export PATH="$PATH:$HOME/.local/bin"\n')).toContain('export PATH="$HOME/.local/bin:$PATH"');
+    expect(withLocalBinOnPath("export PATH=~/.local/bin:$PATH\n")).toBeUndefined();
+    expect(withLocalBinOnPath('PATH="$HOME/.local/bin:$PATH"\n')).toBeUndefined();
   });
 });
 

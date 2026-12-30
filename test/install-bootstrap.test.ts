@@ -179,6 +179,14 @@ describe("one-line installers", () => {
       execFileSync("/bin/sh", [path.join(root, "install.sh")], { env: { PATH: path.join(first.home, "bin"), HOME: first.home }, stdio: "pipe" }),
     ).toThrow(/is there but doesn't work/);
     expect(fs.readFileSync(git, "utf8")).toBe("#!/bin/sh\nexit 1\n");
+    // Nor written through, when it's a link to something that's gone.
+    const gone = path.join(first.home, "gone");
+    fs.rmSync(git);
+    fs.symlinkSync(gone, git);
+    expect(() =>
+      execFileSync("/bin/sh", [path.join(root, "install.sh")], { env: { PATH: path.join(first.home, "bin"), HOME: first.home }, stdio: "pipe" }),
+    ).toThrow(/is there but doesn't work/);
+    expect(fs.existsSync(gone)).toBe(false);
   });
 
   itSh("install Node 24 into the worker folder when it's missing, checked against the SHA-256 list", () => {
