@@ -297,8 +297,8 @@ h3 { font-size: clamp(23px, 2.2vw, 29px); line-height: 1.2; font-weight: 650; le
     <ol class="steps">
       <li id="relay-sign-in" data-label="T3 Code and Claude"><div>
         <h3>Install T3 Code and sign in to Claude</h3>
-        <p>On macOS and Windows, install T3 Code from <a href="https://t3.codes">t3.codes</a> and <b>open it once</b>. On Linux the installer sets it up for you.</p>
-        <p>Then run <code>claude</code> once in a terminal and sign in with your own seat. The installer can install Claude Code, but it can't sign you in. If <code>claude</code> isn't found yet, run the installer first: it installs Claude Code and stops, then you sign in and run it again.</p>
+        <p>On Windows, install T3 Code from <a href="https://t3.codes">t3.codes</a> and <b>open it once</b>. On macOS and Linux the installer sets it up for you.</p>
+        <p>The installer also installs Claude Code if it's missing, and opens your browser so you can sign in with your own seat. To do it beforehand, run <code>claude</code> once in a terminal.</p>
       </div></li>
 
       <li id="relay-install"><div>
@@ -311,7 +311,7 @@ h3 { font-size: clamp(23px, 2.2vw, 29px); line-height: 1.2; font-weight: 650; le
   gh (GitHub)             signed out  run: gh auth login
   Claude Code             found       signed in
 <span class="dim">  …</span></code></pre></div>
-        <p class="muted">If T3 Code is missing on macOS or Windows, it opens t3.codes and waits while you install it.</p>
+        <p class="muted">If T3 Code is missing on Windows, it opens t3.codes and waits while you install it.</p>
         <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Run it yourself, in a terminal. Run through your coding agent, or with <code>--yes</code>, it can't ask for the Slack tokens: it writes <code>~/.cookiebot-relay/.env</code> with them blank and stops, and you fill them in by hand and run it again. Don't paste tokens into a chat.</li><li>The relay uses port 8787. If something else on the machine already does, the installer stops: set <code>RELAY_PORT</code> to a free port in <code>~/.cookiebot-relay/.env</code> and run it again.</li></ul></aside>
       </div></li>
 
@@ -450,7 +450,7 @@ h3 { font-size: clamp(23px, 2.2vw, 29px); line-height: 1.2; font-weight: 650; le
       <h3>Before you start</h3>
       <ul>
         <li>The machine you'll work on, with at least 2 GB of memory. Requests reach it only while it's awake.</li>
-        <li>Your own Claude seat, and T3 Code installed and opened once (macOS and Windows: <a href="https://t3.codes">t3.codes</a>). On Linux the installer sets T3 up for you.</li>
+        <li>Your own Claude seat. On Windows, also T3 Code, installed and opened once (<a href="https://t3.codes">t3.codes</a>); on macOS and Linux the installer sets it up for you. A Mac needs no admin rights.</li>
         <li>On Windows, an ordinary PowerShell window, not Run as administrator.</li>
       </ul>
     </div>
@@ -472,15 +472,14 @@ h3 { font-size: clamp(23px, 2.2vw, 29px); line-height: 1.2; font-weight: 650; le
 
       <li id="join-sign-in"><div>
         <h3>Sign in to Claude</h3>
-        <p>Run <code>claude</code> once in a terminal and sign in with your own seat. The installer stops if Claude Code says it's signed out.</p>
-        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>If <code>claude</code> isn't found yet, run the invite command first: it installs Claude Code and stops. Then sign in and run it again.</li></ul></aside>
+        <p>If you have Claude Code, run <code>claude</code> once in a terminal and sign in with your own seat. If you don't, go on to the next step: the installer adds it and opens your browser to sign in.</p>
       </div></li>
 
       <li id="join-install" data-label="Run the invite command"><div>
         <h3>Run the command from your invite</h3>
         <p>Copy it from the DM as it is and run it in a terminal on the machine you'll use. It installs what's missing, the worker and the team's skills, asks for your workspace folder (where your repos are), and checks that your agent answers through T3. That check leaves a "Setup check" thread in T3 Code.</p>
         <p>The invite pairs you on its own. There's no code to send. The bot DMs you <i>"Paired. Your Cookie is connected"</i>.</p>
-        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Used more than one GitHub account with <code>gh</code>? Switch to the one your agent should use before you run it. The first install saves it as <code>GITHUB_ACCOUNT</code> and later runs keep it (you can change it in <code>~/.cookiebot/.env</code>).</li><li>On a fresh machine it may stop partway: on Windows with <i>"Open a new PowerShell window and run this again"</i>, on a Mac with a Command Line Tools window if git was missing. Do what it says, then run the same command again. Running it again is always safe.</li><li>If the agent check fails, check <code>claude</code> is signed in, quit and reopen T3 Code, and run it again. If the installer says it's memory, the machine needs at least 2 GB.</li><li>You can paste the command to your coding agent to run, but the invite's token then goes to your agent's provider. Run it yourself if that matters to you.</li></ul></aside>
+        <aside class="heads-up" aria-label="Heads-up"><p class="heads-up-title">Heads-up</p><ul><li>Used more than one GitHub account with <code>gh</code>? Switch to the one your agent should use before you run it. The first install saves it as <code>GITHUB_ACCOUNT</code> and later runs keep it (you can change it in <code>~/.cookiebot/.env</code>).</li><li>On a fresh machine it may stop partway: on Windows with <i>"Open a new PowerShell window and run this again"</i>. Do what it says, then run the same command again. Running it again is always safe.</li><li>If the agent check fails, check <code>claude</code> is signed in, quit and reopen T3 Code, and run it again. If the installer says it's memory, the machine needs at least 2 GB.</li><li>You can paste the command to your coding agent to run, but the invite's token then goes to your agent's provider. Run it yourself if that matters to you.</li></ul></aside>
       </div></li>
 
       <li id="join-test"><div>
