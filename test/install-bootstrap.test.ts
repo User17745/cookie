@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 /** Real tools install.sh needs, linked into the fake PATH (sha256sum is faked on macOS below). */
-const REAL_TOOLS = ["dirname", "mkdir", "mktemp", "curl", "grep", "head", "tar", "rm", "mv", "cat", "gzip"];
+const REAL_TOOLS = ["dirname", "mkdir", "mktemp", "curl", "grep", "head", "tar", "rm", "mv", "cat", "gzip", "chmod"];
 
 /**
  * Runs install.sh with a PATH that holds only the given fake programs plus REAL_TOOLS, as a Linux
@@ -30,7 +30,7 @@ function runSh(fakes: Record<string, string>, opts: { args?: string[]; env?: Rec
   const bin = path.join(home, "bin");
   fs.mkdirSync(bin);
   const sha = fs.existsSync("/usr/bin/sha256sum") ? '/usr/bin/sha256sum "$@"' : '/usr/bin/shasum -a 256 "$@"';
-  const all = { uname: 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac', sha256sum: sha, ...fakes };
+  const all = { uname: 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac', sha256sum: sha, sleep: "exit 0", ...fakes };
   for (const [name, body] of Object.entries(all)) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   for (const tool of REAL_TOOLS) {
     const real = execFileSync("/bin/sh", ["-c", `command -v ${tool}`])
@@ -69,6 +69,30 @@ function fakeNodeDist(opts: { badSum?: boolean } = {}): string {
   return `file://${dist}`;
 }
 
+/** A fake dugite-native release whose git needs GIT_EXEC_PATH, like the real one. Returns install.sh's settings for it. */
+function fakeMacGit(opts: { badSum?: boolean } = {}): Record<string, string> {
+  const dist = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-git-"));
+  temps.push(dist);
+  fs.mkdirSync(path.join(dist, "bin"));
+  fs.writeFileSync(
+    path.join(dist, "bin", "git"),
+    '#!/bin/sh\n[ -n "$GIT_EXEC_PATH" ] || exit 1\necho "standalone git $*"\n[ "$1" = clone ] && mkdir -p "$6/scripts"\nexit 0\n',
+    { mode: 0o755 },
+  );
+  const build = /MAC_GIT_BUILD="(.*)"/.exec(sh)![1];
+  const file = path.join(dist, `dugite-native-${build}-macOS-arm64.tar.gz`);
+  execFileSync("tar", ["-czf", file, "bin"], { cwd: dist });
+  const sum = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  return { GIT_DIST: `file://${dist}`, GIT_SHA256: opts.badSum ? "0".repeat(64) : sum };
+}
+
+/** An Apple silicon Mac with Node 24; `clt`: the Command Line Tools are installed. */
+const macFakes = (clt: boolean) => ({
+  uname: 'case "$1" in -s) echo Darwin;; -m) echo arm64;; esac',
+  "xcode-select": `exit ${clt ? 0 : 2}`,
+  node: 'case "$1" in -p) echo 24;; *) echo "node $*";; esac',
+});
+
 const GIT_CLONE = 'echo "git $*"; [ "$1" = clone ] && mkdir -p "$6/scripts"; exit 0';
 
 /** Tests that run install.sh: Windows has no /bin/sh (install.ps1 is its installer). */
@@ -97,6 +121,76 @@ describe("one-line installers", () => {
     const r = runSh({ node: "echo 24" });
     expect(r.code).toBe(1);
     expect(r.out).toMatch(/git is missing. Install it with your package manager/);
+  });
+
+  itSh("macOS without git: installs a standalone one in the person's folders and clones with it", () => {
+    const r = runSh(macFakes(false), { env: fakeMacGit() });
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/installing one just for you, in .*\/\.cookiebot\/git \(no admin rights needed\)/);
+    expect(r.out).toMatch(/standalone git clone --quiet --branch main/);
+    expect(fs.readFileSync(path.join(r.home, ".local", "bin", "git"), "utf8")).toContain(`GIT_EXEC_PATH="${r.home}/.cookiebot/git/libexec/git-core"`);
+  });
+
+  // /usr/bin/git is there on every Mac (and on CI's Linux, which stands in for one here).
+  itSh("macOS without the Command Line Tools: doesn't take Apple's stand-in for a git", () => {
+    const env = fakeMacGit();
+    const bare = runSh(macFakes(false), { env });
+    for (const dir of [".local", ".cookiebot"]) fs.rmSync(path.join(bare.home, dir), { recursive: true });
+    const out = execFileSync("/bin/sh", [path.join(root, "install.sh")], {
+      env: { PATH: `${path.join(bare.home, "bin")}:/usr/bin:/bin`, HOME: bare.home, RELEASES_URL: "file:///nonexistent-releases", ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    }).toString();
+    expect(out).toContain("standalone git clone");
+  });
+
+  itSh("macOS with a git that works: leaves it alone", () => {
+    const r = runSh({ ...macFakes(true), git: GIT_CLONE }, { env: { GIT_DIST: "file:///nonexistent" } });
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/^git clone/m);
+    expect(fs.existsSync(path.join(r.home, ".local"))).toBe(false);
+  });
+
+  itSh("macOS: a git download that doesn't match its checksum installs nothing", () => {
+    const r = runSh(macFakes(false), { env: fakeMacGit({ badSum: true }) });
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/git download didn't match its checksum; nothing was installed/);
+    expect(fs.existsSync(path.join(r.home, ".cookiebot"))).toBe(false);
+    expect(fs.existsSync(path.join(r.home, ".local"))).toBe(false);
+  });
+
+  itSh(
+    "macOS: an update keeps the git it installed, and replaces it when the script names a newer one",
+    () => {
+      const env = fakeMacGit();
+      const r = runSh(macFakes(false), { env });
+      const again = () =>
+        execFileSync("/bin/sh", [path.join(root, "install.sh"), "--yes"], {
+          env: { PATH: path.join(r.home, "bin"), HOME: r.home, RELEASES_URL: "file:///nonexistent-releases", ...env },
+        }).toString();
+      expect(again()).not.toMatch(/Downloading dugite/);
+      fs.writeFileSync(path.join(r.home, ".cookiebot", "git", "VERSION"), "v1.0.0\n");
+      expect(again()).toMatch(/Updating the git in[\s\S]*Downloading dugite/);
+      expect(again()).not.toMatch(/Downloading dugite/);
+    },
+    20_000,
+  ); // three installs in a row
+
+  itSh("macOS: a broken git of the person's own in ~/.local/bin is never overwritten", () => {
+    const first = runSh(macFakes(false), { env: fakeMacGit() });
+    const git = path.join(first.home, ".local", "bin", "git");
+    fs.writeFileSync(git, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    expect(() =>
+      execFileSync("/bin/sh", [path.join(root, "install.sh")], { env: { PATH: path.join(first.home, "bin"), HOME: first.home }, stdio: "pipe" }),
+    ).toThrow(/is there but doesn't work/);
+    expect(fs.readFileSync(git, "utf8")).toBe("#!/bin/sh\nexit 1\n");
+    // Nor written through, when it's a link to something that's gone.
+    const gone = path.join(first.home, "gone");
+    fs.rmSync(git);
+    fs.symlinkSync(gone, git);
+    expect(() =>
+      execFileSync("/bin/sh", [path.join(root, "install.sh")], { env: { PATH: path.join(first.home, "bin"), HOME: first.home }, stdio: "pipe" }),
+    ).toThrow(/is there but doesn't work/);
+    expect(fs.existsSync(gone)).toBe(false);
   });
 
   itSh("install Node 24 into the worker folder when it's missing, checked against the SHA-256 list", () => {
@@ -157,5 +251,27 @@ describe("one-line installers", () => {
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/git clone --quiet --branch main https:\/\/github\.com\/User17745\/cookie\.git .*\/\.cookiebot\/app/);
     expect(r.out).toMatch(/node .*\/\.cookiebot\/app\/scripts\/install\.mjs --yes/);
+  });
+
+  // Fails the first `drops` downloads the way a dropped connection does (or with `code`), then works.
+  const flakyCurl = (drops: number, code = 35) =>
+    `n=$(cat "$HOME/tries" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"$HOME/tries"; [ $n -le ${drops} ] && exit ${code}; exec /usr/bin/curl "$@"`;
+
+  itSh("try a download again when the connection drops", () => {
+    const r = runSh({ git: GIT_CLONE, curl: flakyCurl(2) }, { env: { NODE_DIST: fakeNodeDist() } });
+    expect(r.code).toBe(0);
+  });
+
+  itSh("give up after three dropped connections, saying what to do", () => {
+    const r = runSh({ git: GIT_CLONE, curl: flakyCurl(99) }, { env: { NODE_DIST: fakeNodeDist() } });
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/Couldn't reach .* to download Node/);
+    expect(fs.readFileSync(path.join(r.home, "tries"), "utf8").trim()).toBe("3");
+  });
+
+  itSh("don't try again when the server answered with an error", () => {
+    const r = runSh({ git: GIT_CLONE, curl: flakyCurl(99, 22) }, { env: { NODE_DIST: fakeNodeDist() } });
+    expect(r.code).toBe(1);
+    expect(fs.readFileSync(path.join(r.home, "tries"), "utf8").trim()).toBe("1");
   });
 });

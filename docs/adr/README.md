@@ -16,3 +16,4 @@ Each record has these sections: Status, Context, Decision, Options considered, C
 | [0006](0006-slack-files-without-a-size-cap.md) | Slack files have no size cap but Slack's own: streamed, downloaded once, and any that don't come through are told to the agent | Accepted (0.66.0) |
 | [0007](0007-weekly-newer-version-dm.md) | A worker behind the relay's release gets a "newer version" DM with the one-line update, at most once a week | Accepted (0.67.0) |
 | [0008](0008-branch-prefix.md) | The branch prefix is the one place the bot's name reaches the agent | Accepted (0.71.0) |
+| [0009](0009-mac-install-without-admin.md) | On a Mac, everything installs into the person's own folders, admin or not | Accepted (0.76.0) |

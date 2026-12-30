@@ -13,9 +13,11 @@
  * location, so it works wherever the repo was cloned.
  *
  * Steps, in order:
- *   1. Checks: Node >= 24, gh (installed when missing, if a package manager can; signing in is
- *      left to the person), Claude Code installed (with Anthropic's installer when missing) and
- *      signed in, T3 Code CLI present (and `t3 thread list` works), optional CLIs (jira, ntn, aws).
+ *   1. Checks: Node >= 24, gh (installed when missing: a package manager, or on macOS GitHub's own
+ *      build in ~/.local/bin), Claude Code installed (with Anthropic's installer when missing) and
+ *      signed in, T3 Code (on macOS, downloaded into ~/Applications when missing) with a CLI that
+ *      answers, optional CLIs (jira, ntn, aws). At a terminal, the sign-ins to Claude and GitHub
+ *      start from here. Nothing on macOS needs admin rights (docs/adr/0009).
  *      Missing required tools stop the install. With the jira CLI,
  *      it says which profiles and projects Jira will watch (it writes no JIRA_* setting: Jira is on
  *      for every profile and project unless a kept setting narrows it).
@@ -53,7 +55,7 @@ import readline from "node:readline/promises";
 import { Writable } from "node:stream";
 import { parseEnv } from "node:util";
 import { fileURLToPath } from "node:url";
-import { createPrivateKey, randomBytes } from "node:crypto";
+import { createHash, createPrivateKey, randomBytes } from "node:crypto";
 import { SLUG, brand } from "../src/brand.ts";
 import { GithubApp } from "../src/github/app.ts";
 
@@ -149,6 +151,13 @@ const NODE_HINT = {
 };
 
 const T3_HINT = "install T3 Code from https://t3.codes and open it once";
+
+/** GitHub's releases of gh: `latest` redirects to the tag, with no API rate limit. */
+export const GH_RELEASES = "https://github.com/cli/cli/releases";
+/** T3 Code's releases. `latest-mac.yml` is the list its own updater reads: file names and SHA-512 sums. */
+export const T3_RELEASES = "https://github.com/pingdotgg/t3code/releases";
+/** What a downloaded T3 Code must satisfy: signed by its developer (Apple team ID of T3 Tools, Inc.). */
+const T3_SIGNED_BY = '=anchor apple generic and certificate leaf[subject.OU] = "ARK85ZXQ4Z"';
 
 /** Anthropic's own Claude Code installers. Both put `claude` in ~/.local/bin. */
 const CLAUDE_INSTALL = {
@@ -715,6 +724,43 @@ export function withT3TelemetryOff(content) {
 /**
  * The Windows scheduled task, as Task Scheduler XML. Written out instead of `schtasks /SC ONLOGON`
 
+/** The line that puts ~/.local/bin on PATH, and the marker around the block the installer adds. */
+const LOCAL_BIN_ON_PATH = 'export PATH="$HOME/.local/bin:$PATH"';
+const LOCAL_BIN_MARK = `# Added by the ${brand.name} installer: finds the tools it put in ~/.local/bin. Delete this block to undo.`;
+
+/**
+ * The startup file that decides PATH on macOS, or undefined for a shell we don't write to. For zsh
+ * it's .zprofile, not .zshenv: macOS re-sorts PATH in between (/etc/zprofile), which would put
+ * Apple's stand-in for git (/usr/bin/git) back in front of ours.
+ * @param {string} shell $SHELL
+ * @param {string} home
+ */
+export function pathProfile(shell, home) {
+  return path.basename(shell || "") === "zsh" ? path.join(home, ".zprofile") : shellProfile(shell, home);
+}
+
+/**
+ * The profile with ~/.local/bin put first on PATH, or undefined when a line already does that. One
+ * that adds it at the end doesn't count: Apple's stand-in for git would still come first.
+ * @param {string} content
+ */
+export function withLocalBinOnPath(content) {
+  if (/^[^#\n]*\bPATH=["']?[^:"'\n]*\.local\/bin["']?:/m.test(content)) return undefined;
+  return `${content}${content && !content.endsWith("\n") ? "\n" : ""}\n${LOCAL_BIN_MARK}\n${LOCAL_BIN_ON_PATH}\n`;
+}
+
+/**
+ * The T3 Code download for this Mac, from latest-mac.yml: its version, file and SHA-512 (base64).
+ * Undefined when the list doesn't read as expected.
+ * @param {string} yml
+ * @param {string} arch process.arch: arm64 or x64
+ */
+export function t3MacDownload(yml, arch) {
+  const version = /^version: '?(\d+\.\d+\.\d+[\w.-]*)'?\s*$/m.exec(yml)?.[1];
+  const file = new RegExp(`url: ([\\w.-]+-${arch}\\.zip)\\s+sha512: ([A-Za-z0-9+/=]+)`).exec(yml);
+  return version && file ? { version, name: /** @type {string} */ (file[1]), sha512: /** @type {string} */ (file[2]) } : undefined;
+}
+
 /** In the worker's home when this installer set T3CODE_TELEMETRY_ENABLED for the user on Windows. */
 export const TELEMETRY_SET_MARK = "t3-telemetry-set";
 
@@ -814,7 +860,10 @@ export function servicePaths(platform, home, role = "worker") {
  *   secret?: (question: string) => Promise<string>,
  *   portFree?: (port: number) => Promise<boolean>,
  *   totalMem?: number,
+ *   arch?: string,
+ *   systemApps?: string,
  * }} opts
+ *   `arch`: this machine's CPU (default process.arch). `systemApps`: macOS's shared Applications folder.
  *   `secret`: asks a question without showing what's typed (the relay's tokens, --own-relay).
  *   `totalMem`: this machine's memory in bytes (default os.totalmem()), for the out-of-memory hint.
  * @returns {Promise<number>}
@@ -907,6 +956,19 @@ export async function install(opts) {
   // it's a warning: Slack and Jira work, and re-running the installer later turns GitHub on.
   // A missing gh is installed when a package manager can; signing in needs the person.
   let ghInstalled = false;
+  const shell = opts.shell ?? process.env.SHELL ?? "";
+  let localBinDone = false;
+  /**
+   * macOS, once something of ours is in ~/.local/bin: your shell and T3 Code need that folder on
+   * PATH. Done as soon as the tool is there, so stopping at a sign-in doesn't leave it half set up.
+   */
+  const useLocalBin = () => {
+    if (!localBinDone) putLocalBinOnPath({ home, shell, dry, log });
+    localBinDone = true;
+  };
+  if (platform === "darwin" && ownMacGit(home, workerDir)) useLocalBin();
+  const fetchFile = retryFetch(/** @type {typeof globalThis.fetch} */ (opts.fetch ?? globalThis.fetch), sleep);
+  const arch = opts.arch ?? process.arch;
   if (!(await onPath("gh"))) {
     const has = new Set();
     for (const pm of ["brew", "winget", "apt-get", "dnf"]) if (await onPath(pm)) has.add(pm);
@@ -918,15 +980,31 @@ export async function install(opts) {
       if (res.code !== 0) log(`  warning: installing gh failed (exit ${res.code})`);
       else ghInstalled = true;
     }
+    // A Mac without Homebrew, or where it can't install (no admin rights): GitHub's own build.
+    if (platform === "darwin" && !ghInstalled) {
+      log("  gh (GitHub CLI) is missing: downloading it into ~/.local/bin");
+      ghInstalled = await installGhMac({ home, arch, dry, act, log, fetch: fetchFile });
+      if (ghInstalled) useLocalBin();
+    }
   }
-  if (!(await onPath("gh")) && ghInstalled) {
+  const ghFound = await onPath("gh");
+  let ghStatus = ghFound ? (await exec("gh", ["auth", "status"], { stdio: "pipe" })).code : 1;
+  // Offered when gh is new here or this is the first install, so an update doesn't ask each time.
+  if (ghFound && ghStatus !== 0 && ask && (ghInstalled || !fs.existsSync(envFile))) {
+    if (/^y/i.test(await ask("Sign in to GitHub now, for issues and PRs? It opens your browser (y/n)", "y"))) {
+      // Over https, gh also becomes git's login for GitHub, so agents can push.
+      await act("gh", ["auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web"], { stdio: "inherit" });
+      ghStatus = (await exec("gh", ["auth", "status"], { stdio: "pipe" })).code;
+    }
+  }
+  if (!ghFound && ghInstalled) {
     // winget's install folder isn't on this window's PATH yet.
     rows.push({ name: "gh (GitHub)", status: "installed", note: "open a new terminal, run: gh auth login" });
     warnings.push("gh was installed but this terminal can't see it yet, so GitHub is off. Open a new terminal, run gh auth login, then run the install again.");
-  } else if (!(await onPath("gh"))) {
+  } else if (!ghFound) {
     rows.push({ name: "gh (GitHub)", status: "missing", note: hint(GH_HINT) });
     warnings.push(`GitHub CLI (gh) not found, so GitHub issues and PRs are off. Get it: ${hint(GH_HINT)}`);
-  } else if ((await exec("gh", ["auth", "status"], { stdio: "pipe" })).code !== 0) {
+  } else if (ghStatus !== 0) {
     rows.push({ name: "gh (GitHub)", status: "signed out", note: "run: gh auth login" });
     warnings.push("gh is not signed in, so GitHub issues and PRs are off. Run: gh auth login");
   } else {
@@ -953,14 +1031,21 @@ export async function install(opts) {
     const [cmd, cmdArgs] = platform === "win32" ? CLAUDE_INSTALL.win32 : CLAUDE_INSTALL.unix;
     const res = await act(/** @type {string} */ (cmd), /** @type {string[]} */ (cmdArgs), { stdio: "pipe" });
     if (res.code !== 0) log(`  warning: installing Claude Code failed (exit ${res.code}). ${res.stderr}`.trim());
+    else if (platform === "darwin") useLocalBin();
     claudeBin = await findClaude();
   }
   if (!claudeBin) {
     rows.push({ name: "Claude Code", status: "missing", note: CLAUDE_HINT });
     problems.push(`Claude Code not found: ${CLAUDE_HINT}`);
   } else {
-    const status = await exec(claudeBin, ["auth", "status"], { stdio: "pipe" });
-    const signedIn = claudeSignedIn(status.stdout);
+    const claude = claudeBin;
+    const checkSignIn = async () => claudeSignedIn((await exec(claude, ["auth", "status"], { stdio: "pipe" })).stdout);
+    let signedIn = await checkSignIn();
+    if (signedIn === false && ask) {
+      log("  Claude Code isn't signed in. Opening your browser: sign in with your own Claude account");
+      await act(claude, ["auth", "login"], { stdio: "inherit" });
+      if (!dry) signedIn = await checkSignIn();
+    }
     if (signedIn === false) {
       rows.push({ name: "Claude Code", status: "signed out", note: "run: claude (once, to sign in)" });
       problems.push("Claude Code isn't signed in. Run `claude` once and sign in");
@@ -996,8 +1081,30 @@ export async function install(opts) {
     const t3 = await setUpT3Linux({ t3Bin: t3Missing ? undefined : t3Bin, home, workerDir, nodePath, npm, dry, act, exec, log, write, sleep });
     if (t3) [t3Bin, t3Missing] = [t3, false];
   }
-  // macOS and Windows: T3 is a desktop app. Open its page and wait for it when someone's there.
-  if (t3Missing && platform !== "linux" && ask) {
+  let t3TelemetrySet = false;
+  /** The T3 Code app on this Mac, when the installer found or downloaded it. */
+  let t3App;
+  if (t3Missing && platform === "darwin") {
+    const app = await getT3Mac({ home, workerDir, systemApps: opts.systemApps ?? "/Applications", arch, dry, act, log, fetch: fetchFile });
+    if (app) {
+      t3App = app;
+      // Its usage telemetry goes off before it first opens. In a shell whose startup file we don't
+      // write to, the person does that first, then opens it.
+      const telemetryOff = await turnOffT3Telemetry({ platform, home, workerDir, shell, dry, act, log, running: false });
+      t3TelemetrySet = true;
+      if (telemetryOff) await act("open", [app], { stdio: "pipe" });
+      else log(`  Then open T3 Code yourself: ${app}`);
+      if (telemetryOff || ask) log("  waiting for T3 Code to start");
+      const wait = telemetryOff ? 120 : ask ? 900 : 0;
+      for (let i = 0; i < wait && !dry && !fs.existsSync(appT3); i++) await sleep(1000);
+      if (dry || fs.existsSync(appT3)) [t3Bin, t3Missing] = [appT3, false];
+      // The launcher is written a little before T3 Code answers.
+      for (let i = 0; i < 60 && !dry && !t3Missing && !(await t3Up()); i++) await sleep(1000);
+      if (t3Missing) log(`  warning: T3 Code didn't start. Open it yourself: ${app}`);
+    }
+  }
+  // Windows, or a Mac where that failed: open its page and wait for it when someone's there.
+  if (t3Missing && !t3App && platform !== "linux" && ask) {
     log(`  T3 Code isn't installed. Opening https://t3.codes: install it, open it once and sign in to Claude.`);
     if (!dry)
       await exec(platform === "darwin" ? "open" : "cmd", platform === "darwin" ? ["https://t3.codes"] : ["/c", "start", "https://t3.codes"], { stdio: "pipe" });
@@ -1228,7 +1335,7 @@ export async function install(opts) {
 
   // T3 Code's usage telemetry: off on a T3 Code this run set up; one the person already had is theirs.
   // (On Linux the `t3 serve` service this installer writes turns it off itself.)
-  if (t3New && platform !== "linux") await turnOffT3Telemetry({ platform, home, workerDir, shell: opts.shell ?? process.env.SHELL ?? "", dry, act, log });
+  if (t3New && platform !== "linux" && !t3TelemetrySet) await turnOffT3Telemetry({ platform, home, workerDir, shell, dry, act, log, running: true });
 
   // 6. Relay ------------------------------------------------------------------------------------
   // Your own relay starts before pairing: the worker pairs through it.
@@ -1671,6 +1778,8 @@ export async function uninstall(o) {
     }
   }
 
+  // The script that runs our git goes with that git.
+  if (platform === "darwin" && ownMacGit(home, workerDir)) remove(macGitFile(home));
   remove(workerDir);
   // Its settings (the Slack app's tokens) and database (who's paired) go with it.
   if (ownRelay) remove(relayHome);
@@ -1761,25 +1870,201 @@ async function setUpT3Linux(o) {
  * keeps their setting, and so does one where T3CODE_TELEMETRY_ENABLED is already set. The desktop app reads it from the login shell's profile, so it goes there
  * (a marked block, easy to delete); on Windows it's a user environment variable (setx). The T3
  * service this installer runs on Linux, and the worker's own service, set it themselves.
- * @param {{ platform: string, home: string, workerDir: string, shell: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void }} o
+ * `running`: T3 Code is already open, so it needs reopening to notice.
+ * Returns false when the person has to do it (a shell whose startup file we don't write to).
+ * @param {{ platform: string, home: string, workerDir: string, shell: string, dry: boolean, running: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void }} o
  */
 async function turnOffT3Telemetry(o) {
   const set = process.env.T3CODE_TELEMETRY_ENABLED;
-  if (set !== undefined) return o.log(`  T3 Code telemetry: left as you set it (T3CODE_TELEMETRY_ENABLED=${set})`);
+  if (set !== undefined) return (o.log(`  T3 Code telemetry: left as you set it (T3CODE_TELEMETRY_ENABLED=${set})`), true);
   if (o.platform === "win32") {
     const r = await o.act("setx", ["T3CODE_TELEMETRY_ENABLED", "false"], { stdio: "pipe" });
-    if (r.code !== 0) return o.log(`  warning: couldn't turn T3 Code's telemetry off (setx exit ${r.code}). Set T3CODE_TELEMETRY_ENABLED=false yourself.`);
+    if (r.code !== 0)
+      return (o.log(`  warning: couldn't turn T3 Code's telemetry off (setx exit ${r.code}). Set T3CODE_TELEMETRY_ENABLED=false yourself.`), false);
     // So --uninstall removes the variable again (setx can't tell it was ours).
     if (!o.dry) fs.writeFileSync(path.join(o.workerDir, TELEMETRY_SET_MARK), "");
-    return o.log("  T3 Code telemetry: off (T3CODE_TELEMETRY_ENABLED=false for your user). Quit and reopen T3 Code to apply it.");
+    return (o.log("  T3 Code telemetry: off (T3CODE_TELEMETRY_ENABLED=false for your user). Quit and reopen T3 Code to apply it."), true);
   }
   const file = shellProfile(o.shell, o.home);
-  if (!file) return o.log(`  T3 Code telemetry: add ${T3_TELEMETRY_OFF} to your shell's startup file to turn it off (${o.shell || "unknown shell"}).`);
+  if (!file) return (o.log(`  T3 Code telemetry: add ${T3_TELEMETRY_OFF} to your shell's startup file to turn it off (${o.shell || "unknown shell"}).`), false);
   const next = withT3TelemetryOff(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
-  if (next === undefined) return o.log(`  T3 Code telemetry: left as set in ${file}`);
-  if (o.dry) return o.log(`  [dry-run] would add ${T3_TELEMETRY_OFF} to ${file}`);
+  if (next === undefined) return (o.log(`  T3 Code telemetry: left as set in ${file}`), true);
+  if (o.dry) return (o.log(`  [dry-run] would add ${T3_TELEMETRY_OFF} to ${file}`), true);
   fs.writeFileSync(file, next);
-  o.log(`  T3 Code telemetry: off (added to ${file}). Quit and reopen T3 Code to apply it.`);
+  o.log(`  T3 Code telemetry: off (added to ${file}).${o.running ? " Quit and reopen T3 Code to apply it." : ""}`);
+  return true;
+}
+
+/**
+ * macOS: puts ~/.local/bin on PATH in the shell's startup file, once (a marked block).
+ * @param {{ home: string, shell: string, dry: boolean, log: (line: string) => void }} o
+ */
+function putLocalBinOnPath(o) {
+  const file = pathProfile(o.shell, o.home);
+  if (!file) return o.log(`  warning: add ~/.local/bin to your PATH (${o.shell || "unknown shell"}), so your agents find the tools installed there`);
+  const next = withLocalBinOnPath(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
+  if (next === undefined) return;
+  if (o.dry) return o.log(`  [dry-run] would put ~/.local/bin on your PATH in ${file}`);
+  fs.writeFileSync(file, next);
+  o.log(`  put ~/.local/bin on your PATH (added to ${file}). If T3 Code is open, quit and reopen it.`);
+}
+
+/** Where install.sh puts the script that runs its own git on macOS. */
+const macGitFile = (/** @type {string} */ home) => path.join(home, ".local", "bin", "git");
+
+/**
+ * Whether ~/.local/bin/git is the one install.sh wrote (it runs the git in the worker's home).
+ * @param {string} home
+ * @param {string} workerDir
+ */
+function ownMacGit(home, workerDir) {
+  const file = macGitFile(home);
+  return fs.existsSync(file) && fs.readFileSync(file).includes(path.join(workerDir, "git") + path.sep);
+}
+
+/**
+ * Downloads a file with curl (these are too big to hold in memory) and checks its sum. Throws when
+ * either fails.
+ * @param {{ url: string, file: string, algorithm: "sha256" | "sha512", encoding: "hex" | "base64", sum: string, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult> }} o
+ */
+async function downloadChecked(o) {
+  const got = await o.act("curl", ["-fL", "--connect-timeout", "20", "--retry", "2", "--retry-all-errors", "--progress-bar", "-o", o.file, o.url], {
+    stdio: "inherit",
+  });
+  if (got.code !== 0) throw new Error(`the download failed (curl exit ${got.code})`);
+  const hash = createHash(o.algorithm);
+  for await (const chunk of fs.createReadStream(o.file)) hash.update(chunk);
+  if (hash.digest(o.encoding) !== o.sum) throw new Error("the download didn't match its checksum");
+}
+
+/**
+ * `fetch`, tried up to 3 times when the connection fails (an HTTP error is an answer, so it isn't
+ * retried): one dropped connection shouldn't cost someone gh or T3 Code.
+ * @param {typeof globalThis.fetch} fetch
+ * @param {(ms: number) => Promise<unknown>} sleep
+ * @returns {typeof globalThis.fetch}
+ */
+export function retryFetch(fetch, sleep) {
+  return async (url, init) => {
+    for (let tries = 1; ; tries++) {
+      try {
+        return await fetch(url, init);
+      } catch (err) {
+        if (tries >= 3) throw err;
+        await sleep(2000);
+      }
+    }
+  };
+}
+
+/**
+ * Reads a small text file. Throws on an HTTP error.
+ * @param {typeof globalThis.fetch} fetch
+ * @param {string} url
+ */
+async function fetchText(fetch, url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url} answered HTTP ${res.status}`);
+  return res.text();
+}
+
+/**
+ * macOS: puts GitHub's latest gh in ~/.local/bin, checked against the release's SHA-256 list.
+ * Returns false on failure (gh is optional, so the install goes on without it).
+ * @param {{ home: string, arch: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, fetch: typeof globalThis.fetch }} o
+ */
+async function installGhMac(o) {
+  const target = path.join(o.home, ".local", "bin", "gh");
+  if (o.dry) {
+    o.log(`  [dry-run] would download gh from ${GH_RELEASES} to ${target}`);
+    return true;
+  }
+  /** @type {string | undefined} */
+  let tmp;
+  try {
+    const page = await o.fetch(`${GH_RELEASES}/latest`, { redirect: "manual" });
+    const version = /\/releases\/tag\/v(\d+\.\d+\.\d+)$/.exec(page.headers.get("location") ?? "")?.[1];
+    if (!version) throw new Error("couldn't tell the latest version");
+    const from = `${GH_RELEASES}/download/v${version}`;
+    const folder = `gh_${version}_macOS_${o.arch === "x64" ? "amd64" : o.arch}`;
+    const sums = await fetchText(o.fetch, `${from}/gh_${version}_checksums.txt`);
+    const sum = sums
+      .split("\n")
+      .find((l) => l.endsWith(` ${folder}.zip`))
+      ?.split(" ")[0];
+    if (!sum) throw new Error(`the release has no ${folder}.zip`);
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), `${SLUG}-gh-`));
+    const zip = path.join(tmp, "gh.zip");
+    await downloadChecked({ url: `${from}/${folder}.zip`, file: zip, algorithm: "sha256", encoding: "hex", sum, act: o.act });
+    const unzip = await o.act("ditto", ["-x", "-k", zip, tmp], { stdio: "pipe" });
+    if (unzip.code !== 0) throw new Error(`unpacking failed (exit ${unzip.code}). ${unzip.stderr}`.trim());
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(tmp, folder, "bin", "gh"), target);
+    fs.chmodSync(target, 0o755);
+    return true;
+  } catch (err) {
+    return warn(o.log, `installing gh failed: ${err instanceof Error ? err.message : err}`);
+  } finally {
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/**
+ * macOS: the T3 Code app to open. One that's already in an Applications folder (never opened, so
+ * it has no launcher yet), else the latest release, downloaded into ~/Applications, which needs no
+ * admin rights. The download must match its SHA-512 and be signed by T3 Code's developer. Returns
+ * the app's path, or undefined on failure (the caller then asks the person to install it).
+ * @param {{ home: string, workerDir: string, systemApps: string, arch: string, dry: boolean, act: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>, log: (line: string) => void, fetch: typeof globalThis.fetch }} o
+ * @returns {Promise<string | undefined>}
+ */
+async function getT3Mac(o) {
+  const ownApps = path.join(o.home, "Applications");
+  const isT3 = (/** @type {string} */ f) => /^T3 Code.*\.app$/.test(f);
+  for (const dir of [o.systemApps, ownApps]) {
+    const app = fs.existsSync(dir) ? fs.readdirSync(dir).find(isT3) : undefined;
+    if (app) {
+      o.log(`  T3 Code is installed but hasn't been opened yet: opening it`);
+      return path.join(dir, app);
+    }
+  }
+  o.log(`  T3 Code isn't installed: downloading it into ${ownApps}`);
+  if (o.dry) {
+    o.log(`  [dry-run] would download the latest T3 Code from ${T3_RELEASES}`);
+    return path.join(ownApps, "T3 Code.app");
+  }
+  /** @type {string | undefined} */
+  let tmp;
+  try {
+    const latest = t3MacDownload(await fetchText(o.fetch, `${T3_RELEASES}/latest/download/latest-mac.yml`), o.arch);
+    if (!latest) throw new Error(`the latest release has no download for this Mac (${o.arch})`);
+    // In the worker's home, so the checked app can be moved into place in one step.
+    fs.mkdirSync(o.workerDir, { recursive: true });
+    tmp = fs.mkdtempSync(path.join(o.workerDir, "t3-download-"));
+    const zip = path.join(tmp, latest.name);
+    await downloadChecked({
+      url: `${T3_RELEASES}/download/v${latest.version}/${latest.name}`,
+      file: zip,
+      algorithm: "sha512",
+      encoding: "base64",
+      sum: latest.sha512,
+      act: o.act,
+    });
+    const unzip = await o.act("ditto", ["-x", "-k", zip, tmp], { stdio: "pipe" });
+    if (unzip.code !== 0) throw new Error(`unpacking failed (exit ${unzip.code}). ${unzip.stderr}`.trim());
+    const name = fs.readdirSync(tmp).find(isT3);
+    if (!name) throw new Error("the download has no T3 Code app in it");
+    const signed = await o.act("codesign", ["--verify", "--deep", "--strict", "-R", T3_SIGNED_BY, path.join(tmp, name)], { stdio: "pipe" });
+    if (signed.code !== 0) throw new Error("the app isn't signed by T3 Code's developer");
+    fs.mkdirSync(ownApps, { recursive: true });
+    const app = path.join(ownApps, name);
+    fs.renameSync(path.join(tmp, name), app);
+    return app;
+  } catch (err) {
+    warn(o.log, `installing T3 Code failed: ${err instanceof Error ? err.message : err}`);
+    return undefined;
+  } finally {
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -2468,6 +2753,9 @@ function isMain() {
 }
 
 if (isMain()) {
+  // Claude Code's installer and this one put tools in ~/.local/bin, which a new Mac doesn't have on PATH.
+  const localBin = path.join(os.homedir(), ".local", "bin");
+  if (process.platform !== "win32" && !process.env.PATH?.split(":").includes(localBin)) process.env.PATH = `${process.env.PATH ?? ""}:${localBin}`;
   install({
     home: os.homedir(),
     platform: process.platform,

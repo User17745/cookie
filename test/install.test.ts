@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,6 +42,11 @@ const {
   DEFAULT_RELAY_ADMIN_PORT,
   isLoopback,
   RELAY_MARK,
+  GH_RELEASES,
+  T3_RELEASES,
+  pathProfile,
+  withLocalBinOnPath,
+  t3MacDownload,
 } = installer;
 
 interface Call {
@@ -240,6 +245,9 @@ async function runInstall(
     appDir: APP,
     now: () => new Date(2026, 10, 21, 1, 49, 5),
     uid: 501,
+    // Never this machine's own Applications folder or CPU.
+    systemApps: path.join(home, "system-applications"),
+    arch: "arm64",
     ...extra,
   });
   return { code, output: lines.join("\n"), calls: fake.calls };
@@ -602,12 +610,13 @@ describe("install() dry run", () => {
     });
   }
 
-  it("keeps showing the plan when T3 is missing, but says a real run would stop", async () => {
+  it("macOS without T3: shows it would be downloaded and opened, and changes nothing", async () => {
     const home = tempHome(null);
-    const { code, output } = await runInstall("darwin", home, ["--dry-run"]);
+    const { code, output } = await runInstall("darwin", home, ["--dry-run"], fakeRunner(), undefined, undefined, undefined, { shell: "/bin/zsh" });
     expect(code).toBe(0);
-    expect(output).toContain("install T3 Code from https://t3.codes and open it once");
-    expect(output).toContain("a real run would stop here");
+    expect(output).toContain(`[dry-run] would download the latest T3 Code from ${T3_RELEASES}`);
+    expect(output).toContain(`[dry-run] would run: open ${path.join(home, "Applications", "T3 Code.app")}`);
+    expect(listTree(home)).toEqual([]);
   });
 });
 
@@ -693,13 +702,13 @@ describe("install() real run with a fake runner", () => {
     expect(fs.readFileSync(path.join(home, ".config", "systemd", "user", "cookiebot-t3.service"), "utf8")).toContain('ExecStart="/usr/bin/t3" serve');
   });
 
-  it("macOS without T3, unattended: stops with the link (the desktop app can't be installed for you)", async () => {
+  it("macOS without T3, unattended, when it can't be downloaded: stops with the link", async () => {
     const { code, output } = await runInstall("darwin", tempHome(null), ["--yes"], fakeRunner({ onPath: ["gh"] }));
     expect(code).toBe(1);
     expect(output).toContain("install T3 Code from https://t3.codes");
   });
 
-  it("macOS without T3, at a terminal: opens the download page and carries on once T3 appears", async () => {
+  it("macOS without T3, at a terminal, when it can't be downloaded: opens the download page and carries on once T3 appears", async () => {
     const home = tempHome(null);
     const fake = fakeRunner({ onPath: ["gh"] });
     const appT3 = t3Path("darwin", home);
@@ -709,6 +718,8 @@ describe("install() real run with a fake runner", () => {
       platform: "darwin",
       argv: ["--no-skills", "--no-service", "--relay", RELAY],
       run: fake.run,
+      fetch: fakeFetch() as Parameters<typeof install>[0]["fetch"],
+      systemApps: path.join(home, "system-applications"),
       log: () => {},
       prompt: async (_q: string, d: string) => d,
       interactive: true,
@@ -1124,6 +1135,234 @@ describe("install() real run with a fake runner", () => {
     expect((await runInstall("darwin", home, ["--yes"])).code).toBe(0);
     expect((await runInstall("darwin", home, ["--yes"], fakeRunner({ loadedCode: 0 }))).code).toBe(0);
     expect(fs.readdirSync(path.join(home, ".cookiebot")).filter((f) => f.startsWith(".env."))).toEqual([]);
+  });
+});
+
+describe("macOS: everything in the person's own folders, no admin rights", () => {
+  const ZIP = "zip bytes";
+  const YML = (sum: string) =>
+    `version: '1.2.3'\nfiles:\n  - url: T3-Code-1.2.3-arm64.zip\n    sha512: ${sum}\n    size: 9\n  - url: T3-Code-1.2.3-arm64.dmg\n    sha512: AAAA\n    size: 9\n  - url: T3-Code-1.2.3-x64.zip\n    sha512: BBBB\n    size: 9\npath: x\n`;
+  const sha = (algorithm: string, encoding: "hex" | "base64") => createHash(algorithm).update(ZIP).digest(encoding);
+
+  /** GitHub's releases of T3 Code and gh. */
+  const releases = (o: { t3Sum?: string; ghSum?: string } = {}) =>
+    (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === `${T3_RELEASES}/latest/download/latest-mac.yml`) return new Response(YML(o.t3Sum ?? sha("sha512", "base64")));
+      if (url === `${GH_RELEASES}/latest`) return new Response(null, { status: 302, headers: { location: `${GH_RELEASES}/tag/v2.0.1` } });
+      if (url === `${GH_RELEASES}/download/v2.0.1/gh_2.0.1_checksums.txt`)
+        return new Response(`${"1".repeat(64)}  gh_2.0.1_macOS_amd64.zip\n${o.ghSum ?? sha("sha256", "hex")}  gh_2.0.1_macOS_arm64.zip\n`);
+      throw new Error(`unexpected fetch ${url}`);
+    }) as unknown as Parameters<typeof install>[0]["fetch"];
+
+  /** A Mac where curl, ditto, codesign and open do what the real ones would. */
+  function mac(home: string, o: { signed?: boolean; onPath?: string[]; starts?: boolean; claudeSignedIn?: boolean; ghAuthCode?: number } = {}) {
+    const base = fakeRunner({ onPath: o.onPath ?? ["gh", "claude"], claudeSignedIn: o.claudeSignedIn, ghAuthCode: o.ghAuthCode });
+    const placed = new Set<string>();
+    let signedIn = o.claudeSignedIn ?? true;
+    const run = async (cmd: string, args: string[], opts: Call["opts"] = {}) => {
+      const res = await base.run(cmd, args, opts);
+      const ok = { code: 0, stdout: "", stderr: "" };
+      if (cmd === "curl") fs.writeFileSync(args[args.indexOf("-o") + 1]!, ZIP);
+      if (cmd === "ditto") {
+        const [zip, to] = args.slice(-2) as [string, string];
+        if (path.basename(zip) === "gh.zip") {
+          fs.mkdirSync(path.join(to, "gh_2.0.1_macOS_arm64", "bin"), { recursive: true });
+          fs.writeFileSync(path.join(to, "gh_2.0.1_macOS_arm64", "bin", "gh"), "the gh binary");
+          placed.add("gh");
+        } else fs.mkdirSync(path.join(to, "T3 Code (Beta).app"));
+      }
+      if (cmd === "codesign") return { ...ok, code: (o.signed ?? true) ? 0 : 3 };
+      if (cmd === "open" && args[0]!.endsWith(".app") && (o.starts ?? true)) {
+        fs.mkdirSync(path.dirname(t3Path("darwin", home)), { recursive: true });
+        fs.writeFileSync(t3Path("darwin", home), "");
+      }
+      if (cmd === "which" && placed.has(args[0]!) && fs.existsSync(path.join(home, ".local", "bin", args[0]!))) return ok;
+      if (path.basename(cmd) === "claude" && args[0] === "auth") {
+        if (args[1] === "login") signedIn = true;
+        return { ...ok, stdout: JSON.stringify({ loggedIn: signedIn }) };
+      }
+      return res;
+    };
+    return { run, calls: base.calls };
+  }
+  const go = (home: string, fake: ReturnType<typeof mac>, argv: string[], fetchFn = releases(), extra: Partial<Parameters<typeof install>[0]> = {}) =>
+    runInstall("darwin", home, ["--no-skills", "--no-service", ...argv], fake, fetchFn, undefined, undefined, {
+      sleep: async () => {},
+      shell: "/bin/zsh",
+      ...extra,
+    });
+  const atTerminal = { interactive: true, prompt: async (_q: string, d: string) => d };
+
+  it("downloads T3 Code into ~/Applications, checks its sum and signature, turns telemetry off, then opens it", async () => {
+    const saved = process.env.T3CODE_TELEMETRY_ENABLED;
+    delete process.env.T3CODE_TELEMETRY_ENABLED;
+    try {
+      const home = tempHome(null);
+      const app = path.join(home, "Applications", "T3 Code (Beta).app");
+      const zshenv = path.join(home, ".zshenv");
+      const fake = mac(home);
+      let telemetryAtOpen = "";
+      const run: typeof fake.run = async (cmd, args, opts) => {
+        if (cmd === "open") telemetryAtOpen = readIf(zshenv);
+        return fake.run(cmd, args, opts);
+      };
+      const { code, output } = await go(home, { ...fake, run }, ["--yes"]);
+      expect(code).toBe(0);
+      expect(fs.existsSync(app)).toBe(true);
+      expect(fake.calls.find((c) => c.cmd === "curl")!.args.at(-1)).toBe(`${T3_RELEASES}/download/v1.2.3/T3-Code-1.2.3-arm64.zip`);
+      expect(fake.calls.find((c) => c.cmd === "codesign")!.args.join(" ")).toContain('leaf[subject.OU] = "ARK85ZXQ4Z"');
+      expect(fake.calls.filter((c) => c.cmd === "open").map((c) => c.args)).toEqual([[app]]);
+      expect(telemetryAtOpen).toContain(T3_TELEMETRY_OFF);
+      expect(output).not.toContain("Quit and reopen T3 Code to apply it");
+      expect(readIf(path.join(home, ".cookiebot", ".env"))).toContain(`T3_BIN=${t3Path("darwin", home)}`);
+      // Nothing of the download is left behind.
+      expect(fs.readdirSync(path.join(home, ".cookiebot")).filter((f) => f.startsWith("t3-download"))).toEqual([]);
+    } finally {
+      if (saved !== undefined) process.env.T3CODE_TELEMETRY_ENABLED = saved;
+    }
+  });
+
+  it.each([
+    ["doesn't match its checksum", { t3Sum: "AAAA" }, {}, "didn't match its checksum"],
+    ["isn't signed by its developer", {}, { signed: false }, "isn't signed by T3 Code's developer"],
+  ])("a T3 Code download that %s is never installed or opened", async (_what, release, machine, why) => {
+    const home = tempHome(null);
+    const fake = mac(home, machine);
+    const { code, output } = await go(home, fake, ["--yes"], releases(release));
+    expect(code).toBe(1);
+    expect(output).toContain(why);
+    expect(output).toContain("install T3 Code from https://t3.codes and open it once");
+    expect(fs.existsSync(path.join(home, "Applications"))).toBe(false);
+    expect(fake.calls.some((c) => c.cmd === "open")).toBe(false);
+  });
+
+  it("opens a T3 Code that's installed but was never opened, instead of downloading another", async () => {
+    const home = tempHome(null);
+    const systemApps = path.join(home, "system-applications");
+    fs.mkdirSync(path.join(systemApps, "T3 Code (Beta).app"), { recursive: true });
+    const fake = mac(home);
+    expect((await go(home, fake, ["--yes"])).code).toBe(0);
+    expect(fake.calls.some((c) => c.cmd === "curl")).toBe(false);
+    expect(fake.calls.find((c) => c.cmd === "open")!.args).toEqual([path.join(systemApps, "T3 Code (Beta).app")]);
+  });
+
+  it("says so when T3 Code was installed but doesn't start", async () => {
+    const home = tempHome(null);
+    const { code, output } = await go(home, mac(home, { starts: false }), ["--yes"]);
+    expect(code).toBe(1);
+    expect(output).toContain("T3 Code didn't start. Open it yourself");
+  });
+
+  it("puts gh in ~/.local/bin without Homebrew, and that folder on PATH once", async () => {
+    const home = tempHome("darwin");
+    const zprofile = path.join(home, ".zprofile");
+    fs.writeFileSync(zprofile, "export EDITOR=vim");
+    const { code, output } = await go(home, mac(home, { onPath: ["claude"] }), ["--yes"]);
+    expect(code).toBe(0);
+    const gh = path.join(home, ".local", "bin", "gh");
+    expect(fs.readFileSync(gh, "utf8")).toBe("the gh binary");
+    if (process.platform !== "win32") expect(fs.statSync(gh).mode & 0o111).toBe(0o111);
+    expect(output).toMatch(/gh \(GitHub\)\s+found\s+signed in/);
+    expect(readIf(zprofile)).toMatch(/^export EDITOR=vim\n\n# Added by the Cookie installer: .*\nexport PATH="\$HOME\/\.local\/bin:\$PATH"\n$/);
+    expect(withLocalBinOnPath(readIf(zprofile))).toBeUndefined();
+  });
+
+  it("a gh download that fails its checksum only warns: GitHub is off, the rest works", async () => {
+    const home = tempHome("darwin");
+    const { code, output } = await go(home, mac(home, { onPath: ["claude"] }), ["--yes"], releases({ ghSum: "0".repeat(64) }));
+    expect(code).toBe(0);
+    expect(output).toContain("installing gh failed: the download didn't match its checksum");
+    expect(output).toContain("GitHub CLI (gh) not found");
+    expect(fs.existsSync(path.join(home, ".local"))).toBe(false);
+  });
+
+  it("at a terminal, starts the Claude and GitHub sign-ins and carries on", async () => {
+    const home = tempHome("darwin");
+    const fake = mac(home, { claudeSignedIn: false, ghAuthCode: 1 });
+    const { code } = await go(home, fake, [], releases(), atTerminal);
+    expect(code).toBe(0);
+    const logins = fake.calls.filter((c) => c.args[0] === "auth" && c.args[1] === "login");
+    expect(logins.map((c) => [c.cmd, c.opts.stdio])).toEqual([
+      ["gh", "inherit"],
+      ["claude", "inherit"],
+    ]);
+    // An update doesn't ask about GitHub again.
+    const update = mac(home, { ghAuthCode: 1 });
+    expect((await go(home, update, [], releases(), atTerminal)).code).toBe(0);
+    expect(update.calls.some((c) => c.args[1] === "login")).toBe(false);
+  });
+
+  it("PATH is set before the sign-in prompt, so stopping there doesn't leave gh unfindable", async () => {
+    const home = tempHome("darwin");
+    let atPrompt = "";
+    const prompt = async (q: string, d: string) => {
+      if (q.startsWith("Sign in to GitHub")) atPrompt = readIf(path.join(home, ".zprofile"));
+      return d;
+    };
+    await go(home, mac(home, { onPath: ["claude"], ghAuthCode: 1 }), [], releases(), { interactive: true, prompt });
+    expect(atPrompt).toContain("/.local/bin");
+  });
+
+  it("with a shell it can't write to, leaves opening T3 Code to the person, so telemetry can go off first", async () => {
+    const saved = process.env.T3CODE_TELEMETRY_ENABLED;
+    delete process.env.T3CODE_TELEMETRY_ENABLED;
+    try {
+      const unattended = tempHome(null);
+      const fake = mac(unattended);
+      const res = await go(unattended, fake, ["--yes"], releases(), { shell: "/opt/homebrew/bin/fish" });
+      expect(res.code).toBe(1);
+      expect(res.output).toContain(`Then open T3 Code yourself: ${path.join(unattended, "Applications", "T3 Code (Beta).app")}`);
+      expect(fake.calls.some((c) => c.cmd === "open")).toBe(false);
+      // At a terminal it waits for them to open it, and doesn't send them to the download page.
+      const home = tempHome(null);
+      const waiting = mac(home);
+      let waits = 0;
+      const sleep = async () => {
+        if (++waits === 3) fs.mkdirSync(path.dirname(t3Path("darwin", home)), { recursive: true }), fs.writeFileSync(t3Path("darwin", home), "");
+      };
+      expect((await go(home, waiting, [], releases(), { ...atTerminal, shell: "/opt/homebrew/bin/fish", sleep })).code).toBe(0);
+      expect(waiting.calls.some((c) => c.cmd === "open")).toBe(false);
+    } finally {
+      if (saved !== undefined) process.env.T3CODE_TELEMETRY_ENABLED = saved;
+    }
+  });
+
+  it("unattended, starts no sign-in: a signed-out Claude Code stops the install", async () => {
+    const home = tempHome("darwin");
+    const fake = mac(home, { claudeSignedIn: false, ghAuthCode: 1 });
+    const { code, output } = await go(home, fake, ["--yes"]);
+    expect(code).toBe(1);
+    expect(output).toContain("Claude Code isn't signed in");
+    expect(fake.calls.some((c) => c.args[1] === "login")).toBe(false);
+  });
+
+  it("uninstall removes the git script install.sh wrote, and leaves anyone else's", async () => {
+    const home = tempHome("darwin");
+    const git = path.join(home, ".local", "bin", "git");
+    fs.mkdirSync(path.dirname(git), { recursive: true });
+    fs.writeFileSync(git, "#!/bin/sh\nexec /opt/git/bin/git\n");
+    await runInstall("darwin", home, ["--uninstall"]);
+    expect(fs.existsSync(git)).toBe(true);
+    fs.writeFileSync(git, `#!/bin/sh\nexec "${path.join(home, ".cookiebot", "git", "bin", "git")}" "$@"\n`);
+    await runInstall("darwin", home, ["--uninstall"]);
+    expect(fs.existsSync(git)).toBe(false);
+  });
+
+  it("reads the file for this CPU from T3 Code's release list, and nothing from a list it doesn't know", () => {
+    expect(t3MacDownload(YML("abc+/="), "arm64")).toEqual({ version: "1.2.3", name: "T3-Code-1.2.3-arm64.zip", sha512: "abc+/=" });
+    expect(t3MacDownload(YML("abc"), "x64")?.name).toBe("T3-Code-1.2.3-x64.zip");
+    expect(t3MacDownload("<html>not found</html>", "arm64")).toBeUndefined();
+  });
+
+  it("PATH goes in .zprofile for zsh (macOS re-sorts PATH after .zshenv), and a commented line doesn't count", () => {
+    expect(pathProfile("/bin/zsh", "/h")).toBe(path.join("/h", ".zprofile"));
+    expect(pathProfile("/usr/bin/fish", "/h")).toBeUndefined();
+    expect(withLocalBinOnPath("# add ~/.local/bin later\n")).toContain("export PATH=");
+    // Only a line that puts it first is enough: at the end, Apple's stand-in for git still wins.
+    expect(withLocalBinOnPath('export PATH="$PATH:$HOME/.local/bin"\n')).toContain('export PATH="$HOME/.local/bin:$PATH"');
+    expect(withLocalBinOnPath("export PATH=~/.local/bin:$PATH\n")).toBeUndefined();
+    expect(withLocalBinOnPath('PATH="$HOME/.local/bin:$PATH"\n')).toBeUndefined();
   });
 });
 
@@ -2228,5 +2467,27 @@ describe("--own-relay: guards", () => {
     const stop = order.findIndex((c) => c.startsWith("powershell") && c.includes(path.join(APP, "src", "relay", "main.ts")));
     expect(stop).toBeGreaterThan(-1);
     expect(stop).toBeLessThan(order.indexOf("portFree"));
+  });
+});
+
+describe("retryFetch", () => {
+  it("tries a dropped connection again, up to three times, and passes HTTP errors straight on", async () => {
+    let calls = 0;
+    const failing = (drops: number, status = 200) =>
+      installer.retryFetch(
+        async () => {
+          if (++calls <= drops) throw new TypeError("fetch failed");
+          return new Response("ok", { status });
+        },
+        async () => {},
+      );
+    expect((await failing(2)("https://example.com")).status).toBe(200);
+    expect(calls).toBe(3);
+    calls = 0;
+    await expect(failing(99)("https://example.com")).rejects.toThrow("fetch failed");
+    expect(calls).toBe(3);
+    calls = 0;
+    expect((await failing(0, 404)("https://example.com")).status).toBe(404);
+    expect(calls).toBe(1);
   });
 });

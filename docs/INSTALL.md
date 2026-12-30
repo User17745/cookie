@@ -29,26 +29,33 @@ Setting Cookie up for yourself, with no team relay to join? See
 
 2. **What you need.** At least 2 GB of memory: T3 Code and the agent together don't fit in 1 GB
    (the system kills the agent or T3 Code, and the installer's agent check says it's probably
-   memory). The installer installs what's missing and leaves what's there:
+   memory). The installer installs what's missing and leaves what's there. **On a Mac, nothing
+   needs admin rights:** it all goes in your own folders
+   ([why](adr/0009-mac-install-without-admin.md)).
    - **git** and **Node 24 or newer.** On macOS and Linux, missing Node goes in
      `~/.cookiebot/node`, just for this app. Missing git comes from apt or dnf on Linux (with
-     sudo), and from winget on Windows (`Git.Git`, with Node as `OpenJS.NodeJS.LTS`). On macOS,
-     missing git opens Apple's Command Line Tools window and the install stops: click Install,
-     then run the install again.
+     sudo), and from winget on Windows (`Git.Git`, with Node as `OpenJS.NodeJS.LTS`). On a Mac
+     without Apple's Command Line Tools, the installer downloads the standalone git that GitHub
+     Desktop uses (about 60 MB) into `~/.cookiebot/git`, run by `~/.local/bin/git`.
    - **Claude Code**, signed in with your own seat. A missing one is installed with Anthropic's
-     installer (`claude.ai/install.sh`, or `install.ps1` on Windows). Signing in is up to you: run
-     `claude` once. The install stops if `claude auth status` says it's signed out.
-   - **T3 Code.** On macOS and Windows, install the app from https://t3.codes and open it once.
-     Run in a terminal without `--yes`, the installer opens that page and waits for the app; with
-     `--yes`, or with no terminal, it stops instead and says to install it. On Linux, the installer
+     installer (`claude.ai/install.sh`, or `install.ps1` on Windows). If it's signed out, the
+     installer opens your browser to sign in and carries on. With `--yes` or no terminal, it stops
+     instead: run `claude` once to sign in, then run it again.
+   - **T3 Code.** On macOS, a missing one is downloaded into `~/Applications` (about 240 MB) and
+     opened, after checking its checksum and that its developer signed it. On Windows, install the
+     app from https://t3.codes and open it once. There, or on a Mac where the download failed, the
+     installer opens that page and waits for the app; with `--yes`, or with no terminal, it stops
+     instead and says to install it. On Linux, the installer
      sets up the `t3` CLI and a background `t3 serve`. Before pairing, the installer asks the agent
      for a one-word reply through T3, with your model, and stops if none comes. This leaves a
      "Setup check" thread in T3 each time it runs.
    - Optional: the **GitHub CLI**, signed in (`gh auth login`), for GitHub issues and PRs. A
-     missing one is installed with brew (macOS, when brew is there), winget (Windows) or your
+     missing one is installed with brew (macOS; without brew, GitHub's own build goes in
+     `~/.local/bin`, and `brew upgrade` won't update that copy), winget (Windows) or your
      distro's package (Linux, with sudo). On Linux with `--yes` or no terminal, it only tries sudo
      without a password (`sudo -n`), so it may be skipped with a warning. Without gh, or without
-     a sign-in, GitHub stays off; sign in later and run the install again to turn it on.
+     a sign-in, GitHub stays off; sign in later and run the install again to turn it on. In a terminal, the
+     first install offers to sign you in.
    - Optional: the `jira`, `ntn` (Notion) and `aws` CLIs. The installer only checks for them.
      The `jira` CLI is [CLI Toolkit for Jira](https://github.com/User17745/jira-cli-toolkit):
      `brew install user17745/tap/jira-cli-toolkit`, then `jira auth login --profile <name>`. On a Mac
@@ -213,9 +220,9 @@ outside; [RELAY.md](RELAY.md) says how the relay works.
 ## Installing with a coding agent
 
 You can ask your coding agent (Claude Code, Codex, …) to do the install. It's tested end to end
-with Claude Code and an invite on a fresh Linux machine; on macOS and Windows the agent needs you
-to install T3 Code first. The install goes on the machine where the agent runs its
-commands, which for a remote session isn't your laptop.
+with Claude Code and an invite on a fresh Linux machine; on Windows the agent needs you to
+install T3 Code first, and on any machine you need to be signed in to Claude. The install goes on
+the machine where the agent runs its commands, which for a remote session isn't your laptop.
 
 Paste this to your agent, with your invite command (if you have one) and folder filled in:
 
