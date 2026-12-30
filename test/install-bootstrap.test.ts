@@ -158,18 +158,22 @@ describe("one-line installers", () => {
     expect(fs.existsSync(path.join(r.home, ".local"))).toBe(false);
   });
 
-  itSh("macOS: an update keeps the git it installed, and replaces it when the script names a newer one", () => {
-    const env = fakeMacGit();
-    const r = runSh(macFakes(false), { env });
-    const again = () =>
-      execFileSync("/bin/sh", [path.join(root, "install.sh"), "--yes"], {
-        env: { PATH: path.join(r.home, "bin"), HOME: r.home, RELEASES_URL: "file:///nonexistent-releases", ...env },
-      }).toString();
-    expect(again()).not.toMatch(/Downloading dugite/);
-    fs.writeFileSync(path.join(r.home, ".cookiebot", "git", "VERSION"), "v1.0.0\n");
-    expect(again()).toMatch(/Updating the git in[\s\S]*Downloading dugite/);
-    expect(again()).not.toMatch(/Downloading dugite/);
-  }, 20_000); // three installs in a row
+  itSh(
+    "macOS: an update keeps the git it installed, and replaces it when the script names a newer one",
+    () => {
+      const env = fakeMacGit();
+      const r = runSh(macFakes(false), { env });
+      const again = () =>
+        execFileSync("/bin/sh", [path.join(root, "install.sh"), "--yes"], {
+          env: { PATH: path.join(r.home, "bin"), HOME: r.home, RELEASES_URL: "file:///nonexistent-releases", ...env },
+        }).toString();
+      expect(again()).not.toMatch(/Downloading dugite/);
+      fs.writeFileSync(path.join(r.home, ".cookiebot", "git", "VERSION"), "v1.0.0\n");
+      expect(again()).toMatch(/Updating the git in[\s\S]*Downloading dugite/);
+      expect(again()).not.toMatch(/Downloading dugite/);
+    },
+    20_000,
+  ); // three installs in a row
 
   itSh("macOS: a broken git of the person's own in ~/.local/bin is never overwritten", () => {
     const first = runSh(macFakes(false), { env: fakeMacGit() });
